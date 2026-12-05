@@ -80,6 +80,29 @@ pub fn inspect_workspace_git(dir: &Path) -> WorkspaceGitSnapshot {
         .map(|o| parse_unified_diff(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
 
+    // Mark files that are currently staged in the Git index (`git diff --cached --name-only`).
+    if let Ok(cached_out) = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--cached", "--name-only"])
+        .output()
+        && cached_out.status.success()
+    {
+        let staged_paths: std::collections::HashSet<String> = String::from_utf8_lossy(&cached_out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        for f in &mut files {
+            if staged_paths.contains(&f.path) {
+                f.staged = true;
+                for h in &mut f.hunks {
+                    h.staged = true;
+                }
+            }
+        }
+    }
+
     // Include untracked files from `git status --porcelain` so newly created agent files appear immediately.
     if let Ok(status_out) = Command::new("git")
         .arg("-C")
@@ -278,6 +301,99 @@ fn parse_hunk_starts(header: &str) -> (usize, usize) {
     (old_start, new_start)
 }
 
+/// Stages (`git add -- <path>`) or unstages (`git reset HEAD -- <path>`) a file in a real repo.
+pub fn git_stage_file(dir: &Path, rel_path: &str, stage: bool) -> Result<(), String> {
+    let out = if stage {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["add", "--", rel_path])
+            .output()
+            .map_err(|e| format!("git add failed to spawn: {e}"))?
+    } else {
+        let reset = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["reset", "HEAD", "--", rel_path])
+            .output()
+            .map_err(|e| format!("git reset failed to spawn: {e}"))?;
+        if reset.status.success() {
+            reset
+        } else {
+            // Unborn HEAD fallback
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["rm", "--cached", "--", rel_path])
+                .output()
+                .map_err(|e| format!("git rm --cached failed to spawn: {e}"))?
+        }
+    };
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Commits currently staged changes (optionally staging all tracked/untracked changes if index is
+/// empty) and returns the resulting short commit hash.
+pub fn git_commit_staged(
+    dir: &Path,
+    message: &str,
+    stage_all_if_none: bool,
+) -> Result<String, String> {
+    let clean_msg = message.trim();
+    if clean_msg.is_empty() {
+        return Err("Commit message cannot be empty".to_string());
+    }
+    let staged = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--cached", "--name-only"])
+        .output()
+        .map_err(|e| format!("git diff --cached failed: {e}"))?;
+    let has_staged = !String::from_utf8_lossy(&staged.stdout).trim().is_empty();
+    if !has_staged {
+        if stage_all_if_none {
+            let add_all = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["add", "-A"])
+                .output()
+                .map_err(|e| format!("git add -A failed: {e}"))?;
+            if !add_all.status.success() {
+                return Err(String::from_utf8_lossy(&add_all.stderr).trim().to_string());
+            }
+        } else {
+            return Err("No staged changes to commit".to_string());
+        }
+    }
+
+    let commit_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["commit", "-m", clean_msg])
+        .output()
+        .map_err(|e| format!("git commit failed to spawn: {e}"))?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+        return Err(if stderr.is_empty() { stdout } else { stderr });
+    }
+
+    let rev = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "HEAD".to_string());
+    Ok(rev)
+}
+
 #[must_use]
 pub fn language_from_path(path: &str) -> &'static str {
     let ext = Path::new(path)
@@ -347,5 +463,19 @@ mod tests {
         assert_eq!(notes.added, 2);
         assert_eq!(snap.total_added, 3);
         assert_eq!(snap.total_removed, 1);
+
+        // Stage lib.rs, verify staged flag in snapshot, unstage, then commit all
+        git_stage_file(dir.path(), "lib.rs", true).expect("stage lib.rs");
+        let snap_staged = inspect_workspace_git(dir.path());
+        assert!(snap_staged.files.iter().find(|f| f.path == "lib.rs").unwrap().staged);
+        git_stage_file(dir.path(), "lib.rs", false).expect("unstage lib.rs");
+        let snap_unstaged = inspect_workspace_git(dir.path());
+        assert!(!snap_unstaged.files.iter().find(|f| f.path == "lib.rs").unwrap().staged);
+
+        let sha = git_commit_staged(dir.path(), "feat: saturate add and add notes", true)
+            .expect("commit");
+        assert!(!sha.is_empty());
+        let snap_clean = inspect_workspace_git(dir.path());
+        assert!(snap_clean.files.is_empty(), "repo should be clean after commit");
     }
 }

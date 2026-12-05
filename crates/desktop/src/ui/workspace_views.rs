@@ -1,16 +1,17 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
 
-use crate::domain::{ThemePreference, UiDensity};
+use crate::domain::{ThemePreference, ToastLevel, UiDensity};
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
 use crate::state::{AppState, IntegrationsTab, ResourcesTab, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
@@ -827,10 +828,15 @@ pub fn render_resources_view(
                                             })
                                             .children(live_rules.into_iter().map(|rule| {
                                                 let rid = rule.id.clone();
+                                                let rid_ctx = rule.id.clone();
                                                 let is_default = rule.id == "default";
                                                 let enabled = rule.enabled;
                                                 let st_toggle = app_state.clone();
+                                                let st_ctx = app_state.clone();
                                                 h_flex()
+                                                    .id(ElementId::Name(
+                                                        format!("res-rule-row-{}", rule.id).into(),
+                                                    ))
                                                     .py_3()
                                                     .justify_between()
                                                     .items_center()
@@ -872,6 +878,67 @@ pub fn render_resources_view(
                                                             });
                                                         }),
                                                     )
+                                                    .context_menu(move |menu, _, _| {
+                                                        let st_t = st_ctx.clone();
+                                                        let st_c = st_ctx.clone();
+                                                        let st_d = st_ctx.clone();
+                                                        let id_t = rid_ctx.clone();
+                                                        let id_c = rid_ctx.clone();
+                                                        let id_d = rid_ctx.clone();
+                                                        let mut m = menu
+                                                            .item(
+                                                                PopupMenuItem::new(if enabled {
+                                                                    "Disable rule"
+                                                                } else {
+                                                                    "Enable rule"
+                                                                })
+                                                                .disabled(is_default)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let id = id_t.clone();
+                                                                    st_t.update(cx, |s, cx| {
+                                                                        s.toggle_gateway_rule(
+                                                                            id, !enabled, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::new("Copy rule ID")
+                                                                    .icon(Icon::new(LucideIcon::Copy))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                id_c.clone(),
+                                                                            ),
+                                                                        );
+                                                                        st_c.update(cx, |s, cx| {
+                                                                            s.store.push_toast(
+                                                                                ToastLevel::Info,
+                                                                                "Copied rule ID",
+                                                                                None,
+                                                                            );
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
+                                                            );
+                                                        if !is_default {
+                                                            m = m.separator().item(
+                                                                PopupMenuItem::new("Delete rule")
+                                                                    .icon(Icon::new(
+                                                                        LucideIcon::Trash,
+                                                                    ))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let id = id_d.clone();
+                                                                        st_d.update(cx, |s, cx| {
+                                                                            s.delete_gateway_rule(
+                                                                                id, cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            );
+                                                        }
+                                                        m
+                                                    })
                                             })),
                                     )
                                     // Canonical Model Catalog (from GET /api/models/catalog)
@@ -1947,7 +2014,17 @@ pub fn render_integrations_view(
                                             )
                                         })
                                         .children(endpoints.into_iter().take(20).map(|ep| {
+                                            let eid = ep.id.clone();
+                                            let eid_ctx = ep.id.clone();
+                                            let hosts_str = ep.hosts.join(", ");
+                                            let hosts_copy = hosts_str.clone();
+                                            let enabled = ep.enabled;
+                                            let st_ep = app_state.clone();
+                                            let st_ep_ctx = app_state.clone();
                                             h_flex()
+                                                .id(ElementId::Name(
+                                                    format!("int-ep-row-{}", ep.id).into(),
+                                                ))
                                                 .py_2p5()
                                                 .justify_between()
                                                 .items_center()
@@ -1961,28 +2038,94 @@ pub fn render_integrations_view(
                                                                 .text_size(px(13.0))
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                 .text_color(palette.text_primary)
-                                                                .child(ep.id),
+                                                                .child(ep.id.clone()),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_size(px(12.0))
                                                                 .text_color(palette.text_muted)
-                                                                .child(ep.hosts.join(", ")),
+                                                                .child(format!(
+                                                                    "{} · {}",
+                                                                    ep.adapter, hosts_str
+                                                                )),
                                                         ),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.text_secondary)
-                                                        .child(if ep.enabled {
-                                                            ep.adapter
-                                                        } else {
-                                                            format!("{} · Disabled", ep.adapter)
-                                                        }),
+                                                    Switch::new(ElementId::Name(
+                                                        format!("int-ep-sw-{}", ep.id).into(),
+                                                    ))
+                                                    .checked(enabled)
+                                                    .on_change(move |v, _, cx| {
+                                                        let id = eid.clone();
+                                                        let next = *v;
+                                                        st_ep.update(cx, |s, cx| {
+                                                            s.toggle_gateway_endpoint(id, next, cx);
+                                                        });
+                                                    }),
                                                 )
+                                                .context_menu(move |menu, _, _| {
+                                                    let st_t = st_ep_ctx.clone();
+                                                    let st_c = st_ep_ctx.clone();
+                                                    let st_d = st_ep_ctx.clone();
+                                                    let id_t = eid_ctx.clone();
+                                                    let id_d = eid_ctx.clone();
+                                                    let hc = hosts_copy.clone();
+                                                    menu.item(
+                                                        PopupMenuItem::new(if enabled {
+                                                            "Disable endpoint"
+                                                        } else {
+                                                            "Enable endpoint"
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            let id = id_t.clone();
+                                                            st_t.update(cx, |s, cx| {
+                                                                s.toggle_gateway_endpoint(
+                                                                    id, !enabled, cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    )
+                                                    .item(
+                                                        PopupMenuItem::new("Copy hosts")
+                                                            .icon(Icon::new(LucideIcon::Copy))
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        hc.clone(),
+                                                                    ),
+                                                                );
+                                                                st_c.update(cx, |s, cx| {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Info,
+                                                                        "Copied endpoint hosts",
+                                                                        None,
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    )
+                                                    .separator()
+                                                    .item(
+                                                        PopupMenuItem::new("Delete custom endpoint")
+                                                            .icon(Icon::new(LucideIcon::Trash))
+                                                            .on_click(move |_, _, cx| {
+                                                                let id = id_d.clone();
+                                                                st_d.update(cx, |s, cx| {
+                                                                    s.delete_gateway_endpoint(
+                                                                        id, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                })
                                         })),
                                 )
                                 .when_some(bypass, |col, snap| {
+                                    let custom_rules: Vec<qioqio_contract::api::BypassRule> = snap
+                                        .endpoints
+                                        .into_iter()
+                                        .chain(snap.apps)
+                                        .collect();
                                     col.child(
                                         v_flex()
                                             .gap_1()
@@ -2009,7 +2152,64 @@ pub fn render_integrations_view(
                                                     } else {
                                                         snap.global.join(" · ")
                                                     }),
-                                            ),
+                                            )
+                                            .when(!custom_rules.is_empty(), |box_el| {
+                                                box_el.children(custom_rules.into_iter().map(|br| {
+                                                    let bid = br.id.clone();
+                                                    let st_b = app_state.clone();
+                                                    let label = br
+                                                        .host
+                                                        .clone()
+                                                        .or_else(|| br.app_stable_key.clone())
+                                                        .unwrap_or_else(|| br.id.clone());
+                                                    h_flex()
+                                                        .id(ElementId::Name(
+                                                            format!("int-bypass-{}", br.id).into(),
+                                                        ))
+                                                        .py_2()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .border_t_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .text_color(palette.text_primary)
+                                                                .child(format!(
+                                                                    "{label} · {}",
+                                                                    br.id
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(palette.text_muted)
+                                                                .child(if br.enabled {
+                                                                    "Active"
+                                                                } else {
+                                                                    "Disabled"
+                                                                }),
+                                                        )
+                                                        .context_menu(move |menu, _, _| {
+                                                            let st_rm = st_b.clone();
+                                                            let id_rm = bid.clone();
+                                                            menu.item(
+                                                                PopupMenuItem::new(
+                                                                    "Remove bypass rule",
+                                                                )
+                                                                .icon(Icon::new(LucideIcon::Trash))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let id = id_rm.clone();
+                                                                    st_rm.update(cx, |s, cx| {
+                                                                        s.delete_gateway_bypass_rule(
+                                                                            id, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                            )
+                                                        })
+                                                }))
+                                            }),
                                     )
                                 })
                                 .into_any_element(),

@@ -1124,6 +1124,101 @@ impl AgentHttpClient {
         resp.json().await.context("decode BypassSnapshot")
     }
 
+    /// Deletes a routing rule (`DELETE /api/rules/{id}`).
+    pub async fn delete_rule(&self, id: &str) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/rules/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.delete(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("DELETE", &endpoint, status, elapsed, "rule");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("DELETE {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Toggles an LLM endpoint's `enabled` state (`PATCH /api/endpoints/{id}`).
+    pub async fn set_endpoint_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/endpoints/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client
+                    .patch(&url)
+                    .json(&serde_json::json!({ "enabled": enabled })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("PATCH {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace(
+            "PATCH",
+            &endpoint,
+            status,
+            elapsed,
+            if enabled { "enabled" } else { "disabled" },
+        );
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("PATCH {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Deletes a custom LLM endpoint (`DELETE /api/endpoints/{id}`).
+    pub async fn delete_endpoint(&self, id: &str) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/endpoints/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.delete(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("DELETE", &endpoint, status, elapsed, "endpoint");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("DELETE {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Deletes a bypass rule (`DELETE /api/bypass/{id}`).
+    pub async fn delete_bypass_rule(&self, id: &str) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/bypass/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.delete(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("DELETE", &endpoint, status, elapsed, "bypass");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("DELETE {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
     /// Runs live `qioqiod` self-diagnostic checks (`POST /api/diagnostics/checks`).
     pub async fn run_diagnostics_checks(
         &self,

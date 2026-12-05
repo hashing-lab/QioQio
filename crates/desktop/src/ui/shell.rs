@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -297,10 +298,9 @@ impl Render for DesktopShell {
         let radii = window_corner_radii(window, cx);
 
         let right_dock = v_flex()
-            .w(px(410.0))
-            .min_w(px(340.0))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
             .overflow_hidden()
             .rounded_br(radii.bottom_right)
             .bg(palette.bg_sidebar)
@@ -413,6 +413,168 @@ impl Render for DesktopShell {
                     }),
             );
 
+        let chat_pane = if is_empty_thread {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .h_full()
+                .justify_center()
+                .overflow_hidden()
+                .child(render_empty_hero_header(&self.app_state, &palette, cx))
+                .child(render_composer(
+                    &self.app_state,
+                    &self.composer_input,
+                    &palette,
+                    window,
+                    cx,
+                ))
+        } else {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .h_full()
+                .overflow_hidden()
+                .child(render_messages_timeline(
+                    &self.app_state,
+                    &self.timeline_scroll,
+                    &palette,
+                    window,
+                    cx,
+                ))
+                .child(render_composer(
+                    &self.app_state,
+                    &self.composer_input,
+                    &palette,
+                    window,
+                    cx,
+                ))
+        };
+
+        let workspace_center: gpui_kit::AnyElement = if terminal_open {
+            v_resizable("ws-chat-terminal-split")
+                .child(resizable_panel().child(chat_pane))
+                .child(
+                    resizable_panel()
+                        .size(px(230.0))
+                        .size_range(px(140.0)..px(460.0))
+                        .child(
+                            v_flex()
+                                .size_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(render_terminal_drawer(
+                                    &self.app_state,
+                                    &self.terminal_input,
+                                    &palette,
+                                    window,
+                                    cx,
+                                )),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            chat_pane.into_any_element()
+        };
+
+        let primary_surface: gpui_kit::AnyElement = match primary_mode {
+            PrimaryMode::Workspace if right_dock_open && !approvals_drawer_open => {
+                h_resizable("ws-chat-dock-split")
+                    .child(
+                        resizable_panel().child(
+                            v_flex()
+                                .size_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(workspace_center),
+                        ),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(410.0))
+                            .size_range(px(300.0)..px(680.0))
+                            .child(right_dock),
+                    )
+                    .into_any_element()
+            }
+            PrimaryMode::Workspace => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(workspace_center)
+                .into_any_element(),
+            PrimaryMode::Resources => render_resources_view(
+                &self.app_state,
+                WorkspaceViewInputs {
+                    provider_name: &self.provider_name_input,
+                    provider_url: &self.provider_url_input,
+                    provider_key: &self.provider_key_input,
+                    dry_run_model: &self.dry_run_model_input,
+                },
+                &palette,
+                window,
+                cx,
+            )
+            .into_any_element(),
+            PrimaryMode::Integrations => {
+                render_integrations_view(&self.app_state, &palette, cx).into_any_element()
+            }
+            PrimaryMode::Settings => {
+                render_settings_view(&self.app_state, &palette, system_is_dark, cx)
+                    .into_any_element()
+            }
+        };
+
+        let right_main_column = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(render_chat_header(&self.app_state, &palette, window, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_stretch()
+                    .overflow_hidden()
+                    .child(primary_surface)
+                    // Global Non-Blocking Approvals Drawer (available from any primary surface)
+                    .when(approvals_drawer_open, |row| {
+                        row.child(render_approvals_drawer(&self.app_state, &palette, cx))
+                    }),
+            );
+
+        let main_body: gpui_kit::AnyElement =
+            if primary_mode == PrimaryMode::Workspace && sidebar_open {
+                h_resizable("ws-sidebar-main-split")
+                    .child(
+                        resizable_panel()
+                            .size(px(258.0))
+                            .size_range(px(200.0)..px(420.0))
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(render_sidebar(
+                                        &self.app_state,
+                                        &self.sidebar_search_input,
+                                        &palette,
+                                        window,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(resizable_panel().child(right_main_column))
+                    .into_any_element()
+            } else {
+                right_main_column.into_any_element()
+            };
+
         let scroll_debug = std::env::var("QIOQIO_DESKTOP_SCROLL_DEBUG")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
         let dbg_tl_scroll = self.timeline_scroll.clone();
@@ -522,139 +684,14 @@ impl Render for DesktopShell {
             .when(rail_open, |this| {
                 this.child(render_primary_rail(&self.app_state, &palette, cx))
             })
-            // Workspace Left Sidebar (preserved 1:1 T3 Code Workspace geometry)
-            .when(primary_mode == PrimaryMode::Workspace && sidebar_open, |this| {
-                this.child(
-                    v_flex()
-                        .w(px(258.0))
-                        .h_full()
-                        .min_h_0()
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .child(render_sidebar(
-                            &self.app_state,
-                            &self.sidebar_search_input,
-                            &palette,
-                            window,
-                            cx,
-                        )),
-                )
-            })
-            // Right Column: Single 48px Header + Active Primary Surface + Optional Right Drawer/Dock
+            // Resizable Workspace Split (Sidebar | Chat + Terminal + Right Dock)
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
-                    .child(render_chat_header(&self.app_state, &palette, window, cx))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .items_stretch()
-                            .overflow_hidden()
-                            .child(match primary_mode {
-                                PrimaryMode::Workspace => v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .overflow_hidden()
-                                    .child(if is_empty_thread {
-                                        v_flex()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .w_full()
-                                            .justify_center()
-                                            .overflow_hidden()
-                                            .child(render_empty_hero_header(
-                                                &self.app_state,
-                                                &palette,
-                                                cx,
-                                            ))
-                                            .child(render_composer(
-                                                &self.app_state,
-                                                &self.composer_input,
-                                                &palette,
-                                                window,
-                                                cx,
-                                            ))
-                                    } else {
-                                        v_flex()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .w_full()
-                                            .overflow_hidden()
-                                            .child(render_messages_timeline(
-                                                &self.app_state,
-                                                &self.timeline_scroll,
-                                                &palette,
-                                                window,
-                                                cx,
-                                            ))
-                                            .child(render_composer(
-                                                &self.app_state,
-                                                &self.composer_input,
-                                                &palette,
-                                                window,
-                                                cx,
-                                            ))
-                                    })
-                                    .when(terminal_open, |col| {
-                                        col.child(
-                                            v_flex()
-                                                .w_full()
-                                                .h(px(230.0))
-                                                .flex_shrink_0()
-                                                .overflow_hidden()
-                                                .child(render_terminal_drawer(
-                                                    &self.app_state,
-                                                    &self.terminal_input,
-                                                    &palette,
-                                                    window,
-                                                    cx,
-                                                )),
-                                        )
-                                    })
-                                    .into_any_element(),
-                                PrimaryMode::Resources => render_resources_view(
-                                    &self.app_state,
-                                    WorkspaceViewInputs {
-                                        provider_name: &self.provider_name_input,
-                                        provider_url: &self.provider_url_input,
-                                        provider_key: &self.provider_key_input,
-                                        dry_run_model: &self.dry_run_model_input,
-                                    },
-                                    &palette,
-                                    window,
-                                    cx,
-                                )
-                                .into_any_element(),
-                                PrimaryMode::Integrations => {
-                                    render_integrations_view(&self.app_state, &palette, cx)
-                                        .into_any_element()
-                                }
-                                PrimaryMode::Settings => render_settings_view(
-                                    &self.app_state,
-                                    &palette,
-                                    system_is_dark,
-                                    cx,
-                                )
-                                .into_any_element(),
-                            })
-                            // Workspace Right Dock (DiffPanel / Developer Panel)
-                            .when(
-                                primary_mode == PrimaryMode::Workspace
-                                    && right_dock_open
-                                    && !approvals_drawer_open,
-                                |row| row.child(right_dock),
-                            )
-                            // Global Non-Blocking Approvals Drawer (available from any primary surface)
-                            .when(approvals_drawer_open, |row| {
-                                row.child(render_approvals_drawer(&self.app_state, &palette, cx))
-                            }),
-                    ),
+                    .child(main_body),
             )
             // Floating Modal Overlays
             .when(command_palette_open, |this| {

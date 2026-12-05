@@ -1,14 +1,16 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
+use crate::domain::ToastLevel;
 use crate::infra::terminal::TerminalColor;
 use crate::state::AppState;
 use crate::theme::T3Palette;
@@ -39,12 +41,21 @@ pub fn render_terminal_drawer(
         .get(active_idx)
         .map(crate::infra::terminal::EmbeddedTerminal::snapshot_lines)
         .unwrap_or_default();
+    let plain_snapshot = store
+        .terminals
+        .get(active_idx)
+        .map(crate::infra::terminal::EmbeddedTerminal::plain_text_snapshot)
+        .unwrap_or_default();
+    let tab_count = store.terminals.len();
 
     let st_add = app_state.clone();
     let st_clear = app_state.clone();
     let st_close = app_state.clone();
     let st_run = app_state.clone();
+    let st_term_ctx = app_state.clone();
     let inp_run = terminal_input.clone();
+    let inp_paste_mid = terminal_input.clone();
+    let inp_paste_ctx = terminal_input.clone();
 
     v_flex()
         .relative()
@@ -73,6 +84,8 @@ pub fn render_terminal_drawer(
                         .children(tab_titles.into_iter().map(|(idx, title)| {
                             let is_active = idx == active_idx;
                             let st_sel = app_state.clone();
+                            let st_mid_close = app_state.clone();
+                            let st_tab_ctx = app_state.clone();
                             div()
                                 .id(ElementId::Name(format!("term-tab-{idx}").into()))
                                 .cursor_pointer()
@@ -95,6 +108,49 @@ pub fn render_terminal_drawer(
                                         s.store.active_terminal_idx = idx;
                                         cx.notify();
                                     });
+                                })
+                                .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                    st_mid_close.update(cx, |s, cx| {
+                                        s.store.close_terminal_tab(idx);
+                                        cx.notify();
+                                    });
+                                })
+                                .context_menu(move |menu, _, _| {
+                                    let st_new = st_tab_ctx.clone();
+                                    let st_clr = st_tab_ctx.clone();
+                                    let st_cls = st_tab_ctx.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("New terminal tab")
+                                            .icon(Icon::new(LucideIcon::Plus))
+                                            .on_click(move |_, _, cx| {
+                                                st_new.update(cx, |s, cx| {
+                                                    s.store.add_terminal_tab();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Clear terminal")
+                                            .icon(Icon::new(LucideIcon::RefreshCw))
+                                            .on_click(move |_, _, cx| {
+                                                st_clr.update(cx, |s, cx| {
+                                                    s.store.run_terminal_command("clear");
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new("Close tab")
+                                            .icon(Icon::new(LucideIcon::X))
+                                            .disabled(tab_count <= 1)
+                                            .on_click(move |_, _, cx| {
+                                                st_cls.update(cx, |s, cx| {
+                                                    s.store.close_terminal_tab(idx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
                                 })
                                 .child(title)
                         })),
@@ -145,34 +201,106 @@ pub fn render_terminal_drawer(
                         ),
                 ),
         )
-        // Alacritty Terminal Cell Grid Viewport
+        // Alacritty Terminal Cell Grid Viewport (Right-click menu + Middle-click paste)
         .child(
             v_flex()
+                .id("alacritty-grid-wrap")
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px_4()
-                .pt_2p5()
-                .pb_1()
-                .gap_0p5()
-                .overflow_y_scrollbar()
-                .id("alacritty-grid-scroll")
-                .children(lines.into_iter().map(|line| {
-                    h_flex()
-                        .min_h(px(16.0))
-                        .text_size(px(12.0))
-                        .children(line.spans.into_iter().map(|span| {
-                            let fg = palette.terminal_fg(span.fg);
-                            let mut el = div().text_color(fg).child(span.text);
-                            if span.bg != TerminalColor::DefaultBg {
-                                el = el.bg(palette.terminal_fg(span.bg));
-                            }
-                            if span.bold {
-                                el = el.font_weight(gpui_kit::FontWeight::BOLD);
-                            }
-                            el
-                        }))
-                })),
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    let clip = cx
+                        .read_from_primary()
+                        .or_else(|| cx.read_from_clipboard())
+                        .and_then(|c| c.text());
+                    if let Some(txt) = clip {
+                        let single_line = txt.replace(['\r', '\n'], " ");
+                        inp_paste_mid.update(cx, |i, cx| {
+                            let mut cur = i.value().to_string();
+                            cur.push_str(&single_line);
+                            i.set_value(cur, window, cx);
+                        });
+                    }
+                })
+                .context_menu(move |menu, _, _| {
+                    let out_txt = plain_snapshot.clone();
+                    let st_cp = st_term_ctx.clone();
+                    let st_clr = st_term_ctx.clone();
+                    let inp_p = inp_paste_ctx.clone();
+                    menu.item(
+                        PopupMenuItem::new("Copy terminal output")
+                            .icon(Icon::new(LucideIcon::Copy))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(out_txt.clone()));
+                                st_cp.update(cx, |s, cx| {
+                                    s.store.push_toast(
+                                        ToastLevel::Info,
+                                        "Copied terminal output",
+                                        None,
+                                    );
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Paste into prompt")
+                            .icon(Icon::new(LucideIcon::ClipboardPaste))
+                            .on_click(move |_, window, cx| {
+                                let clip = cx
+                                    .read_from_clipboard()
+                                    .or_else(|| cx.read_from_primary())
+                                    .and_then(|c| c.text());
+                                if let Some(txt) = clip {
+                                    let single_line = txt.replace(['\r', '\n'], " ");
+                                    inp_p.update(cx, |i, cx| {
+                                        let mut cur = i.value().to_string();
+                                        cur.push_str(&single_line);
+                                        i.set_value(cur, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Clear terminal")
+                            .icon(Icon::new(LucideIcon::RefreshCw))
+                            .on_click(move |_, _, cx| {
+                                st_clr.update(cx, |s, cx| {
+                                    s.store.run_terminal_command("clear");
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_4()
+                        .pt_2p5()
+                        .pb_1()
+                        .gap_0p5()
+                        .overflow_y_scrollbar()
+                        .id("alacritty-grid-scroll")
+                        .children(lines.into_iter().map(|line| {
+                            h_flex()
+                                .min_h(px(16.0))
+                                .text_size(px(12.0))
+                                .children(line.spans.into_iter().map(|span| {
+                                    let fg = palette.terminal_fg(span.fg);
+                                    let mut el = div().text_color(fg).child(span.text);
+                                    if span.bg != TerminalColor::DefaultBg {
+                                        el = el.bg(palette.terminal_fg(span.bg));
+                                    }
+                                    if span.bold {
+                                        el = el.font_weight(gpui_kit::FontWeight::BOLD);
+                                    }
+                                    el
+                                }))
+                        })),
+                ),
         )
         // Minimal prompt input line
         .child(

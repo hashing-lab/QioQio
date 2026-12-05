@@ -10,7 +10,8 @@ use crate::domain::*;
 use crate::infra::config::DesktopConfig;
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
-    WorkspaceGitSnapshot, detect_git_branch, inspect_workspace_git, resolve_existing_dir,
+    WorkspaceGitSnapshot, detect_git_branch, git_commit_staged, git_stage_file,
+    inspect_workspace_git, resolve_existing_dir,
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
@@ -2482,6 +2483,121 @@ impl AppState {
         .detach();
     }
 
+    /// Toggles staging for a diff file: executes real `git add` / `git reset` on local repos
+    /// and refreshes the live Git snapshot; falls back to in-memory toggle for demo presets.
+    pub fn toggle_diff_file_staged_live(&mut self, file_id: String, cx: &mut Context<Self>) {
+        let maybe_real = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .filter(|d| detect_git_branch(d).is_some());
+        let maybe_file = self
+            .store
+            .active_diffs()
+            .iter()
+            .find(|f| f.id == file_id)
+            .map(|f| (f.path.clone(), !f.staged));
+
+        let (Some(dir), Some((rel_path, next_staged))) = (maybe_real, maybe_file) else {
+            self.store.toggle_diff_file_staged(&file_id);
+            cx.notify();
+            return;
+        };
+
+        let rt = self.store.runtime.clone();
+        let path_for_toast = rel_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_stage_file(&dir, &rel_path, next_staged);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.refresh_live_git_diff(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!(
+                                    "Failed {} {path_for_toast}",
+                                    if next_staged { "staging" } else { "unstaging" }
+                                ),
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Executes a real `git commit -m <message>` on a local Git repo (auto-staging all changes
+    /// if nothing is currently staged), or preserves mock toast behavior on virtual demo presets.
+    pub fn commit_active_project_live(&mut self, raw_message: String, cx: &mut Context<Self>) {
+        let title = if raw_message.trim().is_empty() {
+            "feat(desktop): workspace update".to_string()
+        } else {
+            raw_message.trim().to_string()
+        };
+        let maybe_real = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .filter(|d| detect_git_branch(d).is_some());
+
+        let Some(dir) = maybe_real else {
+            self.store.git_modal_open = false;
+            self.store.push_toast(
+                ToastLevel::Success,
+                "Committed (demo preset)",
+                Some(title),
+            );
+            cx.notify();
+            return;
+        };
+
+        let rt = self.store.runtime.clone();
+        let msg_clone = title.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_commit_staged(&dir, &msg_clone, true);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(sha) => {
+                            this.store.git_modal_open = false;
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Committed {sha}"),
+                                Some(title),
+                            );
+                            this.refresh_live_git_diff(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Git commit failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Executes a command in the active embedded terminal: uses a real local shell (`sh -lc`)
     /// streaming ANSI bytes into `alacritty_terminal` when `cwd` exists on disk, falling back
     /// to mock shell commands only for virtual demo paths.
@@ -3229,6 +3345,162 @@ impl AppState {
                             this.store.push_toast(
                                 ToastLevel::Error,
                                 format!("Toggle rule '{rule_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a Gateway routing rule (`DELETE /api/rules/{id}`) and refreshes control state.
+    pub fn delete_gateway_rule(&self, rule_id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let rid = rule_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_rule(&rid).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Deleted rule '{rule_id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Delete rule '{rule_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles an LLM endpoint (`PATCH /api/endpoints/{id}`) and refreshes Integrations state.
+    pub fn toggle_gateway_endpoint(
+        &self,
+        endpoint_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let eid = endpoint_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.set_endpoint_enabled(&eid, enabled).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "Endpoint '{endpoint_id}' {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                                None,
+                            );
+                            this.refresh_gateway_integrations(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Update endpoint '{endpoint_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a custom LLM endpoint (`DELETE /api/endpoints/{id}`) and refreshes Integrations.
+    pub fn delete_gateway_endpoint(&self, endpoint_id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let eid = endpoint_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_endpoint(&eid).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Deleted endpoint '{endpoint_id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_integrations(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Delete endpoint '{endpoint_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a custom bypass rule (`DELETE /api/bypass/{id}`) and refreshes Integrations.
+    pub fn delete_gateway_bypass_rule(&self, bypass_id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let bid = bypass_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_bypass_rule(&bid).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Removed bypass rule '{bypass_id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_integrations(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Remove bypass '{bypass_id}' failed"),
                                 Some(err.to_string()),
                             );
                         }

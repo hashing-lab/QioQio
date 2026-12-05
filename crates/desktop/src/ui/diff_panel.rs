@@ -1,13 +1,16 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{DiffFile, DiffLineKind, DiffScope, DiffViewMode, FileChangeStatus};
+use crate::domain::{
+    DiffFile, DiffLineKind, DiffScope, DiffViewMode, FileChangeStatus, ToastLevel,
+};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::AppState;
 use crate::theme::T3Palette;
@@ -178,8 +181,12 @@ pub fn render_diff_panel(
                     let is_sel = active_file.as_ref().is_some_and(|af| af.id == file.id);
                     let fid_sel = file.id.clone();
                     let fid_stage = file.id.clone();
+                    let fid_ctx_stage = file.id.clone();
+                    let path_copy = file.path.clone();
+                    let is_staged = file.staged;
                     let st_sel = app_state.clone();
                     let st_stage = app_state.clone();
+                    let st_ctx = app_state.clone();
                     let badge_color = match file.status {
                         FileChangeStatus::Modified => palette.warning,
                         FileChangeStatus::Added => palette.success,
@@ -267,13 +274,60 @@ pub fn render_diff_panel(
                                         .on_click(move |_, _, cx| {
                                             let id = fid_stage.clone();
                                             st_stage.update(cx, |s, cx| {
-                                                s.store.toggle_diff_file_staged(&id);
-                                                cx.notify();
+                                                s.toggle_diff_file_staged_live(id, cx);
                                             });
                                         })
                                         .child(if file.staged { "Staged" } else { "Stage" }),
                                 ),
                         )
+                        .context_menu(move |menu, _, _| {
+                            let st_s = st_ctx.clone();
+                            let st_c = st_ctx.clone();
+                            let st_r = st_ctx.clone();
+                            let fid = fid_ctx_stage.clone();
+                            let p_copy = path_copy.clone();
+                            menu.item(
+                                PopupMenuItem::new(if is_staged {
+                                    "Unstage file"
+                                } else {
+                                    "Stage file"
+                                })
+                                .icon(Icon::new(LucideIcon::Check))
+                                .on_click(move |_, _, cx| {
+                                    let id = fid.clone();
+                                    st_s.update(cx, |s, cx| {
+                                        s.toggle_diff_file_staged_live(id, cx);
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Copy path")
+                                    .icon(Icon::new(LucideIcon::Copy))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            p_copy.clone(),
+                                        ));
+                                        st_c.update(cx, |s, cx| {
+                                            s.store.push_toast(
+                                                ToastLevel::Info,
+                                                "Copied file path",
+                                                Some(p_copy.clone()),
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Refresh Git diff")
+                                    .icon(Icon::new(LucideIcon::RefreshCw))
+                                    .on_click(move |_, _, cx| {
+                                        st_r.update(cx, |s, cx| {
+                                            s.refresh_live_git_diff(cx);
+                                        });
+                                    }),
+                            )
+                        })
                 })),
         )
         // Hunk Diff Viewport

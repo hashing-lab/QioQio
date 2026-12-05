@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -455,7 +456,8 @@ fn render_timeline_item(
             text,
             chips,
             timestamp,
-        } => render_user_message(&id, &text, &chips, &timestamp, palette).into_any_element(),
+        } => render_user_message(app_state, &id, &text, &chips, &timestamp, palette)
+            .into_any_element(),
         TimelineItem::AssistantTurn {
             id,
             model_id,
@@ -580,18 +582,22 @@ fn render_timeline_item(
 }
 
 fn render_user_message(
+    app_state: &Entity<AppState>,
     id: &str,
     text: &str,
     chips: &[ContextChip],
     timestamp: &str,
     palette: &T3Palette,
 ) -> impl IntoElement {
+    let copy_user = text.to_string();
+    let st_copy = app_state.clone();
     v_flex()
         .id(ElementId::Name(format!("usr-{id}").into()))
         .w_full()
         .items_end()
         .child(
             v_flex()
+                .id(ElementId::Name(format!("usr-bubble-{id}").into()))
                 .max_w(px(620.0))
                 .px_4()
                 .py_3()
@@ -642,7 +648,22 @@ fn render_user_message(
                             .text_color(palette.text_muted)
                             .child(timestamp.to_string()),
                     ),
-                ),
+                )
+                .context_menu(move |menu, _, _| {
+                    let msg = copy_user.clone();
+                    let st = st_copy.clone();
+                    menu.item(
+                        PopupMenuItem::new("Copy message")
+                            .icon(Icon::new(LucideIcon::Copy))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(msg.clone()));
+                                st.update(cx, |s, cx| {
+                                    s.store.push_toast(ToastLevel::Info, "Copied message", None);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                }),
         )
 }
 
@@ -670,10 +691,47 @@ fn render_assistant_turn(
     let st_think = app_state.clone();
     let st_wl = app_state.clone();
     let copy_text = markdown.to_string();
+    let ctx_copy_text = markdown.to_string();
+    let ctx_turn_id = id.to_string();
+    let ctx_has_work_log = !work_log.is_empty();
+    let st_ctx = app_state.clone();
 
     v_flex()
+        .id(ElementId::Name(format!("asst-{id}").into()))
         .w_full()
         .gap_3()
+        .context_menu(move |menu, _, _| {
+            let md = ctx_copy_text.clone();
+            let st_cp = st_ctx.clone();
+            let st_tog = st_ctx.clone();
+            let tid = ctx_turn_id.clone();
+            let mut m = menu.item(
+                PopupMenuItem::new("Copy response (Markdown)")
+                    .icon(Icon::new(LucideIcon::Copy))
+                    .disabled(md.trim().is_empty())
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
+                        st_cp.update(cx, |s, cx| {
+                            s.store.push_toast(ToastLevel::Info, "Copied response", None);
+                            cx.notify();
+                        });
+                    }),
+            );
+            if ctx_has_work_log {
+                m = m.item(
+                    PopupMenuItem::new("Toggle work log")
+                        .icon(Icon::new(LucideIcon::Terminal))
+                        .on_click(move |_, _, cx| {
+                            let id = tid.clone();
+                            st_tog.update(cx, |s, cx| {
+                                s.store.toggle_work_log_collapsed(&id);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            m
+        })
         // Clean T3 Code Thinking / Working row (Image 6)
         .when_some(thinking, |this, tb| {
             this.child(
