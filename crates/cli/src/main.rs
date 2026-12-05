@@ -101,12 +101,17 @@ async fn run_chat_or_print(
         resolved = format!("{extra}\n\n{resolved}");
     }
     run_args.prompt = resolved;
-    let outcome = wiring::exec_run(run_args).await?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    let outcome = if matches!(args.output_format, commands::PrintOutputFormat::StreamJson) {
+        wiring::exec_run_stream_json(run_args).await?
     } else {
-        println!("{}", outcome.final_output);
-    }
+        let outcome = wiring::exec_run(run_args).await?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        } else {
+            println!("{}", outcome.final_output);
+        }
+        outcome
+    };
     Ok(outcome.verified && matches!(outcome.termination, RunTermination::Completed))
 }
 

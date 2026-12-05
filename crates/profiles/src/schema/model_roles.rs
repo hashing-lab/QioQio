@@ -37,6 +37,9 @@ pub struct ModelDefaultsConfig {
     /// until learned from a `context_length_exceeded` rejection.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Compact context when the estimated input exceeds this token budget.
+    #[serde(default)]
+    pub compaction_token_threshold: Option<u64>,
     /// Dynamically append a compact `<harness_hud ... />` summary to the trailing
     /// message of each outgoing LLM request (never mutating `static_system_prefix`).
     #[serde(default = "default_true")]
@@ -59,6 +62,7 @@ impl Default for ModelDefaultsConfig {
             max_tokens: None,
             timeout_ms: Some(120_000),
             context_window: None,
+            compaction_token_threshold: None,
             harness_hud_enabled: true,
             cache_mode: CacheMode::Ephemeral,
             reasoning_sandwich: ReasoningSandwichConfig::default(),

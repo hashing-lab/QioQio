@@ -13,6 +13,7 @@ use qioqio_plugins::m10_safety_guard::HitlApprover;
 use qioqio_profiles::{ProfileConfig, TopologyKind};
 use qioqio_tools::ToolScheduler;
 use serde_json::json;
+use tokio::sync::oneshot;
 
 use crate::commands::RunArgs;
 use crate::mock_script::ScriptedMockLlm;
@@ -34,6 +35,7 @@ use super::profile::{
     apply_env_profile_defaults, build_cli_overrides, is_offline_env,
     load_effective_profile_5layer, resolve_profiles_dir,
 };
+use super::stream_json::StreamJson;
 
 pub(crate) fn make_agent_task(
     profile: &ProfileConfig,
@@ -88,7 +90,24 @@ pub(crate) fn make_agent_task(
     }
 }
 
+pub(crate) fn engine_config_for_profile(profile: &ProfileConfig) -> EngineConfig {
+    let m05 = &profile.plugins.config.m05_context_hygiene;
+    EngineConfig {
+        compaction_message_threshold: m05.compaction_message_threshold,
+        compaction_token_threshold: profile.model.compaction_token_threshold,
+        compaction_keep_recent: m05.compaction_keep_recent,
+        compaction_target_tokens: m05.compaction_target_tokens,
+    }
+}
+
 pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
+    exec_run_inner(args, None).await
+}
+
+pub(super) async fn exec_run_inner(
+    args: RunArgs,
+    stream_json: Option<oneshot::Sender<StreamJson>>,
+) -> Result<AgentRunOutcome> {
     if args.prompt.trim().is_empty() {
         bail!("--prompt must not be empty");
     }
@@ -159,12 +178,12 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
             .config
             .m10_safety_guard
             .redact_secrets_in_output;
-    let workspace_secrets = if redact_enabled {
+    let workspace_secrets = if redact_enabled || stream_json.is_some() {
         collect_workspace_env_secrets(&workspace_root)
     } else {
         Vec::new()
     };
-    let explicit_cred_secrets = if redact_enabled && !cfg!(test) {
+    let explicit_cred_secrets = if (redact_enabled || stream_json.is_some()) && !cfg!(test) {
         let home = qioqio_profiles::QioqioHome::resolve(None);
         let scan_env = crate::auth::scanner::ScannerEnv::from_env();
         crate::auth::store::collect_active_secret_literals(Some(&home), &scan_env)
@@ -184,8 +203,18 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         )
         .with_progress(Arc::clone(&progress)),
     );
-    enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
+    if redact_enabled {
+        enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
+    }
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
+    let session = if let Some(sender) = stream_json {
+        let (session, output) =
+            StreamJson::observe(session, workspace_secrets.clone(), &explicit_cred_secrets);
+        let _ = sender.send(output);
+        session
+    } else {
+        session
+    };
 
     for steer in &args.steering {
         session
@@ -244,7 +273,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
         true,
         None,
     )?;
-    if let Some(m10) = &assembled.safety_guard {
+    if redact_enabled && let Some(m10) = &assembled.safety_guard {
         m10.redactor()
             .register_explicit_secrets(explicit_cred_secrets)
             .await;
@@ -252,24 +281,7 @@ pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
 
-    let engine_config = EngineConfig {
-        compaction_message_threshold: profile
-            .plugins
-            .config
-            .m05_context_hygiene
-            .compaction_message_threshold,
-        compaction_keep_recent: profile
-            .plugins
-            .config
-            .m05_context_hygiene
-            .compaction_keep_recent,
-        compaction_target_tokens: profile
-            .plugins
-            .config
-            .m05_context_hygiene
-            .compaction_target_tokens,
-        ..EngineConfig::default()
-    };
+    let engine_config = engine_config_for_profile(&profile);
 
     let dispatcher: Arc<dyn qioqio_core::ToolDispatcher> = Arc::new(
         SafetyObservingDispatcher::new(Arc::new(ToolScheduler::new()), Arc::clone(&session)),

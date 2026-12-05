@@ -10,3 +10,5 @@ mod e6_turn05_lease;
 mod e7_swarm_i18n;
 #[path = "e2e_delta_modes_swarm/tier34_scenarios.rs"]
 mod tier34_scenarios;
+#[path = "e2e_delta_modes_swarm/headless_stream_json.rs"]
+mod headless_stream_json;

@@ -245,6 +245,7 @@ pub enum PrintOutputFormat {
     #[default]
     Text,
     Json,
+    StreamJson,
 }
 
 #[derive(Debug, Args)]

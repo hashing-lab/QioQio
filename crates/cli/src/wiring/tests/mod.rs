@@ -503,3 +503,44 @@ fn apply_env_profile_defaults_detects_provider_model_and_clears_fallbacks() {
 }
 
 mod assemble_tests;
+
+#[test]
+fn compaction_token_threshold_cli_override_reaches_engine_config() {
+    use clap::Parser;
+
+    use crate::commands::{Cli, Commands};
+    use crate::wiring::exec_run::engine_config_for_profile;
+    use crate::wiring::profile::build_cli_overrides;
+
+    let cli = Cli::try_parse_from([
+        "qioqio-harness",
+        "run",
+        "--profile",
+        "minimal",
+        "--prompt",
+        "test compaction",
+        "--set",
+        "model.compaction_token_threshold=8192",
+    ])
+    .unwrap();
+    let Some(Commands::Run(args)) = cli.command else {
+        panic!("expected run arguments");
+    };
+    let overrides = build_cli_overrides(&args).unwrap();
+    let profiles_dir = resolve_profiles_dir(None);
+    let profile = load_effective_profile(
+        &profiles_dir,
+        None,
+        Some(&args.profile),
+        &[],
+        Some(&overrides),
+    )
+    .unwrap();
+
+    let config = engine_config_for_profile(&profile);
+    assert_eq!(config.compaction_token_threshold, Some(8192));
+    assert_eq!(
+        engine_config_for_profile(&ProfileConfig::default()).compaction_token_threshold,
+        None
+    );
+}
