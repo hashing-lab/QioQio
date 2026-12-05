@@ -97,12 +97,11 @@ pub(crate) fn compute_replay_stats(events: &[EventEnvelope]) -> Value {
                 is_final: true,
                 ..
             } if stream == "usage" => {
-                if let Ok(agent_usage) = serde_json::from_str::<TokenUsage>(content) {
-                    if let Some(prev) =
+                if let Ok(agent_usage) = serde_json::from_str::<TokenUsage>(content)
+                    && let Some(prev) =
                         pending_acp_usage.insert(ev.agent_id.as_str().to_owned(), agent_usage)
-                    {
-                        usage.accumulate(&prev);
-                    }
+                {
+                    usage.accumulate(&prev);
                 }
             }
             _ => {}

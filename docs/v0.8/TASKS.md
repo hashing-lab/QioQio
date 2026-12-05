@@ -1,173 +1,97 @@
-# QioQio v0.8 — Parallel Task Cards (Batch 1)
+# QioQio v0.8 — Parallel Task Cards
 
 All write tasks MUST run in an isolated git worktree/branch branched from the recorded base SHA. Maintainer (Antigravity) owns serial integration, contract alignment, and post-merge re-verification.
 
 ---
 
-## Task Card B1 — Codex (Recommended): Native Streaming Pipeline & Provider Stream Integrity
+## Completed & Integrated Tasks (Batch 1 & Batch 2)
 
-- **Task ID**: `B1` — **MERGED & VERIFIED** (`2e5f4d2` merged via `1328803` on `qioqio_v08_unified_architecture`)
-- **Owner**: Codex (implemented) / Antigravity (reviewed, merged, post-merge re-verified)
+| Task | Owner | Worker Commit(s) | Merge Commit on `qioqio_v08_unified_architecture` | Summary |
+|---|---|---|---|---|
+| `B1` | Codex | `2e5f4d2` | `1328803` (+ `3371c89` clippy polish) | Native `LlmProvider::stream()` end-to-end pipeline, `ContentPolicyFilterProvider::stream()`, streaming secret redaction |
+| `C1` | ZCode | `21ec892`, `3597251` | `3227e7c` (+ `abf9c1c` replay usage dedup) | Persistent single-owner ACP worker (`acp/persistent.rs`), cancel-race guard, 4s graceful teardown, sanitized capability snapshots, 5-turn real `claude-agent-acp` fail->retry->pass proof |
+| `B2` | Codex | `241b14f` | `2df32b6` | Multi-endpoint `provider/model` failover, CJK/JSON token estimation + `EngineConfig::compaction_token_threshold`, `ComposerCore` extended-grapheme editing |
+| `C2` | ZCode | `d8a0568` | `350942c` | Gateway read-through `GatewayAuthority` (`providers.json` + OS Keychain -> legacy `credentials.toml`), one-way rollback-safe `migrate_gateway`, `persistent_session` profile schema & wiring |
+| `A0/A1/A2/D1` | Antigravity | `090d127`..`3b5fee8` | direct on integration branch | Rollback anchors, 20-crate unified monorepo, `MultiSessionManager` + `qioqiod`, real ACP M07 retry + first self-hosted bugfix, GPUI Desktop live `qioqiod` + Gateway CRUD wiring |
 
 ---
 
-## Task Card B2 — Codex (Recommended): Multi-Endpoint Failover, Token-Budget Compaction & CLI Composer CJK/Grapheme UX
+## Batch 3 — Active Parallel Task Cards
 
-- **Task ID**: `B2`
+### Task Card B3 — Codex (Recommended): Profile Compaction Threshold Wiring & Headless `stream-json` Output (M3)
+
+- **Task ID**: `B3`
 - **Owner**: Codex (independent implementation; Antigravity integrates & verifies)
-- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after B1 integration)
-- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b2-native-quality`
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after Batch 2 verification commit)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b3-stream-json-and-compaction-profile`
 - **Shared Contract**: `docs/v0.8/CONTRACTS.md` §4 & `05-ROADMAP.md` M3
 
-### Objective & Acceptance Criteria
-1. **Fix Same-Endpoint Failover (`crates/cli/src/wiring/llm.rs:221-226`)**: Allow `fallback_models` that specify a distinct provider/endpoint (e.g., `provider/model` or configured failover provider profile) to build distinct `LlmProvider` targets instead of cloning the exact same `primary` endpoint, while preserving existing same-provider model override behavior when no distinct provider is specified.
-2. **Token-Budget Compaction & Smarter Token Estimation (`crates/llm/src/output_ceiling/math.rs`, `crates/core/src/engine.rs`)**:
-   - Improve token estimation beyond naive ASCII `chars / 4` (account accurately for CJK/multibyte UTF-8 & JSON tool payloads so long Chinese/code sessions do not silently overflow).
-   - Support an additive `compaction_token_threshold: Option<u64>` alongside existing `compaction_message_threshold` in `EngineConfig` so compaction triggers before hitting context limits even with few large messages.
-3. **CLI `ComposerCore` Grapheme / CJK Editing Hardening (`crates/cli/src/ui_core/composer_core*.rs`)**:
-   - Verify and fix cursor movement (`Left`/`Right`/word jump/backspace/delete) across CJK wide characters, multi-codepoint emoji/combining clusters, and multi-line wrapping without byte-index panics or cursor drift; add deterministic unit tests.
+#### Objective & Acceptance Criteria
+1. **Profile & CLI Wiring for `compaction_token_threshold`**:
+   - Add optional `compaction_token_threshold: Option<u64>` (default `None`) to `ModelDefaultsConfig` in `crates/profiles/src/schema/model_roles.rs` (preserving `#[serde(deny_unknown_fields)]` and validation in `validate.rs`, rejecting `Some(0)` cleanly).
+   - Wire `profile.model.compaction_token_threshold` into `EngineConfig::compaction_token_threshold` across CLI/interactive/eval construction points (`crates/cli/src/wiring/`, `crates/cli/src/interactive/turn_exec.rs`) so users and `--set model.compaction_token_threshold=...` can activate token-budget compaction without code changes.
+   - Add unit tests in `qioqio-profiles` and `qioqio-cli` confirming profile TOML parsing, `Some(0)` validation rejection, and runtime propagation into `EngineConfig`.
+2. **Headless Real-Time `stream-json` Output Format**:
+   - Extend `PrintOutputFormat` (`crates/cli/src/commands/`) with `StreamJson` (`--output-format stream-json`) for `chat --print` (and optionally `run --stream-json` or matching flag if minimal and non-breaking).
+   - Emit line-delimited JSON (NDJSON) events to `stdout` as native streaming deltas arrive (`text_delta`, `reasoning_delta`, `tool_call_delta`, `final_result`), keeping diagnostics on `stderr` and applying existing secret redaction so credentials never leak to `stdout`.
+   - Preserve existing `--output-format text` and `--output-format json` behavior unchanged.
+   - Add deterministic local-SSE / mock integration tests verifying incremental NDJSON lines are flushed before final result and parse cleanly.
 
-### Code Anchors & Boundaries
-- **In Scope**: `crates/llm/src/output_ceiling/`, `crates/core/src/engine.rs` (additive `EngineConfig` field with `Default` preserved), `crates/cli/src/wiring/llm.rs`, `crates/cli/src/ui_core/composer_core*.rs`, and corresponding tests.
-- **Out of Scope**: Do NOT modify `gateway/`, `crates/desktop/`, `crates/qioqiod/`, `crates/adapters/`, `crates/plugins/src/m11_*`, or root `Cargo.toml` workspace membership.
+#### Code Anchors & Boundaries
+- **In Scope**: `crates/profiles/src/schema/{model_roles.rs,validate.rs}`, `crates/cli/src/commands/`, `crates/cli/src/main.rs` (only `run_chat_or_print` / `PrintOutputFormat` handling), `crates/cli/src/wiring/engine.rs` (or run wiring), `crates/cli/src/interactive/turn_exec.rs`, and corresponding tests.
+- **Out of Scope**: Do NOT modify `crates/cli/src/auth/` (owned by C3), `crates/desktop/`, `crates/qioqiod/`, `gateway/`, `crates/adapters/`, or root `Cargo.toml` workspace membership.
 
-### Required Verification Commands
+#### Required Verification Commands
 ```bash
 RUSTC_WRAPPER="" cargo check --workspace --all-targets
-RUSTC_WRAPPER="" cargo clippy -p qioqio-core -p qioqio-llm --no-deps --all-targets -- -D warnings
-RUSTC_WRAPPER="" cargo test -p qioqio-core -p qioqio-llm
-RUSTC_WRAPPER="" cargo test -p qioqio-cli --lib composer_core
+RUSTC_WRAPPER="" cargo clippy -p qioqio-profiles -p qioqio-core -p qioqio-llm -p qioqio-cli --no-deps --all-targets -- -D warnings
+RUSTC_WRAPPER="" cargo test -p qioqio-profiles -p qioqio-core -p qioqio-llm
 RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm --test headless_ui_core_tests
 ```
-- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after A1 unified workspace commits)
-- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-b1-native-streaming`
-- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §4
-
-### Objective & Acceptance Criteria
-1. Wire true token-by-token native streaming end-to-end from `LlmProvider::stream()` through `HarnessEngine::run_agent_loop()` to `UiController` (`UiEvent::StreamingDelta`), removing the `complete()` bottleneck documented at `crates/core/src/engine.rs:616-622` and `crates/cli/src/ui_core/protocol.rs:341-346`.
-2. Fix `crates/llm/src/policy_filter.rs` (`ContentPolicyFilterProvider`) to override `LlmProvider::stream()` (it currently falls back to `LlmProvider::stream()` default -> `complete()`, which silently breaks streaming in production via `crates/cli/src/wiring/llm.rs:262`).
-3. Verify `FailoverProviderPool::stream()` and `PrefixStabilityGuard::stream()` preserve prefix/cache discipline and never concatenate partial deltas across retries.
-4. Acceptance gates:
-   - Incremental `TextDelta` and `ReasoningDelta` arrive at `UiEvent::StreamingDelta` **before** model completion.
-   - `ToolCallDelta` does not trigger execution of incomplete tool arguments; tools execute only from the finalized `LlmResponse`.
-   - Final `EventPayload::ModelResponse` is persisted **exactly once** and matches `replay` / `tree`.
-   - Mid-stream cancellation (`CancellationToken`) aborts cleanly with no fake completed `ModelResponse`.
-   - All existing hooks (`before_model`, `wrap_model_call`, `after_model`, `m10_safety_guard`, `m07_deterministic_verifier`) continue to run.
-   - If time permits after streaming is green, inspect `crates/cli/src/wiring/llm.rs:221-226` (same-endpoint failover fallback) and record or fix separately.
-
-### Code Anchors & Boundaries
-- **In Scope**:
-  - `crates/core/src/{engine.rs,executor.rs,model.rs}` (keep `qioqio-core` dependency-free and backward-compatible; additive optional stream callback/channel only)
-  - `crates/llm/src/{policy_filter.rs,failover.rs,prefix_guard.rs,mock.rs}`
-  - `crates/cli/src/interactive/{controller*.rs,turn_exec.rs}`
-  - `crates/cli/src/ui_core/{controller*.rs,protocol.rs}`
-  - Unit & integration tests in `crates/core`, `crates/llm`, `crates/cli`
-- **Out of Scope**:
-  - Do NOT modify `gateway/`, `crates/desktop/`, `crates/qioqiod/`, or root `Cargo.toml` workspace membership.
-  - Do NOT invent a second parallel event log or bypass `PluginManager::dispatch_model_call`.
-
-### Required Verification Commands
-```bash
-RUSTC_WRAPPER="" cargo check --workspace --all-targets
-RUSTC_WRAPPER="" cargo test -p qioqio-core -p qioqio-llm
-RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm
-```
-
-### Delivery Report Format
-Return: commit SHA(s), diff summary, exact test commands + exit codes + counts, any real-model test notes/limitations, and rollback note.
 
 ---
 
-## Task Card C1 — ZCode (Recommended): Real ACP Interoperability & Bootstrap Readiness
+### Task Card C3 — ZCode (Recommended): `auth` CLI Migration UX & Live `qioqiod` Gateway-to-Harness Read-Through Integration Test (M2 / M5)
 
-- **Task ID**: `C1` — **MERGED & VERIFIED** (`21ec892` + `3597251` merged via `3227e7c` on `qioqio_v08_unified_architecture`)
-- **Owner**: ZCode (implemented & real-verified) / Antigravity (reviewed, merged, resolved ACP usage replay dedup, post-merge re-verified)
-
----
-
-## Task Card C2 — ZCode (Recommended): Unified Provider/Credential Read Authority (M2 / M5)
-
-- **Task ID**: `C2`
-- **Owner**: ZCode (independent design & implementation; Antigravity integrates & verifies)
-- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after C1 integration & dedup commit)
-- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c2-unified-resources`
+- **Task ID**: `C3`
+- **Owner**: ZCode (independent implementation; Antigravity integrates & verifies)
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after Batch 2 verification commit)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c3-auth-cli-and-live-gateway-sync`
 - **Shared Contract**: `docs/v0.8/CONTRACTS.md` §2 (Data Ownership — D12)
 
-### Objective & Acceptance Criteria
-1. **Unify Provider & Credential Discovery Without Dual Writable Authorities**:
-   - Inspect Harness auth (`crates/cli/src/auth/{mod.rs,store.rs,scanner.rs}`) vs Gateway provider/keychain (`gateway/crates/qioqio-policy/src/providers.rs`, `gateway/crates/qioqio-platform/src/keychain.rs`, `gateway/crates/qioqio-daemon/src/providers.rs`).
-   - Implement a read-through adapter in `crates/cli/src/auth/` (or a thin shared reader using `qioqio-contract` + `qioqio-platform::keychain`) so Harness can resolve Provider metadata (`base_url`, `protocol`, `models`) and API keys stored by Gateway (`KeychainKeyStore` / `providers.json`), while preserving fallback compatibility with legacy `$QIOQIO_HOME/credentials.toml` (migration-safe, zero breaking change for existing CLI users).
-2. **Prevent Secret Leakage & Cross-Scanner Divergence**:
-   - Ensure resolved secrets are NEVER logged, persisted into `events.jsonl`, or leaked into error strings.
-   - Add an explicit one-way import/migration helper (with dry-run preview and rollback safety) to import legacy `credentials.toml` entries into Gateway `ProviderRegistry` + `KeychainBackend` (using in-memory `FakeKeychain` in unit tests so real OS Keychain is never touched by CI).
-3. **ACP Persistent Opt-In Profile Wiring**:
-   - Wire `persistent_session` cleanly into `RoleBinding` / `AcpTemplate` schema (`crates/profiles/`) and `crates/cli/src/wiring/acp_exec.rs` (complementing C1's `QIOQIO_ACP_PERSISTENT_SESSION` env toggle) with unit tests.
+#### Objective & Acceptance Criteria
+1. **Safe User-Facing CLI Commands for Unified Auth (`crates/cli/src/auth/` + CLI dispatch)**:
+   - Add an `auth` subcommand family to `qioqio-harness` (or minimal `Commands::Auth(AuthArgs)` with subcommands `status` and `migrate-gateway`):
+     - `qioqio-harness auth status [--json]`: shows active credential authority (`gateway` vs `legacy_fallback`), resolved Gateway home path, registered provider IDs, and presence flags (`has_key: bool`) — **zero plaintext secrets ever printed**.
+     - `qioqio-harness auth migrate-gateway [--dry-run | --apply] [--json]`: defaults to `--dry-run` (safe preview via `plan_migration`); requires explicit `--apply` to execute `apply_migration` and prints sanitized migration summary (imported metadata, written keys, preserved keys, skipped entries, plus reminder that legacy `credentials.toml` was not deleted).
+   - Keep `crates/cli/src/main.rs` edit strictly localized to the `Some(Commands::Auth(args))` match arm so it does not conflict with B3's `run_chat_or_print` changes.
+2. **End-to-End Integration Test: Live `qioqiod` Gateway Control API <-> Harness `GatewayAuthority`**:
+   - Add an integration test in `crates/cli/tests/` (using an ephemeral temp `QIOQIO_HOME` + in-process `qioqiod` / `qioqio-gateway-daemon` on ephemeral loopback ports + `FakeKeychain` or local test config, NEVER touching the user's real `~/.qioqio` or real OS Keychain):
+     - Register a provider via live Gateway Control API (`POST /api/providers`) -> verify Harness `GatewayAuthority` reads the exact `base_url` / `protocol` immediately from `providers.json`.
+     - Verify `auth migrate-gateway --dry-run --json` and `--apply --json` round-trip cleanly with zero secret leakage in stdout/stderr.
 
-### Code Anchors & Boundaries
-- **In Scope**: `crates/cli/src/auth/`, `crates/cli/src/wiring/acp_exec.rs`, `crates/profiles/src/schema/`, and unit/integration tests (may add read-only deps on `qioqio-contract` / `qioqio-platform` / `qioqio-policy` in `crates/cli/Cargo.toml`).
-- **Out of Scope**: Do NOT modify `crates/core/src/engine.rs`, `crates/llm/src/output_ceiling/`, `crates/cli/src/ui_core/composer_core*.rs` (owned by B2), `crates/desktop/`, `crates/qioqiod/`, or `gateway/` business logic.
+#### Code Anchors & Boundaries
+- **In Scope**: `crates/cli/src/auth/`, `crates/cli/src/commands/` (only adding `AuthArgs` / `Commands::Auth`), `crates/cli/src/main.rs` (only adding `Commands::Auth` match arm), `crates/cli/tests/` (new integration test file).
+- **Out of Scope**: Do NOT modify `crates/profiles/`, `crates/core/`, `crates/llm/`, `crates/cli/src/interactive/`, `crates/cli/src/wiring/engine.rs`, `crates/desktop/`, `crates/qioqiod/`, or `gateway/` business logic.
 
-### Required Verification Commands
+#### Required Verification Commands
 ```bash
 RUSTC_WRAPPER="" cargo check --workspace --all-targets
-RUSTC_WRAPPER="" cargo test -p qioqio-profiles -p qioqio-adapters
+RUSTC_WRAPPER="" cargo clippy -p qioqio-cli --no-deps --all-targets -- -D warnings
 RUSTC_WRAPPER="" cargo test -p qioqio-cli --lib auth
 RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm
 ```
-- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after A1 unified workspace commits)
-- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c1-real-acp-bootstrap`
-- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §5
-
-### Objective & Acceptance Criteria
-1. Audit and harden real ACP delegation using the existing `crates/adapters/src/acp/` + `crates/cli/src/wiring/acp_exec.rs` + `m11_multi_agent_orchestrator` stack against real locally installed adapters:
-   - `claude-agent-acp` (`/home/hunter/.nvm/versions/node/v24.22.2/bin/claude-agent-acp`)
-   - `pi-acp` (`/home/hunter/.nvm/versions/node/v24.22.2/bin/pi-acp`)
-   - `codex` (`codex app-server` / `codex exec`)
-2. Inspect `backup/h-wip-stash-7ab761f` (specifically `crates/adapters/src/acp/persistent.rs` and `crates/adapters/src/codex_app_server.rs` in commit `c39c2589` / `7ab761f`) and selectively port only clean, tested persistent-session / capability-negotiation / cancellation / subprocess-cleanup improvements (using `acpx` purely as an engineering checklist for single-owner queuing, cancel races, and zombie cleanup — NEVER as a runtime dependency).
-3. Add an offline regression test in `crates/adapters` / `evals` covering the 3-stage delegation loop (`delegate -> fail -> retry -> pass`) using `tests/fixtures/mock_acp_agent.py`.
-4. **Real Delegation Verification (USER AUTHORIZED 2026-12-05 — MUST USE CHEAPEST MODEL)**:
-   - User explicitly approved real model usage for C1 & A2 with the **cheapest available model** (e.g., `claude-haiku-4-5` / `haiku` for `claude-agent-acp`, cheapest model for `pi-acp` / `codex`).
-   - Run a real delegated task in an isolated temporary git clone (e.g. a small code fix + `cargo test`) via at least one real authorized ACP adapter (`claude-agent-acp` and/or `pi-acp`), verifying: session creation, multi-turn follow-up, permission policy enforcement, cancellation/subprocess cleanup, real git diff inspection, build/test verification, and failure-retry recovery.
-   - Honestly mark any adapter lacking auth/quota as `BLOCKED (auth/quota)` — never claim untested compatibility.
-
-### Code Anchors & Boundaries
-- **In Scope**:
-  - `crates/adapters/src/{acp/*,codex_app_server.rs,lib.rs}`
-  - `crates/plugins/src/m11_multi_agent_orchestrator/`
-  - `crates/tools/src/subagent.rs`
-  - `crates/cli/src/wiring/{acp_exec.rs,acp_guard.rs}`
-  - `profiles/` (ACP adapter templates if needed) & `tests/fixtures/`
-- **Out of Scope**:
-  - Do NOT touch `crates/core/src/engine.rs` (owned by B1), `gateway/`, `crates/desktop/`, or root `Cargo.toml` workspace membership.
-  - Do NOT rewrite `AcpAgentAdapter` from scratch or add `acpx` as a dependency.
-
-### Required Verification Commands
-```bash
-RUSTC_WRAPPER="" cargo check --workspace --all-targets
-RUSTC_WRAPPER="" cargo test -p qioqio-adapters -p qioqio-tools
-python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
-```
-
-### Delivery Report Format
-Return: commit SHA(s), inspected adapter versions/capabilities matrix, sanitized real-session transcript/diff/test evidence (or explicit `BLOCKED` reason per adapter), offline test results, and risks.
 
 ---
 
-## Task Card D1 — Queued (After A1 + B1): GPUI Desktop Minimal Real Wiring
+### Task Card D2 — Antigravity (Mainline): Unified `qioqiod` Control Surface & GPUI Desktop Dashboard Parity (Usage/Monitor + Session Picker) (M2 / M4)
 
-- **Task ID**: `D1`
-- **Dependencies**: A1 (`qioqiod` + `MultiSessionManager`) & B1 (Native Streaming events)
+- **Task ID**: `D2`
+- **Owner**: Antigravity (Maintainer mainline, zero overlap with B3 & C3)
 - **Scope**:
-  1. Add `qioqio-daemon` & `qioqio-contract` dependencies to `crates/desktop/Cargo.toml`.
-  2. Replace `spawn_mock_turn_stream` (`crates/desktop/src/state/mock_engine.rs`) with real `qioqio_daemon::attach_session` / `DaemonClient` streaming (`EventDelta`, `PendingHitl`, cancel/approve/deny).
-  3. Replace `AgentHttpClient` mock probes (`crates/desktop/src/infra/http_client.rs`) with real authenticated calls to `qioqiod` Gateway Control API (`127.0.0.1:18082`) for Provider CRUD + health/usage.
-  4. Keep mock mode behind an explicit dev/offline flag for unit tests; never treat `DesktopDb` as runtime session authority.
-
----
-
-## Task Card A2 — Queued (After C1): First Real Self-Hosting Bootstrap Run
-
-- **Task ID**: `A2`
-- **Owner**: Antigravity (using Stable `qioqio-harness` binary in isolated Candidate worktree)
-- **Dependencies**: C1 minimal real ACP pass
-- **Scope**: Launch Stable `qioqio-harness` against an isolated Candidate worktree to complete a real small v0.8 bugfix/feature via real ACP delegation -> diff audit -> `cargo test` -> failure retry if needed -> promote only after independent verification. Record success rate, manual interventions, token/cost, and regressions honestly.
+  1. **GPUI Desktop Live Usage & Request Monitor (`crates/desktop/`)**:
+     - Wire `AgentHttpClient::fetch_usage_summary()` to live `GET /api/usage` and `GET /api/providers` on `qioqiod`, surfacing real provider health, token/request counts, and latency metrics in GPUI (`SettingsModal` / `DevPanel` Inspector tab) without fabricating unknown costs.
+  2. **Unified `qioqiod` Harness Session Discovery Bridge (`crates/qioqiod/` + `crates/desktop/`)**:
+     - Add a clean programmatic & HTTP-ready snapshot API on `UnifiedDaemonRuntime` (`hosted_sessions_json()` / optional local management handle) and wire GPUI Desktop's `Sidebar` / `DevPanel` to list and attach to live hosted `qioqiod` Harness sessions (switching threads cleanly between hosted sessions).
+  3. **End-to-End Integration Tests (`crates/qioqiod/tests/` + `crates/desktop/tests/qioqiod_wiring.rs`)**:
+     - Verify multi-session hosting + usage summary fetch + live thread switching against a real `UnifiedDaemonRuntime` instance.
