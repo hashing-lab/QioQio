@@ -67,7 +67,7 @@ All pre-v0.8 assets remain untouched and directly restorable:
 | `backup/h-wip-stash-7ab761f` | `7ab761f7cdea509552dc5ca5727ad76e1b0feeda` | Full 144-file historical WIP + untracked tree `c39c2589` |
 | `backup/g-main-bd4b617` | `bd4b617d366f9f251fb4a174d461ef7c98f0b357` | Original `qioqio` Gateway `origin/main` before subtree import |
 
-Every integrated parallel task (`B1`–`B4`, `C1`–`C3`, `D1`–`D3`) landed via explicit merge or atomic feature commits and can be cleanly reverted individually without losing prior work.
+Every integrated parallel task (`B1`–`B4`, `C1`–`C4`, `D1`–`D3`) landed via explicit merge or atomic feature commits and can be cleanly reverted individually without losing prior work.
 
 ---
 
@@ -93,8 +93,8 @@ Every integrated parallel task (`B1`–`B4`, `C1`–`C3`, `D1`–`D3`) landed vi
 ### Verified on Linux Integration Host
 - Unified 20-crate `cargo check --workspace --all-targets`: **PASS (0 errors)**
 - Strict `cargo clippy --no-deps --all-targets -- -D warnings` on all unified Harness/Desktop/`qioqiod` crates: **PASS (0 errors)**
-- Offline unit & E2E suites (`qioqio-core`, `qioqio-llm`, `qioqio-profiles`, `qioqio-adapters`, `qioqio-daemon`, `qioqiod`, `qioqio-desktop`, `qioqio-evals`, `qioqio-cli` auth/composer/streaming/replay/e2e/headless, Python ACP 13/13, Browser Extension `bun test` 8/8): **PASS**
-- `evals/v08_regression_suite.json` (`Pass@1 = 1.0`, ordered trajectory checks): **PASS**
+- Offline unit & E2E suites (`qioqio-core`, `qioqio-llm`, `qioqio-profiles`, `qioqio-adapters`, `qioqio-daemon`, `qioqiod`, `qioqio-desktop`, `qioqio-evals` 284/284; `qioqio-cli` lib 249/249, `e2e_doctor_unified` 3/3, `e2e_auth_gateway_live` 2/2, `e2e_delta_modes_swarm` 30/30, `headless_ui_core_tests` 11/11; Python ACP 13/13; Browser Extension `bun test` 8/8): **PASS**
+- `evals/v08_regression_suite.json` (`2/2`, `Pass@1 = 1.0`, ordered trajectory checks) & `evals/core_regression_suite.json` (`7/7` tasks / `14/14` trials, `Pass@1 = 1.0`): **PASS**
 - Real ACP live delegation (`claude-agent-acp` v0.113.0 `haiku` persistent fail→same-session-retry→pass + `pi-acp` v0.0.35 `glm-5.3` + first self-hosted bugfix `935e410`): **PASS**
 
 ### Pending / Requires Target Environment Verification (Honest Disclosure)
