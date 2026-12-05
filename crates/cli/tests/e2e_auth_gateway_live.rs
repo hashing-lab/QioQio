@@ -188,6 +188,7 @@ async fn live_gateway_control_api_feeds_authority_and_auth_cli_round_trips() {
     let mut options = UnifiedDaemonOptions {
         mode: SubsystemMode::GatewayOnly,
         gateway: Default::default(),
+        session_registry_path: None,
     };
     options.gateway.ephemeral_ports = true;
     options.gateway.test_keychain = true;

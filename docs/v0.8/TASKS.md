@@ -13,6 +13,7 @@ All write tasks MUST run in an isolated git worktree/branch branched from the re
 | `B2` | Codex | `241b14f` | `2df32b6` | Multi-endpoint `provider/model` failover, CJK/JSON token estimation + `EngineConfig::compaction_token_threshold`, `ComposerCore` extended-grapheme editing |
 | `C2` | ZCode | `d8a0568` | `350942c` | Gateway read-through `GatewayAuthority` (`providers.json` + OS Keychain -> legacy `credentials.toml`), one-way rollback-safe `migrate_gateway`, `persistent_session` profile schema & wiring |
 | `B3` | Codex | `7108379` | `0fa2433` | Profile `model.compaction_token_threshold` schema/validation/runtime wiring + headless `chat --print --output-format stream-json` NDJSON real-time streaming with cross-chunk secret redaction |
+| `C3` | ZCode | `2cb1ddd` | `5a7ebdd` | `qioqio-harness auth status` & `auth migrate-gateway` CLI commands (zero plaintext secret output) + `QIOQIO_KEYCHAIN_FILE` opt-in + live `qioqiod` Gateway Control API -> `GatewayAuthority` read-through E2E (`e2e_auth_gateway_live`) |
 | `A0/A1/A2/D1/D2/D3` | Antigravity | `090d127`..`0a777be` | direct on integration branch | Rollback anchors, 20-crate unified monorepo, `MultiSessionManager` + `qioqiod` + atomic `HostedSessionsSnapshot`, real ACP M07 retry + self-hosted bugfix, GPUI Desktop live `qioqiod` + Gateway Providers/Usage/Rules/Shared Approvals + Sidebar live session auto-discovery |
 
 ---
@@ -54,35 +55,36 @@ RUSTC_WRAPPER="" cargo run -p qioqio-cli -- eval --suite evals/v08_regression_su
 
 ---
 
-### Task Card C3 — ZCode (Recommended): `auth` CLI Migration UX & Live `qioqiod` Gateway-to-Harness Read-Through Integration Test (M2 / M5)
+### Task Card C4 — ZCode (Recommended): Unified `doctor --json` Diagnostics (Auth + `qioqiod` Sessions + ACP Adapters) (M2 / M5)
 
-- **Task ID**: `C3`
+- **Task ID**: `C4`
 - **Owner**: ZCode (independent implementation; Antigravity integrates & verifies)
-- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after Batch 2 verification commit)
-- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c3-auth-cli-and-live-gateway-sync`
-- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §2 (Data Ownership — D12)
+- **Base Branch / SHA**: `qioqio_v08_unified_architecture` (after C3 verification commit)
+- **Isolated Worktree / Branch**: create `worktree` on branch `feat/v08-c4-unified-doctor`
+- **Shared Contract**: `docs/v0.8/CONTRACTS.md` §2 & §3
 
 #### Objective & Acceptance Criteria
-1. **Safe User-Facing CLI Commands for Unified Auth (`crates/cli/src/auth/` + CLI dispatch)**:
-   - Add an `auth` subcommand family to `qioqio-harness` (or minimal `Commands::Auth(AuthArgs)` with subcommands `status` and `migrate-gateway`):
-     - `qioqio-harness auth status [--json]`: shows active credential authority (`gateway` vs `legacy_fallback`), resolved Gateway home path, registered provider IDs, and presence flags (`has_key: bool`) — **zero plaintext secrets ever printed**.
-     - `qioqio-harness auth migrate-gateway [--dry-run | --apply] [--json]`: defaults to `--dry-run` (safe preview via `plan_migration`); requires explicit `--apply` to execute `apply_migration` and prints sanitized migration summary (imported metadata, written keys, preserved keys, skipped entries, plus reminder that legacy `credentials.toml` was not deleted).
-   - Keep `crates/cli/src/main.rs` edit strictly localized to the `Some(Commands::Auth(args))` match arm so it does not conflict with B3's `run_chat_or_print` changes.
-2. **End-to-End Integration Test: Live `qioqiod` Gateway Control API <-> Harness `GatewayAuthority`**:
-   - Add an integration test in `crates/cli/tests/` (using an ephemeral temp `QIOQIO_HOME` + in-process `qioqiod` / `qioqio-gateway-daemon` on ephemeral loopback ports + `FakeKeychain` or local test config, NEVER touching the user's real `~/.qioqio` or real OS Keychain):
-     - Register a provider via live Gateway Control API (`POST /api/providers`) -> verify Harness `GatewayAuthority` reads the exact `base_url` / `protocol` immediately from `providers.json`.
-     - Verify `auth migrate-gateway --dry-run --json` and `--apply --json` round-trip cleanly with zero secret leakage in stdout/stderr.
+1. **Upgrade `qioqio-harness doctor [--json]` to Reflect the Unified v0.8 Stack**:
+   - Add `--json` flag to `DoctorCliArgs` (`crates/cli/src/commands/extra.rs`) and dispatch cleanly in `crates/cli/src/main.rs` (`Some(Commands::Doctor(args))`).
+   - Extend `crates/cli/src/interactive/doctor/` to produce both structured JSON (`DoctorReport`) and human-readable text covering three unified v0.8 health surfaces (with **zero plaintext secrets**):
+     1) **Unified Credential Authority**: active authority (`gateway` vs `legacy_fallback`), Gateway home, keychain backend label, registered provider count & `has_key` summary (reusing C2/C3 `auth::auth_cli` / `GatewayAuthority` read-only helpers).
+     2) **Unified `qioqiod` Daemon & Hosted Sessions**: inspect `qioqio_daemon::default_session_registry_path(...)` (`qioqiod-sessions.json`) and report `running` / `not_running`, `pid`, `mode`, `gateway_control_port`, and hosted session count/IDs (handling missing/malformed snapshot gracefully).
+     3) **Local ACP Adapter Readiness**: check presence of configured/common ACP adapter binaries (`claude-agent-acp`, `pi-acp`, `codex`) and whether `persistent_session` is enabled via profile or `QIOQIO_ACP_PERSISTENT_SESSION`.
+2. **End-to-End Integration Test (`crates/cli/tests/e2e_doctor_unified.rs`)**:
+   - Boot an isolated in-process `qioqiod` (`UnifiedDaemonRuntime` with `session_registry_path` inside a temp `QIOQIO_HOME` and 1 hosted `MockSessionBackend`), register a provider via Gateway or `providers.json`, and run the real `qioqio-harness doctor --json` and `doctor` text binary:
+     - Assert JSON parses cleanly, reports `authority == "gateway"`, lists the hosted session ID and `gateway_control_port`, and contains **zero plaintext secrets** in stdout/stderr.
+     - Assert clean behavior when no `qioqiod` snapshot exists (`not_running`).
 
 #### Code Anchors & Boundaries
-- **In Scope**: `crates/cli/src/auth/`, `crates/cli/src/commands/` (only adding `AuthArgs` / `Commands::Auth`), `crates/cli/src/main.rs` (only adding `Commands::Auth` match arm), `crates/cli/tests/` (new integration test file).
-- **Out of Scope**: Do NOT modify `crates/profiles/`, `crates/core/`, `crates/llm/`, `crates/cli/src/interactive/`, `crates/cli/src/wiring/engine.rs`, `crates/desktop/`, `crates/qioqiod/`, or `gateway/` business logic.
+- **In Scope**: `crates/cli/src/interactive/doctor/`, `crates/cli/src/commands/extra.rs` (only `DoctorCliArgs`), `crates/cli/src/main.rs` (only `Some(Commands::Doctor(args))`), `crates/cli/src/auth/auth_cli.rs` (only exposing read-only helper if needed), `crates/cli/tests/e2e_doctor_unified.rs`.
+- **Out of Scope**: Do NOT modify `evals/`, `crates/evals/`, `crates/tools/`, `crates/cli/src/ui_core/`, `crates/cli/src/ui_iocraft/`, `crates/cli/tests/headless_ui_core_tests.rs` (owned by B4), `crates/desktop/`, `crates/qioqiod/`, `gateway/`, or root `Cargo.toml`.
 
 #### Required Verification Commands
 ```bash
 RUSTC_WRAPPER="" cargo check --workspace --all-targets
 RUSTC_WRAPPER="" cargo clippy -p qioqio-cli --no-deps --all-targets -- -D warnings
-RUSTC_WRAPPER="" cargo test -p qioqio-cli --lib auth
-RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_delta_modes_swarm
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --lib -- doctor
+RUSTC_WRAPPER="" cargo test -p qioqio-cli --test e2e_doctor_unified --test e2e_auth_gateway_live --test e2e_delta_modes_swarm
 ```
 
 ---
