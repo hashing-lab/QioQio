@@ -413,12 +413,39 @@ impl Render for DesktopShell {
                     }),
             );
 
+        let scroll_debug = std::env::var("QIOQIO_DESKTOP_SCROLL_DEBUG")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+        let dbg_tl_scroll = self.timeline_scroll.clone();
+        let dbg_tl_click = self.timeline_scroll.clone();
+
         // 1:1 T3 Code shell: full-height left Sidebar flush to top + right column with ONE single 48px header!
         h_flex()
             .size_full()
             .items_stretch()
             .overflow_hidden()
             .relative()
+            .when(scroll_debug, |this| {
+                this.on_scroll(move |ev, _, _| {
+                    tracing::info!(
+                        pos = ?ev.position,
+                        delta = ?ev.delta,
+                        source = ?ev.source,
+                        tl_bounds = ?dbg_tl_scroll.bounds(),
+                        tl_max = ?dbg_tl_scroll.max_offset(),
+                        tl_off = ?dbg_tl_scroll.offset(),
+                        "scroll_debug: root ScrollEvent"
+                    );
+                })
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |ev, _, _| {
+                    tracing::info!(
+                        pos = ?ev.position,
+                        tl_bounds = ?dbg_tl_click.bounds(),
+                        tl_max = ?dbg_tl_click.max_offset(),
+                        tl_off = ?dbg_tl_click.offset(),
+                        "scroll_debug: root LeftClick"
+                    );
+                })
+            })
             .rounded_tl(radii.top_left)
             .rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left)

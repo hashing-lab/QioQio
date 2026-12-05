@@ -105,3 +105,4 @@ mitmproxy = { git = "https://github.com/mitmproxy/mitmproxy_rs", rev = "07dae2c9
 
 [patch.crates-io]
 boringtun = { git = "https://github.com/cloudflare/boringtun", rev = "2f3c85f5c4a601018c10b464b1ca890d9504bf6e" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
