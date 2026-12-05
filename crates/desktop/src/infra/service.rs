@@ -427,6 +427,114 @@ pub fn restart_daemon_blocking() -> DaemonRestartResult {
     }
 }
 
+/// Locates the `qioqiod` unified daemon binary (`QIOQIO_DAEMON_BIN` > sibling of current exe > PATH).
+#[must_use]
+pub fn find_qioqiod_bin() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("QIOQIO_DAEMON_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("qioqiod");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("qioqiod");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Ensures a local unified `qioqiod` daemon is running: reuses an already-discoverable instance,
+/// or spawns `qioqiod serve --mode unified` detached with logs in `$QIOQIO_HOME/logs/qioqiod.log`.
+#[must_use]
+pub fn start_local_qioqiod_blocking() -> DaemonRestartResult {
+    if let Some(ep) = discover_local_gateway_endpoint() {
+        return DaemonRestartResult {
+            ok: true,
+            method: "already_running".to_string(),
+            detail: format!("Connected to running qioqiod at {}", ep.base_url),
+        };
+    }
+
+    let Some(bin) = find_qioqiod_bin() else {
+        return DaemonRestartResult {
+            ok: false,
+            method: "binary_not_found".to_string(),
+            detail: "Could not locate `qioqiod` binary (set QIOQIO_DAEMON_BIN or build qioqiod)."
+                .to_string(),
+        };
+    };
+
+    let log_dir = qioqio_home_dir().join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("qioqiod.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(["serve", "--mode", "unified"])
+        .stdin(std::process::Stdio::null());
+    if let Some(f) = log_file {
+        if let Ok(f_err) = f.try_clone() {
+            cmd.stdout(std::process::Stdio::from(f))
+                .stderr(std::process::Stdio::from(f_err));
+        } else {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+    } else {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            for _ in 0..25 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Some(ep) = discover_local_gateway_endpoint() {
+                    return DaemonRestartResult {
+                        ok: true,
+                        method: "spawned_unified".to_string(),
+                        detail: format!(
+                            "Started qioqiod (pid {pid}) at {} (log: {})",
+                            ep.base_url,
+                            log_path.display()
+                        ),
+                    };
+                }
+            }
+            DaemonRestartResult {
+                ok: true,
+                method: "spawned_pending".to_string(),
+                detail: format!(
+                    "Spawned qioqiod (pid {pid}); check {} if endpoint does not appear shortly.",
+                    log_path.display()
+                ),
+            }
+        }
+        Err(err) => DaemonRestartResult {
+            ok: false,
+            method: "spawn_failed".to_string(),
+            detail: format!("Failed spawning {}: {err}", bin.display()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -112,6 +112,7 @@ pub fn bind_global_keys(cx: &mut App) {
 pub struct DesktopShell {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
+    terminal_focus: FocusHandle,
     timeline_scroll: ScrollHandle,
     sidebar_search_input: Entity<InputState>,
     composer_input: Entity<TextareaState>,
@@ -133,6 +134,7 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let terminal_focus = cx.focus_handle();
 
         let sidebar_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let composer_input = cx.new(|cx| {
@@ -191,20 +193,30 @@ impl DesktopShell {
             move |_, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let val = input.read(cx).value().to_string();
-                    let popup = if val.ends_with('@') {
-                        Some(ComposerPopupKind::MentionFile)
-                    } else if val == "/" {
-                        Some(ComposerPopupKind::SlashCommand)
-                    } else if val.ends_with('#') {
-                        Some(ComposerPopupKind::PullRequest)
-                    } else if val.is_empty() {
-                        None
+                    let last_token = val.split_whitespace().last().unwrap_or("");
+                    let (popup, query) = if let Some(q) = last_token.strip_prefix('@') {
+                        (Some(ComposerPopupKind::MentionFile), q.to_string())
+                    } else if val.starts_with('/') && !val.contains(' ') {
+                        (
+                            Some(ComposerPopupKind::SlashCommand),
+                            val.trim_start_matches('/').to_string(),
+                        )
+                    } else if let Some(q) = last_token.strip_prefix('#') {
+                        (Some(ComposerPopupKind::PullRequest), q.to_string())
                     } else {
-                        st_cmp.read(cx).store.composer_popup
+                        (None, String::new())
                     };
                     st_cmp.update(cx, |s, cx| {
-                        if s.store.composer_popup != popup {
-                            s.store.composer_popup = popup;
+                        let changed = s.store.composer_popup != popup
+                            || s.store.composer_popup_query != query;
+                        s.store.composer_popup = popup;
+                        s.store.composer_popup_query = query;
+                        if popup == Some(ComposerPopupKind::MentionFile)
+                            && s.store.workspace_files.is_empty()
+                        {
+                            s.refresh_live_git_diff(cx);
+                        }
+                        if changed {
                             cx.notify();
                         }
                     });
@@ -217,6 +229,7 @@ impl DesktopShell {
                     input.update(cx, |i, cx| i.set_value("", window, cx));
                     st_cmp.update(cx, |s, cx| {
                         s.store.composer_popup = None;
+                        s.store.composer_popup_query.clear();
                         s.submit_prompt_and_stream(raw, cx);
                     });
                 }
@@ -254,9 +267,17 @@ impl DesktopShell {
             },
         ));
 
+        app_state.update(cx, |s, cx| {
+            s.refresh_live_git_diff(cx);
+            if s.store.terminal_open {
+                s.ensure_active_terminal_pty(cx);
+            }
+        });
+
         Self {
             app_state,
             focus_handle,
+            terminal_focus,
             timeline_scroll: ScrollHandle::new(),
             sidebar_search_input,
             composer_input,
@@ -491,6 +512,7 @@ impl Render for DesktopShell {
                                 .child(render_terminal_drawer(
                                     &self.app_state,
                                     &self.terminal_input,
+                                    &self.terminal_focus,
                                     &palette,
                                     window,
                                     cx,
@@ -683,6 +705,9 @@ impl Render for DesktopShell {
             .on_action(cx.listener(|this, _: &ToggleTerminalDrawer, _, cx| {
                 this.app_state.update(cx, |s, cx| {
                     s.store.terminal_open = !s.store.terminal_open;
+                    if s.store.terminal_open {
+                        s.ensure_active_terminal_pty(cx);
+                    }
                     cx.notify();
                 });
             }))
@@ -799,12 +824,15 @@ impl Render for DesktopShell {
                                 .child(
                                     v_flex()
                                         .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .gap_0p5()
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(palette.text_primary)
+                                                .truncate()
                                                 .child(toast.title),
                                         )
                                         .when_some(toast.detail, |inner, detail| {
@@ -812,6 +840,7 @@ impl Render for DesktopShell {
                                                 div()
                                                     .text_size(px(11.0))
                                                     .text_color(palette.text_muted)
+                                                    .truncate()
                                                     .child(detail),
                                             )
                                         }),

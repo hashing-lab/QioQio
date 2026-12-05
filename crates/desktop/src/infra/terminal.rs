@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
@@ -9,6 +10,7 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::Config as TermConfig;
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
+use rightkit_pty::{PtyCommand, PtySize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -57,6 +59,124 @@ impl Dimensions for TermDims {
     }
 }
 
+enum PtyControl {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Shutdown,
+}
+
+/// Live handle to a persistent interactive shell running inside a real OS PTY (`rightkit-pty`).
+struct PtySessionHandle {
+    ctrl_tx: mpsc::UnboundedSender<PtyControl>,
+    alive: Arc<AtomicBool>,
+    shell_name: String,
+}
+
+impl PtySessionHandle {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn send_input(&self, bytes: Vec<u8>) -> bool {
+        self.is_alive() && self.ctrl_tx.send(PtyControl::Input(bytes)).is_ok()
+    }
+
+    fn send_resize(&self, cols: usize, rows: usize) {
+        if self.is_alive() {
+            let cols = cols.clamp(20, u16::MAX as usize) as u16;
+            let rows = rows.clamp(4, u16::MAX as usize) as u16;
+            let _ = self.ctrl_tx.send(PtyControl::Resize { cols, rows });
+        }
+    }
+}
+
+impl Drop for PtySessionHandle {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.ctrl_tx.send(PtyControl::Shutdown);
+    }
+}
+
+/// Resolves the user's preferred interactive shell (`$SHELL`, falling back to zsh/bash/sh).
+#[must_use]
+pub fn resolve_interactive_shell() -> String {
+    if let Ok(shell) = std::env::var("SHELL") {
+        let trimmed = shell.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return trimmed.to_string();
+        }
+    }
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["/bin/zsh", "/bin/bash", "/bin/sh"]
+    } else {
+        &["/bin/bash", "/bin/zsh", "/bin/sh"]
+    };
+    for path in candidates {
+        if Path::new(path).is_file() {
+            return (*path).to_string();
+        }
+    }
+    "sh".to_string()
+}
+
+/// Translates a GPUI keyboard event into VT100/ANSI byte sequences for a live PTY.
+#[must_use]
+pub fn encode_keystroke_to_pty(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+) -> Option<Vec<u8>> {
+    if ctrl {
+        if key.len() == 1 {
+            let b = key.as_bytes()[0].to_ascii_lowercase();
+            if b.is_ascii_lowercase() {
+                return Some(vec![b - b'a' + 1]);
+            }
+            match b {
+                b'[' => return Some(vec![0x1b]),
+                b'\\' => return Some(vec![0x1c]),
+                b']' => return Some(vec![0x1d]),
+                b' ' => return Some(vec![0x00]),
+                _ => {}
+            }
+        }
+        return None;
+    }
+
+    let seq: Option<&'static [u8]> = match key {
+        "enter" => Some(b"\r"),
+        "backspace" => Some(b"\x7f"),
+        "tab" => Some(b"\t"),
+        "escape" => Some(b"\x1b"),
+        "up" => Some(b"\x1b[A"),
+        "down" => Some(b"\x1b[B"),
+        "right" => Some(b"\x1b[C"),
+        "left" => Some(b"\x1b[D"),
+        "home" => Some(b"\x1b[H"),
+        "end" => Some(b"\x1b[F"),
+        "delete" => Some(b"\x1b[3~"),
+        "pageup" => Some(b"\x1b[5~"),
+        "pagedown" => Some(b"\x1b[6~"),
+        "space" => Some(b" "),
+        _ => None,
+    };
+    if let Some(bytes) = seq {
+        return Some(bytes.to_vec());
+    }
+
+    if let Some(ch) = key_char.filter(|s| !s.is_empty()) {
+        if alt {
+            let mut out = Vec::with_capacity(ch.len() + 1);
+            out.push(0x1b);
+            out.extend_from_slice(ch.as_bytes());
+            return Some(out);
+        }
+        return Some(ch.as_bytes().to_vec());
+    }
+    None
+}
+
 /// Real `alacritty_terminal` VT100/ANSI emulator backing the T3 Code terminal drawer.
 pub struct EmbeddedTerminal {
     pub id: String,
@@ -66,6 +186,7 @@ pub struct EmbeddedTerminal {
     rows: usize,
     term: Term<VoidListener>,
     processor: Processor,
+    pty: Option<PtySessionHandle>,
 }
 
 impl EmbeddedTerminal {
@@ -84,9 +205,162 @@ impl EmbeddedTerminal {
             rows,
             term: Term::new(TermConfig::default(), &dims, VoidListener),
             processor: Processor::new(),
+            pty: None,
         };
         instance.feed_banner();
         instance
+    }
+
+    #[must_use]
+    pub fn has_live_pty(&self) -> bool {
+        self.pty.as_ref().is_some_and(PtySessionHandle::is_alive)
+    }
+
+    #[must_use]
+    pub fn pty_shell_name(&self) -> Option<&str> {
+        self.pty
+            .as_ref()
+            .filter(|p| p.is_alive())
+            .map(|p| p.shell_name.as_str())
+    }
+
+    /// Starts a persistent interactive shell (`$SHELL`) in a real OS PTY if `cwd` exists on disk.
+    /// Returns a byte receiver that should be drained into [`Self::feed_bytes`].
+    pub fn start_pty_session(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
+        if self.has_live_pty() {
+            return None;
+        }
+        let dir = resolve_existing_dir(&self.cwd)?;
+        let shell_path = resolve_interactive_shell();
+        let shell_name = Path::new(&shell_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sh")
+            .to_string();
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<PtyControl>();
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_task = alive.clone();
+        let cols = self.cols.clamp(20, u16::MAX as usize) as u16;
+        let rows = self.rows.clamp(4, u16::MAX as usize) as u16;
+        let shell_for_spawn = shell_path.clone();
+
+        rt.spawn(async move {
+            let mut cmd = PtyCommand::new(&shell_for_spawn);
+            cmd.current_dir(&dir)
+                .env("TERM", "xterm-256color")
+                .env("COLORTERM", "truecolor")
+                .env("CLICOLOR", "1")
+                .env("CARGO_TERM_COLOR", "always")
+                .size(PtySize::new(rows, cols));
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    alive_task.store(false, Ordering::SeqCst);
+                    let msg = format!("\x1b[31mfailed starting PTY shell `{shell_for_spawn}`: {err}\x1b[0m\r\n");
+                    let _ = out_tx.send(msg.into_bytes());
+                    return;
+                }
+            };
+
+            let reader = match child.take_reader() {
+                Ok(Some(r)) => r,
+                _ => {
+                    alive_task.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            let mut writer = match child.take_writer() {
+                Ok(Some(w)) => w,
+                _ => {
+                    alive_task.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            let tx_read = out_tx.clone();
+            let read_task = tokio::spawn(async move {
+                let mut reader = reader;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx_read.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            loop {
+                tokio::select! {
+                    maybe_ctrl = ctrl_rx.recv() => {
+                        match maybe_ctrl {
+                            Some(PtyControl::Input(bytes)) => {
+                                if writer.write_input(&bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(PtyControl::Resize { cols, rows }) => {
+                                let _ = child.resize(PtySize::new(rows, cols));
+                            }
+                            Some(PtyControl::Shutdown) | None => {
+                                break;
+                            }
+                        }
+                    }
+                    wait_res = child.wait() => {
+                        let summary = match wait_res {
+                            Ok(status) if status.success() => "\r\n\x1b[90m[shell exited (0)]\x1b[0m\r\n".to_string(),
+                            Ok(status) => format!(
+                                "\r\n\x1b[33m[shell exited ({})]\x1b[0m\r\n",
+                                status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())
+                            ),
+                            Err(_) => "\r\n\x1b[90m[shell closed]\x1b[0m\r\n".to_string(),
+                        };
+                        let _ = out_tx.send(summary.into_bytes());
+                        break;
+                    }
+                }
+            }
+
+            alive_task.store(false, Ordering::SeqCst);
+            drop(writer);
+            drop(child);
+            read_task.abort();
+        });
+
+        self.pty = Some(PtySessionHandle {
+            ctrl_tx,
+            alive,
+            shell_name,
+        });
+        Some(out_rx)
+    }
+
+    pub fn write_pty_bytes(&self, bytes: &[u8]) -> bool {
+        self.pty
+            .as_ref()
+            .is_some_and(|p| p.send_input(bytes.to_vec()))
+    }
+
+    pub fn send_pty_line(&self, line: &str) -> bool {
+        let mut payload = line.as_bytes().to_vec();
+        payload.push(b'\r');
+        self.write_pty_bytes(&payload)
+    }
+
+    pub fn send_ctrl_c(&self) -> bool {
+        self.write_pty_bytes(b"\x03")
+    }
+
+    pub fn stop_pty(&mut self) {
+        self.pty = None;
     }
 
     fn feed_banner(&mut self) {
@@ -163,6 +437,9 @@ impl EmbeddedTerminal {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(20);
         let rows = rows.max(4);
+        if self.cols == cols && self.rows == rows {
+            return;
+        }
         self.cols = cols;
         self.rows = rows;
         let dims = TermDims {
@@ -170,6 +447,9 @@ impl EmbeddedTerminal {
             screen_lines: rows,
         };
         self.term.resize(dims);
+        if let Some(pty) = &self.pty {
+            pty.send_resize(cols, rows);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -509,6 +789,69 @@ mod tests {
         assert!(
             text.contains("OK"),
             "expected ANSI OK output in grid: {text}"
+        );
+    }
+
+    #[test]
+    fn persistent_pty_preserves_env_and_cwd_across_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("pty_sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
+        let mut term = EmbeddedTerminal::new("t-pty", "pty", dir.path().display().to_string());
+        let mut rx = term
+            .start_pty_session(&rt)
+            .expect("should spawn persistent PTY");
+        assert!(term.has_live_pty());
+
+        // Send commands across separate interactions and verify shell state persists.
+        assert!(term.send_pty_line("export QIOQIO_PTY_MARKER=phase2_persistent_ok"));
+        assert!(term.send_pty_line("cd pty_sub && pwd && echo $QIOQIO_PTY_MARKER"));
+        assert!(term.send_pty_line("exit"));
+
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                tokio::select! {
+                    chunk = rx.recv() => {
+                        match chunk {
+                            Some(bytes) => {
+                                term.feed_bytes(&bytes);
+                                let snap = term.plain_text_snapshot();
+                                if snap.contains("phase2_persistent_ok") && snap.contains("pty_sub") {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+        });
+
+        let text = term.plain_text_snapshot();
+        assert!(
+            text.contains("phase2_persistent_ok"),
+            "expected exported env var to persist in PTY: {text}"
+        );
+        assert!(
+            text.contains("pty_sub"),
+            "expected cd directory to persist in PTY: {text}"
+        );
+        term.stop_pty();
+    }
+
+    #[test]
+    fn keystroke_encoder_maps_ctrl_arrows_and_chars() {
+        assert_eq!(encode_keystroke_to_pty("c", None, true, false), Some(vec![3]));
+        assert_eq!(encode_keystroke_to_pty("d", None, true, false), Some(vec![4]));
+        assert_eq!(encode_keystroke_to_pty("enter", None, false, false), Some(b"\r".to_vec()));
+        assert_eq!(encode_keystroke_to_pty("up", None, false, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(
+            encode_keystroke_to_pty("a", Some("a"), false, false),
+            Some(b"a".to_vec())
         );
     }
 }

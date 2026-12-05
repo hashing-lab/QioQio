@@ -6757,6 +6757,7 @@ dependencies = [
  "qioqio-platform",
  "qioqiod",
  "reqwest",
+ "rightkit-pty",
  "rusqlite",
  "serde",
  "serde_json",
