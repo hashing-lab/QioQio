@@ -483,3 +483,158 @@ fn acp_policy_guard_blocks_target_file_and_unmapped_relative_symlinks() {
         AcpPermissionDecision::Approve { .. }
     ));
 }
+
+#[tokio::test]
+async fn execute_external_with_guards_retries_on_m07_stop_verification_failure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use qioqio_core::{
+        AgentCapabilities, AgentExecutor, AgentId, AgentRunOutcome, AgentTask, BudgetLimits,
+        CoreResult, DefaultSessionState, ExecutionContext, ExecutorKind, InMemoryBlackboardStore,
+        InMemoryEventLog, RunTermination, SessionId, TokenUsage,
+    };
+
+    struct TwoAttemptStubExecutor {
+        caps: AgentCapabilities,
+        calls: Arc<AtomicUsize>,
+        seen_retry_prompt: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentExecutor for TwoAttemptStubExecutor {
+        fn id(&self) -> &str {
+            "stub-acp-retry"
+        }
+        fn kind(&self) -> ExecutorKind {
+            ExecutorKind::Acp {
+                adapter: "stub".to_owned(),
+            }
+        }
+        fn capabilities(&self) -> &AgentCapabilities {
+            &self.caps
+        }
+        async fn execute(
+            &self,
+            task: AgentTask,
+            ctx: &ExecutionContext,
+        ) -> CoreResult<AgentRunOutcome> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 2 {
+                *self.seen_retry_prompt.lock().unwrap() = Some(task.prompt.clone());
+                std::fs::write(ctx.work_dir.join("marker.ok"), "ready\n").unwrap();
+            }
+            Ok(AgentRunOutcome {
+                task_id: task.task_id,
+                agent_id: ctx.agent_id.clone(),
+                executor_kind: self.kind(),
+                final_output: format!("attempt {n}"),
+                steps: 1,
+                usage: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..TokenUsage::default()
+                },
+                head_event_id: None,
+                verified: true,
+                termination: RunTermination::Completed,
+            })
+        }
+        async fn cancel(&self, _task_id: &qioqio_core::TaskId) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = TestTempDir::new("ext_m07_retry");
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+    profile.plugins.enabled = vec!["m07_deterministic_verifier".to_owned()];
+    profile.plugins.max_stop_retries = 2;
+    profile
+        .plugins
+        .config
+        .m07_deterministic_verifier
+        .max_stop_retries = 2;
+    profile
+        .plugins
+        .config
+        .m07_deterministic_verifier
+        .stop_verify_commands = vec!["test -f marker.ok".to_owned()];
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_retry_prompt = Arc::new(std::sync::Mutex::new(None));
+    let exec = TwoAttemptStubExecutor {
+        caps: AgentCapabilities {
+            executor_kind: ExecutorKind::Acp {
+                adapter: "stub".to_owned(),
+            },
+            supports_mcp: false,
+            supports_streaming: false,
+            supports_blackboard: false,
+            supports_cancel: false,
+            declared_tools: Vec::new(),
+            supported_roles: vec!["worker".to_owned()],
+        },
+        calls: Arc::clone(&calls),
+        seen_retry_prompt: Arc::clone(&seen_retry_prompt),
+    };
+
+    let event_log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("s-retry"),
+        event_log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let ctx = ExecutionContext {
+        session_id: SessionId::from_string("s-retry"),
+        agent_id: AgentId::from_string("worker"),
+        workspace_root: tmp.path().to_path_buf(),
+        work_dir: tmp.path().to_path_buf(),
+        session,
+        event_log,
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        plugin_manager: None,
+        tool_registry: None,
+        blackboard_path: None,
+        env: BTreeMap::new(),
+        cancel_rx: Some(cancel_rx),
+    };
+    let task = AgentTask {
+        task_id: qioqio_core::TaskId::new(),
+        prompt: "initial prompt".to_owned(),
+        role: "worker".to_owned(),
+        static_system_prefix: String::new(),
+        model: "m".to_owned(),
+        budget: BudgetLimits::default(),
+        metadata: BTreeMap::new(),
+    };
+
+    let outcome = super::external_exec::execute_external_with_guards(
+        &profile,
+        &exec,
+        task,
+        &ctx,
+        None,
+        true,
+    )
+    .await
+    .expect("execute with m07 retry");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "must retry once after M07 failure");
+    assert!(outcome.verified, "second attempt must pass M07 verification");
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.usage.input_tokens, 20);
+    let retry_prompt = seen_retry_prompt
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("retry prompt recorded");
+    assert!(retry_prompt.contains("[Stop Verification Retry 1/2]"));
+    assert!(retry_prompt.contains("test -f marker.ok"));
+}
