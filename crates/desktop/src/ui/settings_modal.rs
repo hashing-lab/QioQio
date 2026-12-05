@@ -499,6 +499,231 @@ fn render_settings_tab_body(
                 }))
                 .into_any_element()
         }
+        SettingsTab::Gateway => {
+            let store = &app_state.read(cx).store;
+            let live_status = store.live_runtime_status.clone();
+            let live_rules = store.live_rules.clone();
+            let pending_approvals = store.live_gateway_approvals.clone();
+            let ctrl_err = store.live_gateway_control_error.clone();
+            let st_refresh = app_state.clone();
+
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("Gateway Runtime, Rules & Shared Approvals"),
+                        )
+                        .child(
+                            Button::new("set-gw-ctrl-refresh")
+                                .outline()
+                                .xsmall()
+                                .label("Refresh")
+                                .on_click(move |_, _, cx| {
+                                    let entity = st_refresh.clone();
+                                    st_refresh.update(cx, |_, cx| {
+                                        AppState::refresh_gateway_control(entity, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .children(ctrl_err.map(|err| {
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.danger)
+                        .child(err)
+                }))
+                .children(live_status.map(|st| {
+                    v_flex()
+                        .p_2p5()
+                        .gap_1()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(format!(
+                                    "Phase: {:?} · Gateway: {:?} (:{}), Frontend: {:?} (:{})",
+                                    st.phase,
+                                    st.gateway.state,
+                                    st.gateway.port,
+                                    st.frontend.state,
+                                    st.frontend.port
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child(format!(
+                                    "System Proxy: {:?} · Upstream: {:?}",
+                                    st.system_proxy.state, st.upstream.state
+                                )),
+                        )
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(format!("Routing & Policy Rules ({})", live_rules.len())),
+                )
+                .children(live_rules.into_iter().take(10).map(|rule| {
+                    let rid = rule.id.clone();
+                    let is_default = rule.id == "default";
+                    let enabled = rule.enabled;
+                    let st_toggle = app_state.clone();
+                    h_flex()
+                        .p_2()
+                        .rounded_md()
+                        .justify_between()
+                        .items_center()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(format!("{} ({})", rule.name, rule.id)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "origin: {:?} · 24h hits: {}",
+                                            rule.origin, rule.hits24h
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Switch::new(ElementId::Name(format!("set-rule-{}", rule.id).into()))
+                                .checked(enabled)
+                                .label(if is_default {
+                                    "Default"
+                                } else if enabled {
+                                    "On"
+                                } else {
+                                    "Off"
+                                })
+                                .on_change(move |v, _, cx| {
+                                    if is_default {
+                                        return;
+                                    }
+                                    let entity = st_toggle.clone();
+                                    let id = rid.clone();
+                                    let next = *v;
+                                    st_toggle.update(cx, |_, cx| {
+                                        AppState::toggle_gateway_rule(entity, id, next, cx);
+                                    });
+                                }),
+                        )
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(format!(
+                            "Pending Gateway Capability Approvals ({})",
+                            pending_approvals.len()
+                        )),
+                )
+                .children(pending_approvals.into_iter().map(|appr| {
+                    let aid_allow = appr.approval_id.clone();
+                    let aid_deny = appr.approval_id.clone();
+                    let st_allow = app_state.clone();
+                    let st_deny = app_state.clone();
+                    h_flex()
+                        .p_2()
+                        .rounded_md()
+                        .justify_between()
+                        .items_center()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.warning)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(format!(
+                                            "{} [{}]",
+                                            appr.capability_name, appr.capability_kind
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_muted)
+                                        .child(appr.side_effects_hint),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("set-appr-allow-{}", appr.approval_id).into(),
+                                    ))
+                                    .primary()
+                                    .xsmall()
+                                    .label("Allow Once")
+                                    .on_click(move |_, _, cx| {
+                                        let entity = st_allow.clone();
+                                        let id = aid_allow.clone();
+                                        st_allow.update(cx, |_, cx| {
+                                            AppState::decide_gateway_approval(
+                                                entity,
+                                                id,
+                                                "allow_once",
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(
+                                        format!("set-appr-deny-{}", appr.approval_id).into(),
+                                    ))
+                                    .danger()
+                                    .xsmall()
+                                    .label("Deny")
+                                    .on_click(move |_, _, cx| {
+                                        let entity = st_deny.clone();
+                                        let id = aid_deny.clone();
+                                        st_deny.update(cx, |_, cx| {
+                                            AppState::decide_gateway_approval(
+                                                entity,
+                                                id,
+                                                "deny_once",
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                ),
+                        )
+                }))
+                .into_any_element()
+        }
         SettingsTab::GitWorktrees => {
             let st_cp = app_state.clone();
             v_flex()

@@ -10,8 +10,8 @@ use crate::domain::*;
 use crate::infra::config::DesktopConfig;
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::http_client::{
-    AgentHttpClient, CreateGatewayProviderRequest, GatewayProviderSummary, MockHttpMode,
-    ProbeResponse,
+    AgentHttpClient, CreateGatewayProviderRequest, GatewayCapabilityApproval,
+    GatewayProviderSummary, MockHttpMode, ProbeResponse,
 };
 use crate::infra::logging::TracingRingBuffer;
 use crate::infra::syntax::SyntaxHighlighter;
@@ -32,15 +32,17 @@ pub enum SettingsTab {
     General,
     Appearance,
     Models,
+    Gateway,
     GitWorktrees,
     StorageToml,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Appearance,
         Self::Models,
+        Self::Gateway,
         Self::GitWorktrees,
         Self::StorageToml,
     ];
@@ -50,6 +52,7 @@ impl SettingsTab {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Models => "Models",
+            Self::Gateway => "Gateway & Rules",
             Self::GitWorktrees => "Git & Worktrees",
             Self::StorageToml => "Storage & TOML",
         }
@@ -129,6 +132,10 @@ pub struct DesktopStore {
     pub live_usage_error: Option<String>,
     pub discovered_sessions: Vec<qioqio_daemon::HostedSessionRecord>,
     pub discovered_sessions_error: Option<String>,
+    pub live_runtime_status: Option<qioqio_contract::api::RuntimeStatus>,
+    pub live_rules: Vec<qioqio_contract::api::Rule>,
+    pub live_gateway_approvals: Vec<GatewayCapabilityApproval>,
+    pub live_gateway_control_error: Option<String>,
 }
 
 impl DesktopStore {
@@ -250,8 +257,13 @@ impl DesktopStore {
             live_usage_error: None,
             discovered_sessions: Vec::new(),
             discovered_sessions_error: None,
+            live_runtime_status: None,
+            live_rules: Vec::new(),
+            live_gateway_approvals: Vec::new(),
+            live_gateway_control_error: None,
         };
         store.deduplicate_empty_draft_threads();
+        store.refresh_discovered_sessions();
         store
     }
 
@@ -1969,6 +1981,145 @@ impl AppState {
         });
         let endpoint = qioqio_daemon::IpcEndpoint::from_target_string(&ipc_target);
         Self::connect_harness_session(entity, qioqio_daemon::AttachTarget::Ipc(endpoint), None, cx);
+    }
+
+    /// Refreshes Gateway runtime status, canonical routing rules, and pending capability approvals.
+    pub fn refresh_gateway_control(entity: Entity<Self>, cx: &mut Context<Self>) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let status = client.fetch_runtime_status().await;
+            let rules = client.list_rules().await;
+            let approvals = client.list_capability_approvals().await;
+            let _ = tx.send((status, rules, approvals));
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((status_res, rules_res, approvals_res)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    let mut first_err: Option<String> = None;
+                    match status_res {
+                        Ok(st) => this.store.live_runtime_status = Some(st),
+                        Err(e) => first_err = Some(e.to_string()),
+                    }
+                    match rules_res {
+                        Ok(rules) => this.store.live_rules = rules,
+                        Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                        Err(_) => {}
+                    }
+                    match approvals_res {
+                        Ok(snap) => this.store.live_gateway_approvals = snap.pending,
+                        Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                        Err(_) => {}
+                    }
+                    this.store.live_gateway_control_error = first_err;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles a Gateway routing rule's `enabled` state and refreshes the rule list.
+    pub fn toggle_gateway_rule(
+        entity: Entity<Self>,
+        rule_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let rid = rule_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.set_rule_enabled(&rid, enabled).await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "Rule '{rule_id}' {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                                None,
+                            );
+                            if let Some(strong) = weak.upgrade() {
+                                Self::refresh_gateway_control(strong, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Toggle rule '{rule_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Submits a user decision (`allow_once` / `deny_once`) on a pending Gateway capability approval.
+    pub fn decide_gateway_approval(
+        entity: Entity<Self>,
+        approval_id: String,
+        decision: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let aid = approval_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client
+                .decide_capability_approval(&aid, decision, Some("decided in qioqio-desktop"))
+                .await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Gateway approval '{approval_id}' -> {decision}"),
+                                None,
+                            );
+                            if let Some(strong) = weak.upgrade() {
+                                Self::refresh_gateway_control(strong, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Gateway approval decision failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Creates a provider on live `qioqiod` Gateway Control API and refreshes the provider list.

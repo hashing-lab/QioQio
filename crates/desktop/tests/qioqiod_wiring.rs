@@ -80,8 +80,8 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
 
         // 3. Bootstrap DesktopStore — automatically wires AgentHttpClient from desktop.toml.
         let mut store = DesktopStore::bootstrap(
-            rt_for_store,
-            cfg_path,
+            Arc::clone(&rt_for_store),
+            cfg_path.clone(),
             tmp.path().join("desktop.db"),
             true,
             qioqio_desktop::infra::logging::TracingRingBuffer::new(),
@@ -132,6 +132,30 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
             .await
             .expect("fetch typed RequestsPage");
         assert!(recent_requests.requests.is_empty());
+
+        let runtime_status = store
+            .http_client
+            .fetch_runtime_status()
+            .await
+            .expect("fetch live RuntimeStatus");
+        assert_eq!(runtime_status.frontend.port, ports.frontend);
+
+        let rules = store
+            .http_client
+            .list_rules()
+            .await
+            .expect("list live Gateway rules");
+        assert!(
+            rules.iter().any(|r| r.id == "default"),
+            "expected canonical default rule, got: {rules:?}"
+        );
+
+        let approvals = store
+            .http_client
+            .list_capability_approvals()
+            .await
+            .expect("list live Gateway capability approvals");
+        assert!(approvals.pending.is_empty());
 
         store
             .http_client
@@ -205,6 +229,21 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
         assert!(rt.unhost_session(&sid2).await.expect("unhost session 2"));
         assert_eq!(store.refresh_discovered_sessions(), 1);
         assert_eq!(store.discovered_sessions[0].session_id, "desktop-live-sess-1");
+
+        // Bootstrapping a fresh DesktopStore auto-discovers the active qioqiod session on launch.
+        let fresh_store = DesktopStore::bootstrap(
+            rt_for_store,
+            cfg_path,
+            tmp.path().join("desktop-fresh.db"),
+            true,
+            qioqio_desktop::infra::logging::TracingRingBuffer::new(),
+        );
+        assert_eq!(fresh_store.discovered_sessions.len(), 1);
+        assert_eq!(
+            fresh_store.discovered_sessions[0].session_id,
+            "desktop-live-sess-1"
+        );
+        drop(fresh_store);
 
         // 5. Attach Desktop's HarnessSessionBridge using discovered IPC target.
         let (thread_id, turn_id, _) = store

@@ -96,6 +96,37 @@ pub struct CreateGatewayProviderRequest {
     pub local: bool,
 }
 
+/// Summary of a pending/recent Gateway capability approval returned by `GET /api/capabilities/approvals`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayCapabilityApproval {
+    pub approval_id: String,
+    #[serde(default)]
+    pub capability_kind: String,
+    #[serde(default)]
+    pub capability_id: String,
+    #[serde(default)]
+    pub capability_name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub arguments_summary: String,
+    #[serde(default)]
+    pub side_effects_hint: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Snapshot returned by `GET /api/capabilities/approvals`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayApprovalsSnapshot {
+    #[serde(default)]
+    pub pending: Vec<GatewayCapabilityApproval>,
+    #[serde(default)]
+    pub recent: Vec<GatewayCapabilityApproval>,
+}
+
 /// Typed Reqwest-backed HTTP client supporting BOTH live `qioqiod` Gateway Control API
 /// and deterministic offline mock simulation.
 #[derive(Clone)]
@@ -420,6 +451,163 @@ impl AgentHttpClient {
             &format!("{} requests", page.requests.len()),
         );
         Ok(page)
+    }
+
+    /// Queries live Gateway subsystem health & port status (`GET /api/status`).
+    pub async fn fetch_runtime_status(&self) -> Result<qioqio_contract::api::RuntimeStatus> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/status";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: qioqio_contract::api::RuntimeStatus = resp
+            .json()
+            .await
+            .context("decode RuntimeStatus from /api/status")?;
+        self.push_trace("GET", endpoint, status, elapsed, "ok");
+        Ok(body)
+    }
+
+    /// Lists canonical Gateway routing/policy rules (`GET /api/rules`).
+    pub async fn list_rules(&self) -> Result<Vec<qioqio_contract::api::Rule>> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/rules";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body: Value = resp.json().await.context("parse /api/rules response")?;
+        let rules = body
+            .get("rules")
+            .cloned()
+            .map(serde_json::from_value::<Vec<qioqio_contract::api::Rule>>)
+            .transpose()
+            .context("decode rules list")?
+            .unwrap_or_default();
+        self.push_trace(
+            "GET",
+            endpoint,
+            status,
+            elapsed,
+            &format!("{} rules", rules.len()),
+        );
+        Ok(rules)
+    }
+
+    /// Toggles a Gateway routing rule's `enabled` state (`PATCH /api/rules/{id}`).
+    pub async fn set_rule_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/rules/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client
+                    .patch(&url)
+                    .json(&serde_json::json!({ "enabled": enabled })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("PATCH {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("PATCH", &endpoint, status, elapsed, id);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "PATCH {endpoint} returned HTTP {status}: {err_text}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lists pending and recent Gateway capability approvals (`GET /api/capabilities/approvals`).
+    pub async fn list_capability_approvals(&self) -> Result<GatewayApprovalsSnapshot> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/capabilities/approvals";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let snap: GatewayApprovalsSnapshot = resp
+            .json()
+            .await
+            .context("decode GatewayApprovalsSnapshot")?;
+        self.push_trace(
+            "GET",
+            endpoint,
+            status,
+            elapsed,
+            &format!("{} pending", snap.pending.len()),
+        );
+        Ok(snap)
+    }
+
+    /// Submits a user decision for a pending Gateway capability approval
+    /// (`POST /api/capabilities/approvals/{id}/decide`).
+    pub async fn decide_capability_approval(
+        &self,
+        approval_id: &str,
+        decision: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/capabilities/approvals/{approval_id}/decide");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client.post(&url).json(&serde_json::json!({
+                    "decision": decision,
+                    "reason": reason,
+                })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("POST", &endpoint, status, elapsed, decision);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "POST {endpoint} returned HTTP {status}: {err_text}"
+            ));
+        }
+        Ok(())
     }
 
     pub async fn create_mock_pull_request(&self, branch: &str, title: &str) -> Result<String> {

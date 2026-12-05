@@ -46,6 +46,11 @@ pub fn render_sidebar(
     let can_fwd = store.can_navigate_forward();
     let theme_mode = store.config.theme_mode;
     let dev_open = store.right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
+    let discovered_sessions = store.discovered_sessions.clone();
+    let attached_sid = store
+        .active_harness_bridge
+        .as_ref()
+        .map(|b| b.session_id().as_str().to_owned());
 
     let projects = store.projects.clone();
     let matching_threads: Vec<Thread> = store
@@ -367,6 +372,75 @@ pub fn render_sidebar(
                 .px_2()
                 .py_1()
                 .gap_2p5()
+                .when(!discovered_sessions.is_empty(), |this| {
+                    this.child(
+                        v_flex()
+                            .gap_1()
+                            .p_1p5()
+                            .rounded_md()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.success)
+                                    .child(format!(
+                                        "LIVE QIOQIOD SESSIONS ({})",
+                                        discovered_sessions.len()
+                                    )),
+                            )
+                            .children(discovered_sessions.into_iter().take(4).map(|sess| {
+                                let is_attached =
+                                    attached_sid.as_deref() == Some(sess.session_id.as_str());
+                                let sid = sess.session_id.clone();
+                                let target = sess.ipc_target.clone();
+                                let st_att = app_state.clone();
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(if is_attached {
+                                                palette.accent
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .child(sess.session_id.clone()),
+                                    )
+                                    .when_some(target, |row, ipc_target| {
+                                        row.child(
+                                            Button::new(ElementId::Name(
+                                                format!("sb-live-attach-{}", sess.session_id)
+                                                    .into(),
+                                            ))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if is_attached { "Live" } else { "Attach" })
+                                            .on_click(move |_, _, cx| {
+                                                let entity = st_att.clone();
+                                                let session_id = sid.clone();
+                                                let target_str = ipc_target.clone();
+                                                st_att.update(cx, |_, cx| {
+                                                    AppState::attach_discovered_session(
+                                                        entity,
+                                                        session_id,
+                                                        target_str,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                    })
+                            })),
+                    )
+                })
                 .when(matching_threads.is_empty(), |this| {
                     this.child(
                         div()
