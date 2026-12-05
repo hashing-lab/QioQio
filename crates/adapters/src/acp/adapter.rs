@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::persistent::PersistentAcpHandle;
 use super::types::{AcpAgentAdapterConfig, AcpMcpServerSpec};
 
 pub(super) struct AcpCancelGuard {
@@ -132,6 +133,7 @@ pub struct AcpAgentAdapter {
     pub(super) config: AcpAgentAdapterConfig,
     pub(super) capabilities: AgentCapabilities,
     pub(super) active_cancels: Arc<Mutex<HashMap<TaskId, CancellationToken>>>,
+    pub(super) persistent: Arc<tokio::sync::Mutex<Option<PersistentAcpHandle>>>,
 }
 
 impl AcpAgentAdapter {
@@ -152,6 +154,7 @@ impl AcpAgentAdapter {
             config,
             capabilities,
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            persistent: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 

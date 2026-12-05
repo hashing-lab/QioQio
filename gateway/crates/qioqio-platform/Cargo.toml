@@ -1,0 +1,21 @@
+[package]
+name = "qioqio-platform"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "QioQio macOS 平台层：System Proxy 事务（journal/CAS/状态机）、进程身份、Keychain 与 CA 存储抽象（默认路径零系统写）"
+
+[dependencies]
+qioqio-contract.workspace = true
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sysinfo = "0.36.1"
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

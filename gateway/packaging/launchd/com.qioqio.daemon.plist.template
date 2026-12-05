@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  QioQio Daemon LaunchAgent 模板（Stage 9 Rust 迁移版；
+  历史版本曾渲染 Python 解释器 + PYTHONPATH，现一律渲染 Rust 原生 binary）。
+
+  占位符由 packaging/install-daemon.sh 渲染（sed 替换，不落明文秘密）：
+    @DAEMON_BIN@      qioqio-daemon 稳定安装位置的绝对路径
+                      （默认 ~/.local/share/qioqio/bin/qioqio-daemon，
+                       与 install-cli-shim.sh 的 QioQio 专属 bin 目录约定一致；
+                       install/build-release/uninstall 全仓统一引用该路径）
+    @QIOQIO_APP_DIR@  ~/Library/Application Support/QioQio
+                      （仅作 WorkingDirectory；数据布局由 daemon 默认解析，
+                       与桌面壳 app/src-tauri/src/lib.rs 读取路径一致）
+    @LOG_DIR@         launchd stdout/stderr 日志目录
+                      （<QIOQIO_APP_DIR>/runtime/router/logs）
+
+  安全设计：
+  - RunAtLoad：登录自启；KeepAlive={SuccessfulExit:false}：**仅在异常退出
+    （非 0 退出码/被信号杀死）后重启**。显式停止（POST /api/shutdown、
+    `qioqio shutdown`）走优雅路径：daemon 恢复状态后以 0 退出，launchd
+    不会把它再拉起；
+  - services-only 语义：ProgramArguments 不含 --takeover。Rust daemon
+    `serve` 的默认即 services_only（crates/qioqio-daemon/src/supervisor.rs
+    ServeOptions::takeover 默认 false；--takeover 属显式动作且本阶段如实
+    记录 takeover_not_implemented 后仍 services_only）。launchd 侧永不
+    自动接管系统代理；接管只能是 UI 内用户显式动作；
+  - 显式设置最小可靠 PATH 与 QIOQIO_HOME：
+    macOS launchd 默认仅提供 /usr/bin:/bin:/usr/sbin:/sbin，缺少 Homebrew
+    与用户命令行前缀；同时固定 QIOQIO_HOME=@QIOQIO_APP_DIR@ 保证与桌面壳
+    token/端口/数据路径完全一致（仍不传 PYTHONPATH 或任何密钥）；
+  - 本 plist 不含任何 token/密钥/秘密（token 由 daemon 启动生成、0600 落盘于
+    <QIOQIO_APP_DIR>/runtime/router/state/control-api-token）；
+  - 所有路径都在用户目录内，gui 域加载，无需 root。
+
+  归属标记（安装脚本渲染时替换；卸载/升级据此判定 plist 是否为本应用创建）：
+  RENDERED-MARKER
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.qioqio.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@DAEMON_BIN@</string>
+        <string>serve</string>
+        <string>--log-level</string>
+        <string>info</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>@QIOQIO_APP_DIR@</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>QIOQIO_HOME</key>
+        <string>@QIOQIO_APP_DIR@</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <!-- Restart ONLY after an abnormal exit (non-zero status / signal).
+             A graceful explicit shutdown exits 0 and stays down (NET-2). -->
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>@LOG_DIR@/daemon.launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG_DIR@/daemon.launchd.err.log</string>
+</dict>
+</plist>

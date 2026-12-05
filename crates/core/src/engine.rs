@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -6,20 +7,26 @@ use async_trait::async_trait;
 use crate::error::{CoreError, CoreResult};
 use crate::event::{EventEnvelope, EventPayload};
 use crate::executor::{AgentRunOutcome, AgentTask, ExecutionContext, RunTermination};
-use crate::model::{ChatMessage, LlmProvider, LlmRequest, Role, ToolCallSpec, ToolSpec};
+use crate::model::{
+    ChatMessage, FinishReason, LlmProvider, LlmRequest, LlmResponse, LlmStreamChunk,
+    ModelStreamUpdate, Role, ToolCallSpec, ToolSpec,
+};
 use crate::plugin::{
     AgentStartContext, CompactContext, HookDecision, ModelHookContext, PluginContext,
     PluginManager, StopContext, StopVerdict,
 };
 use crate::session::{SessionState, SessionStatus};
 use crate::tool::{
-    DefaultToolDispatcher, ToolContext, ToolDispatcher, ToolOutput, ToolRegistry, ToolRunner,
+    DefaultToolDispatcher, ToolContext, ToolDispatcher, ToolOutput, ToolRegistry, ToolResult,
+    ToolRunner,
 };
-use crate::types::{EventId, ExecutorKind, HookStage, TokenUsage, fnv1a_hex};
+use crate::types::{EventId, ExecutorKind, HookStage, TokenUsage, ToolCallId, fnv1a_hex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub compaction_message_threshold: Option<usize>,
+    /// Compact when estimated input exceeds this budget, independently of message count.
+    pub compaction_token_threshold: Option<u64>,
     pub compaction_keep_recent: usize,
     pub compaction_target_tokens: usize,
 }
@@ -28,10 +35,81 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             compaction_message_threshold: None,
+            compaction_token_threshold: None,
             compaction_keep_recent: 6,
             compaction_target_tokens: 4000,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactionTrigger {
+    Manual,
+    MessageCount,
+    TokenBudget,
+}
+
+/// Estimate prompt tokens without a model-specific tokenizer. The same estimate is used
+/// by the engine's compaction gate and the provider's output headroom clamp.
+pub fn estimate_input_tokens<'a>(
+    static_system_prefix: &str,
+    messages: &[ChatMessage],
+    tools: impl IntoIterator<Item = &'a ToolSpec>,
+) -> u64 {
+    let mut units = 4 + text_token_units(static_system_prefix) + message_token_units(messages);
+    for tool in tools {
+        units += 8
+            + text_token_units(&tool.name)
+            + text_token_units(&tool.description)
+            + json_token_units(&tool.parameters_schema);
+    }
+    units.div_ceil(4)
+}
+
+// Quarter-token units. Punctuation and digits in code/JSON are usually denser than
+// prose; three-byte scalars cover most CJK text, and supplementary scalars often split.
+fn text_token_units(text: &str) -> u64 {
+    text.chars()
+        .map(|ch| match ch {
+            'a'..='z' | 'A'..='Z' | ' ' => 1,
+            '\0'..='\u{7f}' => 2,
+            '\u{80}'..='\u{7ff}' => 3,
+            '\u{800}'..='\u{ffff}' => 4,
+            _ => 8,
+        })
+        .sum()
+}
+
+fn json_token_units(value: &impl serde::Serialize) -> u64 {
+    serde_json::to_string(value)
+        .map(|json| text_token_units(&json))
+        .unwrap_or_default()
+}
+
+fn message_token_units(messages: &[ChatMessage]) -> u64 {
+    messages
+        .iter()
+        .map(|message| {
+            let mut units = 4 + text_token_units(&message.content);
+            for text in [
+                message.reasoning_content.as_deref(),
+                message.tool_name.as_deref(),
+                message.tool_call_id.as_ref().map(ToolCallId::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                units += text_token_units(text);
+            }
+            for call in &message.tool_calls {
+                units += 4
+                    + text_token_units(call.call_id.as_str())
+                    + text_token_units(&call.name)
+                    + json_token_units(&call.arguments);
+            }
+            units
+        })
+        .sum()
 }
 
 pub struct HarnessEngine {
@@ -121,8 +199,13 @@ impl HarnessEngine {
         session: &dyn SessionState,
         messages: &mut Vec<ChatMessage>,
     ) -> CoreResult<()> {
-        self.compact_messages_inner(plugin_ctx, session, messages, false)
-            .await
+        self.compact_messages_inner(
+            plugin_ctx,
+            session,
+            messages,
+            CompactionTrigger::Manual,
+        )
+        .await
     }
 
     async fn compact_messages_inner(
@@ -130,14 +213,21 @@ impl HarnessEngine {
         plugin_ctx: &PluginContext,
         session: &dyn SessionState,
         messages: &mut Vec<ChatMessage>,
-        require_shrink: bool,
+        trigger: CompactionTrigger,
     ) -> CoreResult<()> {
-        let keep_recent = self.config.compaction_keep_recent.min(messages.len());
+        let keep_recent = match trigger {
+            CompactionTrigger::TokenBudget => self.config.compaction_keep_recent.max(1),
+            _ => self.config.compaction_keep_recent,
+        }
+        .min(messages.len());
         let mut split_at = messages.len().saturating_sub(keep_recent);
         while split_at > 0 && messages.get(split_at).is_some_and(|m| m.role == Role::Tool) {
             split_at -= 1;
         }
-        if split_at == 0 {
+        if split_at == 0
+            || (trigger == CompactionTrigger::TokenBudget
+                && messages[..split_at].iter().all(|m| m.role == Role::System))
+        {
             return Ok(());
         }
 
@@ -145,7 +235,7 @@ impl HarnessEngine {
         let retained_len = messages.len().saturating_sub(split_at);
         let min_projected_len =
             usize::from(!pinned_constraints.is_empty()) + 1 + retained_len;
-        if require_shrink && min_projected_len >= messages.len() {
+        if trigger == CompactionTrigger::MessageCount && min_projected_len >= messages.len() {
             return Ok(());
         }
 
@@ -174,13 +264,27 @@ impl HarnessEngine {
 
         let projected_len =
             usize::from(!compact_ctx.pinned_constraints.is_empty()) + 1 + retained_len;
-        if require_shrink && projected_len >= messages.len() {
+        if trigger == CompactionTrigger::MessageCount && projected_len >= messages.len() {
             return Ok(());
         }
 
         let summary = compact_ctx
             .compacted_summary
             .unwrap_or_else(|| format!("Compacted {split_at} earlier messages."));
+
+        let mut projected = Vec::with_capacity(projected_len);
+        if !compact_ctx.pinned_constraints.is_empty() {
+            projected.push(ChatMessage::system(format!(
+                "Pinned constraints:\n{}",
+                compact_ctx.pinned_constraints.join("\n")
+            )));
+        }
+        projected.push(ChatMessage::system(format!("Compaction summary:\n{summary}")));
+        if trigger == CompactionTrigger::TokenBudget
+            && message_token_units(&projected) >= message_token_units(&messages[..split_at])
+        {
+            return Ok(());
+        }
 
         let pinned_hash = fnv1a_hex(compact_ctx.pinned_constraints.join("\n").as_bytes());
         let pruned_up_to = compact_ctx
@@ -202,16 +306,6 @@ impl HarnessEngine {
             ))
             .await?;
 
-        let mut projected = Vec::with_capacity(projected_len);
-        if !compact_ctx.pinned_constraints.is_empty() {
-            projected.push(ChatMessage::system(format!(
-                "Pinned constraints:\n{}",
-                compact_ctx.pinned_constraints.join("\n")
-            )));
-        }
-        projected.push(ChatMessage::system(format!(
-            "Compaction summary:\n{summary}"
-        )));
         projected.extend(messages.split_off(split_at));
         *messages = projected;
         Ok(())
@@ -361,6 +455,58 @@ impl HarnessEngine {
         }
     }
 
+    async fn stream_model_call(
+        &self,
+        ctx: &ExecutionContext,
+        plugin_ctx: &PluginContext,
+        request_id: &EventId,
+        req: LlmRequest,
+    ) -> CoreResult<LlmResponse> {
+        // Keep the entire stream inside wrap_model_call so wrappers still see
+        // the terminal response/error. Each call to next owns its own preview.
+        let preview_open = AtomicBool::new(false);
+        let discard_preview = || {
+            if preview_open.swap(false, Ordering::Relaxed) {
+                ctx.observe_model_stream(request_id, ModelStreamUpdate::Discard);
+            }
+        };
+        let call = self.plugins.dispatch_model_call(plugin_ctx, req, |request| {
+            Box::pin(async {
+                discard_preview();
+                let mut stream = self.llm.stream(request).await?;
+                loop {
+                    match stream.recv().await {
+                        Some(Ok(LlmStreamChunk::Done(response))) => return Ok(response),
+                        Some(Ok(delta)) => {
+                            preview_open.store(true, Ordering::Relaxed);
+                            ctx.observe_model_stream(request_id, ModelStreamUpdate::Delta(delta));
+                        }
+                        Some(Err(err)) => {
+                            discard_preview();
+                            return Err(err);
+                        }
+                        None => {
+                            discard_preview();
+                            return Err(CoreError::Model(
+                                "[transient:network] model stream closed before Done".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            })
+        });
+
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(CoreError::Cancelled),
+            result = call => result,
+        };
+        if result.is_err() {
+            discard_preview();
+        }
+        result
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run_agent_loop(
         &self,
@@ -508,14 +654,34 @@ impl HarnessEngine {
                     messages.push(ChatMessage::user(steer.content));
                 }
 
-                if let Some(threshold) = self.config.compaction_message_threshold
-                    && messages.len() > threshold
+                let tool_specs = self.snapshot_tool_specs()?;
+                let trigger = if self.config.compaction_token_threshold.is_some_and(|threshold| {
+                    estimate_input_tokens(
+                        &frozen_prefix,
+                        &messages,
+                        tool_specs.iter().filter(|tool| !tool.deferred),
+                    ) > threshold
+                }) {
+                    Some(CompactionTrigger::TokenBudget)
+                } else if self
+                    .config
+                    .compaction_message_threshold
+                    .is_some_and(|threshold| messages.len() > threshold)
                 {
-                    self.compact_messages_inner(plugin_ctx, ctx.session.as_ref(), &mut messages, true)
-                        .await?;
+                    Some(CompactionTrigger::MessageCount)
+                } else {
+                    None
+                };
+                if let Some(trigger) = trigger {
+                    self.compact_messages_inner(
+                        plugin_ctx,
+                        ctx.session.as_ref(),
+                        &mut messages,
+                        trigger,
+                    )
+                    .await?;
                 }
 
-                let tool_specs = self.snapshot_tool_specs()?;
                 let pinned = ctx.session.pinned_constraints().await;
                 let mut turn_messages = messages.clone();
                 let mut visible_tool_mask: Option<BTreeSet<String>> = None;
@@ -597,7 +763,8 @@ impl HarnessEngine {
                     .into_iter()
                     .map(|t| t.name.clone())
                     .collect();
-                ctx.session
+                let request_id = ctx
+                    .session
                     .append_event(EventEnvelope::new(
                         None,
                         ctx.agent_id.clone(),
@@ -612,38 +779,22 @@ impl HarnessEngine {
                     ))
                     .await?;
 
-                let llm = Arc::clone(&self.llm);
-                let mut resp = self
-                    .plugins
-                    .dispatch_model_call(plugin_ctx, req, move |r| {
-                        let provider = Arc::clone(&llm);
-                        Box::pin(async move { provider.complete(r).await })
-                    })
-                    .await?;
+                let mut resp = self.stream_model_call(ctx, plugin_ctx, &request_id, req).await?;
 
                 ctx.session.increment_step().await?;
                 ctx.session.record_usage(&resp.usage).await?;
                 total_usage.accumulate(&resp.usage);
 
-                ctx.session
-                    .append_event(EventEnvelope::new(
-                        None,
-                        ctx.agent_id.clone(),
-                        executor_kind.clone(),
-                        EventPayload::ModelResponse {
-                            model: resp.model.clone(),
-                            content: resp.content.clone(),
-                            tool_calls: resp.tool_calls.clone(),
-                            usage: resp.usage,
-                            finish_reason: resp.finish_reason.clone(),
-                        },
-                    ))
-                    .await?;
-
-                let (am_plugin, am_decision) = self
-                    .plugins
-                    .dispatch_after_model(plugin_ctx, &mut resp)
-                    .await?;
+                let validation = self.plugins.dispatch_after_model(plugin_ctx, &mut resp);
+                let validation = tokio::select! {
+                    biased;
+                    _ = ctx.cancelled() => Err(CoreError::Cancelled),
+                    result = validation => result,
+                };
+                if !matches!(&validation, Ok((_, HookDecision::Continue))) {
+                    ctx.observe_model_stream(&request_id, ModelStreamUpdate::Discard);
+                }
+                let (am_plugin, am_decision) = validation?;
 
                 match am_decision {
                     HookDecision::Continue => {}
@@ -705,7 +856,8 @@ impl HarnessEngine {
                                     },
                                 ))
                                 .await?;
-                            let reject_output = ToolOutput::err("Rejected by after_model hook");
+                            let reject_output = ToolOutput::err("Rejected by after_model hook")
+                                .with_metadata("after_model_rejected", serde_json::Value::Bool(true));
                             ctx.session
                                 .append_event(EventEnvelope::new(
                                     None,
@@ -730,6 +882,25 @@ impl HarnessEngine {
                     }
                 }
 
+                if ctx.is_cancelled() {
+                    ctx.observe_model_stream(&request_id, ModelStreamUpdate::Discard);
+                    return Err(CoreError::Cancelled);
+                }
+                ctx.session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        ctx.agent_id.clone(),
+                        executor_kind.clone(),
+                        EventPayload::ModelResponse {
+                            model: resp.model.clone(),
+                            content: resp.content.clone(),
+                            tool_calls: resp.tool_calls.clone(),
+                            usage: resp.usage,
+                            finish_reason: resp.finish_reason.clone(),
+                        },
+                    ))
+                    .await?;
+
                 last_response = Some(resp.content.clone());
                 messages.push(ChatMessage {
                     role: Role::Assistant,
@@ -745,6 +916,7 @@ impl HarnessEngine {
                     break;
                 }
 
+                let truncated = resp.finish_reason == FinishReason::Length;
                 let waves = self.partition_tool_waves(resp.tool_calls)?;
                 let mut steered = false;
 
@@ -823,10 +995,22 @@ impl HarnessEngine {
                             .await?;
                     }
 
-                    let results = self
-                        .tool_dispatcher
-                        .dispatch_batch(wave, &tool_ctx, &wrapped_runner)
-                        .await?;
+                    let results = if truncated {
+                        wave.into_iter()
+                            .map(|call| ToolResult {
+                                call_id: call.call_id,
+                                tool_name: call.name,
+                                output: ToolOutput::err(
+                                    "Model output limit reached before tool arguments completed",
+                                ),
+                                duration_ms: 0,
+                            })
+                            .collect()
+                    } else {
+                        self.tool_dispatcher
+                            .dispatch_batch(wave, &tool_ctx, &wrapped_runner)
+                            .await?
+                    };
 
                     for res in results {
                         messages.push(ChatMessage::tool_result(
@@ -981,7 +1165,7 @@ mod tests {
     use crate::plugin::{HarnessPlugin, ModelCallNext, PluginContext, ToolCallNext};
     use crate::session::{DefaultSessionState, FollowUpTask, SteeringMessage};
     use crate::tool::Tool;
-    use crate::types::{AgentId, BudgetLimits, Durability, PluginMetadata, SessionId, TaskId, ToolCallId};
+    use crate::types::{AgentId, BudgetLimits, Durability, PluginMetadata, SessionId, TaskId};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -1662,6 +1846,7 @@ mod tests {
             compaction_message_threshold: Some(2),
             compaction_keep_recent: 1,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let plugin_ctx = PluginContext {
@@ -1722,6 +1907,7 @@ mod tests {
             compaction_message_threshold: None,
             compaction_keep_recent: 2,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let plugin_ctx = PluginContext {
@@ -1822,6 +2008,7 @@ mod tests {
             compaction_message_threshold: Some(2),
             compaction_keep_recent: 1,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let outcome = engine
@@ -1838,6 +2025,137 @@ mod tests {
             .filter(|e| matches!(e.payload, EventPayload::CompactionCheckpoint { .. }))
             .collect();
         assert_eq!(checkpoints.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn compaction_token_threshold_is_opt_in_and_strictly_exceeded() {
+        let prompt = "旧上下文".repeat(100);
+        let latest = ChatMessage::user("Keep this steering message.");
+        let task = make_task(&prompt, BudgetLimits::default());
+        let threshold = estimate_input_tokens(
+            &task.static_system_prefix,
+            &[ChatMessage::user(&prompt), latest.clone()],
+            [],
+        );
+
+        for (ceiling, compacted) in [
+            (None, false),
+            (Some(threshold), false),
+            (Some(threshold - 1), true),
+        ] {
+            let log = Arc::new(InMemoryEventLog::new());
+            let session = Arc::new(DefaultSessionState::new(
+                SessionId::new(),
+                log.clone(),
+                BudgetLimits::default(),
+                vec!["Keep pinned rules".to_owned()],
+            ));
+            session
+                .push_steering(SteeringMessage::new(&latest.content, "user"))
+                .await
+                .unwrap();
+            let llm = Arc::new(ScriptedMockLlm::new(vec![text_resp("done")]));
+            let engine = HarnessEngine::with_default_dispatcher(
+                llm.clone(),
+                Arc::new(PluginManager::new(2)),
+                Arc::new(RwLock::new(ToolRegistry::new())),
+            )
+            .with_config(EngineConfig {
+                compaction_message_threshold: Some(40),
+                compaction_token_threshold: ceiling,
+                compaction_keep_recent: 0,
+                ..Default::default()
+            });
+
+            engine.run(task.clone(), &make_ctx(session)).await.unwrap();
+            let requests = llm.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].messages.last(), Some(&latest));
+            let events = log.all_events().await.unwrap();
+            let checkpoints: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    EventPayload::CompactionCheckpoint { kept_messages, .. } => Some(kept_messages),
+                    _ => None,
+                })
+                .collect();
+            if compacted {
+                assert_eq!(checkpoints.len(), 1);
+                assert_eq!(checkpoints[0], std::slice::from_ref(&latest));
+                assert!(requests[0].messages[0].content.contains("Keep pinned rules"));
+                assert!(requests[0].messages[1].content.contains("Compaction summary:"));
+                assert!(
+                    requests[0].messages.len() > 2,
+                    "can shrink tokens while growing the count"
+                );
+            } else {
+                assert!(checkpoints.is_empty());
+                assert_eq!(requests[0].messages[0].content, prompt);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn token_compaction_preserves_recent_tool_pairs_and_skips_non_shrinking_projection() {
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            vec![],
+        ));
+        let tool = Arc::new(SimpleTool {
+            name: "read".to_owned(),
+            safe: true,
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register_builtin(tool).unwrap();
+        let old_call = ToolCallSpec::new(
+            ToolCallId::from_string("old-call"),
+            "read",
+            json!({"query": "検索🧪".repeat(100)}),
+        );
+        let new_call = ToolCallSpec::new(
+            ToolCallId::from_string("new-call"),
+            "read",
+            json!({}),
+        );
+        let llm = Arc::new(ScriptedMockLlm::new(vec![
+            tool_resp(vec![old_call]),
+            tool_resp(vec![new_call.clone()]),
+            text_resp("done"),
+        ]));
+        let engine = HarnessEngine::with_default_dispatcher(
+            llm.clone(),
+            Arc::new(PluginManager::new(2)),
+            Arc::new(RwLock::new(registry)),
+        )
+        .with_config(EngineConfig {
+            compaction_token_threshold: Some(100),
+            compaction_keep_recent: 1,
+            ..Default::default()
+        });
+
+        engine
+            .run(make_task("go", BudgetLimits::default()), &make_ctx(session))
+            .await
+            .unwrap();
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].messages[0], ChatMessage::user("go"));
+        let messages = &requests[2].messages;
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].content.contains("Compaction summary:"));
+        assert_eq!(messages[1].tool_calls, vec![new_call.clone()]);
+        assert_eq!(messages[2].tool_call_id.as_ref(), Some(&new_call.call_id));
+        let events = log.all_events().await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.payload, EventPayload::CompactionCheckpoint { .. }))
+                .count(),
+            1
+        );
     }
 
     struct AlwaysRetryBeforeModelPlugin {
@@ -2135,6 +2453,7 @@ mod tests {
             compaction_message_threshold: Some(1),
             compaction_keep_recent: 0,
             compaction_target_tokens: 500,
+            ..Default::default()
         });
 
         let plugin_ctx = PluginContext {
@@ -2222,6 +2541,141 @@ mod tests {
                 Ok(HookDecision::Continue)
             }
         }
+    }
+
+    struct ChannelLlm {
+        streams: Mutex<VecDeque<crate::LlmStream>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ChannelLlm {
+        fn provider_id(&self) -> &str {
+            "channel"
+        }
+
+        async fn complete(&self, _request: LlmRequest) -> CoreResult<LlmResponse> {
+            panic!("the engine must consume stream()")
+        }
+
+        async fn stream(&self, _request: LlmRequest) -> CoreResult<crate::LlmStream> {
+            self.streams
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| CoreError::Model("test stream exhausted".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn native_stream_cancellation_and_missing_done_do_not_commit_or_execute() {
+        let (cancelled_tx, cancelled_rx) = tokio::sync::mpsc::channel(1);
+        let (broken_tx, broken_rx) = tokio::sync::mpsc::channel(1);
+        let (success_tx, success_rx) = tokio::sync::mpsc::channel(2);
+        let llm = Arc::new(ChannelLlm {
+            streams: Mutex::new([cancelled_rx, broken_rx, success_rx].into()),
+        });
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let executions = Arc::new(Mutex::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: executions.clone(),
+        })).unwrap();
+        let engine = HarnessEngine::with_default_dispatcher(
+            llm,
+            Arc::new(PluginManager::new(0)),
+            Arc::new(RwLock::new(tools)),
+        );
+        let task = || make_task("run", BudgetLimits::default());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut ctx = make_ctx(session.clone());
+        ctx.cancel_rx = Some(cancel_rx);
+
+        cancelled_tx.send(Ok(LlmStreamChunk::TextDelta("partial".to_owned()))).await.unwrap();
+        let cancel = async {
+            // The single queue slot frees only after the engine receives the delta.
+            let _slot = cancelled_tx.reserve().await.unwrap();
+            cancel_tx.send(true).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async { tokio::join!(engine.run(task(), &ctx), cancel) },
+        ).await.unwrap();
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        assert!(cancelled_tx.is_closed());
+        assert_eq!(session.status().await, SessionStatus::Cancelled);
+
+        broken_tx.send(Ok(LlmStreamChunk::ToolCallDelta {
+            index: 0,
+            call_id: Some("incomplete".to_owned()),
+            name: Some("count".to_owned()),
+            arguments_delta: r#"{"p":"#.to_owned(),
+        })).await.unwrap();
+        drop(broken_tx);
+        ctx.cancel_rx = None;
+        let err = engine.run(task(), &ctx).await.unwrap_err();
+        assert!(err.to_string().contains("closed before Done"));
+        assert!(!log.all_events().await.unwrap().iter().any(|event| matches!(
+            event.payload,
+            EventPayload::ModelResponse { .. } | EventPayload::ToolCall { .. }
+        )));
+        assert_eq!(*executions.lock().unwrap(), 0);
+
+        for text in ["recovered", "duplicate terminal"] {
+            success_tx.send(Ok(LlmStreamChunk::Done(text_resp(text)))).await.unwrap();
+        }
+        assert_eq!(engine.run(task(), &ctx).await.unwrap().final_output, "recovered");
+        let head = log.head().await.unwrap().unwrap();
+        let lineage = log.lineage(&head).await.unwrap();
+        let responses: Vec<_> = lineage.iter().filter_map(|event| {
+            if let EventPayload::ModelResponse { content, .. } = &event.payload {
+                Some(content.as_str())
+            } else {
+                None
+            }
+        }).collect();
+        assert_eq!(responses, ["recovered"]);
+    }
+
+    #[tokio::test]
+    async fn length_stop_never_dispatches_truncated_tool_calls() {
+        let executions = Arc::new(Mutex::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: executions.clone(),
+        })).unwrap();
+        let mut truncated = tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string("cut"),
+            "count",
+            json!(r#"{"p":"#),
+        )]);
+        truncated.finish_reason = FinishReason::Length;
+        let llm = Arc::new(ScriptedMockLlm::new(vec![truncated, text_resp("recovered")]));
+        let engine = HarnessEngine::with_default_dispatcher(
+            llm.clone(),
+            Arc::new(PluginManager::new(0)),
+            Arc::new(RwLock::new(tools)),
+        );
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let result = engine.run(make_task("run", BudgetLimits::default()), &make_ctx(session)).await.unwrap();
+        assert_eq!(result.final_output, "recovered");
+        assert_eq!(*executions.lock().unwrap(), 0);
+        assert!(llm.requests()[1].messages.iter().any(|message| {
+            message.role == Role::Tool && message.content.contains("output limit")
+        }));
     }
 
     struct CountingTool {
@@ -2344,6 +2798,11 @@ mod tests {
         assert_eq!(retry_msgs[4].content, "invalid tool arguments, retry");
 
         let events = log.all_events().await.unwrap();
+        let responses: Vec<_> = events.iter().filter_map(|event| match &event.payload {
+            EventPayload::ModelResponse { content, .. } => Some(content.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(responses, ["recovered without invalid tool call"]);
         let rejected_results: Vec<_> = events
             .iter()
             .filter(|e| {
@@ -2514,6 +2973,7 @@ mod tests {
                 compaction_message_threshold: Some(3),
                 compaction_keep_recent: 1,
                 compaction_target_tokens: 500,
+                ..Default::default()
             });
 
             let err = engine

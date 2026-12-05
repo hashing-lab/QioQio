@@ -37,6 +37,9 @@ pub struct ModelDefaultsConfig {
     /// until learned from a `context_length_exceeded` rejection.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Compact context when the estimated input exceeds this token budget.
+    #[serde(default)]
+    pub compaction_token_threshold: Option<u64>,
     /// Dynamically append a compact `<harness_hud ... />` summary to the trailing
     /// message of each outgoing LLM request (never mutating `static_system_prefix`).
     #[serde(default = "default_true")]
@@ -59,6 +62,7 @@ impl Default for ModelDefaultsConfig {
             max_tokens: None,
             timeout_ms: Some(120_000),
             context_window: None,
+            compaction_token_threshold: None,
             harness_hud_enabled: true,
             cache_mode: CacheMode::Ephemeral,
             reasoning_sandwich: ReasoningSandwichConfig::default(),
@@ -142,6 +146,11 @@ pub struct RoleBinding {
     pub role_prompt: Option<String>,
     pub acp_permission_policy: Option<AcpPermissionPolicyConfig>,
     pub mcp_injection_mode: Option<AcpMcpInjectionMode>,
+    /// Opt-in Zed-style persistent ACP session (keeps the adapter subprocess
+    /// and `sessionId` alive across `execute()` calls). Role-level value wins
+    /// over the referenced `acp_template` default; complements the
+    /// `QIOQIO_ACP_PERSISTENT_SESSION` env toggle from C1.
+    pub persistent_session: Option<bool>,
 }
 
 impl Default for RoleBinding {
@@ -163,6 +172,7 @@ impl Default for RoleBinding {
             role_prompt: None,
             acp_permission_policy: None,
             mcp_injection_mode: None,
+            persistent_session: None,
         }
     }
 }
@@ -181,6 +191,12 @@ impl RoleBinding {
     /// Returns the effective MCP injection mode (`AcpNative` when unset).
     pub fn effective_mcp_injection_mode(&self) -> AcpMcpInjectionMode {
         self.mcp_injection_mode.unwrap_or_default()
+    }
+
+    /// Returns the effective persistent-session opt-in (`false` when unset
+    /// anywhere — persistence is strictly opt-in).
+    pub fn effective_persistent_session(&self) -> bool {
+        self.persistent_session.unwrap_or(false)
     }
 
     /// Resolves `acp_template` into concrete ACP command/args/adapter/env fields.
@@ -222,6 +238,9 @@ impl RoleBinding {
         }
         if resolved.mcp_injection_mode.is_none() {
             resolved.mcp_injection_mode = tpl.mcp_injection_mode;
+        }
+        if resolved.persistent_session.is_none() {
+            resolved.persistent_session = tpl.persistent_session;
         }
 
         let mut merged_env = tpl.env.clone();
@@ -292,6 +311,9 @@ pub struct AcpTemplate {
     pub supports_mcp_injection: bool,
     pub acp_permission_policy: Option<AcpPermissionPolicyConfig>,
     pub mcp_injection_mode: Option<AcpMcpInjectionMode>,
+    /// Template-level default for the persistent ACP session opt-in; the
+    /// role-level `persistent_session` (when set) wins during `resolve_acp`.
+    pub persistent_session: Option<bool>,
 }
 
 impl Default for AcpTemplate {
@@ -304,6 +326,7 @@ impl Default for AcpTemplate {
             supports_mcp_injection: true,
             acp_permission_policy: None,
             mcp_injection_mode: None,
+            persistent_session: None,
         }
     }
 }
@@ -318,6 +341,7 @@ impl AcpTemplate {
             supports_mcp_injection: true,
             acp_permission_policy: None,
             mcp_injection_mode: Some(AcpMcpInjectionMode::Both),
+            persistent_session: None,
         }
     }
 
@@ -338,6 +362,7 @@ impl AcpTemplate {
             supports_mcp_injection: true,
             acp_permission_policy: None,
             mcp_injection_mode: None,
+            persistent_session: None,
         }
     }
 
@@ -352,6 +377,7 @@ impl AcpTemplate {
             supports_mcp_injection: true,
             acp_permission_policy: None,
             mcp_injection_mode: None,
+            persistent_session: None,
         }
     }
 
@@ -366,6 +392,7 @@ impl AcpTemplate {
             supports_mcp_injection: true,
             acp_permission_policy: None,
             mcp_injection_mode: None,
+            persistent_session: None,
         }
     }
 
@@ -378,6 +405,7 @@ impl AcpTemplate {
             supports_mcp_injection: true,
             acp_permission_policy: None,
             mcp_injection_mode: None,
+            persistent_session: None,
         }
     }
 

@@ -82,6 +82,15 @@ pub struct DaemonSessionHost {
     shutdown_tx: watch::Sender<bool>,
 }
 
+impl std::fmt::Debug for DaemonSessionHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonSessionHost")
+            .field("session_id", &self.backend.session_id())
+            .field("attached_clients", &self.attached_clients.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
 impl DaemonSessionHost {
     /// Starts a new session host and spawns its background notification ingestion loop.
     pub fn start(
@@ -227,6 +236,23 @@ impl DaemonSessionHost {
     /// Returns the latest sequence number assigned to a buffered event (`0` if empty).
     pub async fn current_head_seq(&self) -> u64 {
         self.history.read().await.next_seq.saturating_sub(1)
+    }
+
+    /// Returns a point-in-time [`SessionStatusSnapshot`] for this hosted session.
+    pub async fn status_snapshot(&self) -> SessionStatusSnapshot {
+        let current_seq = self.current_head_seq().await;
+        let pending = self.backend.pending_hitl().await;
+        let status = self.backend.status().await;
+        let head_event_id = self.backend.head_event_id().await;
+        SessionStatusSnapshot {
+            status,
+            head_event_id,
+            current_seq,
+            pending_hitl_count: pending.len(),
+            attached_clients: self.attached_clients.load(Ordering::SeqCst),
+            active_agent: None,
+            summary: None,
+        }
     }
 
     /// Returns all events with sequence strictly greater than `after_seq`, transparently falling

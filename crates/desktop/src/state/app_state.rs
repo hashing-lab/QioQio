@@ -9,10 +9,14 @@ use uuid::Uuid;
 use crate::domain::*;
 use crate::infra::config::DesktopConfig;
 use crate::infra::db::{DbStats, DesktopDb};
-use crate::infra::http_client::{AgentHttpClient, MockHttpMode, ProbeResponse};
+use crate::infra::http_client::{
+    AgentHttpClient, CreateGatewayProviderRequest, GatewayCapabilityApproval,
+    GatewayProviderSummary, MockHttpMode, ProbeResponse,
+};
 use crate::infra::logging::TracingRingBuffer;
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
+use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,15 +32,17 @@ pub enum SettingsTab {
     General,
     Appearance,
     Models,
+    Gateway,
     GitWorktrees,
     StorageToml,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Appearance,
         Self::Models,
+        Self::Gateway,
         Self::GitWorktrees,
         Self::StorageToml,
     ];
@@ -46,6 +52,7 @@ impl SettingsTab {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Models => "Models",
+            Self::Gateway => "Gateway & Rules",
             Self::GitWorktrees => "Git & Worktrees",
             Self::StorageToml => "Storage & TOML",
         }
@@ -114,6 +121,21 @@ pub struct DesktopStore {
     pub last_http_probe: Option<ProbeResponse>,
     pub last_http_error: Option<String>,
     pub last_db_stats: DbStats,
+
+    // Live qioqiod runtime connections (optional; mock fallback when None)
+    pub active_harness_bridge: Option<HarnessSessionBridge>,
+    pub live_providers: Vec<GatewayProviderSummary>,
+    pub live_providers_error: Option<String>,
+    pub live_usage: Option<serde_json::Value>,
+    pub live_usage_report: Option<qioqio_contract::api::UsageReport>,
+    pub live_recent_requests: Vec<qioqio_contract::api::RequestLog>,
+    pub live_usage_error: Option<String>,
+    pub discovered_sessions: Vec<qioqio_daemon::HostedSessionRecord>,
+    pub discovered_sessions_error: Option<String>,
+    pub live_runtime_status: Option<qioqio_contract::api::RuntimeStatus>,
+    pub live_rules: Vec<qioqio_contract::api::Rule>,
+    pub live_gateway_approvals: Vec<GatewayCapabilityApproval>,
+    pub live_gateway_control_error: Option<String>,
 }
 
 impl DesktopStore {
@@ -144,6 +166,9 @@ impl DesktopStore {
         let last_db_stats = db.stats().unwrap_or_default();
 
         let http_client = AgentHttpClient::new(config.mock_network_latency_ms);
+        if let Some(gw_cfg) = config.resolve_gateway_endpoint() {
+            http_client.configure_gateway(Some(gw_cfg));
+        }
         let terminals = vec![
             EmbeddedTerminal::new("term-1", "zsh · worktree", "~/qioqio-harness"),
             EmbeddedTerminal::new("term-2", "cargo watch", "~/qioqio-harness"),
@@ -223,8 +248,22 @@ impl DesktopStore {
             last_http_probe: None,
             last_http_error: None,
             last_db_stats,
+            active_harness_bridge: None,
+            live_providers: Vec::new(),
+            live_providers_error: None,
+            live_usage: None,
+            live_usage_report: None,
+            live_recent_requests: Vec::new(),
+            live_usage_error: None,
+            discovered_sessions: Vec::new(),
+            discovered_sessions_error: None,
+            live_runtime_status: None,
+            live_rules: Vec::new(),
+            live_gateway_approvals: Vec::new(),
+            live_gateway_control_error: None,
         };
         store.deduplicate_empty_draft_threads();
+        store.refresh_discovered_sessions();
         store
     }
 
@@ -278,6 +317,44 @@ impl DesktopStore {
             open_diff_panel: self.right_dock_open && self.right_dock_tab == RightDockTab::Diff,
             open_terminal: self.terminal_open,
         }
+    }
+
+    /// Reads the local `qioqiod` hosted-session discovery snapshot (`qioqiod-sessions.json`)
+    /// into `discovered_sessions` without blocking on network IO.
+    pub fn refresh_discovered_sessions(&mut self) -> usize {
+        let path = self.config.resolve_session_registry_path();
+        if !path.exists() {
+            self.discovered_sessions.clear();
+            self.discovered_sessions_error = None;
+            return 0;
+        }
+        match qioqio_daemon::HostedSessionsSnapshot::read_from_path(&path) {
+            Ok(snapshot) => {
+                self.discovered_sessions = snapshot.sessions;
+                self.discovered_sessions_error = None;
+                self.discovered_sessions.len()
+            }
+            Err(err) => {
+                self.discovered_sessions.clear();
+                self.discovered_sessions_error = Some(err.to_string());
+                0
+            }
+        }
+    }
+
+    /// Selects or creates a dedicated thread bound to a live `qioqiod`-hosted Harness session.
+    pub fn ensure_live_session_thread(&mut self, session_id: &str) -> ThreadId {
+        let title = format!("Live · {session_id}");
+        if let Some(existing) = self
+            .threads
+            .iter()
+            .find(|t| t.title == title)
+            .map(|t| t.id.clone())
+        {
+            self.select_thread(&existing);
+            return existing;
+        }
+        self.create_thread(None, Some(title))
     }
 
     pub fn refresh_db_stats(&mut self) {
@@ -750,6 +827,10 @@ impl DesktopStore {
                 SessionStatus::Completed
             }
         };
+        if let Some(bridge) = &self.active_harness_bridge {
+            let approved = !matches!(decision, ApprovalDecision::Deny);
+            let _ = bridge.resolve_hitl(card_id, approved, Some(decision.label().to_owned()));
+        }
         self.set_active_status(next_status);
         self.push_toast(
             match decision {
@@ -916,6 +997,9 @@ impl DesktopStore {
 
     pub fn stop_thread(&mut self, thread_id: &str) {
         self.sim_generation += 1;
+        if let Some(bridge) = &self.active_harness_bridge {
+            let _ = bridge.cancel_current_turn(None);
+        }
         if let Some(items) = self.timelines.get_mut(thread_id) {
             for item in items {
                 if let TimelineItem::AssistantTurn {
@@ -1201,6 +1285,129 @@ impl DesktopStore {
                     let _ = self.db.upsert_thread(t);
                 }
                 self.refresh_db_stats();
+            }
+        }
+    }
+
+    /// Applies a live [`HarnessUiDelta`] received from a real `qioqio-daemon` / `qioqiod` session.
+    pub fn apply_harness_delta(&mut self, delta: HarnessUiDelta) {
+        match delta {
+            HarnessUiDelta::Connected { session_id, head_seq } => {
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("Attached to session {session_id}"),
+                    Some(format!("head_seq={head_seq}")),
+                );
+            }
+            HarnessUiDelta::MarkdownChunk {
+                thread_id,
+                turn_id,
+                chunk,
+                tokens_out,
+            } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            markdown,
+                            tokens_out: turn_tokens,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                            }
+                            markdown.push_str(&chunk);
+                            *turn_tokens += tokens_out.max((chunk.len() / 4) as u64);
+                            break;
+                        }
+                    }
+                }
+            }
+            HarnessUiDelta::ToolUpdate {
+                thread_id,
+                turn_id,
+                entry,
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = if entry.status == ToolStatus::Running {
+                        SessionStatus::RunningTools
+                    } else {
+                        SessionStatus::Streaming
+                    };
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                            && *id == turn_id
+                        {
+                            if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry.id) {
+                                *existing = entry;
+                            } else {
+                                work_log.push(entry);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            HarnessUiDelta::ApprovalRequested {
+                thread_id,
+                request_id,
+                tier,
+                tool_name,
+                prompt,
+                reason,
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::PendingApproval;
+                }
+                let items = self.timelines.entry(thread_id).or_default();
+                items.push(TimelineItem::ApprovalCard {
+                    id: request_id,
+                    tier,
+                    tool_name,
+                    target: prompt.clone(),
+                    preview: prompt,
+                    reason,
+                    resolution: None,
+                });
+            }
+            HarnessUiDelta::Notice { kind, message } => {
+                let level = if kind.starts_with("error") {
+                    ToastLevel::Error
+                } else {
+                    ToastLevel::Warning
+                };
+                self.push_toast(level, kind, Some(message));
+            }
+            HarnessUiDelta::TurnComplete { thread_id, turn_id } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            is_streaming,
+                            thinking,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            *is_streaming = false;
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::Completed;
+                }
+            }
+            HarnessUiDelta::Disconnected { reason } => {
+                self.push_toast(ToastLevel::Warning, "Harness Disconnected", Some(reason));
             }
         }
     }
@@ -1578,6 +1785,21 @@ impl AppState {
         });
 
         if let Some((thread_id, turn_id, prompt)) = maybe_job {
+            let live_bridge = entity.read(cx).store.active_harness_bridge.clone();
+            if let Some(bridge) = live_bridge {
+                if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
+                    entity.update(cx, |this, cx| {
+                        this.store.push_toast(
+                            ToastLevel::Error,
+                            "Harness Follow-Up Failed",
+                            Some(err.to_string()),
+                        );
+                        cx.notify();
+                    });
+                }
+                return;
+            }
+
             let (rt, generation, delay_ms) = {
                 let s = &entity.read(cx).store;
                 (s.runtime.clone(), s.sim_generation, s.config.mock_stream_delay_ms)
@@ -1660,6 +1882,417 @@ impl AppState {
             None,
         );
         cx.notify();
+    }
+
+    /// Configures a live `qioqiod` Gateway Control API endpoint (`None` returns to mock mode).
+    pub fn configure_gateway_endpoint(
+        &mut self,
+        base_url: Option<String>,
+        token_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.config.gateway_base_url = base_url;
+        self.store.config.gateway_token_path = token_path;
+        let resolved = self.store.config.resolve_gateway_endpoint();
+        let label = resolved
+            .as_ref()
+            .map(|c| c.base_url.clone())
+            .unwrap_or_else(|| "Mock Transport".to_owned());
+        self.store.http_client.configure_gateway(resolved);
+        self.store.push_toast(
+            ToastLevel::Info,
+            format!("Gateway target: {label}"),
+            None,
+        );
+        cx.notify();
+    }
+
+    /// Refreshes live provider list, typed usage report, and recent request logs from `qioqiod` Gateway Control API.
+    pub fn refresh_gateway_providers(entity: Entity<Self>, cx: &mut Context<Self>) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let providers = client.list_providers().await;
+            let usage_report = client.fetch_usage_report().await;
+            let recent_requests = client.fetch_recent_requests(10).await;
+            let _ = tx.send((providers, usage_report, recent_requests));
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((providers_res, usage_res, requests_res)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match providers_res {
+                        Ok(list) => {
+                            let count = list.len();
+                            this.store.live_providers = list;
+                            this.store.live_providers_error = None;
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Loaded {count} Gateway providers"),
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            this.store.live_providers_error = Some(err.to_string());
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Failed to load Gateway providers",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    match usage_res {
+                        Ok(report) => {
+                            this.store.live_usage = serde_json::to_value(&report).ok();
+                            this.store.live_usage_report = Some(report);
+                            this.store.live_usage_error = None;
+                        }
+                        Err(err) => {
+                            this.store.live_usage_error = Some(err.to_string());
+                        }
+                    }
+                    if let Ok(page) = requests_res {
+                        this.store.live_recent_requests = page.requests;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Switches to (or creates) a thread for a discovered `qioqiod` Harness session and attaches via local IPC.
+    pub fn attach_discovered_session(
+        entity: Entity<Self>,
+        session_id: String,
+        ipc_target: String,
+        cx: &mut Context<Self>,
+    ) {
+        entity.update(cx, |this, cx| {
+            if let Some(prev) = this.store.active_harness_bridge.take() {
+                let _ = prev.detach();
+            }
+            this.store.ensure_live_session_thread(&session_id);
+            this.store.config.harness_ipc_target = Some(ipc_target.clone());
+            cx.notify();
+        });
+        let endpoint = qioqio_daemon::IpcEndpoint::from_target_string(&ipc_target);
+        Self::connect_harness_session(entity, qioqio_daemon::AttachTarget::Ipc(endpoint), None, cx);
+    }
+
+    /// Refreshes Gateway runtime status, canonical routing rules, and pending capability approvals.
+    pub fn refresh_gateway_control(entity: Entity<Self>, cx: &mut Context<Self>) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let status = client.fetch_runtime_status().await;
+            let rules = client.list_rules().await;
+            let approvals = client.list_capability_approvals().await;
+            let _ = tx.send((status, rules, approvals));
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((status_res, rules_res, approvals_res)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    let mut first_err: Option<String> = None;
+                    match status_res {
+                        Ok(st) => this.store.live_runtime_status = Some(st),
+                        Err(e) => first_err = Some(e.to_string()),
+                    }
+                    match rules_res {
+                        Ok(rules) => this.store.live_rules = rules,
+                        Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                        Err(_) => {}
+                    }
+                    match approvals_res {
+                        Ok(snap) => this.store.live_gateway_approvals = snap.pending,
+                        Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                        Err(_) => {}
+                    }
+                    this.store.live_gateway_control_error = first_err;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles a Gateway routing rule's `enabled` state and refreshes the rule list.
+    pub fn toggle_gateway_rule(
+        entity: Entity<Self>,
+        rule_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let rid = rule_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.set_rule_enabled(&rid, enabled).await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "Rule '{rule_id}' {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                                None,
+                            );
+                            if let Some(strong) = weak.upgrade() {
+                                Self::refresh_gateway_control(strong, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Toggle rule '{rule_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Submits a user decision (`allow_once` / `deny_once`) on a pending Gateway capability approval.
+    pub fn decide_gateway_approval(
+        entity: Entity<Self>,
+        approval_id: String,
+        decision: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let aid = approval_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client
+                .decide_capability_approval(&aid, decision, Some("decided in qioqio-desktop"))
+                .await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Gateway approval '{approval_id}' -> {decision}"),
+                                None,
+                            );
+                            if let Some(strong) = weak.upgrade() {
+                                Self::refresh_gateway_control(strong, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Gateway approval decision failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Creates a provider on live `qioqiod` Gateway Control API and refreshes the provider list.
+    pub fn create_gateway_provider(
+        entity: Entity<Self>,
+        req: CreateGatewayProviderRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let provider_id = req.id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.create_provider(&req).await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(_) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Created provider '{provider_id}'"),
+                                None,
+                            );
+                            if let Some(strong) = weak.upgrade() {
+                                Self::refresh_gateway_providers(strong, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Create provider '{provider_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a provider from live `qioqiod` Gateway Control API and refreshes the provider list.
+    pub fn delete_gateway_provider(
+        entity: Entity<Self>,
+        provider_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = {
+            let s = &entity.read(cx).store;
+            (s.runtime.clone(), s.http_client.clone())
+        };
+        let pid = provider_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_provider(&pid, true).await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Deleted provider '{provider_id}'"),
+                                None,
+                            );
+                            if let Some(strong) = weak.upgrade() {
+                                Self::refresh_gateway_providers(strong, cx);
+                            }
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Delete provider '{provider_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Attaches GPUI Desktop to a live `qioqio-daemon` / `qioqiod` Harness session and streams
+    /// incoming frames into `DesktopStore::apply_harness_delta`.
+    pub fn connect_harness_session(
+        entity: Entity<Self>,
+        target: qioqio_daemon::AttachTarget,
+        auth_token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, thread_id) = {
+            let s = &entity.read(cx).store;
+            let tid = s
+                .active_thread_id
+                .clone()
+                .unwrap_or_else(|| "live-thread".to_owned());
+            (s.runtime.clone(), tid)
+        };
+        let turn_id = format!("live-turn-{}", Uuid::new_v4());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let opts = qioqio_daemon::AttachOptions {
+                auth_token,
+                ..qioqio_daemon::AttachOptions::default()
+            };
+            let res = HarnessSessionBridge::connect(target, opts, thread_id, turn_id).await;
+            let _ = tx.send(res);
+        });
+        let weak = entity.downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(connect_res) = rx.await else {
+                return;
+            };
+            let mut delta_rx = match connect_res {
+                Ok((bridge, delta_rx)) => {
+                    let ok = weak.update(cx, |this, cx| {
+                        this.store.active_harness_bridge = Some(bridge);
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+                    delta_rx
+                }
+                Err(err) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.store.push_toast(
+                            ToastLevel::Error,
+                            "Harness Attach Failed",
+                            Some(err.to_string()),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            while let Some(delta) = delta_rx.recv().await {
+                let disconnected = matches!(delta, HarnessUiDelta::Disconnected { .. });
+                let ok = weak.update(cx, |this, cx| {
+                    this.store.apply_harness_delta(delta);
+                    if disconnected {
+                        this.store.active_harness_bridge = None;
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() || disconnected {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Gracefully detaches any live Harness session bridge and returns to mock mode.
+    pub fn disconnect_harness_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(bridge) = self.store.active_harness_bridge.take() {
+            let _ = bridge.detach();
+            self.store
+                .push_toast(ToastLevel::Info, "Detached from Harness session", None);
+            cx.notify();
+        }
     }
 }
 

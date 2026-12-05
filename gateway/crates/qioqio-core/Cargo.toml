@@ -1,0 +1,20 @@
+[package]
+name = "qioqio-gateway-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "qioqio gateway 公共类型：配置、错误、常量"
+
+[lib]
+name = "qioqio_gateway_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

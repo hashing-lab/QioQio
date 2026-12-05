@@ -1,0 +1,51 @@
+name: QioQio v0.8 Unified CI
+
+on:
+  push:
+    branches: [main, qioqio_v08_unified_architecture, "integration/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust Unified Workspace (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace compilation
+        run: cargo check --workspace --all-targets
+      - name: Run core, daemon, qioqiod, desktop, and gateway library tests
+        run: |
+          cargo test -p qioqio-core -p qioqio-llm -p qioqio-daemon -p qioqio-desktop -p qioqiod \
+            -p qioqio-contract -p qioqio-policy -p qioqio-platform -p qioqio-capture -p qioqio-gateway -p qioqio-gateway-cli
+      - name: Run CLI E2E delta/modes/swarm suite
+        run: cargo test -p qioqio-cli --test e2e_delta_modes_swarm
+
+  acp-fixtures:
+    name: Python ACP Offline Fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run mock ACP agent unit tests
+        run: python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
+
+  browser-extension:
+    name: Browser Extension Protocol Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Run extension tests
+        working-directory: gateway/extension
+        run: bun test

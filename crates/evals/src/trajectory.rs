@@ -7,10 +7,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use qioqio_core::{EventLog, EventPayload, HookStage, JsonlTreeEventLog, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{EvalError, EvalResult};
+use crate::suite::ExpectedTrajectoryEvent;
 
 /// Tools whose only purpose is to look at code; counted separately as "retrieval".
 const RETRIEVAL_TOOLS: &[&str] = &["read", "audited_rg", "ast_grep_wrapper", "skill_load"];
@@ -82,6 +84,77 @@ pub fn parse(events_path: &Path) -> EvalResult<(TrajectoryStats, String)> {
     stats.total_tokens = stats.input_tokens.saturating_add(stats.output_tokens);
     stats.final_message_head = head(&collector.final_message, MAX_MESSAGE_HEAD);
     Ok((stats, collector.final_message))
+}
+
+/// Checks an ordered subsequence of the active lineage, excluding abandoned branches.
+pub(crate) async fn check_required_events(
+    events_path: &Path,
+    required: &[ExpectedTrajectoryEvent],
+) -> EvalResult<()> {
+    let log = JsonlTreeEventLog::open(events_path)?;
+    let mut events = match log.head().await? {
+        Some(head) => log.lineage(&head).await?,
+        None => Vec::new(),
+    }
+    .into_iter();
+    for expected in required {
+        if !events.any(|event| matches_expected_event(&event.payload, expected)) {
+            return Err(EvalError::Execution(format!(
+                "trial lineage missing required event in sequence: {expected:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn matches_expected_event(payload: &EventPayload, expected: &ExpectedTrajectoryEvent) -> bool {
+    match (payload, expected) {
+        (
+            EventPayload::CompactionCheckpoint { kept_messages, .. },
+            ExpectedTrajectoryEvent::CompactionCheckpoint {
+                retained_tool_call,
+                retained_result_contains,
+            },
+        ) => {
+            // A retained result must still be preceded by its originating assistant call.
+            kept_messages
+                .iter()
+                .skip_while(|message| {
+                    message.role != Role::Assistant
+                        || !message
+                            .tool_calls
+                            .iter()
+                            .any(|call| &call.call_id == retained_tool_call)
+                })
+                .skip(1)
+                .any(|message| {
+                    message.role == Role::Tool
+                        && message.tool_call_id.as_ref() == Some(retained_tool_call)
+                        && message.content.contains(retained_result_contains)
+                })
+        }
+        (
+            EventPayload::VerificationResult {
+                verifier, passed, ..
+            },
+            ExpectedTrajectoryEvent::VerificationResult {
+                verifier: expected_verifier,
+                passed: expected_passed,
+            },
+        ) => verifier == expected_verifier && passed == expected_passed,
+        (
+            EventPayload::HookDecision {
+                stage: HookStage::OnStop,
+                plugin_id,
+                decision,
+                ..
+            },
+            ExpectedTrajectoryEvent::StopRetry {
+                plugin_id: expected_plugin,
+            },
+        ) => plugin_id == expected_plugin && decision == "retry",
+        _ => false,
+    }
 }
 
 impl Collector {

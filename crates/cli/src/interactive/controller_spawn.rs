@@ -33,6 +33,7 @@ use crate::interactive::rewind::{
     load_turn_snapshots,
 };
 use crate::interactive::settings::{SettingScope, load_user_aux_from_home};
+use crate::interactive::stream_session::ObservedSession;
 use crate::interactive::turn_exec::{
     build_role_executors_with_guards, hitl_proxy_loop, resolve_effective_default_role,
 };
@@ -53,6 +54,18 @@ use qioqio_tools::ToolScheduler;
 pub(super) async fn spawn_controller_with_options(
     config: ControllerConfig,
     options: ControllerSpawnOptions,
+) -> Result<(
+    InteractiveSessionController,
+    mpsc::UnboundedReceiver<ControllerEvent>,
+    mpsc::Receiver<HitlUiRequest>,
+)> {
+    spawn_controller_with_role_llms(config, options, BTreeMap::new()).await
+}
+
+async fn spawn_controller_with_role_llms(
+    config: ControllerConfig,
+    options: ControllerSpawnOptions,
+    mut role_llms: BTreeMap<String, RoleLlmWithGuard>,
 ) -> Result<(
     InteractiveSessionController,
     mpsc::UnboundedReceiver<ControllerEvent>,
@@ -174,12 +187,14 @@ pub(super) async fn spawn_controller_with_options(
             &profile,
             &effective_default_role,
             workspace_secrets.clone(),
-        )
-        .with_event_observer(obs_tx.clone()),
+        ),
     );
     enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
     let session_redactor = enriching_session.redactor().clone();
-    let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
+    let session: Arc<dyn SessionState> = Arc::new(ObservedSession::new(
+        enriching_session.clone(),
+        obs_tx.clone(),
+    ));
     let blackboard = open_blackboard_store(bb_backend, &bb_path)?;
     let (sandbox_provider, merge_queue, proxy_source) =
         build_sandbox_provider_with_proxy(&profile, &workspace_root);
@@ -216,7 +231,6 @@ pub(super) async fn spawn_controller_with_options(
         InteractiveHistoryPlugin::new(initial_history)
             .with_project_memory(workspace_root.clone(), Arc::clone(&shared_untrusted)),
     );
-    let mut role_llms: BTreeMap<String, RoleLlmWithGuard> = BTreeMap::new();
     let mut extra_guards: Vec<Arc<PrefixStabilityGuard>> = Vec::new();
     let reviewer_llm = if mock_script.is_some() || !is_offline_env() {
         build_llm_for_role_with_guard(&profile, "reviewer", mock_script.as_ref())
@@ -303,6 +317,7 @@ pub(super) async fn spawn_controller_with_options(
         compaction_message_threshold: m05.compaction_message_threshold,
         compaction_keep_recent: m05.compaction_keep_recent,
         compaction_target_tokens: m05.compaction_target_tokens,
+        ..EngineConfig::default()
     };
     let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(SafetyObservingDispatcher::new(
         Arc::new(ToolScheduler::new()),
@@ -441,6 +456,7 @@ pub(super) async fn spawn_controller_with_options(
         turn_index: initial_turn_index,
         event_tx,
         shutdown_tx,
+        stream_previews: Default::default(),
         obs_tx,
         locale: config.locale,
         shared_locale: Arc::clone(&shared_locale),
@@ -566,3 +582,7 @@ pub(super) async fn spawn_controller_with_options(
     }
     Ok((handle, event_rx, ui_hitl_rx))
 }
+
+#[cfg(test)]
+#[path = "tests_native_streaming.rs"]
+mod streaming_tests;

@@ -1,0 +1,11 @@
+=== Claude Code: transparent local capture, text/SSE ===
+PASS: Claude Code received the mock response (local capture, no endpoint change)
+CMD claude --bare --no-session-persistence -p --output-format text --max-turns 1 --model sonnet Reply with exactly: AGENT_ROUTER_AGENT_OK
+EXIT 0
+[mock-fast] AGENT_ROUTER_MOCK_OK: this response was produced by the local agent-router mock gateway, not by the upstream provider. Original model=claude-sonnet-5-5; classified as short/simple; route_score=0.100; signals=tools:3.
+
+=== Claude Code: tool call + multi-turn (local capture) ===
+PASS: Claude Code received the final mock response after executing the tool
+PASS: two LLM turns observed (tool_use then text)
+
+=== summary: PASS=3 FAIL=0 ===

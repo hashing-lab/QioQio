@@ -392,25 +392,88 @@ pub(crate) async fn execute_external_with_guards(
         exec_ctx.sandbox_handle = Some(handle.clone());
     }
 
-    let exec_res = exec.execute(task, &exec_ctx).await;
-    let mut outcome = match exec_res {
-        Ok(out) => out,
-        Err(err) => {
-            if let Some((provider, handle)) = provisioned {
-                let _ = provider.teardown(&handle).await;
-            }
-            return Err(err.into());
-        }
-    };
-
-    if run_m07 && outcome.verified
-        && let Err(err) = run_m07_for_external(profile, &exec_ctx, &mut outcome).await
+    let max_stop_retries = if run_m07
+        && profile
+            .plugins
+            .effective_enabled()
+            .iter()
+            .any(|id| id == "m07_deterministic_verifier")
     {
-        if let Some((provider, handle)) = provisioned {
-            let _ = provider.teardown(&handle).await;
+        profile
+            .plugins
+            .config
+            .m07_deterministic_verifier
+            .max_stop_retries
+            .min(profile.plugins.max_stop_retries)
+    } else {
+        0
+    };
+    let stop_cmds = &profile
+        .plugins
+        .config
+        .m07_deterministic_verifier
+        .stop_verify_commands;
+
+    let base_prompt = task.prompt.clone();
+    let mut current_task = task;
+    let mut total_steps = 0usize;
+    let mut total_usage = qioqio_core::TokenUsage::default();
+    let mut attempt = 0usize;
+
+    let mut outcome = loop {
+        let exec_res = exec.execute(current_task.clone(), &exec_ctx).await;
+        let mut attempt_outcome = match exec_res {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some((provider, handle)) = provisioned {
+                    let _ = provider.teardown(&handle).await;
+                }
+                return Err(err.into());
+            }
+        };
+
+        total_steps = total_steps.saturating_add(attempt_outcome.steps);
+        total_usage.accumulate(&attempt_outcome.usage);
+        attempt_outcome.steps = total_steps;
+        attempt_outcome.usage = total_usage;
+
+        if run_m07 && attempt_outcome.verified {
+            if let Err(err) = run_m07_for_external(profile, &exec_ctx, &mut attempt_outcome).await {
+                if let Some((provider, handle)) = provisioned {
+                    let _ = provider.teardown(&handle).await;
+                }
+                return Err(err);
+            }
+            if !attempt_outcome.verified && attempt < max_stop_retries {
+                attempt += 1;
+                let failure_detail = match &attempt_outcome.termination {
+                    RunTermination::Blocked { reason } => reason.clone(),
+                    other => format!("{other:?}"),
+                };
+                let checks_summary = if stop_cmds.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\nRequired stop verification commands (indexed stop_check_0..):\n{}",
+                        stop_cmds
+                            .iter()
+                            .enumerate()
+                            .map(|(i, cmd)| format!("- stop_check_{i}: {cmd}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                };
+                current_task.prompt = format!(
+                    "{base_prompt}\n\n[Stop Verification Retry {attempt}/{max_stop_retries}]\n\
+                     Your previous attempt failed deterministic verification:\n{failure_detail}{checks_summary}\n\
+                     Inspect the current workspace, fix the failing check(s), and ensure all stop verification commands pass."
+                );
+                continue;
+            }
         }
-        return Err(err);
-    }
+
+        break attempt_outcome;
+    };
 
     finalize_external_sandbox(
         profile,

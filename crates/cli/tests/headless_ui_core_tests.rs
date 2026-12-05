@@ -11,12 +11,18 @@ use std::time::Duration;
 
 use qioqio_cli::interactive::controller::{
     ControllerConfig, ControllerEvent, ControllerSpawnOptions, InteractiveSessionController,
+    RunUiState,
 };
+use qioqio_cli::interactive::history::event_to_transcript_entry;
 use qioqio_cli::interactive::hitl::HitlUiRequest;
 use qioqio_cli::ui_core::{
     ApprovalDecision, ApprovalTier, AskUserPrompt, ApprovalPrompt, ComposerCore, FileCompleter,
     MockFrontend, NoticeLevel, PopupKind, SemanticBlock, StreamingDelta, TurnPhase, UiAction,
-    UiController, UiEvent, default_slash_popup_items, run_headless_session,
+    UiController, UiControllerSession, UiEvent, default_slash_popup_items, run_headless_session,
+};
+use qioqio_core::{
+    AgentId, EventEnvelope, EventId, EventPayload, ExecutorKind, FinishReason, LlmStreamChunk,
+    ModelStreamUpdate, ToolCallId, ToolCallSpec, ToolOutput,
 };
 use qioqio_profiles::{CliOverrides, ProfileConfig, UserAuxConfig};
 use serde_json::json;
@@ -988,4 +994,290 @@ async fn work_mode_cycling_enforces_plan_readonly_and_auto_preserves_high_risk()
     assert!(ctrl.prefix_guard_epochs().iter().all(|&e| e == 0));
     ui.action_tx.send(UiAction::Quit).expect("quit");
     let _ = ctrl.shutdown().await;
+}
+
+/// Feed the same events the actor emits, with the test controlling exactly
+/// when the model response and idle acknowledgement reach the bridge.
+async fn spawn_stream_bridge(
+    ws: &TempDir,
+) -> (UiControllerSession, mpsc::UnboundedSender<ControllerEvent>) {
+    let mock = write_mock_script(ws.path(), "mock.json", json!({"turns": []}));
+    let (controller, _actor_events, hitl_rx) = spawn_session(ws, &mock).await;
+    let (tx, rx) = mpsc::unbounded_channel();
+    (
+        UiController::spawn(controller, rx, hitl_rx).await.unwrap(),
+        tx,
+    )
+}
+
+fn observe_stream_event(
+    tx: &mpsc::UnboundedSender<ControllerEvent>,
+    payload: EventPayload,
+) -> EventId {
+    let event = EventEnvelope::new(None, AgentId::new(), ExecutorKind::Native, payload);
+    let id = event.id.clone();
+    let entry = event_to_transcript_entry(&event);
+    tx.send(ControllerEvent::EventObserved(event)).unwrap();
+    if let Some(entry) = entry {
+        tx.send(ControllerEvent::TranscriptAdded(entry)).unwrap();
+    }
+    id
+}
+
+fn start_stream(tx: &mpsc::UnboundedSender<ControllerEvent>) -> EventId {
+    tx.send(ControllerEvent::StatusChanged(RunUiState::Running))
+        .unwrap();
+    observe_stream_event(
+        tx,
+        EventPayload::ModelRequest {
+            model: "mock-model".to_owned(),
+            static_prefix_hash: String::new(),
+            message_count: 1,
+            visible_tools: vec!["read".to_owned()],
+            reasoning_effort: None,
+        },
+    )
+}
+
+fn send_chunk(
+    tx: &mpsc::UnboundedSender<ControllerEvent>,
+    request_id: &EventId,
+    chunk: LlmStreamChunk,
+) {
+    tx.send(ControllerEvent::ModelStream {
+        request_id: request_id.clone(),
+        update: ModelStreamUpdate::Delta(chunk),
+    })
+    .unwrap();
+}
+
+fn send_preview(tx: &mpsc::UnboundedSender<ControllerEvent>, request_id: &EventId) {
+    for chunk in [
+        LlmStreamChunk::ReasoningDelta("Checking ".to_owned()),
+        LlmStreamChunk::ReasoningDelta("records".to_owned()),
+        LlmStreamChunk::TextDelta("Read ".to_owned()),
+        LlmStreamChunk::TextDelta("complete".to_owned()),
+        LlmStreamChunk::ToolCallDelta {
+            index: 0,
+            call_id: Some("read-preview".to_owned()),
+            name: Some("read".to_owned()),
+            arguments_delta: r#"{"path":"rec"#.to_owned(),
+        },
+        LlmStreamChunk::ToolCallDelta {
+            index: 0,
+            call_id: None,
+            name: None,
+            arguments_delta: r#"ords.json"}"#.to_owned(),
+        },
+    ] {
+        send_chunk(tx, request_id, chunk);
+    }
+}
+
+fn finish_stream(tx: &mpsc::UnboundedSender<ControllerEvent>, text: &str) {
+    observe_stream_event(
+        tx,
+        EventPayload::ModelResponse {
+            model: "mock-model".to_owned(),
+            content: text.to_owned(),
+            tool_calls: Vec::new(),
+            usage: Default::default(),
+            finish_reason: FinishReason::Stop,
+        },
+    );
+    tx.send(ControllerEvent::StatusChanged(RunUiState::Idle))
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_preview_is_replaced_by_one_final_assistant_block() {
+    let ws = TempDir::new("native_preview_commit");
+    let (mut ui, tx) = spawn_stream_bridge(&ws).await;
+    let request_id = start_stream(&tx);
+    send_preview(&tx, &request_id);
+    let call_id = ToolCallId::from_string("read-preview");
+    let arguments = json!({"path":"records.json"});
+    observe_stream_event(
+        &tx,
+        EventPayload::ModelResponse {
+            model: "mock-model".to_owned(),
+            content: "Read complete".to_owned(),
+            tool_calls: vec![ToolCallSpec::new(
+                call_id.clone(),
+                "read",
+                arguments.clone(),
+            )],
+            usage: Default::default(),
+            finish_reason: FinishReason::ToolCalls,
+        },
+    );
+    observe_stream_event(
+        &tx,
+        EventPayload::ToolCall {
+            call_id: call_id.clone(),
+            tool_name: "read".to_owned(),
+            arguments,
+        },
+    );
+    observe_stream_event(
+        &tx,
+        EventPayload::ToolResult {
+            call_id,
+            tool_name: "read".to_owned(),
+            output: ToolOutput::ok("fixture"),
+            duration_ms: 5,
+        },
+    );
+    tx.send(ControllerEvent::StatusChanged(RunUiState::Idle))
+        .unwrap();
+
+    let events = collect_until_idle(&mut ui.event_rx).await;
+    let card_count = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event, UiEvent::CommitBlock(SemanticBlock::ToolCallBlock { call_id, .. })
+                    if call_id == "read-preview"
+            )
+        })
+        .count();
+    assert_eq!(card_count, 1);
+    let preview_and_commit: Vec<_> = events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                UiEvent::StreamingDelta(_)
+                    | UiEvent::ClearStreamingPreview
+                    | UiEvent::CommitBlock(SemanticBlock::AssistantMarkdownBlock { .. })
+            )
+        })
+        .collect();
+    assert_eq!(
+        preview_and_commit,
+        [
+            UiEvent::StreamingDelta(StreamingDelta::ThinkingDelta("Checking ".to_owned())),
+            UiEvent::StreamingDelta(StreamingDelta::ThinkingDelta("records".to_owned())),
+            UiEvent::StreamingDelta(StreamingDelta::TextDelta("Read ".to_owned())),
+            UiEvent::StreamingDelta(StreamingDelta::TextDelta("complete".to_owned())),
+            UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
+                call_id: "read-preview".to_owned(),
+                tool_name: "read".to_owned(),
+                concise_title: "read".to_owned(),
+            }),
+            UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
+                call_id: "read-preview".to_owned(),
+                tool_name: "read".to_owned(),
+                concise_title: "Read records.json".to_owned(),
+            }),
+            UiEvent::ClearStreamingPreview,
+            UiEvent::CommitBlock(SemanticBlock::AssistantMarkdownBlock {
+                markdown_raw: "Read complete".to_owned(),
+            }),
+            UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
+                call_id: "read-preview".to_owned(),
+                tool_name: "read".to_owned(),
+                concise_title: "Read records.json".to_owned(),
+            }),
+        ]
+    );
+    ui.action_tx.send(UiAction::Quit).unwrap();
+    wait_for_event(&mut ui.event_rx, |ev| *ev == UiEvent::Shutdown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_native_preview_clears_it_before_idle_and_next_turn_streams() {
+    let ws = TempDir::new("native_preview_cancel");
+    let (mut ui, tx) = spawn_stream_bridge(&ws).await;
+    let request_id = start_stream(&tx);
+    send_preview(&tx, &request_id);
+    wait_for_event(&mut ui.event_rx, |ev| {
+        matches!(
+            ev,
+            UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress { concise_title, .. })
+                if concise_title == "Read records.json"
+        )
+    })
+    .await;
+    ui.action_tx.send(UiAction::CancelActiveTurn).unwrap();
+    let cleared = tokio::time::timeout(TIMEOUT, ui.event_rx.recv())
+        .await
+        .unwrap();
+    assert_eq!(cleared, Some(UiEvent::ClearStreamingPreview));
+
+    send_chunk(
+        &tx,
+        &request_id,
+        LlmStreamChunk::TextDelta("stale before idle".to_owned()),
+    );
+    // A persisted tool call may be awaiting a result when its turn is cancelled.
+    observe_stream_event(
+        &tx,
+        EventPayload::ToolCall {
+            call_id: ToolCallId::from_string("in-flight"),
+            tool_name: "read".to_owned(),
+            arguments: json!({"path":"old.json"}),
+        },
+    );
+    tx.send(ControllerEvent::StatusChanged(RunUiState::Idle))
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(TIMEOUT, ui.event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            UiEvent::TurnPhase(TurnPhase::Idle) => break,
+            UiEvent::StreamingDelta(_)
+            | UiEvent::CommitBlock(SemanticBlock::AssistantMarkdownBlock { .. }) => {
+                panic!("cancelled preview reached the frontend: {event:?}")
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        ui.snapshot_rx
+            .borrow()
+            .tool_activity
+            .iter()
+            .all(|tool| tool.running == 0)
+    );
+
+    let next_id = start_stream(&tx);
+    send_chunk(
+        &tx,
+        &request_id,
+        LlmStreamChunk::TextDelta("stale next turn".to_owned()),
+    );
+    send_chunk(
+        &tx,
+        &next_id,
+        LlmStreamChunk::TextDelta("Fresh reply".to_owned()),
+    );
+    finish_stream(&tx, "Fresh reply");
+
+    let events = collect_until_idle(&mut ui.event_rx).await;
+    let preview_and_commit: Vec<_> = events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                UiEvent::StreamingDelta(_)
+                    | UiEvent::ClearStreamingPreview
+                    | UiEvent::CommitBlock(SemanticBlock::AssistantMarkdownBlock { .. })
+            )
+        })
+        .collect();
+    assert_eq!(
+        preview_and_commit,
+        [
+            UiEvent::StreamingDelta(StreamingDelta::TextDelta("Fresh reply".to_owned())),
+            UiEvent::ClearStreamingPreview,
+            UiEvent::CommitBlock(SemanticBlock::AssistantMarkdownBlock {
+                markdown_raw: "Fresh reply".to_owned(),
+            }),
+        ]
+    );
+    ui.action_tx.send(UiAction::Quit).unwrap();
+    wait_for_event(&mut ui.event_rx, |ev| *ev == UiEvent::Shutdown).await;
 }

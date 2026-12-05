@@ -27,6 +27,9 @@ adapter_name = "claude-agent-acp"
 acp_command = "npx"
 acp_args = ["-y", "@agentclientprotocol/claude-agent-acp"]
 supports_mcp_injection = true
+# Set `QIOQIO_ACP_PERSISTENT_SESSION = "1"` here (or on a role binding's env)
+# to keep one ACP subprocess + sessionId alive across turns (Zed-style
+# multi-turn session) instead of cold-starting per delegation.
 
 [acp_templates.claude_code.env]
 ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY:-}"

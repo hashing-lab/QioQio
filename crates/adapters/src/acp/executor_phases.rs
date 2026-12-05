@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::v1::schema::{McpServer, StopReason};
 use qioqio_core::{
     AgentExecutor, AgentRunOutcome, AgentTask, CoreError, CoreResult, EventEnvelope, EventPayload,
-    ExecutionContext, ExecutorKind, RunTermination, SessionStatus, TokenUsage,
+    ExecutionContext, ExecutorKind, FinishReason, RunTermination, SessionStatus, TokenUsage,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -366,12 +366,15 @@ impl AcpAgentAdapter {
 
         if let OuterConnectOutcome::Finished(Err(err)) = outer_outcome {
             let _ = ctx.session.set_status(SessionStatus::Failed).await;
-            return Err(CoreError::InvalidState(format!("ACP connection failed: {err}")));
+            return Err(CoreError::InvalidState(super::executor_connect::format_acp_error(
+                "ACP connection failed",
+                &err,
+            )));
         }
 
         if let Some(err_msg) = slot.error {
             let _ = ctx.session.set_status(SessionStatus::Failed).await;
-            return Err(CoreError::InvalidState(format!("ACP prompt failed: {err_msg}")));
+            return Err(CoreError::InvalidState(err_msg));
         }
 
         let stop_reason = slot.stop_reason.unwrap_or(StopReason::EndTurn);
@@ -422,6 +425,30 @@ impl AcpAgentAdapter {
                 },
             ))
             .await?;
+
+        if verified && !final_output.trim().is_empty() {
+            let resolved_model = if task.model.trim().is_empty()
+                || task.model.eq_ignore_ascii_case("default")
+            {
+                self.config.adapter_name.clone()
+            } else {
+                task.model.clone()
+            };
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    executor_kind.clone(),
+                    EventPayload::ModelResponse {
+                        model: resolved_model,
+                        content: final_output.clone(),
+                        tool_calls: Vec::new(),
+                        usage: used_tokens,
+                        finish_reason: FinishReason::Stop,
+                    },
+                ))
+                .await?;
+        }
 
         ctx.session
             .set_status(if verified {

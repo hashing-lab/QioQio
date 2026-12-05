@@ -1,0 +1,444 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant cream (&:where(.cream, .cream *));
+
+@theme inline {
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue",
+    "Hiragino Sans GB", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+
+  --color-desk: var(--qq-desk);
+  --color-win: var(--qq-win);
+  --color-bar: var(--qq-bar);
+  --color-side: var(--qq-side);
+  --color-surface: var(--qq-surface);
+  --color-raised: var(--qq-raised);
+  --color-sunken: var(--qq-sunken);
+  --color-hover: var(--qq-hover);
+  --color-line: var(--qq-line);
+  --color-line-strong: var(--qq-line-strong);
+  --color-fg: var(--qq-fg);
+  --color-fg-2: var(--qq-fg-2);
+  --color-fg-3: var(--qq-fg-3);
+  --color-accent: var(--qq-accent);
+  --color-accent-soft: var(--qq-accent-soft);
+  --color-accent-fg: var(--qq-accent-fg);
+  --color-ok: var(--qq-ok);
+  --color-ok-soft: var(--qq-ok-soft);
+  --color-warn: var(--qq-warn);
+  --color-warn-soft: var(--qq-warn-soft);
+  --color-err: var(--qq-err);
+  --color-err-soft: var(--qq-err-soft);
+  --color-violet: var(--qq-violet);
+  --color-violet-soft: var(--qq-violet-soft);
+}
+
+:root {
+  --qq-font-scale: 1.04;
+  --text-xs: calc(0.75rem * var(--qq-font-scale));
+  --text-sm: calc(0.875rem * var(--qq-font-scale));
+  --text-base: calc(1rem * var(--qq-font-scale));
+  --text-lg: calc(1.125rem * var(--qq-font-scale));
+  --text-xl: calc(1.25rem * var(--qq-font-scale));
+  --text-2xl: calc(1.5rem * var(--qq-font-scale));
+  --text-3xl: calc(1.875rem * var(--qq-font-scale));
+  --qq-desk: #f5f6f8;
+  --qq-win: #ffffff;
+  --qq-bar: rgba(255, 255, 255, 0.88);
+  --qq-side: #f1f3f6;
+  --qq-surface: #f5f6f8;
+  --qq-raised: #ffffff;
+  --qq-sunken: #eceef2;
+  --qq-hover: rgba(15, 23, 42, 0.045);
+  --qq-line: rgba(15, 23, 42, 0.08);
+  --qq-line-strong: rgba(15, 23, 42, 0.14);
+  --qq-fg: #111827;
+  --qq-fg-2: #525866;
+  --qq-fg-3: #868c98;
+  --qq-accent: #2f6df0;
+  --qq-accent-soft: rgba(47, 109, 240, 0.1);
+  --qq-accent-fg: #1d5bd6;
+  --qq-ok: #15803d;
+  --qq-ok-soft: rgba(22, 163, 74, 0.12);
+  --qq-warn: #b45309;
+  --qq-warn-soft: rgba(245, 158, 11, 0.14);
+  --qq-err: #dc2626;
+  --qq-err-soft: rgba(239, 68, 68, 0.11);
+  --qq-violet: #7c3aed;
+  --qq-violet-soft: rgba(124, 58, 237, 0.11);
+  --qq-control: rgba(255, 255, 255, 0.92);
+  --qq-control-solid: #ffffff;
+  --qq-control-hover: rgba(244, 244, 245, 0.9);
+  --qq-control-active: rgba(228, 228, 231, 0.65);
+  --qq-control-border: rgba(228, 228, 231, 0.95);
+  --qq-control-border-hover: #d4d4d8;
+  --qq-track: rgba(228, 228, 231, 0.7);
+  --qq-track-border: rgba(212, 212, 216, 0.6);
+  --qq-switch-off: #d4d4d8;
+  --qq-primary-bg: #18181b;
+  --qq-primary-hover: #27272a;
+  --qq-primary-active: #09090b;
+  --qq-primary-fg: #ffffff;
+  --qq-popover: rgba(255, 255, 255, 0.98);
+  --qq-menubar-bg: rgba(247, 248, 250, 0.98);
+  --qq-menubar-solid: #f7f8fa;
+  --qq-menubar-border: rgba(212, 212, 216, 0.85);
+  --qq-brand-tint: #3b6b9b;
+  --qq-brand-tint-fg: #2e5882;
+  --qq-blush: transparent;
+  --qq-blush-soft: transparent;
+  --qq-shadow-pop:
+    0 0 0 0.5px rgba(15, 23, 42, 0.1), 0 12px 32px -6px rgba(15, 23, 42, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.05);
+  --qq-shadow-win:
+    0 0 0 0.5px rgba(15, 23, 42, 0.12), 0 24px 64px -12px rgba(15, 23, 42, 0.22),
+    0 8px 20px -8px rgba(15, 23, 42, 0.1);
+  color-scheme: light;
+}
+
+.dark {
+  --qq-desk: #0e1013;
+  --qq-win: #14171c;
+  --qq-bar: rgba(20, 23, 28, 0.9);
+  --qq-side: #121418;
+  --qq-surface: #0e1013;
+  --qq-raised: #171a21;
+  --qq-sunken: #191d24;
+  --qq-hover: rgba(255, 255, 255, 0.055);
+  --qq-line: rgba(255, 255, 255, 0.08);
+  --qq-line-strong: rgba(255, 255, 255, 0.14);
+  --qq-fg: #eceef2;
+  --qq-fg-2: #a0a6b2;
+  --qq-fg-3: #6c727f;
+  --qq-accent: #3b82f6;
+  --qq-accent-soft: rgba(59, 130, 246, 0.16);
+  --qq-accent-fg: #60a5fa;
+  --qq-ok: #34d399;
+  --qq-ok-soft: rgba(16, 185, 129, 0.15);
+  --qq-warn: #fbbf24;
+  --qq-warn-soft: rgba(245, 158, 11, 0.16);
+  --qq-err: #f87171;
+  --qq-err-soft: rgba(239, 68, 68, 0.16);
+  --qq-violet: #a78bfa;
+  --qq-violet-soft: rgba(167, 139, 250, 0.16);
+  --qq-control: transparent;
+  --qq-control-solid: #101216;
+  --qq-control-hover: rgba(255, 255, 255, 0.06);
+  --qq-control-active: rgba(255, 255, 255, 0.1);
+  --qq-control-border: rgba(255, 255, 255, 0.1);
+  --qq-control-border-hover: rgba(255, 255, 255, 0.17);
+  --qq-track: #1b1e24;
+  --qq-track-border: rgba(255, 255, 255, 0.06);
+  --qq-switch-off: #3f3f46;
+  --qq-primary-bg: #f4f4f5;
+  --qq-primary-hover: #e4e4e7;
+  --qq-primary-active: #ffffff;
+  --qq-primary-fg: #09090b;
+  --qq-popover: rgba(24, 28, 35, 0.98);
+  --qq-menubar-bg: rgba(27, 31, 39, 0.98);
+  --qq-menubar-solid: #1b1f27;
+  --qq-menubar-border: rgba(255, 255, 255, 0.13);
+  --qq-brand-tint: #5282b4;
+  --qq-brand-tint-fg: #7bb0e6;
+  --qq-blush: transparent;
+  --qq-blush-soft: transparent;
+  --qq-shadow-pop: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 36px -6px rgba(0, 0, 0, 0.55);
+  --qq-shadow-win: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 28px 80px -10px rgba(0, 0, 0, 0.65);
+  color-scheme: dark;
+}
+
+.cream {
+  --qq-desk: #f6f1ea;
+  --qq-win: #fcf9f4;
+  --qq-bar: rgba(253, 250, 245, 0.88);
+  --qq-side: #efe8df;
+  --qq-surface: #f6f1ea;
+  --qq-raised: #fdfbf7;
+  --qq-sunken: #eae1d6;
+  --qq-hover: rgba(120, 90, 78, 0.065);
+  --qq-line: rgba(120, 90, 78, 0.11);
+  --qq-line-strong: rgba(120, 90, 78, 0.2);
+  --qq-fg: #2e221d;
+  --qq-fg-2: #6b574c;
+  --qq-fg-3: #998578;
+  --qq-accent: #3a73a8;
+  --qq-accent-soft: rgba(58, 115, 168, 0.12);
+  --qq-accent-fg: #2a5c8c;
+  --qq-ok: #2e7d5b;
+  --qq-ok-soft: rgba(46, 125, 91, 0.12);
+  --qq-warn: #b86b22;
+  --qq-warn-soft: rgba(184, 107, 34, 0.13);
+  --qq-err: #c94a4a;
+  --qq-err-soft: rgba(201, 74, 74, 0.12);
+  --qq-violet: #8a5a9e;
+  --qq-violet-soft: rgba(138, 90, 158, 0.12);
+  --qq-control: rgba(253, 251, 247, 0.94);
+  --qq-control-solid: #fdfbf7;
+  --qq-control-hover: #f3ece2;
+  --qq-control-active: #ebe2d6;
+  --qq-control-border: rgba(120, 90, 78, 0.18);
+  --qq-control-border-hover: rgba(120, 90, 78, 0.3);
+  --qq-track: rgba(214, 198, 184, 0.56);
+  --qq-track-border: rgba(120, 90, 78, 0.14);
+  --qq-switch-off: #d5c5b8;
+  --qq-primary-bg: #3e2d25;
+  --qq-primary-hover: #4f3a30;
+  --qq-primary-active: #2e211b;
+  --qq-primary-fg: #fdfaf5;
+  --qq-popover: rgba(253, 250, 245, 0.98);
+  --qq-menubar-bg: rgba(250, 244, 236, 0.98);
+  --qq-menubar-solid: #faf4ec;
+  --qq-menubar-border: rgba(120, 90, 78, 0.22);
+  --qq-brand-tint: #3a73a8;
+  --qq-brand-tint-fg: #2a5c8c;
+  --qq-blush: #e8a598;
+  --qq-blush-soft: rgba(240, 174, 162, 0.24);
+  --qq-shadow-pop:
+    0 0 0 0.5px rgba(120, 90, 78, 0.16), 0 12px 32px -6px rgba(92, 62, 46, 0.15),
+    0 2px 6px rgba(92, 62, 46, 0.06);
+  --qq-shadow-win:
+    0 0 0 0.5px rgba(120, 90, 78, 0.18), 0 24px 64px -12px rgba(92, 62, 46, 0.2),
+    0 8px 20px -8px rgba(92, 62, 46, 0.09);
+  color-scheme: light;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    font-family: var(--font-sans);
+    font-size: calc(13px * var(--qq-font-scale));
+    line-height: 1.45;
+    color: var(--qq-fg);
+    background: var(--qq-desk);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow: hidden;
+  }
+  ::selection {
+    background: var(--qq-accent-soft);
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  :focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--qq-accent) 70%, transparent);
+    outline-offset: 1px;
+  }
+}
+
+@layer components {
+  .shadow-pop {
+    box-shadow: var(--qq-shadow-pop);
+  }
+  .shadow-win {
+    box-shadow: var(--qq-shadow-win);
+  }
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .thin-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--qq-line-strong) transparent;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes qq-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--qq-accent) 45%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 7px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+@keyframes qq-fade-in {
+  from {
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes qq-row-in {
+  from {
+    background: var(--qq-accent-soft);
+  }
+  to {
+    background: transparent;
+  }
+}
+@keyframes qq-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes qq-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.qq-pulse {
+  animation: qq-pulse 1.8s ease-out infinite;
+}
+.qq-fade-in {
+  animation: qq-fade-in 160ms ease-out both;
+}
+.qq-row-in {
+  animation: qq-row-in 1.6s ease-out both;
+}
+.qq-spin {
+  animation: qq-spin 0.9s linear infinite;
+}
+@keyframes qio-view-in {
+  from {
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes qio-slide-right {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes qio-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes qio-dropdown-down {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes qio-dropdown-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+@keyframes qio-check-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.65);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes qio-banner-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+.qio-anim-view {
+  animation: qio-view-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-drawer {
+  animation: qio-slide-right 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-pop {
+  transform-origin: top right;
+  animation: qio-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-dropdown-down {
+  transform-origin: top center;
+  animation: qio-dropdown-down 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-dropdown-up {
+  transform-origin: bottom center;
+  animation: qio-dropdown-up 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-anim-check {
+  animation: qio-check-pop 170ms cubic-bezier(0.34, 1.45, 0.64, 1) both;
+}
+.qio-anim-banner {
+  animation: qio-banner-in 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.qio-press {
+  transition-property: color, background-color, border-color, box-shadow, opacity, transform;
+  transition-duration: 150ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+.qio-press:not(:disabled):active {
+  transform: scale(0.975);
+}
+tbody tr {
+  transition: background-color 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+button:not(:disabled) {
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+button:not(:disabled):not([role="switch"]):not([role="tab"]):not([role="option"]):active {
+  transform: scale(0.985);
+}
+@media (prefers-reduced-motion: reduce) {
+  .qq-pulse,
+  .qq-fade-in,
+  .qq-row-in,
+  .qq-spin,
+  .qio-anim-view,
+  .qio-anim-drawer,
+  .qio-anim-pop,
+  .qio-anim-dropdown-down,
+  .qio-anim-dropdown-up,
+  .qio-anim-check,
+  .qio-anim-banner {
+    animation: none !important;
+  }
+  .qio-press:not(:disabled):active,
+  button:not(:disabled):not([role="switch"]):not([role="tab"]):not([role="option"]):active {
+    transform: none !important;
+  }
+  * {
+    transition-duration: 0ms !important;
+  }
+}

@@ -59,6 +59,8 @@ pub enum Commands {
     Sessions(SessionsArgs),
     /// Diagnose local sandbox, network proxy, provider credentials, and adapters
     Doctor(DoctorCliArgs),
+    /// Inspect the unified credential authority and migrate legacy credentials into the Gateway
+    Auth(AuthArgs),
     /// Generate shell completion scripts for bash, zsh, or fish
     Completion(CompletionArgs),
 }
@@ -337,7 +339,7 @@ pub struct ChatArgs {
     #[arg(short = 'p', long = "print")]
     pub print: bool,
 
-    /// Output format when running with `-p/--print` (text | json)
+    /// Output format for `--print` (stream-json emits live NDJSON)
     #[arg(long = "output-format", value_enum, default_value_t = PrintOutputFormat::Text)]
     pub output_format: PrintOutputFormat,
 

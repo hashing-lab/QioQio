@@ -21,6 +21,7 @@ use crate::interactive::interception::{
 };
 use crate::interactive::session_repair::{self, HealState};
 use crate::interactive::slash::{SlashCommand, SlashOutcome};
+use crate::interactive::stream_session::SessionObservation;
 
 impl ActorState {
     /// Records the effective prompt and pre-turn event-log head of a freshly spawned turn,
@@ -384,7 +385,7 @@ async fn recv_proxy_blocked(
 pub(super) async fn run_actor(
     mut state: ActorState,
     mut actor_rx: mpsc::UnboundedReceiver<ActorMessage>,
-    mut obs_rx: mpsc::UnboundedReceiver<EventEnvelope>,
+    mut obs_rx: mpsc::UnboundedReceiver<SessionObservation>,
     mut hitl_state_rx: mpsc::UnboundedReceiver<bool>,
     mut proxy_reg_rx: ProxyObserverRx,
     mut scenario_rx: mpsc::UnboundedReceiver<crate::policy::ScenarioSwitchEvent>,
@@ -397,7 +398,7 @@ pub(super) async fn run_actor(
                 maybe_sc = scenario_rx.recv() => if let Some(ev) = maybe_sc {
                     state.handle_scenario_switch_event(ev);
                 },
-                maybe_obs = obs_rx.recv() => if let Some(env) = maybe_obs && state.handle_observed_event(env) {
+                maybe_obs = obs_rx.recv() => if let Some(env) = maybe_obs && state.handle_observation(env).await {
                     state.refresh_hud_from_blackboard().await;
                     state.emit_hud_updated();
                 },
@@ -430,7 +431,7 @@ pub(super) async fn run_actor(
                 maybe_sc = scenario_rx.recv() => if let Some(ev) = maybe_sc {
                     state.handle_scenario_switch_event(ev);
                 },
-                maybe_obs = obs_rx.recv() => if let Some(env) = maybe_obs && state.handle_observed_event(env) {
+                maybe_obs = obs_rx.recv() => if let Some(env) = maybe_obs && state.handle_observation(env).await {
                     state.refresh_hud_from_blackboard().await;
                     state.emit_hud_updated();
                 },
@@ -456,7 +457,7 @@ pub(super) async fn run_actor(
         }
     }
 
-    state.drain_observed(&mut obs_rx);
+    state.drain_observed(&mut obs_rx).await;
     if let Err(err) = state.persistent_sandbox.teardown_session(true).await {
         state.emit(ControllerEvent::ErrorNotice(format!(
             "Sandbox teardown error: {err}"
@@ -468,12 +469,12 @@ pub(super) async fn run_actor(
 
 async fn finish_active_turn(
     state: &mut ActorState,
-    obs_rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    obs_rx: &mut mpsc::UnboundedReceiver<SessionObservation>,
     proxy_reg_rx: &mut ProxyObserverRx,
     done: std::result::Result<Result<AgentRunOutcome>, oneshot::error::RecvError>,
 ) {
     let _ = state.lease_manager.revoke_all().await;
-    state.drain_observed(obs_rx);
+    state.drain_observed(obs_rx).await;
     state.drain_net_interceptions(proxy_reg_rx).await;
     if let Err(err) = sync_history_after_turn(
         state.base_ctx.event_log.as_ref(),
@@ -575,12 +576,12 @@ async fn finish_active_turn(
 pub(super) async fn cancel_and_drain(
     active_turn: &mut Option<ActiveTurn>,
     state: &mut ActorState,
-    obs_rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    obs_rx: &mut mpsc::UnboundedReceiver<SessionObservation>,
 ) {
     if let Some(active) = active_turn.take() {
         let _ = active.cancel_tx.send(true);
         let _ = active.done_rx.await;
-        state.drain_observed(obs_rx);
+        state.drain_observed(obs_rx).await;
     }
     state.heal = None;
     let _ = state.lease_manager.revoke_all().await;
@@ -642,7 +643,7 @@ async fn run_self_heal_retry(state: &mut ActorState, active_turn: &mut Option<Ac
 async fn handle_actor_msg(
     state: &mut ActorState,
     active_turn: &mut Option<ActiveTurn>,
-    obs_rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    obs_rx: &mut mpsc::UnboundedReceiver<SessionObservation>,
     proxy_reg_rx: &mut ProxyObserverRx,
     msg: ActorMessage,
 ) -> bool {
@@ -654,7 +655,7 @@ async fn handle_actor_msg(
                 }
                 other => state.run_slash(other, active_turn.is_some()).await,
             };
-            state.drain_observed(obs_rx);
+            state.drain_observed(obs_rx).await;
             let _ = reply.send(res);
             false
         }
@@ -664,7 +665,7 @@ async fn handle_actor_msg(
             reply,
         } => {
             let res = state.resolve_interception_choice(banner, choice).await;
-            state.drain_observed(obs_rx);
+            state.drain_observed(obs_rx).await;
             let _ = reply.send(res);
             false
         }

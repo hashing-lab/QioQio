@@ -86,6 +86,30 @@ impl IpcEndpoint {
             Ok(Self::NamedPipe(pipe))
         }
     }
+
+    /// Formats this endpoint as a portable local target string (socket path on Unix, pipe name on Windows).
+    #[must_use]
+    pub fn to_target_string(&self) -> String {
+        match self {
+            #[cfg(unix)]
+            Self::UnixSocket(path) => path.display().to_string(),
+            #[cfg(windows)]
+            Self::NamedPipe(name) => name.clone(),
+        }
+    }
+
+    /// Parses a local target string back into an OS-native [`IpcEndpoint`].
+    #[must_use]
+    pub fn from_target_string(raw: &str) -> Self {
+        #[cfg(unix)]
+        {
+            Self::UnixSocket(PathBuf::from(raw))
+        }
+        #[cfg(windows)]
+        {
+            Self::NamedPipe(raw.to_owned())
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -1,0 +1,46 @@
+# SSE cancellation / client disconnect evidence
+
+## Target client
+STATUS 200
+CONTENT_TYPE text/event-stream
+READ_BYTES 300
+CLOSED
+
+## Gateway metadata log
+{"ts":1795167469.4096131,"event":"request","request_id":"b63eca98a916439c","protocol":"anthropic_messages","host":"api.anthropic.com","path":"/v1/messages","method":"POST","pid":"77803","process":"Python","original_model":"claude-3-5-sonnet-20241022","routed_model":"mock-strong","score":0.6,"reason":"complex:prove,debug,step by step","stream":true,"message_count":1,"prompt_chars":83,"tool_count":0,"tool_names":[],"capture_mode":"local","tool_mode":"off","tool_name":"","status":200,"duration_ms":820.629,"client_disconnected":true,"bytes_sent":558}
+
+## Addon metadata log
+{"ts":1795167469.408072,"event":"capture","protocol":"anthropic_messages","host":"api.anthropic.com","path":"/v1/messages","method":"POST","pid":77803,"process":"Python","process_path":"","original_model":"claude-3-5-sonnet-20241022","stream":true,"message_count":1,"prompt_chars":83,"system_chars":0,"tool_count":0,"tool_names":[],"has_code":false,"capture_mode":"local","gateway":"http://127.0.0.1:19187"}
+{"ts":1795167469.825141,"event":"error","protocol":"anthropic_messages","host":"api.anthropic.com","path":"/v1/messages","pid":77803,"process":"Python","original_model":"claude-3-5-sonnet-20241022","error":"Client disconnected.","capture_mode":"local","gateway":"http://127.0.0.1:19187"}
+
+## /stats
+{
+    "started_at": 1795167467.1948211,
+    "uptime_s": 4.686,
+    "requests": 1,
+    "streams": 1,
+    "client_disconnects": 1,
+    "errors": 0,
+    "by_protocol": {
+        "anthropic_messages": 1
+    },
+    "by_route": {
+        "mock-strong": 1
+    },
+    "recent": [
+        {
+            "ts": 1795167469.4096131,
+            "event": "request",
+            "request_id": "b63eca98a916439c",
+            "protocol": "anthropic_messages",
+            "host": "api.anthropic.com",
+            "path": "/v1/messages",
+            "method": "POST",
+            "pid": "77803",
+            "process": "Python",
+            "original_model": "claude-3-5-sonnet-20241022",
+            "routed_model": "mock-strong",
+            "score": 0.6,
+            "reason": "complex:prove,debug,step by step",
+            "stream": true,
+            "message_count": 1,

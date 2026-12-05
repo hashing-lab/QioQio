@@ -1,10 +1,11 @@
 use super::*;
+use crate::interactive::stream_session::SessionObservation;
 
 impl ActorState {
     pub(crate) async fn handle_submit_input(
         &mut self,
         active_turn: &mut Option<ActiveTurn>,
-        obs_rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+        obs_rx: &mut mpsc::UnboundedReceiver<SessionObservation>,
         proxy_reg_rx: &mut ProxyObserverRx,
         raw: String,
     ) -> bool {
@@ -49,23 +50,23 @@ impl ActorState {
                     true
                 }
                 Ok(SlashOutcome::Output(text)) => {
-                    self.drain_observed(obs_rx);
+                    self.drain_observed(obs_rx).await;
                     self.emit(ControllerEvent::MetricsUpdated(self.metrics.clone()));
                     self.emit(ControllerEvent::SystemNotice(text));
                     false
                 }
                 Ok(SlashOutcome::ContextInspector(data)) => {
-                    self.drain_observed(obs_rx);
+                    self.drain_observed(obs_rx).await;
                     self.emit(ControllerEvent::ContextInspectorReady(data));
                     false
                 }
                 Ok(SlashOutcome::DiffReport(report)) => {
-                    self.drain_observed(obs_rx);
+                    self.drain_observed(obs_rx).await;
                     self.emit(ControllerEvent::DiffReportReady(report));
                     false
                 }
                 Ok(SlashOutcome::SubmitPrompt { banner, prompt }) => {
-                    self.drain_observed(obs_rx);
+                    self.drain_observed(obs_rx).await;
                     if active_turn.is_some() {
                         self.emit(ControllerEvent::ErrorNotice(
                             "A turn is already running; wait or cancel before dispatching prompt."

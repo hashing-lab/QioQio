@@ -7,6 +7,8 @@ mod controller_actor;
 pub mod controller_runtime;
 pub mod controller_settings;
 mod controller_spawn;
+mod stream_preview;
+mod stream_session;
 pub mod controller_ux;
 pub mod cost;
 pub mod curate;

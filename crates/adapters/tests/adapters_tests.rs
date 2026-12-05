@@ -37,6 +37,8 @@ mod part_d;
 mod part_e;
 #[path = "adapters_tests/part_f.rs"]
 mod part_f;
+#[path = "adapters_tests/part_g.rs"]
+mod part_g;
 
 fn make_ctx(
     work_dir: &Path,

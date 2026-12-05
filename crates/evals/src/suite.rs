@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use qioqio_core::TokenUsage;
+use qioqio_core::{TokenUsage, ToolCallId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -378,6 +378,25 @@ pub struct EvalExpected {
     pub must_pass_verification: bool,
     #[serde(default)]
     pub required_files: Vec<String>,
+    /// Events that must occur in order on a regression trial's active lineage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_events: Vec<ExpectedTrajectoryEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExpectedTrajectoryEvent {
+    CompactionCheckpoint {
+        retained_tool_call: ToolCallId,
+        retained_result_contains: String,
+    },
+    VerificationResult {
+        verifier: String,
+        passed: bool,
+    },
+    StopRetry {
+        plugin_id: String,
+    },
 }
 
 fn default_true() -> bool {

@@ -1,0 +1,17 @@
+# Abnormal mitmdump termination (SIGKILL) recovery
+
+Killed mitmdump PID 80373 with SIGKILL; then the same target PID made a new connection.
+
+## Target result (system trust; real API with dummy key)
+STATUS 401
+BODY {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"},"request_id":"req_011ChDyRiNxQL8FcWnw3UD4d"}
+
+## Extension state after crash
+*	*	S8XHQB96PW	org.mitmproxy.macos-redirector.network-extension (2.0/1)	network-extension	[activated enabled]
+
+## Gateway metadata log (should have no request)
+(empty)
+
+Conclusion: after abnormal mitmdump exit, the control channel closes; new
+connections from the target are no longer intercepted. Existing TLS
+long-lived connections were not tested and may be reset by the extension.

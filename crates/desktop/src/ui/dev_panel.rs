@@ -617,6 +617,11 @@ fn render_layout_tab(
     let sidebar_open = store.sidebar_open;
     let terminal_open = store.terminal_open;
     let http_mode = store.http_client.mode();
+    let live_gw = store.http_client.gateway_config();
+    let live_session_id = store
+        .active_harness_bridge
+        .as_ref()
+        .map(|b| b.session_id().as_str().to_owned());
     let probe = store.last_http_probe.clone();
     let probe_err = store.last_http_error.clone();
 
@@ -626,6 +631,9 @@ fn render_layout_tab(
     let st_term = app_state.clone();
     let st_welcome = app_state.clone();
     let st_probe = app_state.clone();
+    let st_gw_connect = app_state.clone();
+    let st_gw_disconnect = app_state.clone();
+    let st_harness_detach = app_state.clone();
 
     v_flex()
         .gap_3()
@@ -699,7 +707,79 @@ fn render_layout_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("REQWEST MOCK NETWORK TRANSPORT", palette))
+                .child(section_title("QIOQIOD GATEWAY & HARNESS TRANSPORT", palette))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if live_gw.is_some() {
+                            palette.success
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(match &live_gw {
+                            Some(cfg) => format!("Gateway: Live ({})", cfg.base_url),
+                            None => "Gateway: Mock simulator".to_owned(),
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if live_session_id.is_some() {
+                            palette.success
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(match &live_session_id {
+                            Some(sid) => format!("Harness IPC: Attached ({sid})"),
+                            None => "Harness IPC: Detached (Mock stream)".to_owned(),
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("dev-gw-live")
+                                .xsmall()
+                                .outline()
+                                .label("Connect qioqiod (:18082)")
+                                .on_click(move |_, _, cx| {
+                                    let default_url = format!(
+                                        "http://{}:{}",
+                                        qioqio_contract::BIND_HOST,
+                                        qioqio_contract::DEFAULT_CONTROL_PORT
+                                    );
+                                    st_gw_connect.update(cx, |s, cx| {
+                                        let tok = s.store.config.gateway_token_path.clone();
+                                        s.configure_gateway_endpoint(Some(default_url), tok, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("dev-gw-mock")
+                                .xsmall()
+                                .outline()
+                                .label("Use Mock HTTP")
+                                .on_click(move |_, _, cx| {
+                                    st_gw_disconnect.update(cx, |s, cx| {
+                                        s.configure_gateway_endpoint(None, None, cx);
+                                    });
+                                }),
+                        )
+                        .when(live_session_id.is_some(), |this| {
+                            this.child(
+                                Button::new("dev-harness-detach")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Detach Harness")
+                                    .on_click(move |_, _, cx| {
+                                        st_harness_detach.update(cx, |s, cx| {
+                                            s.disconnect_harness_session(cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                )
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -725,7 +805,11 @@ fn render_layout_tab(
                         .primary()
                         .small()
                         .icon(Icon::new(LucideIcon::Globe))
-                        .label("Send Mock Health Probe")
+                        .label(if live_gw.is_some() {
+                            "Probe Live Gateway /api/health"
+                        } else {
+                            "Send Mock Health Probe"
+                        })
                         .on_click(move |_, _, cx| {
                             let entity = st_probe.clone();
                             st_probe.update(cx, |_, cx| {
@@ -782,7 +866,18 @@ fn render_inspectors_tab(
         .unwrap_or_else(|e| format!("error: {e}"));
     let http_traces = store.http_client.recent_traces();
     let logs = store.logs.snapshot();
+    let discovered_sessions = store.discovered_sessions.clone();
+    let discovered_err = store.discovered_sessions_error.clone();
+    let active_sid = store
+        .active_harness_bridge
+        .as_ref()
+        .map(|b| b.session_id().as_str().to_owned());
+    let live_usage = store.live_usage_report.clone();
+    let live_usage_err = store.live_usage_error.clone();
+    let live_requests = store.live_recent_requests.clone();
 
+    let st_scan_sessions = app_state.clone();
+    let st_refresh_monitor = app_state.clone();
     let st_seed = app_state.clone();
     let st_reset_db = app_state.clone();
     let st_save_cfg = app_state.clone();
@@ -791,6 +886,191 @@ fn render_inspectors_tab(
 
     v_flex()
         .gap_3()
+        // Live qioqiod Hosted Harness Sessions Switcher
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_1p5()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_title(
+                            &format!("HOSTED HARNESS SESSIONS ({})", discovered_sessions.len()),
+                            palette,
+                        ))
+                        .child(
+                            Button::new("insp-sessions-scan")
+                                .outline()
+                                .xsmall()
+                                .label("Scan")
+                                .on_click(move |_, _, cx| {
+                                    st_scan_sessions.update(cx, |s, cx| {
+                                        let count = s.store.refresh_discovered_sessions();
+                                        s.store.push_toast(
+                                            ToastLevel::Info,
+                                            format!("Found {count} hosted qioqiod sessions"),
+                                            None,
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .children(discovered_err.map(|err| {
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette.danger)
+                        .child(err)
+                }))
+                .when(discovered_sessions.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(palette.text_muted)
+                            .child("No hosted sessions discovered yet (click Scan when qioqiod is running)."),
+                    )
+                })
+                .children(discovered_sessions.into_iter().map(|sess| {
+                    let is_active = active_sid.as_deref() == Some(sess.session_id.as_str());
+                    let sid = sess.session_id.clone();
+                    let target = sess.ipc_target.clone();
+                    let st_attach = app_state.clone();
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_1p5()
+                        .rounded_md()
+                        .bg(palette.bg_code)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(format!(
+                                            "{} · {:?} (seq {})",
+                                            sess.session_id, sess.status, sess.head_seq
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "clients: {} · pending HITL: {}",
+                                            sess.attached_clients, sess.pending_hitl_count
+                                        )),
+                                ),
+                        )
+                        .when_some(target, |row, ipc_target| {
+                            row.child(
+                                Button::new(ElementId::Name(
+                                    format!("insp-sess-attach-{}", sess.session_id).into(),
+                                ))
+                                .xsmall()
+                                .outline()
+                                .label(if is_active { "Attached" } else { "Attach" })
+                                .on_click(move |_, _, cx| {
+                                    let entity = st_attach.clone();
+                                    let session_id = sid.clone();
+                                    let target_str = ipc_target.clone();
+                                    st_attach.update(cx, |_, cx| {
+                                        AppState::attach_discovered_session(
+                                            entity,
+                                            session_id,
+                                            target_str,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                        })
+                })),
+        )
+        // Live Gateway Usage & Request Monitor
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_1p5()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_title(
+                            &format!("GATEWAY USAGE & REQUESTS ({})", live_requests.len()),
+                            palette,
+                        ))
+                        .child(
+                            Button::new("insp-gw-usage-refresh")
+                                .outline()
+                                .xsmall()
+                                .label("Refresh")
+                                .on_click(move |_, _, cx| {
+                                    let entity = st_refresh_monitor.clone();
+                                    st_refresh_monitor.update(cx, |_, cx| {
+                                        AppState::refresh_gateway_providers(entity, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .children(live_usage_err.map(|err| {
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette.danger)
+                        .child(err)
+                }))
+                .when_some(live_usage, |this, report| {
+                    let reqs: u64 = report.buckets.iter().map(|b| b.requests).sum();
+                    let tin: u64 = report.buckets.iter().map(|b| b.tokens_in).sum();
+                    let tout: u64 = report.buckets.iter().map(|b| b.tokens_out).sum();
+                    this.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(palette.text_secondary)
+                            .child(format!(
+                                "buckets: {} · reqs: {} · tokens: {} in / {} out",
+                                report.buckets.len(),
+                                reqs,
+                                tin,
+                                tout
+                            )),
+                    )
+                })
+                .children(live_requests.into_iter().take(5).map(|req| {
+                    let model = req
+                        .actual_model
+                        .or(req.original_model)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let code = req
+                        .code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-".to_owned());
+                    let ms = req
+                        .latency
+                        .map(|l| format!("{l:.0}ms"))
+                        .unwrap_or_else(|| "-".to_owned());
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(format!(
+                            "{} · {} · HTTP {} ({}) · {:?}",
+                            req.provider, model, code, ms, req.status
+                        ))
+                })),
+        )
         // SQLite (rusqlite) Inspector
         .child(
             v_flex()

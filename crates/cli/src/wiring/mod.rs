@@ -19,6 +19,7 @@ pub mod llm;
 pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;
+mod stream_json;
 
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,7 @@ pub use daemon_bridge::exec_daemon;
 pub(crate) use debate::run_coordinated_group_debate;
 pub use eval_cmd::exec_eval;
 pub use exec_run::exec_run;
+pub use stream_json::exec_run_stream_json;
 pub(crate) use exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
 pub(crate) use external_exec::{build_external_sandbox_spec, execute_external_with_guards};
 #[allow(unused_imports)]

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "global_bypass_hosts": [
+    "github.com",
+    "*.github.com",
+    "*.githubusercontent.com",
+    "registry.npmjs.org",
+    "*.npmjs.org",
+    "*.npmjs.com",
+    "pypi.org",
+    "*.pypi.org",
+    "*.ubuntu.com",
+    "*.apple.com"
+  ],
+  "bypass_endpoints": [
+    {
+      "host": "api.anthropic.com",
+      "paths": ["/v1/models", "/v1/organizations"]
+    }
+  ],
+  "applications": []
+}

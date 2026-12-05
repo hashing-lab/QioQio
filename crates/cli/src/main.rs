@@ -101,12 +101,17 @@ async fn run_chat_or_print(
         resolved = format!("{extra}\n\n{resolved}");
     }
     run_args.prompt = resolved;
-    let outcome = wiring::exec_run(run_args).await?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    let outcome = if matches!(args.output_format, commands::PrintOutputFormat::StreamJson) {
+        wiring::exec_run_stream_json(run_args).await?
     } else {
-        println!("{}", outcome.final_output);
-    }
+        let outcome = wiring::exec_run(run_args).await?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        } else {
+            println!("{}", outcome.final_output);
+        }
+        outcome
+    };
     Ok(outcome.verified && matches!(outcome.termination, RunTermination::Completed))
 }
 
@@ -518,16 +523,35 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 &[],
                 None,
             )?;
-            let out = qioqio_cli::interactive::doctor::format_doctor_text(
-                qioqio_cli::i18n::Locale::EnUs,
-                &profile,
-                &qioqio_home,
-                &qioqio_cli::auth::scanner::ScannerEnv::from_env(),
-            );
-            println!("{out}");
+            let env = qioqio_cli::auth::scanner::ScannerEnv::from_env();
+            if args.json {
+                // Task C4: structured unified v0.8 diagnostics (pure JSON on
+                // stdout so callers can pipe it straight into a parser).
+                let report =
+                    qioqio_cli::interactive::doctor::gather_unified_doctor_report(&profile, &env);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let out = qioqio_cli::interactive::doctor::format_doctor_text(
+                    qioqio_cli::i18n::Locale::EnUs,
+                    &profile,
+                    &qioqio_home,
+                    &env,
+                );
+                println!("{out}");
+                let report =
+                    qioqio_cli::interactive::doctor::gather_unified_doctor_report(&profile, &env);
+                println!();
+                println!(
+                    "{}",
+                    qioqio_cli::interactive::doctor::render_unified_doctor_text(&report)
+                );
+            }
         }
         Some(Commands::Completion(args)) => {
             print!("{}", wiring::completion::generate_completion_script(args.shell));
+        }
+        Some(Commands::Auth(args)) => {
+            qioqio_cli::auth::auth_cli::exec_auth(args)?;
         }
     }
     Ok(true)

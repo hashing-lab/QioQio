@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>QioQio 能力协作助手</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="icons/icon-48.png" alt="QioQio" class="brand-logo" />
+          <div class="brand-meta">
+            <div class="brand-title">QioQio</div>
+            <div class="status-line">
+              <span id="site-pill" class="pill pill-muted">未在支持站点</span>
+              <span id="daemon-pill" class="pill pill-muted">未登录</span>
+            </div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-stop-agent" class="btn btn-xs btn-danger hidden" title="停止当前对话的 Agent 与本地工具">停止</button>
+          <button id="btn-refresh" class="icon-btn" title="刷新能力与页面状态" aria-label="刷新">↻</button>
+          <button id="btn-settings" class="icon-btn" title="连接设置" aria-label="连接设置">⚙</button>
+        </div>
+      </header>
+
+      <section id="settings-drawer" class="drawer hidden" aria-label="本地端口与账号设置">
+        <div class="drawer-title">本机连接设置</div>
+        <label class="field">
+          <span>本地服务端口</span>
+          <input id="cfg-port" type="number" min="1024" max="65535" value="18082" />
+        </label>
+        <div class="drawer-actions">
+          <button id="btn-save-port" class="btn btn-primary">保存端口</button>
+          <button id="btn-logout" class="btn btn-ghost">退出登录</button>
+          <button id="btn-close-cfg" class="btn btn-ghost">收起</button>
+        </div>
+      </section>
+
+      <div id="banner" class="banner hidden" role="status"></div>
+
+      <!-- Unauthenticated / One-Click Desktop Login View -->
+      <section id="login-view" class="login-view hidden">
+        <div class="login-card">
+          <img src="icons/icon-128.png" alt="QioQio" class="login-logo" />
+          <h1 class="login-title">一键登录 QioQio</h1>
+          <p class="login-desc">
+            点击下方按钮通过桌面端完成一键授权登录。
+          </p>
+
+          <div id="login-idle-actions" class="login-actions">
+            <button id="btn-oneclick-login" class="btn btn-primary btn-block">一键从桌面端登录</button>
+          </div>
+
+          <div id="login-waiting" class="login-waiting hidden">
+            <div class="waiting-text">请在弹出的 QioQio 桌面端窗口中点击「一键授权登录」…</div>
+            <div class="waiting-sub" id="waiting-countdown"></div>
+            <div class="waiting-actions">
+              <button id="btn-reopen-uri" class="btn btn-xs">重新唤起桌面端</button>
+              <button id="btn-cancel-login" class="btn btn-xs btn-ghost">取消</button>
+            </div>
+          </div>
+
+          <details class="port-details">
+            <summary>高级：自定义端口</summary>
+            <div class="port-row">
+              <input id="login-port" type="number" min="1024" max="65535" value="18082" />
+              <button id="btn-login-port-save" class="btn btn-xs">保存</button>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <div id="main-app" class="main-app">
+        <div id="workspace-bar" class="workspace-bar">
+          <div class="workspace-bar-info">
+            <span class="workspace-bar-label">工作目录</span>
+            <span id="workspace-label" class="workspace-bar-path" title="">未选择</span>
+          </div>
+          <button id="btn-pick-workspace" class="btn btn-sm" type="button">选择目录</button>
+        </div>
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="capabilities" role="tab" aria-selected="true">能力</button>
+          <button class="tab" data-tab="calls" role="tab" aria-selected="false">
+            调用 <span id="calls-badge" class="badge hidden">0</span>
+          </button>
+          <button class="tab" data-tab="history" role="tab" aria-selected="false">记录</button>
+        </nav>
+
+        <main class="content">
+          <!-- Tab 1: Capabilities -->
+          <section id="panel-capabilities" class="panel active">
+            <div class="toolbar">
+              <input id="cap-search" class="search-input" type="search" placeholder="搜索 Tool 或 Skill..." />
+              <button id="btn-select-common" class="btn btn-xs">常用</button>
+              <button id="btn-clear-selection" class="btn btn-xs btn-ghost">清空</button>
+            </div>
+
+            <div class="cap-scroll">
+              <div class="group-header">
+                <span>可用 Tools</span>
+                <span id="tools-count" class="muted">0</span>
+              </div>
+              <div id="tools-list" class="check-list"></div>
+
+              <div class="group-header">
+                <span>按需 Skills</span>
+                <span id="skills-count" class="muted">0</span>
+              </div>
+              <div id="skills-list" class="check-list"></div>
+            </div>
+
+            <footer class="sticky-footer">
+              <div class="footer-meta">
+                <span id="selected-summary">已选 0 项</span>
+                <span id="preamble-chars" class="muted"></span>
+              </div>
+              <div class="footer-actions">
+                <button id="btn-fill-preamble" class="btn btn-primary">填入输入框</button>
+                <button id="btn-copy-preamble" class="btn">复制声明</button>
+              </div>
+            </footer>
+          </section>
+
+          <!-- Tab 2: Detected Tool Calls & Approvals -->
+          <section id="panel-calls" class="panel">
+            <div class="toolbar">
+              <button id="btn-rescan" class="btn btn-xs">扫描当前回复</button>
+            </div>
+
+            <div id="run-progress-section" class="sub-section hidden">
+              <div class="group-header">
+                <span>执行进度</span>
+                <button id="btn-stop-agent-inline" class="btn btn-xs btn-danger">停止 Agent</button>
+              </div>
+              <div id="run-steps-list" class="card-list"></div>
+            </div>
+
+            <div id="approvals-section" class="sub-section hidden">
+              <div class="group-header"><span>待你审批</span></div>
+              <div id="approvals-list" class="card-list"></div>
+            </div>
+
+            <div id="calls-list" class="card-list"></div>
+
+            <details class="manual-box">
+              <summary>手动粘贴工具调用块</summary>
+              <textarea id="manual-call-input" rows="4" placeholder="粘贴包含 <<<QIOQIO_TOOL_CALL>>> 的文本..."></textarea>
+              <div class="manual-actions">
+                <button id="btn-parse-manual" class="btn btn-xs">解析</button>
+              </div>
+            </details>
+          </section>
+
+          <!-- Tab 3: Execution History -->
+          <section id="panel-history" class="panel">
+            <div class="toolbar">
+              <span class="muted small-note">最近执行记录</span>
+              <button id="btn-refresh-history" class="btn btn-xs">刷新</button>
+            </div>
+            <div id="history-list" class="card-list"></div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

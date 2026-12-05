@@ -1,0 +1,24 @@
+[package]
+name = "qioqio-app"
+version = "0.7.0"
+edition = "2024"
+authors = ["qioqio contributors"]
+description = "qioqio 桌面端（Tauri — legacy macOS shell, excluded from cross-platform workspace）"
+
+# tauri 约定的 lib 名，main.rs / mobile 入口都会引用
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+qioqio-core = { package = "qioqio-gateway-core", path = "../../crates/qioqio-core" }
+qioqio-platform = { path = "../../crates/qioqio-platform" }
+fs2 = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-log = "2"

@@ -6,11 +6,11 @@ use anyhow::{Result, bail};
 use qioqio_adapters::{NativeExecutor, NativeExecutorConfig};
 use qioqio_core::{
     AgentExecutor, AgentId, AgentRunOutcome, AgentTask, ChatMessage, EngineConfig, EventEnvelope,
-    EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry, FinishReason,
-    FollowUpTask, PluginManager, RunTermination, SessionId, SessionState, TaskId, TokenUsage,
-    ToolDispatcher, ToolRegistry, WorktreeMergeQueue,
+    EventId, EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry,
+    FinishReason, FollowUpTask, ModelStreamUpdate, PluginManager, RunTermination, SessionId,
+    SessionState, TaskId, TokenUsage, ToolDispatcher, ToolRegistry, WorktreeMergeQueue,
 };
-use qioqio_plugins::m10_safety_guard::HitlApprover;
+use qioqio_plugins::m10_safety_guard::{HitlApprover, Redactor};
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     MultiAgentOrchestratorPlugin, RosterExecutionRequest, TeamRosterPreset,
 };
@@ -20,15 +20,60 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::interactive::history::format_external_history_prompt;
 use crate::interactive::hitl::HitlUiRequest;
+use crate::interactive::stream_preview::StreamPreviews;
+use crate::interactive::stream_session::{ObservedSession, SessionObservation};
 use crate::mock_script::ScriptedMockLlm;
-use crate::policy::EventEnrichingSession;
+use crate::policy::{EventEnrichingSession, SecretRedactor};
 use crate::progress::ProgressReporter;
+use crate::wiring::exec_run::engine_config_for_profile;
 use crate::wiring::llm::RoleLlmWithGuard;
 use crate::wiring::{
     build_acp_executor, build_generic_cli_executor, build_llm_for_role,
     build_llm_for_role_with_guard, execute_external_with_guards, is_external_executor,
     make_agent_task, run_coordinated_group_debate, run_hybrid_orchestration,
 };
+
+/// Reuse the interactive preview redaction for headless native model updates.
+pub(crate) struct NativeStreamObserver(mpsc::UnboundedReceiver<SessionObservation>);
+
+impl NativeStreamObserver {
+    pub(crate) fn wrap(session: Arc<dyn SessionState>) -> (Arc<dyn SessionState>, Self) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Arc::new(ObservedSession::new(session, tx)), Self(rx))
+    }
+
+    pub(crate) async fn forward(
+        mut self,
+        mut finished: oneshot::Receiver<()>,
+        redactor: &SecretRedactor,
+        safety_redactor: &Redactor,
+        mut emit: impl FnMut(EventId, ModelStreamUpdate) -> Result<()>,
+    ) -> Result<()> {
+        let mut previews = StreamPreviews::default();
+        loop {
+            let observation = tokio::select! {
+                biased;
+                _ = &mut finished, if !self.0.is_closed() => {
+                    self.0.close();
+                    continue;
+                }
+                observation = self.0.recv() => observation,
+            };
+            match observation {
+                Some(SessionObservation::ModelStream { request_id, update }) => {
+                    if let Some(update) = previews
+                        .redact(&request_id, update, redactor, Some(safety_redactor))
+                        .await
+                    {
+                        emit(request_id, update)?;
+                    }
+                }
+                Some(SessionObservation::Persisted(_)) => {}
+                None => return Ok(()),
+            }
+        }
+    }
+}
 
 pub(crate) fn apply_profile_updates(
     profile: &mut ProfileConfig,
@@ -115,6 +160,10 @@ pub(crate) fn build_role_executors_with_guards(
     mock_script: Option<&Arc<ScriptedMockLlm>>,
     role_llms: &mut BTreeMap<String, RoleLlmWithGuard>,
 ) -> Result<BTreeMap<String, Arc<dyn AgentExecutor>>> {
+    let engine_config = EngineConfig {
+        compaction_token_threshold: profile.model.compaction_token_threshold,
+        ..engine_config.clone()
+    };
     let mut active_roles: BTreeSet<String> = ["planner", "worker", "reviewer"]
         .into_iter()
         .map(str::to_owned)
@@ -273,12 +322,7 @@ fn build_native_role_executor(rt: &TurnRuntime, role: &str) -> Result<Arc<dyn Ag
         if let (Some(plugins), Some(tool_registry)) =
             (&rt.base_ctx.plugin_manager, &rt.base_ctx.tool_registry)
         {
-            let m05 = &rt.profile.plugins.config.m05_context_hygiene;
-            let engine_config = EngineConfig {
-                compaction_message_threshold: m05.compaction_message_threshold,
-                compaction_keep_recent: m05.compaction_keep_recent,
-                compaction_target_tokens: m05.compaction_target_tokens,
-            };
+            let engine_config = engine_config_for_profile(&rt.profile);
             let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(
                 crate::policy::SafetyObservingDispatcher::new(
                     Arc::new(qioqio_tools::ToolScheduler::new()),
@@ -408,7 +452,8 @@ pub(crate) async fn execute_turn_once(
                     let agent_id = AgentId::from_string(rt.effective_default_role.clone());
                     let model = rt.profile.model.default_model.clone();
                     let ev_head = rt
-                        .enriching_session
+                        .base_ctx
+                        .session
                         .append_event(EventEnvelope::new(
                             None,
                             agent_id.clone(),

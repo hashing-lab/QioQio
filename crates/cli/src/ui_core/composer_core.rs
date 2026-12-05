@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+use unicode_width::UnicodeWidthStr;
+
 use crate::i18n::Locale;
 use crate::interactive::file_picker::list_workspace_files;
 
@@ -136,12 +139,13 @@ pub enum VimMode {
 
 /// Pure composer state machine: buffer + cursor + pills + history + popup.
 ///
-/// Cursor is a byte offset guaranteed to sit on a char boundary; row/col is
+/// Cursor is a byte offset on an extended grapheme boundary. Logical row/col is
 /// derived on demand for rendering.
 #[derive(Default)]
 pub struct ComposerCore {
     buffer: String,
     cursor: usize,
+    preferred_column: Option<usize>,
     pills: Vec<ComposerPill>,
     history: HistoryRing,
     popup: Option<PopupMenuModel>,
@@ -196,6 +200,7 @@ impl ComposerCore {
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.buffer = text.into();
         self.cursor = self.buffer.len();
+        self.preferred_column = None;
         self.pills.clear();
         self.popup = None;
         self.reverse_search = None;
@@ -234,7 +239,12 @@ impl ComposerCore {
     }
 
     pub fn reverse_search_backspace(&mut self) {
-        if let Some(rs) = self.reverse_search.as_mut() { rs.query.pop(); rs.match_index = 0; }
+        if let Some(rs) = self.reverse_search.as_mut() {
+            if let Some((start, _)) = rs.query.grapheme_indices(true).next_back() {
+                rs.query.truncate(start);
+            }
+            rs.match_index = 0;
+        }
     }
 
     pub fn reverse_search_accept(&mut self) -> bool {
@@ -248,6 +258,7 @@ impl ComposerCore {
             self.buffer = rs.saved_draft;
             self.cursor = rs.saved_cursor.min(self.buffer.len());
         }
+        self.preferred_column = None;
         true
     }
 
@@ -255,6 +266,7 @@ impl ComposerCore {
         let Some(rs) = self.reverse_search.take() else { return false };
         self.buffer = rs.saved_draft;
         self.cursor = rs.saved_cursor.min(self.buffer.len());
+        self.preferred_column = None;
         true
     }
 
@@ -298,25 +310,26 @@ impl ComposerCore {
         if self.is_vim_enabled() { self.vim_mode = VimMode::Insert; }
     }
 
-    /// Deletes the character at the cursor (Vim `x` / Delete key).
+    /// Deletes the grapheme at the cursor (Vim `x` / Delete key).
     pub fn delete_char_forward(&mut self) -> bool {
-        if self.cursor >= self.buffer.len() {
-            return false;
-        }
-        let Some(ch) = self.buffer[self.cursor..].chars().next() else {
+        let Some(end) = self
+            .grapheme_cursor()
+            .next_boundary(&self.buffer, 0)
+            .expect("full buffer")
+        else {
             return false;
         };
-        self.buffer.drain(self.cursor..self.cursor + ch.len_utf8());
-        self.refresh_completions();
+        self.buffer.drain(self.cursor..end);
+        self.refresh_after_edit();
         true
     }
 
-    /// Byte offset of the cursor (always on a char boundary).
+    /// Byte offset of the cursor (always on an extended grapheme boundary).
     pub fn cursor(&self) -> usize {
         self.cursor
     }
 
-    /// `(row, col)` in char units for rendering.
+    /// Logical row and Unicode scalar column for the renderer.
     pub fn cursor_row_col(&self) -> (usize, usize) {
         let before = &self.buffer[..self.cursor];
         let row = before.matches('\n').count();
@@ -349,7 +362,7 @@ impl ComposerCore {
     pub fn insert_char(&mut self, ch: char) {
         self.buffer.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
-        self.refresh_completions();
+        self.refresh_after_edit();
     }
 
     /// Inserts raw text at the cursor (CRLF/CR normalized to `\n`).
@@ -357,7 +370,7 @@ impl ComposerCore {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         self.buffer.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
-        self.refresh_completions();
+        self.refresh_after_edit();
     }
 
     /// Inserts an explicit newline (Enter key without submit intent).
@@ -388,27 +401,27 @@ impl ComposerCore {
         self.buffer.insert_str(self.cursor, &display);
         self.cursor += display.len();
         self.pills.push(ComposerPill { display: display.clone(), raw_text: normalized });
-        self.refresh_completions();
+        self.refresh_after_edit();
         Some(display)
     }
 
-    /// Backspace: capsule-aware, then `@<token>` block-aware, then plain char.
+    /// Backspace: capsule-aware, then `@<token>` block-aware, then one grapheme.
     /// Returns `true` when something was deleted.
     pub fn backspace(&mut self) -> bool {
         if self.try_backspace_pill() || try_backspace_at_block(&mut self.buffer, &mut self.cursor) {
-            self.refresh_completions();
+            self.refresh_after_edit();
             return true;
         }
-        if self.cursor == 0 {
+        let Some(start) = self
+            .grapheme_cursor()
+            .prev_boundary(&self.buffer, 0)
+            .expect("full buffer")
+        else {
             return false;
-        }
-        let prev = self.buffer[..self.cursor]
-            .chars()
-            .next_back()
-            .expect("cursor is on a char boundary");
-        self.buffer.remove(self.cursor - prev.len_utf8());
-        self.cursor -= prev.len_utf8();
-        self.refresh_completions();
+        };
+        self.buffer.drain(start..self.cursor);
+        self.cursor = start;
+        self.refresh_after_edit();
         true
     }
 
@@ -445,116 +458,138 @@ impl ComposerCore {
         true
     }
 
-    pub fn move_left(&mut self) -> bool {
-        let Some(prev) = self.buffer[..self.cursor].chars().next_back() else {
-            return false;
-        };
-        self.cursor -= prev.len_utf8();
+    fn grapheme_cursor(&self) -> GraphemeCursor {
+        GraphemeCursor::new(self.cursor, self.buffer.len(), true)
+    }
+
+    fn normalize_after_edit(&mut self) {
+        let mut cursor = self.grapheme_cursor();
+        // Inserting a joiner or deleting a separator can join clusters across
+        // the edit. Advance past the merged grapheme to keep the caret editable.
+        if !cursor.is_boundary(&self.buffer, 0).expect("full buffer") {
+            self.cursor = cursor
+                .next_boundary(&self.buffer, 0)
+                .expect("full buffer")
+                .expect("buffer end is a boundary");
+        }
+        self.preferred_column = None;
+    }
+
+    fn refresh_after_edit(&mut self) {
+        self.normalize_after_edit();
         self.refresh_completions();
-        true
     }
 
-    pub fn move_right(&mut self) -> bool {
-        if self.cursor >= self.buffer.len() {
-            return false;
-        }
-        let next = self.buffer[self.cursor..].chars().next().expect("cursor on boundary");
-        self.cursor += next.len_utf8();
-        self.refresh_completions();
-        true
-    }
-
-    /// Word-level jump left (alt+b style). Returns `true` when moved.
-    pub fn move_word_left(&mut self) -> bool {
-        let start = self.cursor;
-        let mut moved = false;
-        while let Some(prev) = self.buffer[..self.cursor].chars().next_back() {
-            if is_word_char(prev) {
-                break;
-            }
-            self.cursor -= prev.len_utf8();
-            moved = true;
-        }
-        while let Some(prev) = self.buffer[..self.cursor].chars().next_back() {
-            if !is_word_char(prev) {
-                break;
-            }
-            self.cursor -= prev.len_utf8();
-            moved = true;
-        }
-        if moved {
-            self.refresh_completions();
-        }
-        moved && self.cursor != start
-    }
-
-    /// Word-level jump right (alt+f style). Returns `true` when moved.
-    pub fn move_word_right(&mut self) -> bool {
-        let start = self.cursor;
-        let mut moved = false;
-        while let Some(next) = self.buffer[self.cursor..].chars().next() {
-            if is_word_char(next) {
-                break;
-            }
-            self.cursor += next.len_utf8();
-            moved = true;
-        }
-        while let Some(next) = self.buffer[self.cursor..].chars().next() {
-            if !is_word_char(next) {
-                break;
-            }
-            self.cursor += next.len_utf8();
-            moved = true;
-        }
-        if moved {
-            self.refresh_completions();
-        }
-        moved && self.cursor != start
-    }
-
-    /// Moves to the same char column on the previous line. Returns `true`.
-    pub fn move_line_up(&mut self) -> bool {
-        let (row, col) = self.cursor_row_col();
-        if row == 0 {
-            return false;
-        }
-        let starts = line_starts(&self.buffer);
-        let target_start = starts[row - 1];
-        let target_end = starts[row] - 1; // before the '\n'
-        self.cursor = char_col_to_byte(&self.buffer[target_start..target_end], col) + target_start;
-        self.refresh_completions();
-        true
-    }
-
-    /// Moves to the same char column on the next line. Returns `true`.
-    pub fn move_line_down(&mut self) -> bool {
-        let (row, col) = self.cursor_row_col();
-        let starts = line_starts(&self.buffer);
-        if row + 1 >= starts.len() {
-            return false;
-        }
-        let target_start = starts[row + 1];
-        let target_end = starts.get(row + 2).map_or(self.buffer.len(), |s| s - 1);
-        self.cursor = char_col_to_byte(&self.buffer[target_start..target_end], col) + target_start;
-        self.refresh_completions();
-        true
-    }
-
-    /// Home key: moves to the start of the current line (and stays at the
-    /// buffer start on the first line), mirroring the legacy TUI's `move_home`.
-    pub fn move_home(&mut self) -> bool {
-        let target = self.buffer[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+    fn move_cursor(&mut self, target: usize) -> bool {
         if target == self.cursor {
             return false;
         }
         self.cursor = target;
+        self.preferred_column = None;
         self.refresh_completions();
         true
+    }
+
+    pub fn move_left(&mut self) -> bool {
+        let target = self
+            .grapheme_cursor()
+            .prev_boundary(&self.buffer, 0)
+            .expect("full buffer");
+        target.is_some_and(|target| self.move_cursor(target))
+    }
+
+    pub fn move_right(&mut self) -> bool {
+        let target = self
+            .grapheme_cursor()
+            .next_boundary(&self.buffer, 0)
+            .expect("full buffer");
+        target.is_some_and(|target| self.move_cursor(target))
+    }
+
+    /// Word-level jump left (alt+b style). Returns `true` when moved.
+    pub fn move_word_left(&mut self) -> bool {
+        let mut clusters = self.buffer[..self.cursor].grapheme_indices(true).rev();
+        let target = clusters
+            .find(|(_, cluster)| cluster.chars().any(is_word_char))
+            .and_then(|_| clusters.find(|(_, cluster)| !cluster.chars().any(is_word_char)))
+            .map_or(0, |(index, cluster)| index + cluster.len());
+        self.move_cursor(target)
+    }
+
+    /// Word-level jump right (alt+f style). Returns `true` when moved.
+    pub fn move_word_right(&mut self) -> bool {
+        let mut clusters = self.buffer[self.cursor..].grapheme_indices(true);
+        let target = clusters
+            .find(|(_, cluster)| cluster.chars().any(is_word_char))
+            .and_then(|_| clusters.find(|(_, cluster)| !cluster.chars().any(is_word_char)))
+            .map_or(self.buffer.len(), |(index, _)| self.cursor + index);
+        self.move_cursor(target)
+    }
+
+    /// Moves to the closest grapheme boundary at or before the preferred
+    /// terminal column on the previous logical line. Returns `true` on move.
+    pub fn move_line_up(&mut self) -> bool {
+        self.move_line(-1)
+    }
+
+    /// Moves to the closest grapheme boundary at or before the preferred
+    /// terminal column on the next logical line. Returns `true` on move.
+    pub fn move_line_down(&mut self) -> bool {
+        self.move_line(1)
+    }
+
+    fn move_line(&mut self, offset: isize) -> bool {
+        let starts = line_starts(&self.buffer);
+        let row = starts.partition_point(|&start| start <= self.cursor) - 1;
+        let Some(target_row) = row
+            .checked_add_signed(offset)
+            .filter(|&r| r < starts.len())
+        else {
+            return false;
+        };
+        let preferred = self.preferred_column.unwrap_or_else(|| {
+            self.buffer[starts[row]..self.cursor]
+                .graphemes(true)
+                .map(UnicodeWidthStr::width)
+                .sum()
+        });
+        let target_start = starts[target_row];
+        let line = match starts.get(target_row + 1) {
+            Some(&next) => {
+                let line = &self.buffer[target_start..next - 1];
+                line.strip_suffix('\r').unwrap_or(line)
+            }
+            None => &self.buffer[target_start..],
+        };
+        let end = if line.is_ascii() {
+            char_col_to_byte(line, preferred)
+        } else {
+            let mut col = 0;
+            let mut end = 0;
+            for cluster in line.graphemes(true) {
+                col += cluster.width();
+                if col > preferred {
+                    break;
+                }
+                end += cluster.len();
+            }
+            end
+        };
+        self.move_cursor(target_start + end);
+        self.preferred_column = Some(preferred);
+        true
+    }
+
+    /// Home key: moves to the start of the current logical line.
+    pub fn move_home(&mut self) -> bool {
+        let target = self.buffer[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        self.move_cursor(target)
     }
 
     /// Moves the cursor to the very end (End key / submit-free navigation).
     pub fn move_to_end(&mut self) {
         self.cursor = self.buffer.len();
+        self.preferred_column = None;
         self.refresh_completions();
     }
 
@@ -568,8 +603,7 @@ impl ComposerCore {
             return false;
         };
         self.buffer = entry;
-        self.cursor = self.buffer.len();
-        self.refresh_completions();
+        self.move_to_end();
         true
     }
 
@@ -579,8 +613,7 @@ impl ComposerCore {
             return false;
         };
         self.buffer = entry;
-        self.cursor = self.buffer.len();
-        self.refresh_completions();
+        self.move_to_end();
         true
     }
 
@@ -693,6 +726,7 @@ impl ComposerCore {
         };
         self.buffer.replace_range(span.0..span.1, &replacement);
         self.cursor = span.0 + replacement.len();
+        self.normalize_after_edit();
         if kind == PopupKind::File && !is_dir_entry {
             // Committing a concrete file finishes completion and closes the drawer.
             self.popup = None;
@@ -739,6 +773,7 @@ impl ComposerCore {
         }
         let mut text = std::mem::take(&mut self.buffer);
         self.cursor = 0;
+        self.preferred_column = None;
         // Anchor every capsule on the un-expanded buffer, then splice from the
         // end so earlier offsets stay valid (and no nested label hijacks).
         let mut anchors: Vec<(usize, usize, String)> = self

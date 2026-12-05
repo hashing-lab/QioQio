@@ -1,0 +1,31 @@
+pytest — unit, gateway, and WebSocket tests
+==========================================
+
+Command: uv run --with 'pytest>=8' pytest -q
+Result: 35 passed
+Python: 3.13.18 (uv-managed); pytest >= 8
+
+--- run output ---
+...................................                                      [100%]
+
+--- collected test counts ---
+tests/test_gateway.py: 5
+tests/test_llm.py: 4
+tests/test_protocols.py: 10
+tests/test_routing.py: 4
+tests/test_websocket.py: 12
+
+
+WebSocket coverage (tests/test_websocket.py):
+  1. handshake and text streaming (101 + Accept + no extension)
+  2. tool call and multi-turn (function_call_output)
+  3. warmup generate:false (created + completed only)
+  4. ping/pong and close handshake
+  5. interrupt + response.incomplete + socket reuse
+  6. WebSocket -> HTTP SSE conversion
+  7. unmasked client frame rejected (1002)
+  8. frame helpers / RFC 6455 Accept
+  9. client close mid-stream and reconnect
+ 10. upstream provider failure -> response.failed, socket stays usable
+ 11. eight sequential turns, no state leak
+ 12. gateway SIGTERM during a stream exits; oversized frame rejected (1009)

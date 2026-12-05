@@ -1,0 +1,12 @@
+WebSocket transport conversion and cancellation
+==============================================
+
+Conditions: local gateways, delay=0.05s, test-only WS client, metadata-only logs.
+
+WS -> HTTP SSE, turn 1 event types: response.created, response.in_progress, response.output_item.added, response.function_call_arguments.delta, response.function_call_arguments.delta, response.function_call_arguments.delta, response.function_call_arguments.done, response.output_item.done, response.completed
+tool item: {"type": "function_call", "name": "exec_command", "call_id": "call_mock_53abd5319d223503cc0e497b", "arguments": "{\"cmd\":\"echo AGENT_ROUTER_TOOL_OK\"}"}
+WS -> HTTP SSE, turn 2 event types: response.created, response.in_progress, response.output_item.added, response.content_part.added, response.output_text.delta, response.output_text.delta, response.output_text.delta, response.output_text.delta, response.output_text.delta, response.output_text.delta, response.output_text.delta, response.output_text.delta, response.output_text.delta, response.output_text.done, response.content_part.done, response.output_item.done, response.completed
+turn 2 contains HTTP mock marker: True
+interrupt: first event = response.created id=resp_mock_f3530725fc710039669a5e16
+interrupt: tail event types = response.interrupt.accepted, response.incomplete
+interrupt: socket reused, status=completed

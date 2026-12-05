@@ -338,19 +338,16 @@ impl UiViewSnapshot {
 
 /// Live-streaming increments for the frontend's bottom dynamic region.
 ///
-/// `ThinkingDelta` / `TextDelta` belong to streaming transports: the current
-/// engine pipeline has no per-token delta source, so the bridge emits none of
-/// them until UI Phase 2 wires streaming through; the reasoning duration each
-/// turn is still measured and lands on the finalized
-/// [`SemanticBlock::ThinkingBlock`](crate::ui_core::SemanticBlock::ThinkingBlock)'s
-/// `elapsed_ms`.
+/// Native model updates arrive here during the response. A tool preview
+/// describes generation progress and the persisted tool events describe
+/// execution. The finalized assistant blocks come from validated responses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamingDelta {
     /// Incremental reasoning/thinking chunk.
     ThinkingDelta(String),
     /// Incremental assistant text chunk.
     TextDelta(String),
-    /// A tool call became active (or progressed) in the running turn.
+    /// A model is building a tool call, or a finalized call started execution.
     ToolCallProgress {
         call_id: String,
         tool_name: String,
@@ -366,6 +363,8 @@ pub enum StreamingDelta {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
     StreamingDelta(StreamingDelta),
+    /// The transient preview was finalized or discarded.
+    ClearStreamingPreview,
     CommitBlock(SemanticBlock),
     /// Full untruncated `ToolCall` / `Thinking` payload cached for the `Ctrl+O` inline drawer.
     OutputExpandable(ExpandableOutputEntry),

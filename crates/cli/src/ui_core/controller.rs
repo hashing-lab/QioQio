@@ -28,7 +28,7 @@ use crate::interactive::history::TranscriptKind;
 use crate::interactive::interception::format_interception_banner_plain;
 use crate::interactive::settings_persist::format_nl_diff_text;
 use crate::interactive::slash::{SlashCommand, SlashOutcome};
-use crate::ui_core::controller_loop::count_project_rule_files;
+use crate::ui_core::controller_loop::{ModelPreview, count_project_rule_files};
 use crate::ui_core::output_drawer::{ExpandableOutputEntry, ExpandableOutputKind};
 use crate::ui_core::protocol::{
     ApprovalDecision, ApprovalPrompt, ApprovalTier, AskUserPrompt, ConfirmKind, ConfirmPrompt,
@@ -100,6 +100,7 @@ pub(super) struct BridgeState {
     pub(super) context_window_tokens: u64,
     /// Local clock at the last observed `ModelRequest` (reasoning started).
     pub(super) thinking_start: Option<Instant>,
+    pub(super) model_preview: ModelPreview,
     /// Accumulated reasoning time across the active turn's model exchanges.
     pub(super) turn_thinking_ms: u64,
     /// Wall-clock start of the active session for the HUD stopwatch (`⏱`).
@@ -204,6 +205,10 @@ impl BridgeState {
                 // bare cancel flag can never take effect while it is pending.
                 // Dropping / failing the replies unblocks it fail-closed
                 // (same contract as `Quit` and the legacy TUI's Esc path).
+                if self.snapshot.turn_phase != TurnPhase::Idle {
+                    self.model_preview.cancel();
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
                 self.fail_close_turn_interactions("cancelled by operator");
                 let _ = self.controller.cancel_turn().await;
             }
@@ -510,6 +515,13 @@ impl BridgeState {
                     // the turn future was dropped mid-cancel) — fail-close it
                     // instead of leaving a resolvable ghost that could dial
                     // the phase back or grant a stale session scope.
+                    self.model_preview = ModelPreview::default();
+                    self.aggregator = ToolCallAggregator::default();
+                    self.thinking_start = None;
+                    for tool in &mut self.snapshot.tool_activity {
+                        tool.running = 0;
+                    }
+                    self.snapshot.subagent_activity.retain(|agent| !agent.running);
                     self.fail_close_turn_interactions("turn ended");
                     self.set_phase(TurnPhase::Idle);
                     self.sync_telemetry_counts().await;
@@ -563,6 +575,9 @@ impl BridgeState {
                 }
             }
             ControllerEvent::EventObserved(env) => self.handle_observed_event(&env),
+            ControllerEvent::ModelStream { request_id, update } => {
+                self.handle_model_stream(&request_id, update);
+            }
             ControllerEvent::MetricsUpdated(metrics) => {
                 self.snapshot.note_model(&metrics.model);
                 self.snapshot.note_input_tokens(metrics.usage.input_tokens, self.context_window_tokens);
@@ -586,6 +601,9 @@ impl BridgeState {
                 self.push_snapshot();
             }
             ControllerEvent::HistoryReplaced(entries) => {
+                self.model_preview = ModelPreview::default();
+                self.aggregator = ToolCallAggregator::default();
+                self.thinking_start = None;
                 self.snapshot.tool_activity.clear();
                 self.snapshot.subagent_activity.clear();
                 self.snapshot.todo_progress = None;

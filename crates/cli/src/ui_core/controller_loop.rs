@@ -1,11 +1,11 @@
 //! Event-envelope ingestion, `UiController::spawn` bridge loop, and `claude-hud`
 //! activity trackers for [`super::controller`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use anyhow::Result;
-use qioqio_core::EventEnvelope;
+use qioqio_core::{EventEnvelope, EventId, LlmStreamChunk, ModelStreamUpdate};
 use tokio::sync::{mpsc, watch};
 
 use crate::interactive::controller::{ControllerEvent, InteractiveSessionController};
@@ -19,7 +19,99 @@ use crate::ui_core::protocol::{
 };
 use crate::ui_core::semantic_blocks::{SemanticBlock, ToolCallAggregator, concise_tool_title};
 
+#[derive(Default)]
+pub(super) struct ModelPreview {
+    request_id: Option<EventId>,
+    tools: HashMap<usize, ToolPreview>,
+    emitted: bool,
+    suppress_until_idle: bool,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct ToolPreview {
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+impl ModelPreview {
+    fn finish(&mut self) -> bool {
+        self.request_id = None;
+        self.tools.clear();
+        std::mem::take(&mut self.emitted)
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.finish();
+        self.cancelled = true;
+    }
+
+    fn project(&mut self, delta: LlmStreamChunk) -> Option<StreamingDelta> {
+        if self.cancelled || self.suppress_until_idle {
+            return None;
+        }
+
+        let delta = match delta {
+            LlmStreamChunk::TextDelta(text) if !text.is_empty() => StreamingDelta::TextDelta(text),
+            LlmStreamChunk::ReasoningDelta(text) if !text.is_empty() => {
+                StreamingDelta::ThinkingDelta(text)
+            }
+            LlmStreamChunk::ToolCallDelta {
+                index,
+                call_id,
+                name,
+                arguments_delta,
+            } => {
+                let tool = self.tools.entry(index).or_default();
+                if call_id.is_some() {
+                    tool.call_id = call_id;
+                }
+                if name.is_some() {
+                    tool.name = name;
+                }
+                tool.arguments.push_str(&arguments_delta);
+                let tool_name = tool.name.as_ref()?.clone();
+                let concise_title = serde_json::from_str(&tool.arguments).map_or_else(
+                    |_| tool_name.clone(),
+                    |args| concise_tool_title(&tool_name, &args),
+                );
+                StreamingDelta::ToolCallProgress {
+                    call_id: tool.call_id.as_ref()?.clone(),
+                    tool_name,
+                    concise_title,
+                }
+            }
+            _ => return None,
+        };
+        self.emitted = true;
+        Some(delta)
+    }
+}
+
 impl BridgeState {
+    pub(super) fn handle_model_stream(&mut self, request_id: &EventId, update: ModelStreamUpdate) {
+        if self.model_preview.request_id.as_ref() != Some(request_id) {
+            return;
+        }
+        match update {
+            ModelStreamUpdate::Delta(delta) => {
+                if let Some(delta) = self.model_preview.project(delta) {
+                    self.emit(UiEvent::StreamingDelta(delta));
+                }
+            }
+            ModelStreamUpdate::Discard => {
+                self.model_preview.tools.clear();
+                // A provider retry can reuse this request ID. After a visible
+                // attempt is discarded, show only validated blocks for this turn.
+                if std::mem::take(&mut self.model_preview.emitted) {
+                    self.model_preview.suppress_until_idle = true;
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
+            }
+        }
+    }
+
     pub(super) fn handle_observed_event(&mut self, env: &EventEnvelope) {
         self.snapshot.session_elapsed_secs = self.session_started.elapsed().as_secs();
         match &env.payload {
@@ -37,9 +129,16 @@ impl BridgeState {
                 // Reasoning for this exchange started now (flush any earlier
                 // unpaired request defensively).
                 self.thinking_start.get_or_insert_with(Instant::now);
+                if self.model_preview.finish() {
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
+                self.model_preview.request_id = Some(env.id.clone());
                 self.push_snapshot();
             }
             qioqio_core::EventPayload::ModelResponse { model, usage, .. } => {
+                if self.model_preview.finish() {
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
                 self.snapshot.note_model(model);
                 self.snapshot.note_input_tokens(usage.input_tokens, self.context_window_tokens);
                 if let Some(start) = self.thinking_start.take() {
@@ -60,11 +159,13 @@ impl BridgeState {
                     self.set_phase(TurnPhase::RunningTool);
                 }
                 self.push_snapshot();
-                self.emit(UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
-                    call_id: call_id.as_str().to_owned(),
-                    tool_name: tool_name.clone(),
-                    concise_title: title,
-                }));
+                if !self.model_preview.cancelled {
+                    self.emit(UiEvent::StreamingDelta(StreamingDelta::ToolCallProgress {
+                        call_id: call_id.as_str().to_owned(),
+                        tool_name: tool_name.clone(),
+                        concise_title: title,
+                    }));
+                }
             }
             qioqio_core::EventPayload::ToolResult {
                 call_id,
@@ -142,6 +243,7 @@ impl UiController {
             pre_approval_phase: TurnPhase::Streaming,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             thinking_start: None,
+            model_preview: ModelPreview::default(),
             turn_thinking_ms: 0,
             session_started: Instant::now(),
             last_confirmed_effort: None,

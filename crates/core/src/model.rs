@@ -372,6 +372,14 @@ pub enum LlmStreamChunk {
 
 pub type LlmStream = tokio::sync::mpsc::Receiver<CoreResult<LlmStreamChunk>>;
 
+/// A live update for a model request. Only an accepted response goes to the event log.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ModelStreamUpdate {
+    Delta(LlmStreamChunk),
+    Discard,
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn provider_id(&self) -> &str;
