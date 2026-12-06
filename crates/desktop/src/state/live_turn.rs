@@ -170,7 +170,59 @@ impl LiveTurnHandle {
     }
 }
 
-/// Locates the `qioqio-harness` CLI binary (`QIOQIO_HARNESS_BIN` > sibling of current exe > PATH).
+/// Builds a macOS/Linux GUI-safe `PATH` that preserves the existing `PATH` while appending
+/// standard user/Homebrew/Cargo/nvm binary locations that macOS Finder/Dock launches omit.
+#[must_use]
+pub fn enriched_gui_path() -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Ok(existing) = std::env::var("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    if let Some(ref h) = home {
+        for rel in [".cargo/bin", ".local/bin", ".npm-global/bin"] {
+            let p = h.join(rel);
+            if p.is_dir() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        let nvm_dir = h.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+            let mut node_bins: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            node_bins.sort();
+            if let Some(latest) = node_bins.pop()
+                && !dirs.contains(&latest)
+            {
+                dirs.push(latest);
+            }
+        }
+    }
+    for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        let p = PathBuf::from(sys);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    std::env::join_paths(dirs)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_default())
+}
+
+/// Locates the `qioqio-harness` CLI binary (`QIOQIO_HARNESS_BIN` > sibling of current exe >
+/// `PATH` > standard macOS/Linux user & Homebrew bin directories).
 #[must_use]
 pub fn find_qioqio_harness_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("QIOQIO_HARNESS_BIN") {
@@ -187,12 +239,10 @@ pub fn find_qioqio_harness_bin() -> Option<PathBuf> {
             return Some(sibling);
         }
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("qioqio-harness");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    for dir in std::env::split_paths(&enriched_gui_path()) {
+        let candidate = dir.join("qioqio-harness");
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None
@@ -355,7 +405,8 @@ pub fn spawn_live_harness_turn(
 
     rt.spawn(async move {
         let mut cmd = Command::new(&harness_bin);
-        cmd.arg("chat")
+        cmd.env("PATH", enriched_gui_path())
+            .arg("chat")
             .arg("--print")
             .arg("--output-format")
             .arg("stream-json")
