@@ -279,7 +279,7 @@ pub fn run_desktop_app() {
     }
     let initial_theme = store.config.theme_mode;
 
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let app = gpui_kit::application().with_assets(crate::ui::brand_icons::QioQioAssets);
     app.on_reopen(|cx| {
         open_or_activate_main_window(cx);
     });

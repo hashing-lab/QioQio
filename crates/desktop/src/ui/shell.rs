@@ -127,6 +127,7 @@ pub struct DesktopShell {
     remote_ws_url_input: Entity<InputState>,
     remote_ws_token_input: Entity<InputState>,
     blackboard_note_input: Entity<InputState>,
+    model_search_input: Entity<InputState>,
     last_applied_dark: Option<bool>,
     last_applied_font_size: Option<f32>,
     _subscriptions: Vec<Subscription>,
@@ -180,6 +181,8 @@ impl DesktopShell {
         let blackboard_note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("key=value (append Blackboard note)")
         });
+        let model_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
 
         let mut subs = Vec::new();
 
@@ -290,6 +293,21 @@ impl DesktopShell {
             },
         ));
 
+        let st_mdl_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &model_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_mdl_search.update(cx, |s, cx| {
+                        s.store.model_picker_query = q;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
         app_state.update(cx, |s, cx| {
             s.refresh_live_git_diff(cx);
             s.refresh_env_self_check(cx);
@@ -315,6 +333,7 @@ impl DesktopShell {
             remote_ws_url_input,
             remote_ws_token_input,
             blackboard_note_input,
+            model_search_input,
             last_applied_dark: None,
             last_applied_font_size: None,
             _subscriptions: subs,
@@ -531,6 +550,7 @@ impl Render for DesktopShell {
                 .child(render_composer(
                     &self.app_state,
                     &self.composer_input,
+                    &self.model_search_input,
                     &palette,
                     window,
                     cx,
@@ -544,6 +564,7 @@ impl Render for DesktopShell {
                 .overflow_hidden()
                 .child(render_messages_timeline(
                     &self.app_state,
+                    &self.composer_input,
                     &self.timeline_scroll,
                     &palette,
                     window,
@@ -552,6 +573,7 @@ impl Render for DesktopShell {
                 .child(render_composer(
                     &self.app_state,
                     &self.composer_input,
+                    &self.model_search_input,
                     &palette,
                     window,
                     cx,
