@@ -1,6 +1,7 @@
 //! `qioqio-desktop` — Pure Rust GPUI unified desktop workbench for QioQio.
 
 pub mod domain;
+pub mod i18n;
 pub mod infra;
 pub mod state;
 pub mod theme;

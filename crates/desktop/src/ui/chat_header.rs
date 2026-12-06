@@ -25,6 +25,7 @@ pub fn render_chat_header(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let primary_mode = store.primary_mode;
     let rail_open = store.rail_open;
     let sidebar_open = store.sidebar_open;
@@ -85,9 +86,9 @@ pub fn render_chat_header(
         .is_some_and(|st| matches!(st.system_proxy.state, qioqio_contract::api::HealthState::Ok));
     let sub_title = match primary_mode {
         PrimaryMode::Workspace => None,
-        PrimaryMode::Resources => Some(store.resources_tab.label()),
-        PrimaryMode::Integrations => Some(store.integrations_tab.label()),
-        PrimaryMode::Settings => Some(store.settings_tab.label()),
+        PrimaryMode::Resources => Some(store.resources_tab.label_for(locale)),
+        PrimaryMode::Integrations => Some(store.integrations_tab.label_for(locale)),
+        PrimaryMode::Settings => Some(store.settings_tab.label_for(locale)),
     };
 
     let project_name = store
@@ -319,7 +320,7 @@ pub fn render_chat_header(
                                 div()
                                     .text_size(palette.fs(13.0))
                                     .text_color(palette.text_muted)
-                                    .child(primary_mode.label()),
+                                    .child(primary_mode.label_for(locale)),
                             )
                             .child(
                                 div()

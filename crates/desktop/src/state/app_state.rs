@@ -7,6 +7,7 @@ use gpui_kit::Context;
 use uuid::Uuid;
 
 use crate::domain::*;
+use crate::i18n::{LanguagePreference, Locale, UiText, t};
 use crate::infra::config::{
     DesktopConfig, RemoteDaemonProfile, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowCloseBehavior,
 };
@@ -88,11 +89,15 @@ pub enum PrimaryMode {
 
 impl PrimaryMode {
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Workspace => "Workspace",
-            Self::Resources => "Resources",
-            Self::Integrations => "Integrations",
-            Self::Settings => "Settings",
+            Self::Workspace => t(locale, UiText::ModeWorkspace),
+            Self::Resources => t(locale, UiText::ModeResources),
+            Self::Integrations => t(locale, UiText::ModeIntegrations),
+            Self::Settings => t(locale, UiText::ModeSettings),
         }
     }
 }
@@ -109,10 +114,14 @@ impl ResourcesTab {
     pub const ALL: [Self; 3] = [Self::Providers, Self::Routing, Self::Usage];
 
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Providers => "Providers & Accounts",
-            Self::Routing => "Models & Routing",
-            Self::Usage => "Usage & Cost",
+            Self::Providers => t(locale, UiText::TabProviders),
+            Self::Routing => t(locale, UiText::TabModelsRouting),
+            Self::Usage => t(locale, UiText::TabUsageCost),
         }
     }
 }
@@ -135,11 +144,17 @@ impl IntegrationsTab {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Agents => "External Agents",
-            Self::Capabilities => "Skills & MCP",
-            Self::Browser => "Browser Extension",
-            Self::Endpoints => "Endpoints & Bypass",
+        self.label_for(Locale::EnUs)
+    }
+
+    pub fn label_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Agents, _) => t(locale, UiText::TabExternalAgents),
+            (Self::Capabilities, _) => t(locale, UiText::TabSkillsMcp),
+            (Self::Browser, Locale::ZhCn) => "浏览器扩展",
+            (Self::Browser, Locale::EnUs) => "Browser Extension",
+            (Self::Endpoints, Locale::ZhCn) => "端点与绕过",
+            (Self::Endpoints, Locale::EnUs) => "Endpoints & Bypass",
         }
     }
 }
@@ -167,13 +182,21 @@ impl SettingsTab {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::General | Self::Appearance => "General & Appearance",
-            Self::Environment => "Environment & Check",
-            Self::Gateway => "Security & Approvals",
-            Self::Models => "Network & Service",
-            Self::GitWorktrees => "Workspace & Git",
-            Self::StorageToml => "Diagnostics & Advanced",
+        self.label_for(Locale::EnUs)
+    }
+
+    pub fn label_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::General | Self::Appearance, _) => t(locale, UiText::SettingsGeneralTitle),
+            (Self::Environment, _) => t(locale, UiText::TabEnvironment),
+            (Self::Gateway, Locale::ZhCn) => "安全与审批",
+            (Self::Gateway, Locale::EnUs) => "Security & Approvals",
+            (Self::Models, Locale::ZhCn) => "网络与服务",
+            (Self::Models, Locale::EnUs) => "Network & Service",
+            (Self::GitWorktrees, Locale::ZhCn) => "工作区与 Git",
+            (Self::GitWorktrees, Locale::EnUs) => "Workspace & Git",
+            (Self::StorageToml, Locale::ZhCn) => "诊断与高级",
+            (Self::StorageToml, Locale::EnUs) => "Diagnostics & Advanced",
         }
     }
 }
@@ -910,6 +933,32 @@ impl DesktopStore {
             self.active_agent_backend
         };
         self.acp_config_options.insert(backend, options);
+    }
+
+    /// Returns the currently resolved active UI locale (`QIOQIO_LANG` / OS locale when `System`).
+    #[must_use]
+    pub fn active_locale(&self) -> Locale {
+        self.config.language.resolve()
+    }
+
+    /// Switches UI language preference immediately and persists it to `desktop.toml`.
+    pub fn set_language(&mut self, pref: LanguagePreference) {
+        self.config.language = pref;
+        let _ = self.config.save(&self.config_path);
+        let loc = pref.resolve();
+        let detail = match pref {
+            LanguagePreference::System => format!(
+                "{} ({})",
+                t(loc, UiText::SettingsLanguageSystem),
+                loc.native_name()
+            ),
+            LanguagePreference::EnUs | LanguagePreference::ZhCn => loc.native_name().to_owned(),
+        };
+        self.push_toast(
+            ToastLevel::Info,
+            t(loc, UiText::ToastLangSwitched),
+            Some(detail),
+        );
     }
 
     /// Persists the interface font size (`14.0..=20.0`, default `16.0`) and keeps code font size proportional.

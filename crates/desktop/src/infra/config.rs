@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     DiffViewMode, PresetId, ReasoningEffort, ThemePreference, UiDensity, WorkMode,
 };
+use crate::i18n::LanguagePreference;
 use crate::infra::http_client::GatewayEndpointConfig;
 
 pub const UI_FONT_SIZE_MIN: f32 = 14.0;
@@ -55,6 +56,8 @@ pub struct RemoteDaemonProfile {
 pub struct DesktopConfig {
     #[serde(default)]
     pub config_schema_version: u32,
+    #[serde(default)]
+    pub language: LanguagePreference,
     pub theme_mode: ThemePreference,
     pub accent_hex: String,
     pub density: UiDensity,
@@ -99,6 +102,7 @@ impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             config_schema_version: CURRENT_DESKTOP_CONFIG_VERSION,
+            language: LanguagePreference::System,
             theme_mode: ThemePreference::System,
             accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,

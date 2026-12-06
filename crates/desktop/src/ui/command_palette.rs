@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{PresetId, RightDockTab};
+use crate::i18n::{LanguagePreference, UiText, t};
 use crate::infra::config::DesktopConfig;
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
@@ -40,6 +41,9 @@ pub fn render_command_palette(
     let st_compare = app_state.clone();
     let st_term = app_state.clone();
     let st_dev = app_state.clone();
+    let st_lang_zh = app_state.clone();
+    let st_lang_en = app_state.clone();
+    let locale = store.active_locale();
     let st_theme = app_state.clone();
 
     div()
@@ -302,6 +306,34 @@ pub fn render_command_palette(
                                     move |cx| {
                                         st_dev.update(cx, |s, cx| {
                                             s.store.toggle_right_dock(RightDockTab::DevPanel);
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-lang-zh",
+                                    LucideIcon::Globe,
+                                    t(locale, UiText::PaletteSwitchLangZh),
+                                    "实时切换界面至简体中文（自动写入 desktop.toml）",
+                                    palette,
+                                    move |cx| {
+                                        st_lang_zh.update(cx, |s, cx| {
+                                            s.store.set_language(LanguagePreference::ZhCn);
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-lang-en",
+                                    LucideIcon::Globe,
+                                    t(locale, UiText::PaletteSwitchLangEn),
+                                    "Switch interface immediately to English (saved to desktop.toml)",
+                                    palette,
+                                    move |cx| {
+                                        st_lang_en.update(cx, |s, cx| {
+                                            s.store.set_language(LanguagePreference::EnUs);
                                             s.store.command_palette_open = false;
                                             cx.notify();
                                         });

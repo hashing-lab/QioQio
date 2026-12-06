@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{Project, RightDockTab, SessionStatus, SidebarViewMode, Thread, ToastLevel};
+use crate::i18n::{UiText, t};
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
@@ -43,6 +44,7 @@ pub fn render_sidebar(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let rail_open = store.rail_open;
     let radii = window_corner_radii(window, cx);
     let query = store.sidebar_search.trim().to_ascii_lowercase();
@@ -159,7 +161,7 @@ pub fn render_sidebar(
                                     .text_size(palette.fs(13.0))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
-                                    .child("Workspace"),
+                                    .child(t(locale, UiText::ModeWorkspace)),
                             ),
                     )
                     .child(
@@ -322,7 +324,7 @@ pub fn render_sidebar(
                                 } else {
                                     palette.text_muted
                                 })
-                                .child("Threads"),
+                                .child(t(locale, UiText::SidebarThreads)),
                         )
                         .test_support(),
                 )
@@ -380,7 +382,7 @@ pub fn render_sidebar(
                                 } else {
                                     palette.text_muted
                                 })
-                                .child("Projects"),
+                                .child(t(locale, UiText::SidebarProjects)),
                         )
                         .test_support(),
                 ),
@@ -605,7 +607,7 @@ pub fn render_sidebar(
                                             .text_size(palette.fs(10.5))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_muted)
-                                            .child("Projects"),
+                                            .child(t(locale, UiText::SidebarProjects)),
                                     )
                                     .child(
                                         div()

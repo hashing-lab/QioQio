@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 
 use crate::domain::ToastLevel;
+use crate::i18n::{UiText, t};
 use crate::state::AppState;
 use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
@@ -21,6 +22,7 @@ pub fn render_welcome_view(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let expanded = store.onboarding_agents_expanded;
     let enabled_agents = store.onboarding_enabled_agents.clone();
     let import_checked = store.onboarding_import_projects;
@@ -64,13 +66,13 @@ pub fn render_welcome_view(
                                 .text_size(palette.fs(22.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child("Welcome to QioQio Code"),
+                                .child(t(locale, UiText::WelcomeTitle)),
                         )
                         .child(
                             div()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
-                                .child("Setting up your local multi-agent desktop workbench."),
+                                .child(t(locale, UiText::WelcomeSub)),
                         ),
                 )
                 // Row 1: Agents
@@ -88,7 +90,7 @@ pub fn render_welcome_view(
                                 .flex_shrink_0()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
-                                .child("Agents"),
+                                .child(t(locale, UiText::WelcomeAgentsLabel)),
                         )
                         .child(
                             v_flex()
