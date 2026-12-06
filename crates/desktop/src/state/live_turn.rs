@@ -713,6 +713,48 @@ pub fn load_workspace_blackboard_entries(
     by_key.into_values().collect()
 }
 
+/// Appends one user-authored entry to the workspace or session `blackboard.jsonl` store.
+pub fn append_workspace_blackboard_entry(
+    workdir: Option<&Path>,
+    session_dir: Option<&Path>,
+    key: &str,
+    value: &str,
+) -> Result<PathBuf, String> {
+    let clean_key = key.trim();
+    let clean_val = value.trim();
+    if clean_key.is_empty() {
+        return Err("Blackboard key cannot be empty".to_owned());
+    }
+    let path = if let Some(wd) = workdir {
+        wd.join(".qioqio").join("blackboard.jsonl")
+    } else if let Some(sd) = session_dir {
+        sd.join("blackboard.jsonl")
+    } else {
+        return Err("No active workspace or session directory".to_owned());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    let line = serde_json::json!({
+        "key": clean_key,
+        "owner": "user",
+        "status": "active",
+        "value": clean_val,
+        "ts": chrono::Utc::now().to_rfc3339(),
+    })
+    .to_string();
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("failed opening {}: {e}", path.display()))?;
+    writeln!(file, "{line}")
+        .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Snapshot parsed from `qioqio-harness doctor --json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessDoctorSnapshot {
@@ -919,5 +961,22 @@ mod tests {
         assert_eq!(entries[1].key, "plan/step1");
         assert_eq!(entries[1].status, "done");
         assert_eq!(entries[1].preview, "verified");
+
+        let written = append_workspace_blackboard_entry(
+            None,
+            Some(dir.path()),
+            "note/review",
+            "Check macOS keychain roundtrip",
+        )
+        .expect("append bb");
+        assert_eq!(written, bb_path);
+        let after = load_workspace_blackboard_entries(None, Some(dir.path()));
+        assert_eq!(after.len(), 3);
+        let note = after
+            .iter()
+            .find(|e| e.key == "note/review")
+            .expect("appended note");
+        assert_eq!(note.owner, "user");
+        assert_eq!(note.preview, "Check macOS keychain roundtrip");
     }
 }

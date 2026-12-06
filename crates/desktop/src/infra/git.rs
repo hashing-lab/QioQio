@@ -36,7 +36,7 @@ pub fn resolve_existing_dir(raw: &str) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// Detects the current Git branch for `dir`, returning `"main"` if not a Git repo.
+/// Detects the current Git branch for `dir` (including unborn branches right after `git init`).
 #[must_use]
 pub fn detect_git_branch(dir: &Path) -> Option<String> {
     let out = Command::new("git")
@@ -45,10 +45,22 @@ pub fn detect_git_branch(dir: &Path) -> Option<String> {
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()?;
-    if !out.status.success() {
+    if out.status.success() {
+        let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !branch.is_empty() {
+            return Some(branch);
+        }
+    }
+    let sym = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !sym.status.success() {
         return None;
     }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let branch = String::from_utf8_lossy(&sym.stdout).trim().to_string();
     (!branch.is_empty()).then_some(branch)
 }
 
@@ -933,6 +945,86 @@ pub fn git_restore_checkpoint(repo_dir: &Path, git_ref: &str) -> Result<Option<S
     Ok(backup_sha)
 }
 
+/// Initializes a brand-new real local Git repository under `parent_dir/<slug>` with an initial
+/// `README.md` so Command Palette `New project` never creates fake mock paths.
+pub fn git_init_new_project(parent_dir: &Path, raw_name: &str) -> Result<PathBuf, String> {
+    let clean: String = raw_name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let slug = if clean.is_empty() {
+        format!(
+            "qioqio-project-{}",
+            &uuid::Uuid::new_v4().to_string()[..6]
+        )
+    } else {
+        clean
+    };
+    let target = parent_dir.join(&slug);
+    std::fs::create_dir_all(&target)
+        .map_err(|e| format!("failed creating {}: {e}", target.display()))?;
+    let init = Command::new("git")
+        .arg("-C")
+        .arg(&target)
+        .args(["init", "-b", "main"])
+        .output()
+        .map_err(|e| format!("failed running git init: {e}"))?;
+    if !init.status.success() {
+        let stderr = String::from_utf8_lossy(&init.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "git init failed".to_owned()
+        } else {
+            stderr
+        });
+    }
+    let readme = target.join("README.md");
+    if !readme.exists() {
+        let _ = std::fs::write(&readme, format!("# {slug}\n"));
+    }
+    Ok(target)
+}
+
+/// Lists recent Git commits `(short_sha, subject)` for real `#` context mentions in Composer.
+#[must_use]
+pub fn git_recent_commits(repo_dir: &Path, limit: usize) -> Vec<(String, String)> {
+    let out = match Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args([
+            "log",
+            &format!("-n{limit}"),
+            "--format=%h%x09%s",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (sha, subj) = line.split_once('\t')?;
+            let sha = sha.trim();
+            let subj = subj.trim();
+            if sha.is_empty() {
+                None
+            } else {
+                Some((sha.to_owned(), subj.to_owned()))
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1252,34 @@ mod tests {
             std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
             "v2-checkpoint\n"
         );
+    }
+
+    #[test]
+    fn initializes_new_git_project_and_lists_recent_commits() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let created = git_init_new_project(base.path(), "Demo App!").expect("init");
+        assert!(created.ends_with("demo-app"));
+        assert!(created.join("README.md").is_file());
+        assert_eq!(detect_git_branch(&created).as_deref(), Some("main"));
+
+        for args in [
+            &["config", "user.email", "test@qioqio.local"][..],
+            &["config", "user.name", "QioQio Test"],
+            &["add", "README.md"],
+            &["commit", "-m", "chore: initial readme"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&created)
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success()
+            );
+        }
+        let commits = git_recent_commits(&created, 5);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].1, "chore: initial readme");
     }
 }

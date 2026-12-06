@@ -123,13 +123,15 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "src-new",
                                     LucideIcon::FolderPlus,
-                                    "New project",
-                                    "Start a new Git repository from a name",
+                                    "New Git project",
+                                    "Type a project name above and click to run `git init` in ~/qioqio-projects/",
                                     palette,
                                     move |cx| {
                                         st_new_proj.update(cx, |s, cx| {
-                                            s.store.add_mock_project();
+                                            let name = s.store.command_palette_query.clone();
+                                            s.store.create_new_git_project(&name);
                                             s.store.command_palette_open = false;
+                                            s.refresh_live_git_diff(cx);
                                             cx.notify();
                                         });
                                     },

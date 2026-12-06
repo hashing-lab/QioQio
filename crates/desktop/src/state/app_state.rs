@@ -13,10 +13,10 @@ use crate::infra::config::{
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
     WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
-    git_commit_staged, git_create_checkpoint, git_list_branches, git_push_and_smart_pr,
-    git_restore_checkpoint, git_stage_file, git_stage_hunk, git_worktree_add,
-    git_worktree_merge_into_base, git_worktree_remove, inspect_workspace_git,
-    list_workspace_files, resolve_existing_dir,
+    git_commit_staged, git_create_checkpoint, git_init_new_project, git_list_branches,
+    git_push_and_smart_pr, git_recent_commits, git_restore_checkpoint, git_stage_file,
+    git_stage_hunk, git_worktree_add, git_worktree_merge_into_base, git_worktree_remove,
+    inspect_workspace_git, list_workspace_files, resolve_existing_dir,
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
@@ -32,9 +32,10 @@ use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
     AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, HarnessDoctorSnapshot,
-    LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, SessionEventSummary, find_qioqio_harness_bin,
-    load_thread_session_events, load_workspace_blackboard_entries, rollback_thread_session_to,
-    run_harness_doctor_blocking, spawn_live_harness_turn,
+    LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, SessionEventSummary,
+    append_workspace_blackboard_entry, find_qioqio_harness_bin, load_thread_session_events,
+    load_workspace_blackboard_entries, rollback_thread_session_to, run_harness_doctor_blocking,
+    spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
@@ -204,6 +205,7 @@ pub struct DesktopStore {
     pub workspace_files: Vec<String>,
     pub local_skills: Vec<LocalSkillInfo>,
     pub git_branches: Vec<String>,
+    pub recent_git_commits: Vec<(String, String)>,
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
     pub active_agent_backend: AgentBackend,
@@ -470,6 +472,7 @@ impl DesktopStore {
             workspace_files: Vec::new(),
             local_skills: discover_local_skills(None),
             git_branches: Vec::new(),
+            recent_git_commits: Vec::new(),
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
             active_agent_backend: AgentBackend::Native,
@@ -998,6 +1001,62 @@ impl DesktopStore {
     pub fn refresh_local_skills(&mut self) {
         let wd = self.active_workdir();
         self.local_skills = discover_local_skills(wd.as_deref());
+        self.recent_git_commits = wd
+            .as_deref()
+            .map(|d| git_recent_commits(d, 10))
+            .unwrap_or_default();
+    }
+
+    /// Appends a `key=value` (or free-form note) entry into the workspace/session `blackboard.jsonl`.
+    pub fn add_blackboard_note(&mut self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let (key, val) = if let Some((k, v)) = trimmed.split_once('=') {
+            (k.trim().to_owned(), v.trim().to_owned())
+        } else {
+            let stamp = Utc::now().format("%H%M%S");
+            (format!("note/{stamp}"), trimmed.to_owned())
+        };
+        let wd = self.active_workdir();
+        let sd = self.active_thread_session_dir();
+        match append_workspace_blackboard_entry(wd.as_deref(), sd.as_deref(), &key, &val) {
+            Ok(_) => {
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("Blackboard updated: {key}"),
+                    Some(val),
+                );
+                true
+            }
+            Err(err) => {
+                self.push_toast(ToastLevel::Warning, "Blackboard write failed", Some(err));
+                false
+            }
+        }
+    }
+
+    /// Creates a real new local Git repository under `$QIOQIO_HOME/projects/<name>` (or
+    /// `~/qioqio-projects/<name>`) and opens it directly in the workspace.
+    pub fn create_new_git_project(&mut self, raw_name: &str) {
+        let base_dir = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| PathBuf::from(h).join("qioqio-projects"))
+            .unwrap_or_else(|| DesktopConfig::desktop_home_dir().join("projects"));
+        match git_init_new_project(&base_dir, raw_name) {
+            Ok(dir) => {
+                self.add_project_from_path(&dir);
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastLevel::Error,
+                    "Failed creating Git project",
+                    Some(err),
+                );
+            }
+        }
     }
 
     /// Saves a remote daemon WebSocket target (never writes plaintext tokens into `desktop.toml`).

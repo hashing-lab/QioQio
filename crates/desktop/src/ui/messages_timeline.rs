@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use crate::domain::*;
+use crate::infra::config::DesktopConfig;
 use crate::infra::markdown::{MarkdownBlock, TextSpan, parse_markdown};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::AppState;
@@ -370,18 +371,127 @@ pub fn render_empty_hero_header(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let has_project = store.active_project().is_some();
     let project_name = store
         .active_project()
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "workspace".to_string());
-    let quick_chips = [
-        ("Streaming turn", PresetId::ActiveStreamingTurn),
-        ("Tool storm", PresetId::ToolExecutionStorm),
-        ("High-risk approval", PresetId::PendingHighRiskApproval),
-        ("Plan review", PresetId::PlanModeReview),
-        ("Multi-file diff", PresetId::MultiFileDiffAndCheckpoints),
-    ];
+    let dev_mock = DesktopConfig::dev_mock_enabled();
     let st_scratch = app_state.clone();
+
+    let action_chips: AnyElement = if dev_mock {
+        let quick_chips = [
+            ("Streaming turn", PresetId::ActiveStreamingTurn),
+            ("Tool storm", PresetId::ToolExecutionStorm),
+            ("High-risk approval", PresetId::PendingHighRiskApproval),
+            ("Plan review", PresetId::PlanModeReview),
+            ("Multi-file diff", PresetId::MultiFileDiffAndCheckpoints),
+        ];
+        h_flex()
+            .pt_2()
+            .flex_wrap()
+            .justify_center()
+            .gap_1p5()
+            .children(quick_chips.into_iter().map(|(label, preset)| {
+                let st = app_state.clone();
+                div()
+                    .id(ElementId::Name(format!("empty-chip-{preset:?}").into()))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(palette.fs(11.0))
+                    .text_color(palette.text_muted)
+                    .hover(|s| {
+                        s.bg(palette.bg_surface_elevated)
+                            .text_color(palette.text_primary)
+                            .border_color(palette.border_focus)
+                    })
+                    .on_click(move |_, _, cx| {
+                        st.update(cx, |s, cx| {
+                            s.store.apply_preset(preset);
+                            cx.notify();
+                        });
+                    })
+                    .child(label)
+            }))
+            .into_any_element()
+    } else {
+        let real_starters: &[(&str, &str)] = if has_project {
+            &[
+                (
+                    "Explain repo architecture",
+                    "Summarize this repository's architecture, main modules, and build/test commands.",
+                ),
+                (
+                    "Run tests & diagnose",
+                    "Run the workspace test suite and summarize any failures or warnings.",
+                ),
+                ("Review git diff", "__OPEN_DIFF__"),
+                ("Event Tree & Blackboard", "__OPEN_TREE__"),
+            ]
+        } else {
+            &[
+                ("Open local project…", "__OPEN_PALETTE__"),
+                ("Connect qioqiod", "__START_DAEMON__"),
+                ("Event Tree & Blackboard", "__OPEN_TREE__"),
+            ]
+        };
+        h_flex()
+            .pt_2()
+            .flex_wrap()
+            .justify_center()
+            .gap_1p5()
+            .children(real_starters.iter().enumerate().map(|(idx, &(label, action))| {
+                let st = app_state.clone();
+                div()
+                    .id(ElementId::Name(format!("empty-starter-{idx}").into()))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(palette.fs(11.0))
+                    .text_color(palette.text_muted)
+                    .hover(|s| {
+                        s.bg(palette.bg_surface_elevated)
+                            .text_color(palette.text_primary)
+                            .border_color(palette.border_focus)
+                    })
+                    .on_click(move |_, _, cx| {
+                        st.update(cx, |s, cx| match action {
+                            "__OPEN_DIFF__" => {
+                                s.store.right_dock_open = true;
+                                s.store.right_dock_tab = RightDockTab::Diff;
+                                s.refresh_live_git_diff(cx);
+                                cx.notify();
+                            }
+                            "__OPEN_TREE__" => {
+                                s.store.right_dock_open = true;
+                                s.store.right_dock_tab = RightDockTab::SessionTree;
+                                cx.notify();
+                            }
+                            "__OPEN_PALETTE__" => {
+                                s.store.command_palette_open = true;
+                                cx.notify();
+                            }
+                            "__START_DAEMON__" => {
+                                s.start_or_connect_qioqiod(cx);
+                            }
+                            prompt => {
+                                s.submit_prompt_and_stream(prompt.to_owned(), cx);
+                            }
+                        });
+                    })
+                    .child(label)
+            }))
+            .into_any_element()
+    };
 
     v_flex()
         .w_full()
@@ -410,39 +520,7 @@ pub fn render_empty_hero_header(
                 })
                 .child("or open Welcome & Agent setup"),
         )
-        .child(
-            h_flex()
-                .pt_2()
-                .flex_wrap()
-                .justify_center()
-                .gap_1p5()
-                .children(quick_chips.into_iter().map(|(label, preset)| {
-                    let st = app_state.clone();
-                    div()
-                        .id(ElementId::Name(format!("empty-chip-{preset:?}").into()))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_full()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .text_size(palette.fs(11.0))
-                        .text_color(palette.text_muted)
-                        .hover(|s| {
-                            s.bg(palette.bg_surface_elevated)
-                                .text_color(palette.text_primary)
-                                .border_color(palette.border_focus)
-                        })
-                        .on_click(move |_, _, cx| {
-                            st.update(cx, |s, cx| {
-                                s.store.apply_preset(preset);
-                                cx.notify();
-                            });
-                        })
-                        .child(label)
-                })),
-        )
+        .child(action_chips)
 }
 
 fn render_timeline_item(

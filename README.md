@@ -1,30 +1,50 @@
-# qioqio-harness
+# QioQio (`qioqio-harness` · `qioqio-desktop` · `qioqiod`)
 
-> **“大一统、无 RAG、可热插拔、随模型自进化”的通用 Agent Harness**（Rust Edition 2024 · Tokio 异步运行时 · 10-Crate 零泄漏架构）
+> **纯 Rust 统一架构 AI 工程工作台 & Agent Harness**（Rust Edition 2024 · `rustc 1.100.0` · 20-Crate 统一工作区 · 零 Tauri / 零 WebView / 零 Node / 零 RAG 向量库）
 
-`qioqio-harness` 同时作为两套核心能力底座：
-1. **原生自主执行内核**：不依赖外部 Agent 框架，独立完成软件开发（`software-dev`）、代码/安全审计（`code-audit`）、授权渗透/CTF（`pentest-ctf`）与多 Agent 协同出方案（`general-collab-proposal`）四类长程任务。
-2. **大一统多 Agent 调度底座**：通过标准进程接缝（**ACP v1** + **MCP stdio**）接入并混合编排外部 Agent（`claude-code`、`pi-agent`、`codex`、`gemini-cli`、`opencode` 及通用 CLI 工具），共享分层黑板、原子意图锁、隔离沙箱与统一事件账本。
+QioQio 将三大能力收口为一套原生 Rust 二进制家族：
+1. **原生 GPUI 桌面工作台（`qioqio-desktop` / `QioQio.app`）**：基于 GPUI + `gpui-kit` + Alacritty VT100 终端 + Tree-sitter Diff 高亮；内置四模式左侧导轨（`Workspace` / `Resources` / `Integrations` / `Settings`）、Cream/Midnight 主题与实时字号缩放、真实 Git Worktree 隔离、非破坏性 Git Checkpoint 快照/恢复、多 Agent `/compare` 双 Worktree 并行对比、`$skill` 联想与 `/distill` 沉淀、右侧 Dock **Event Tree (`HEAD` + Rewind) & Blackboard** 面板，以及 Remote Daemon WebSocket/SSH 配对。
+2. **统一后台守护进程（`qioqiod`）**：单进程承载 Gateway Control API（OS Keychain 凭据托管、合规 Provider 路由与 Usage 遥测）与 Harness 多会话托管（`qioqiod serve --mode unified|harness|gateway`），关闭桌面窗口不终止后台任务。
+3. **原生自主内核 & 多 Agent 编排引擎（`qioqio-harness`）**：通过标准 **ACP v1** 与 **MCP stdio** 混合编排本地授权 Coding Agents（已实测通过 5/5：`claude-agent-acp`、`pi-acp`、`zcode-acp-server`、`agy acp`、`codex-acp`），支持流式输出（`stream-json`）、M6 复杂度自适应插件路由（`QIOQIO_ADAPTIVE_PLUGINS=1`）、树状事件日志与共享黑板。
+
+### 合规与反滥用红线（Hard Policy）
+- **严禁反代 Antigravity 及任何厂商明确禁止的个人订阅/客户端 OAuth 通道**；仅支持官方合规 API Key、公开合规 OAuth/Device Auth 及官方本地协议适配器（如 `agy acp`）。
+- 桌面端受限反代入口永久保持 `disabled` 状态，悬停提示 `QioQio 不支持滥用`。
 
 ---
 
 ## 核心架构特性
 
 - **无重型 RAG / 无向量库**：不使用 Qdrant、pgvector、Neo4j 或常驻 Embedding 索引；坚持 `ripgrep` / `ast-grep` 实时精确检索、`SKILL.md` 三阶段渐进披露、共享黑板（`JSONL+Git` / `SQLite WAL`）与文件状态。
-- **无 `cdylib` 热插拔**：内置 `M01`–`M13` 插件全部为静态编译的异步 `HarnessPlugin` Trait 对象，支持 **5 层声明式 TOML 装配**（`CoreDefaults -> User ($QIOQIO_HOME/config.toml) -> Model -> Scenario -> Project (.qioqio/profile.toml) + Overlays`）与运行期交互式可逆启停（`🟢 Live` / `🟡 Reset Prefix`），并集成 `M13` 输出压缩省流、`mux_session` 持久交互终端、`spawn_subagent` 与内置安全/CTF 技能包（`skills/`）。
-- **持久终端三后端自适应（`mux_session` v0.7.0）**：宿主机优先路由——Unix `tmux`（私有 `-S` socket）-> 宿主 `rmux`（`rmux-sdk` 原生异步客户端，Windows 下 ConPTY + Named Pipe 优先）-> 内置 `rightkit-pty` + `vt100` 屏幕仿真兜底；`send_keys` 以 `<= 512B` UTF-8 对齐分块 + `2ms` 微节流绕过内核 `ICANON` 4096B/1024B 单行截断，`> 3KiB` 大载荷自动经沙箱临时文件 `load-buffer`/`paste-buffer -d` 桥接（70 KiB+ 零丢失），内置兜底的 `capture_pane` 输出经 `vt100` 仿真净化（`` 进度条覆写、退格与光标移动后仍是干净文本），并新增 `wait_for`（子串/正则 + 超时）动作与 `/doctor` 后端探测。
-- **后台守护进程与随处接管（`daemon` / `attach`）**：内置 `qioqio-daemon` 支持本地 IPC、SSH `stdio`、鉴权 WebSocket 与断线增量 `--from-seq` 追平及 `/detach`。
-- **树状事件溯源**：全量事件以不可变 `EventEnvelope` 写入 `events.jsonl`（配合 `<log>.head` 原子 sidecar），支持 `replay` 与 `tree --rollback` 无损分叉回放。
-- **KV-Cache 优先纪律**：`static_system_prefix` 严格静态，工具 Schema 按 `BTreeMap` 递归规范化排序，角色/延迟工具可见性通过 `visible_tool_mask` 控制。
-- **Bitter Lesson 耐久分级**：插件显式声明 `Substrate` / `Capability` / `Scaffold`（含 90 天过期时间），支持 `--disable-scaffolds` 与 `--compare-deletion` 一键执行 Deletion Test。
+- **无 `cdylib` 热插拔 + M6 自适应路由**：内置 `M01`–`M13` 插件全部为静态编译的异步 `HarnessPlugin` Trait 对象，支持 **5 层声明式 TOML 装配** 与复杂度感知按需激活（`QIOQIO_ADAPTIVE_PLUGINS=1` / 桌面设置开关），安全围栏 `M06`/`M10` 永不关闭，KV-Cache 系统前缀零回退（详见 [docs/v0.9/M6_ADAPTIVE_BENCHMARK.md](docs/v0.9/M6_ADAPTIVE_BENCHMARK.md)）。
+- **持久终端三后端自适应（`mux_session`）**：宿主机优先路由——Unix `tmux`（私有 `-S` socket）-> 宿主 `rmux`（`rmux-sdk` 原生异步客户端，Windows 下 ConPTY + Named Pipe 优先）-> 内置 `rightkit-pty` + `vt100` 屏幕仿真兜底；支持 `<= 512B` 分块防截断、`> 3KiB` 临时缓冲区无损传输与 `wait_for`。
+- **后台守护进程与随处接管（`qioqiod` / `daemon` / `attach`）**：支持本地 IPC、SSH `stdio`、鉴权 WebSocket 与断线增量 `--from-seq` 追平及 `/detach`。
+- **树状事件溯源**：全量事件以不可变 `EventEnvelope` 写入 `events.jsonl`（配合 `<log>.head` 原子 sidecar），支持 CLI `replay` / `tree --rollback` 与桌面端逐节点 `Rewind`。
+- **KV-Cache 优先纪律 & Bitter Lesson 耐久分级**：`static_system_prefix` 严格静态，工具 Schema 按 `BTreeMap` 递归规范化排序；支持 `--disable-scaffolds` 与 `--compare-deletion` 一键执行 Deletion Test。
 
 ---
 
-## 环境要求与编译
+## 环境要求、编译与 macOS 打包
 
 ### 必选工具链
-- **Rust Toolchain**：支持 Rust **Edition 2024**（本项目在 `rustc 1.99.1` 验证通过）。
+- **Rust Toolchain**：根目录 [rust-toolchain.toml](rust-toolchain.toml) 固定为 `1.100.0`（Rust **Edition 2024**，`rustup` 自动安装）。
+- **macOS**：Xcode Command Line Tools（`xcode-select --install`）。
+- **Linux 桌面依赖**：`libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libasound2-dev libfontconfig1-dev libssl-dev pkg-config`。
 - **Python 3**（可选，仅运行 `tests/fixtures/test_mock_acp_agent.py` 离线固件单测时需要）。
+
+### 快速编译与 macOS 自包含 `QioQio.app` 打包
+```bash
+# 1) 编译统一三大二进制（qioqio-desktop + qioqiod + qioqio-harness）
+cargo build --release -p qioqio-desktop -p qioqiod -p qioqio-cli
+
+# 2) macOS 一键打包自包含 QioQio.app（内含 qioqiod 与 qioqio-harness，通过 bundle 红线校验）
+./gateway/packaging/build-release.sh
+open "$(find target/pack -maxdepth 3 -name 'QioQio.app' | sort | tail -1)"
+
+# 3) 快速源码启动桌面端（开发调试）
+cargo run -p qioqio-desktop
+```
+> 提示：打 `v*` Git Tag 或在 GitHub Actions 手动触发 [release.yml](.github/workflows/release.yml) 即可自动产出 macOS Apple Silicon `.dmg` / `.app.zip` 与 Linux x86_64 压缩包。
 
 ### 可选外部运行时依赖
 | 工具 | 用途 | 缺失时行为 |
@@ -227,7 +247,10 @@ export ANTHROPIC_API_KEY="sk-..."
 
 | 文档 | 内容说明 |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统总览、10-Crate 零泄漏 DAG（含 `qioqio-daemon`）、双循环引擎与 6 阶段洋葱钩子 |
+| [docs/v0.8/STATUS.md](docs/v0.8/STATUS.md) | 统一架构里程碑总账（M0–M7 验收状态、5/5 ACP 实测记录与回滚锚点） |
+| [docs/v0.8/RELEASE_CHECKLIST.md](docs/v0.8/RELEASE_CHECKLIST.md) | 发布、凭据迁移、回滚与跨平台验证清单 |
+| [docs/v0.9/M6_ADAPTIVE_BENCHMARK.md](docs/v0.9/M6_ADAPTIVE_BENCHMARK.md) | M6 自适应插件路由离线消融 + 线上 `glm-5.3-flash` 实测报告 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统总览、零泄漏 DAG、双循环引擎与 6 阶段洋葱钩子 |
 | [docs/AGENTS.md](docs/AGENTS.md) | `<= 100` 行的仓库导航地图（根目录 [AGENTS.md](AGENTS.md) 软链接至该文件） |
 | [docs/CONFIG_AND_PROFILES.md](docs/CONFIG_AND_PROFILES.md) | 5 层 TOML 合并引擎（含 `$QIOQIO_HOME` / `UserAuxConfig`）、`$unset`/`$append` 语法、完整 Schema 与 `QIOQIO_*` 环境变量手册 |
 | [docs/EVALS_AND_DELETION_TEST.md](docs/EVALS_AND_DELETION_TEST.md) | `EvalSuiteManifest` / `MockScript` Schema、消融指标、回归用例提炼与 M12 删除测试 SOP |
