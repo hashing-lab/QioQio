@@ -1760,12 +1760,14 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         },
     };
 
-    // LLM Gateway（provider key 解析经 Keychain 抽象；测试注入 fake）。
+    // LLM Gateway（provider key 解析经 Keychain 抽象；测试注入 fake，生产按平台选择 macOS Keychain 或 Linux 0600 Vault）。
     let keychain_backend: Arc<dyn qioqio_platform::keychain::KeychainBackend> =
         if options.test_keychain {
             Arc::new(qioqio_platform::keychain::FakeKeychain::new())
         } else {
-            Arc::new(qioqio_platform::keychain::SecurityCliKeychain::new())
+            qioqio_platform::keychain::default_platform_keychain(
+                paths.key_meta_file().with_file_name("keychain.vault.json"),
+            )
         };
     let key_store = Arc::new(crate::providers::KeychainKeyStore::load_or_init(
         Arc::clone(&keychain_backend),

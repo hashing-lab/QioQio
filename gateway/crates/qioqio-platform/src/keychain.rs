@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{PlatformError, Result};
@@ -324,6 +324,156 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// 跨平台 0600 本地密钥保险库（Linux / Windows / 无 `/usr/bin/security` 环境）。
+///
+/// 使用原子临时文件 + `0o600` 属主只读权限写入 `<state>/keychain.vault.json`，
+/// 避免在 Linux 上调用 macOS 专属的 `/usr/bin/security` 失败。
+#[derive(Debug)]
+pub struct FileVaultKeychain {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct VaultDiskDoc {
+    version: u32,
+    entries: BTreeMap<String, VaultEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VaultEntry {
+    secret: String,
+    updated_at: f64,
+}
+
+impl FileVaultKeychain {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn key_for(key_ref: &KeyRef) -> String {
+        format!("{}::{}", key_ref.service, key_ref.account)
+    }
+
+    fn read_doc(&self) -> Result<VaultDiskDoc> {
+        if !self.path.is_file() {
+            return Ok(VaultDiskDoc {
+                version: 1,
+                entries: BTreeMap::new(),
+            });
+        }
+        let raw = std::fs::read_to_string(&self.path)
+            .map_err(|e| PlatformError::Keychain(format!("read vault failed: {e}")))?;
+        serde_json::from_str::<VaultDiskDoc>(&raw)
+            .map_err(|e| PlatformError::Keychain(format!("corrupted vault JSON: {e}")))
+    }
+
+    fn write_doc(&self, doc: &VaultDiskDoc) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| PlatformError::Keychain(format!("mkdir vault parent failed: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let payload = serde_json::to_vec(doc)
+            .map_err(|e| PlatformError::Keychain(format!("serialize vault failed: {e}")))?;
+        let tmp = self.path.with_extension(format!(
+            "tmp.{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&tmp, &payload)
+            .map_err(|e| PlatformError::Keychain(format!("write vault temp failed: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| PlatformError::Keychain(format!("chmod 0600 vault failed: {e}")))?;
+        }
+        std::fs::rename(&tmp, &self.path)
+            .map_err(|e| PlatformError::Keychain(format!("atomic rename vault failed: {e}")))?;
+        Ok(())
+    }
+}
+
+impl KeychainBackend for FileVaultKeychain {
+    fn save(&self, key_ref: &KeyRef, secret: &SecretString) -> Result<()> {
+        if key_ref.service.is_empty() || key_ref.account.is_empty() || secret.is_empty() {
+            return Err(PlatformError::Keychain(
+                "service, account, and secret are required".into(),
+            ));
+        }
+        let _guard = self.lock.lock().expect("file vault lock");
+        let mut doc = self.read_doc()?;
+        doc.version = 1;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        doc.entries.insert(
+            Self::key_for(key_ref),
+            VaultEntry {
+                secret: secret.expose_secret().to_string(),
+                updated_at: now,
+            },
+        );
+        self.write_doc(&doc)
+    }
+
+    fn load(&self, key_ref: &KeyRef) -> Result<Option<SecretString>> {
+        let _guard = self.lock.lock().expect("file vault lock");
+        let doc = self.read_doc()?;
+        Ok(doc
+            .entries
+            .get(&Self::key_for(key_ref))
+            .map(|e| SecretString::new(&e.secret)))
+    }
+
+    fn delete(&self, key_ref: &KeyRef) -> Result<bool> {
+        let _guard = self.lock.lock().expect("file vault lock");
+        let mut doc = self.read_doc()?;
+        let removed = doc.entries.remove(&Self::key_for(key_ref)).is_some();
+        if removed {
+            self.write_doc(&doc)?;
+        }
+        Ok(removed)
+    }
+
+    fn exists(&self, key_ref: &KeyRef) -> Result<bool> {
+        let _guard = self.lock.lock().expect("file vault lock");
+        let doc = self.read_doc()?;
+        Ok(doc.entries.contains_key(&Self::key_for(key_ref)))
+    }
+
+    fn updated_at(&self, key_ref: &KeyRef) -> Result<Option<f64>> {
+        let _guard = self.lock.lock().expect("file vault lock");
+        let doc = self.read_doc()?;
+        Ok(doc.entries.get(&Self::key_for(key_ref)).map(|e| e.updated_at))
+    }
+}
+
+/// 选择当前操作系统的默认生产 Keychain 后端：
+/// - macOS（存在 `/usr/bin/security`）：系统 Keychain（`SecurityCliKeychain`）；
+/// - Linux / Windows / 无 `security` CLI 环境：0600 原子本地密钥保险库（`FileVaultKeychain`）。
+#[must_use]
+pub fn default_platform_keychain(vault_path: PathBuf) -> Arc<dyn KeychainBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        if std::path::Path::new("/usr/bin/security").is_file() {
+            return Arc::new(SecurityCliKeychain::new());
+        }
+    }
+    Arc::new(FileVaultKeychain::new(vault_path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +710,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn file_vault_keychain_roundtrips_with_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio-vault-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("keychain.vault.json");
+        let vault = FileVaultKeychain::new(path.clone());
+        let key_ref = KeyRef::provider("deepseek");
+
+        assert!(!vault.exists(&key_ref).unwrap());
+        vault
+            .save(&key_ref, &SecretString::new("sk-vault-secret-123"))
+            .unwrap();
+        assert!(vault.exists(&key_ref).unwrap());
+        assert_eq!(
+            vault.load(&key_ref).unwrap().unwrap().expose_secret(),
+            "sk-vault-secret-123"
+        );
+        assert!(vault.updated_at(&key_ref).unwrap().is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "vault file must be owner-only 0600");
+        }
+
+        // Reload from disk in a fresh FileVaultKeychain instance
+        let reloaded = FileVaultKeychain::new(path.clone());
+        assert_eq!(
+            reloaded.load(&key_ref).unwrap().unwrap().expose_secret(),
+            "sk-vault-secret-123"
+        );
+        assert!(reloaded.delete(&key_ref).unwrap());
+        assert!(!reloaded.exists(&key_ref).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

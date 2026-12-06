@@ -141,7 +141,7 @@ impl BrandIcon {
             Self::Gemini
         } else if s.contains("deepseek") {
             Self::DeepSeek
-        } else if s.contains("zhipu") || s.contains("bigmodel") || s.contains("glm") || s.contains("zcode") {
+        } else if s.contains("zhipu") || s.contains("bigmodel") || s.contains("glm") {
             Self::Zhipu
         } else if s.contains("minimax") {
             Self::MiniMax
@@ -155,6 +155,8 @@ impl BrandIcon {
             Self::Ollama
         } else if s.contains("lmstudio") || s.contains("lm-studio") || s.contains("lm studio") {
             Self::LmStudio
+        } else if s.contains("zcode") {
+            Self::Zhipu
         } else if s.contains("pi") {
             Self::Pi
         } else {

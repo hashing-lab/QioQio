@@ -5927,7 +5927,8 @@ impl AppState {
         self.create_gateway_provider_with_key(req, cred.api_key, false, cx);
     }
 
-    /// One-click imports all unimported locally detected credentials into `qioqiod`.
+    /// One-click imports all unimported locally detected credentials into `qioqiod` sequentially
+    /// in one clean async batch so the UI gets a single summary toast without racing vault writes.
     pub fn import_all_detected_credentials(&mut self, cx: &mut Context<Self>) {
         let existing_ready: std::collections::HashSet<String> = self
             .store
@@ -5959,9 +5960,148 @@ impl AppState {
             cx.notify();
             return;
         }
-        for cred in pending {
-            self.import_detected_credential(cred, cx);
-        }
+        let total = pending.len();
+        self.store.importing_credential_id = Some("__all__".to_owned());
+        cx.notify();
+
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            if client.gateway_config().is_none() {
+                let discovered = tokio::task::spawn_blocking(|| {
+                    crate::infra::service::discover_local_gateway_endpoint().or_else(|| {
+                        let res = crate::infra::service::start_local_qioqiod_blocking();
+                        if res.ok {
+                            crate::infra::service::discover_local_gateway_endpoint()
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(ep) = discovered {
+                    client.configure_gateway(Some(ep));
+                }
+            }
+
+            let mut succeeded = 0usize;
+            let mut failures: Vec<String> = Vec::new();
+            for cred in pending {
+                if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                    let Some(access_token) = cred
+                        .api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        failures.push(format!("{}: missing access token", cred.display_name));
+                        continue;
+                    };
+                    let adapter_id = cred
+                        .adapter_id
+                        .clone()
+                        .unwrap_or_else(|| "openai_chatgpt".to_owned());
+                    let provider_family = if adapter_id == "claude_oauth" {
+                        "anthropic"
+                    } else {
+                        "openai"
+                    };
+                    let create_payload = serde_json::json!({
+                        "id": cred.provider_id,
+                        "providerId": provider_family,
+                        "adapterId": adapter_id,
+                        "label": cred.display_name,
+                        "enabled": true,
+                        "authMethod": "oauth_pkce",
+                        "availableModels": cred.models,
+                    });
+                    if let Err(err) = client.create_subscription(create_payload).await {
+                        let msg = err.to_string();
+                        if !(msg.to_ascii_lowercase().contains("already exists")
+                            || msg.contains("409"))
+                        {
+                            failures.push(format!("{}: {msg}", cred.display_name));
+                            continue;
+                        }
+                    }
+                    let import_payload = serde_json::json!({
+                        "directAccessToken": access_token,
+                        "directRefreshToken": cred.refresh_token,
+                        "accountIdentity": cred.account_identity,
+                        "planType": cred.plan_type,
+                    });
+                    match client
+                        .import_subscription_tokens(&cred.provider_id, import_payload)
+                        .await
+                    {
+                        Ok(_) => succeeded += 1,
+                        Err(err) => failures.push(format!("{}: {err}", cred.display_name)),
+                    }
+                } else {
+                    let req = CreateGatewayProviderRequest {
+                        id: cred.provider_id.clone(),
+                        name: cred.display_name.clone(),
+                        base_url: cred.base_url.clone(),
+                        protocol: cred.protocol.clone(),
+                        local: cred.local,
+                    };
+                    if let Err(err) = client.create_provider(&req).await {
+                        let msg = err.to_string();
+                        if !(msg.to_ascii_lowercase().contains("already exists")
+                            || msg.contains("409"))
+                        {
+                            failures.push(format!("{}: {msg}", cred.display_name));
+                            continue;
+                        }
+                    }
+                    if let Some(key) = cred
+                        .api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Err(err) = client.put_provider_key(&cred.provider_id, key).await
+                    {
+                        failures.push(format!("{}: {err}", cred.display_name));
+                        continue;
+                    }
+                    succeeded += 1;
+                }
+            }
+            let _ = tx.send((succeeded, total, failures));
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((succeeded, total, failures)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.importing_credential_id = None;
+                    if failures.is_empty() {
+                        this.store.push_toast(
+                            ToastLevel::Success,
+                            format!("Imported {succeeded}/{total} local credentials"),
+                            Some("Ready in OS Keychain and local /v1 proxy.".to_owned()),
+                        );
+                    } else if succeeded > 0 {
+                        this.store.push_toast(
+                            ToastLevel::Warning,
+                            format!("Imported {succeeded}/{total} credentials ({} failed)", failures.len()),
+                            Some(failures.into_iter().take(2).collect::<Vec<_>>().join("; ")),
+                        );
+                    } else {
+                        this.store.push_toast(
+                            ToastLevel::Error,
+                            format!("Import All failed ({total} items)"),
+                            Some(failures.into_iter().take(2).collect::<Vec<_>>().join("; ")),
+                        );
+                    }
+                    this.refresh_gateway_providers(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Starts an interactive OAuth PKCE or Device Auth subscription login in `qioqiod`.
