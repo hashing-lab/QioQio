@@ -49,7 +49,6 @@ pub fn animate_modal_card(
 }
 
 /// Crisp popover float entrance (`150ms` quintic ease-out).
-#[allow(dead_code)]
 pub fn animate_popover(el: impl IntoElement, anim_id: impl Into<ElementId>) -> impl IntoElement {
     let inner: AnyElement = el.into_any_element();
     div().child(inner).with_animation(
@@ -101,7 +100,6 @@ pub fn animate_page_enter(
 }
 
 /// Subtle timeline message entrance (`190ms` quintic ease-out).
-#[allow(dead_code)]
 pub fn animate_message_enter(
     el: impl IntoElement,
     anim_id: impl Into<ElementId>,

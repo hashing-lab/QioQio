@@ -858,3 +858,31 @@ fn ui_acp_model_picker_shows_only_live_acp_models_never_static_catalog(cx: &mut 
     );
     ui.close_model_picker(cx);
 }
+
+/// Verifies Phase 2 hybrid Markdown rendering & Empty Hero quick mock chips:
+/// - Mixed prose + Tree-sitter Rust code block + hairline GFM table renders `copy-code-*`
+///   and clicking `copy-code-*` copies snippet and triggers toast
+/// - Empty Hero hides mock chips by default, and reveals `empty-chip-*` chips once `dev_mock_mode` is active
+#[gpui_kit::test]
+fn ui_hybrid_markdown_treesitter_code_copy_and_empty_hero_chips(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // 1. Empty Hero: default starter visible, mock chips hidden unless dev_mock_mode
+    ui.assert_visible(cx, "empty-starter-0");
+    ui.assert_absent(cx, "empty-chip-ActiveStreamingTurn");
+
+    ui.store_update(cx, |s| s.dev_mock_mode = true);
+    ui.assert_visible(cx, "empty-chip-ActiveStreamingTurn");
+
+    // 2. Seed assistant reply with prose + Rust fenced code block + GFM table
+    let md = "Summary paragraph.\n\n```rust\nfn answer() -> usize { 42 }\n```\n\n| Key | Val |\n| --- | --- |\n| ok | yes |";
+    let (_u, turn_id) = ui.seed_completed_turn(cx, "Show Rust snippet", md);
+
+    let code_copy_id = ElementId::Name(format!("copy-code-{turn_id}-1").into());
+    ui.assert_visible(cx, code_copy_id.clone());
+    ui.click(cx, code_copy_id);
+    assert!(
+        ui.store_read(cx, |s| s.toasts.iter().any(|t| t.title.contains("Copied code"))),
+        "clicking copy-code button must push info toast"
+    );
+}

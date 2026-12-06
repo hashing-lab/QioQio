@@ -45,6 +45,15 @@ impl DesktopCatalog for ZhCnCatalog {
             UiText::HeaderDevTools => "开发者工具",
             UiText::HeaderNewThread => "新建对话",
 
+            UiText::HeroGreetingPrefix => "开始协助开发：",
+            UiText::HeroStarterEnvCheck => "本机环境自检",
+            UiText::HeroStarterExplainRepo => "梳理仓库架构",
+            UiText::HeroStarterRunTests => "运行测试与诊断",
+            UiText::HeroStarterReviewDiff => "查看 Git 变更",
+            UiText::HeroStarterOpenProject => "打开本地项目…",
+            UiText::HeroQuickMockLabel => "快速 Mock 调试场景",
+            UiText::ScrollToBottom => "回到底部",
+
             UiText::SidebarNavProviders => "供应商与模型",
             UiText::SidebarNavAgents => "Agent 与技能",
             UiText::BackToWorkspace => "返回工作区",

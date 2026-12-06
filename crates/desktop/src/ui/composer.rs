@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::ProgressCircle;
@@ -23,6 +23,7 @@ use crate::infra::service::{AcpBackendStatus, AgentBackend};
 use crate::state::{AcpConfigChoice, AppState, ComposerPopupKind, PrimaryMode, ResourcesTab};
 use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
+use crate::ui::motion;
 
 const CHAT_MAX_WIDTH: f32 = 736.0;
 
@@ -252,7 +253,7 @@ pub fn render_composer(
                             )),
                     )
                 })
-                // Main ComposerSurface.Main (`rounded-2xl`)
+                // Main Elevated Composer Card (`rounded-2xl` with subtle focus/hover elevation)
                 .child(
                     v_flex()
                         .w_full()
@@ -260,10 +261,12 @@ pub fn render_composer(
                         .bg(palette.bg_surface)
                         .border_1()
                         .border_color(palette.border)
+                        .shadow_sm()
+                        .hover(|s| s.border_color(palette.border_focus.opacity(0.65)))
                         .px_3p5()
-                        .pt_3()
+                        .pt_2p5()
                         .pb_2()
-                        .gap_2()
+                        .gap_1p5()
                         // Quiet context chips
                         .when(!chips.is_empty(), |this| {
                             this.child(h_flex().flex_wrap().gap_1p5().children(chips.into_iter().map(
@@ -487,11 +490,11 @@ pub fn render_composer(
                                 ),
                         ),
                 )
-                // Clean borderless metadata bar below composer: Left = Workspace mode, Right = Branch + Agent
+                // Compact Orca-style single-line metadata strip below composer
                 .child(
                     h_flex()
-                        .px_2()
-                        .pt_1p5()
+                        .px_1p5()
+                        .pt_1()
                         .items_center()
                         .justify_between()
                         .child(
@@ -499,10 +502,10 @@ pub fn render_composer(
                                 .id("strip-ws-toggle")
                                 .cursor_pointer()
                                 .px_1p5()
-                                .py_0p5()
+                                .py(px(2.0))
                                 .rounded_md()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_1()
                                 .hover(|s| s.bg(palette.bg_row_hover))
                                 .on_click(move |_, _, cx| {
                                     st_ws.update(cx, |s, cx| {
@@ -511,12 +514,12 @@ pub fn render_composer(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::Folder)
-                                        .size(palette.icon(13.0))
+                                        .size(palette.icon(12.0))
                                         .text_color(palette.text_muted),
                                 )
                                 .child(
                                     div()
-                                        .text_size(palette.fs(12.0))
+                                        .text_size(palette.fonts.micro)
                                         .text_color(palette.text_muted)
                                         .child(if is_worktree {
                                             "Isolated worktree"
@@ -528,19 +531,19 @@ pub fn render_composer(
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
                                         .child(
                                             Icon::new(LucideIcon::GitBranch)
-                                                .size(palette.icon(13.0))
+                                                .size(palette.icon(12.0))
                                                 .text_color(palette.text_muted),
                                         )
                                         .child(
                                             div()
-                                                .text_size(palette.fs(12.0))
+                                                .text_size(palette.fonts.micro)
                                                 .text_color(palette.text_muted)
                                                 .child(branch_label),
                                         ),
@@ -962,11 +965,12 @@ fn build_model_popover(
                         .test_support()
                 };
 
-            h_flex()
-                .w(px(if is_acp { 576.0 } else { 612.0 }))
-                .h(px(364.0))
-                .items_stretch()
-                .overflow_hidden()
+            motion::animate_popover(
+                h_flex()
+                    .w(px(if is_acp { 576.0 } else { 612.0 }))
+                    .h(px(364.0))
+                    .items_stretch()
+                    .overflow_hidden()
                 // Column 1: Compact Provider Brand Rail (Native Gateway mode only; ACP mode lists ONLY that adapter's live models)
                 .when(!is_acp, |outer| {
                     outer.child(
@@ -1570,7 +1574,9 @@ fn build_model_popover(
                                         }),
                                 ),
                         ),
-                )
+                ),
+                "anim-pop-model",
+            )
         })
 }
 
@@ -1623,9 +1629,10 @@ fn build_backend_popover(
             } else {
                 statuses.clone()
             };
-            v_flex()
-                .w(px(224.0))
-                .gap_0p5()
+            motion::animate_popover(
+                v_flex()
+                    .w(px(224.0))
+                    .gap_0p5()
                 .children(list.into_iter().map(|st_item| {
                     let b = st_item.backend;
                     let selected = b == current;
@@ -1722,7 +1729,9 @@ fn build_backend_popover(
                                     .child("Switch starts a new compacted session"),
                             ),
                     )
-                })
+                }),
+                "anim-pop-backend",
+            )
         })
 }
 
@@ -1734,7 +1743,7 @@ fn build_mode_popover(
     mode_text: &str,
     palette: T3Palette,
     locale: Locale,
-    cx: &App,
+    _cx: &App,
 ) -> Popover {
     let app = app_state.clone();
     let modes = [
@@ -1768,46 +1777,19 @@ fn build_mode_popover(
     } else {
         gpui_kit::rgba(0x9a4b1e14).into()
     };
-    let full_access_hover: gpui_kit::Hsla = if palette.is_dark {
-        gpui_kit::rgba(0x9a4b1e48).into()
-    } else {
-        gpui_kit::rgba(0x9a4b1e22).into()
+
+    let (trigger_icon, trigger_fg) = match current {
+        WorkMode::Act => (LucideIcon::Hand, palette.text_secondary),
+        WorkMode::Plan => (LucideIcon::Eye, palette.text_secondary),
+        WorkMode::Auto => (LucideIcon::ShieldAlert, palette.warning),
     };
 
-    let (trigger_icon, trigger_fg, btn_variant) = match current {
-        WorkMode::Act => (
-            LucideIcon::Hand,
-            palette.text_secondary,
-            ButtonCustomVariant::new(cx)
-                .color(palette.text_muted)
-                .foreground(palette.text_secondary)
-                .hover(palette.bg_row_hover)
-                .active(palette.bg_row_active),
-        ),
-        WorkMode::Plan => (
-            LucideIcon::Eye,
-            palette.accent,
-            ButtonCustomVariant::new(cx)
-                .color(palette.accent)
-                .foreground(palette.accent)
-                .hover(palette.bg_row_active)
-                .active(palette.bg_row_active),
-        ),
-        WorkMode::Auto => (
-            LucideIcon::ShieldAlert,
-            full_access_fg,
-            ButtonCustomVariant::new(cx)
-                .color(full_access_fg)
-                .foreground(full_access_fg)
-                .hover(full_access_hover)
-                .active(full_access_hover),
-        ),
-    };
-
+    // Calm ghost permission pill (NO loud solid background fill)
     let trigger_btn = Button::new("cmp-mode-btn")
-        .custom(btn_variant)
+        .ghost()
         .small()
         .rounded(px(999.0))
+        .when(current == WorkMode::Auto, |b| b.bg(gpui_kit::rgba(0xFBBF2414)))
         .child(
             h_flex()
                 .items_center()
@@ -1833,9 +1815,10 @@ fn build_mode_popover(
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
-            v_flex()
-                .w(px(336.0))
-                .gap_1()
+            motion::animate_popover(
+                v_flex()
+                    .w(px(336.0))
+                    .gap_1()
                 .child(
                     h_flex()
                         .px_2p5()
@@ -1947,7 +1930,9 @@ fn build_mode_popover(
                             )
                         })
                         .test_support()
-                }))
+                })),
+                "anim-pop-mode",
+            )
         })
 }
 
@@ -1995,9 +1980,10 @@ fn build_context_ring_popover(
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let st_compact = app.clone();
-            v_flex()
-                .w(px(230.0))
-                .gap_2()
+            motion::animate_popover(
+                v_flex()
+                    .w(px(230.0))
+                    .gap_2()
                 .child(
                     h_flex()
                         .items_center()
@@ -2044,7 +2030,9 @@ fn build_context_ring_popover(
                             });
                             pop.update(cx, |p, cx| p.dismiss(window, cx));
                         }),
-                )
+                ),
+                "anim-pop-ctx-ring",
+            )
         })
 }
 
@@ -2467,5 +2455,5 @@ fn render_composer_popup(
         }
     }
 
-    container
+    motion::animate_popover(container, "anim-pop-composer-autocomplete")
 }

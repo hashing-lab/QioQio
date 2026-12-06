@@ -224,6 +224,16 @@ pub enum UiText {
     HeaderDevTools,
     HeaderNewThread,
 
+    // Empty hero & timeline
+    HeroGreetingPrefix,
+    HeroStarterEnvCheck,
+    HeroStarterExplainRepo,
+    HeroStarterRunTests,
+    HeroStarterReviewDiff,
+    HeroStarterOpenProject,
+    HeroQuickMockLabel,
+    ScrollToBottom,
+
     // Unified sidebar & global status bar
     SidebarNavProviders,
     SidebarNavAgents,
@@ -381,6 +391,14 @@ mod tests {
         UiText::HeaderTerminal,
         UiText::HeaderDevTools,
         UiText::HeaderNewThread,
+        UiText::HeroGreetingPrefix,
+        UiText::HeroStarterEnvCheck,
+        UiText::HeroStarterExplainRepo,
+        UiText::HeroStarterRunTests,
+        UiText::HeroStarterReviewDiff,
+        UiText::HeroStarterOpenProject,
+        UiText::HeroQuickMockLabel,
+        UiText::ScrollToBottom,
         UiText::SidebarNavProviders,
         UiText::SidebarNavAgents,
         UiText::BackToWorkspace,

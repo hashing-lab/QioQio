@@ -45,6 +45,15 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::HeaderDevTools => "DevTools",
             UiText::HeaderNewThread => "New Thread",
 
+            UiText::HeroGreetingPrefix => "Ready to build in",
+            UiText::HeroStarterEnvCheck => "Environment check",
+            UiText::HeroStarterExplainRepo => "Explain repo architecture",
+            UiText::HeroStarterRunTests => "Run tests & diagnose",
+            UiText::HeroStarterReviewDiff => "Review git diff",
+            UiText::HeroStarterOpenProject => "Open local project…",
+            UiText::HeroQuickMockLabel => "Quick Mock Scenarios",
+            UiText::ScrollToBottom => "Jump to latest",
+
             UiText::SidebarNavProviders => "Providers & Models",
             UiText::SidebarNavAgents => "Agents & Skills",
             UiText::BackToWorkspace => "Back to Workspace",
