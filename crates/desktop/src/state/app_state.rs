@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::domain::*;
 use crate::infra::config::{
-    DesktopConfig, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowCloseBehavior,
+    DesktopConfig, RemoteDaemonProfile, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowCloseBehavior,
 };
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
@@ -23,20 +23,24 @@ use crate::infra::http_client::{
     ProbeResponse,
 };
 use crate::infra::logging::TracingRingBuffer;
-use crate::infra::service::{AcpBackendStatus, AgentBackend, probe_local_acp_backends};
+use crate::infra::service::{
+    AcpBackendStatus, AgentBackend, LocalSkillInfo, discover_local_skills, probe_local_acp_backends,
+};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
-    AcpConfigChoice, AcpDynamicConfigOption, HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle,
-    LiveTurnRequest, SessionEventSummary, find_qioqio_harness_bin, load_thread_session_events,
-    rollback_thread_session_to, run_harness_doctor_blocking, spawn_live_harness_turn,
+    AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, HarnessDoctorSnapshot,
+    LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, SessionEventSummary, find_qioqio_harness_bin,
+    load_thread_session_events, load_workspace_blackboard_entries, rollback_thread_session_to,
+    run_harness_doctor_blocking, spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerPopupKind {
     MentionFile,
+    Skill,
     SlashCommand,
     PullRequest,
 }
@@ -197,6 +201,7 @@ pub struct DesktopStore {
     pub composer_popup: Option<ComposerPopupKind>,
     pub composer_popup_query: String,
     pub workspace_files: Vec<String>,
+    pub local_skills: Vec<LocalSkillInfo>,
     pub git_branches: Vec<String>,
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
@@ -462,6 +467,7 @@ impl DesktopStore {
             composer_popup: None,
             composer_popup_query: String::new(),
             workspace_files: Vec::new(),
+            local_skills: discover_local_skills(None),
             git_branches: Vec::new(),
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
@@ -526,11 +532,18 @@ impl DesktopStore {
             store.right_dock_open = true;
             store.right_dock_tab = RightDockTab::Diff;
         }
+        if std::env::var("QIOQIO_DESKTOP_OPEN_TREE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        {
+            store.right_dock_open = true;
+            store.right_dock_tab = RightDockTab::SessionTree;
+        }
         if std::env::var("QIOQIO_DESKTOP_OPEN_TERMINAL")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         {
             store.terminal_open = true;
         }
+        store.refresh_local_skills();
         store.refresh_discovered_sessions();
         store
     }
@@ -884,6 +897,62 @@ impl DesktopStore {
             .unwrap_or_default()
     }
 
+    /// Reads real `BlackboardStore` entries from the active workspace or session directory.
+    #[must_use]
+    pub fn active_blackboard_entries(&self) -> Vec<BlackboardEntrySummary> {
+        let wd = self.active_workdir();
+        let sd = self.active_thread_session_dir();
+        load_workspace_blackboard_entries(wd.as_deref(), sd.as_deref())
+    }
+
+    /// Re-scans local `SKILL.md` files under the active workspace and `$QIOQIO_HOME/skills`.
+    pub fn refresh_local_skills(&mut self) {
+        let wd = self.active_workdir();
+        self.local_skills = discover_local_skills(wd.as_deref());
+    }
+
+    /// Saves a remote daemon WebSocket target (never writes plaintext tokens into `desktop.toml`).
+    pub fn add_remote_daemon_profile(&mut self, name: String, ws_url: String) -> bool {
+        let trimmed_url = ws_url.trim().to_owned();
+        if !trimmed_url.starts_with("ws://") && !trimmed_url.starts_with("wss://") {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Invalid WebSocket URL",
+                Some("Expected ws://... or wss://...".into()),
+            );
+            return false;
+        }
+        let clean_name = if name.trim().is_empty() {
+            trimmed_url.clone()
+        } else {
+            name.trim().to_owned()
+        };
+        if let Some(existing) = self
+            .config
+            .remote_daemons
+            .iter_mut()
+            .find(|r| r.ws_url == trimmed_url)
+        {
+            existing.name = clean_name;
+        } else {
+            self.config.remote_daemons.push(RemoteDaemonProfile {
+                name: clean_name,
+                ws_url: trimmed_url,
+                token_env_var: None,
+            });
+        }
+        let _ = self.config.save(&self.config_path);
+        true
+    }
+
+    /// Removes a saved remote daemon profile by index and persists `desktop.toml`.
+    pub fn remove_remote_daemon_profile(&mut self, idx: usize) {
+        if idx < self.config.remote_daemons.len() {
+            self.config.remote_daemons.remove(idx);
+            let _ = self.config.save(&self.config_path);
+        }
+    }
+
     /// Rewinds the active thread's persistent `JsonlTreeEventLog` head to `event_id`.
     pub fn rewind_active_thread_to_event(&mut self, event_id: &str) -> bool {
         let Some(dir) = self.active_thread_session_dir() else {
@@ -939,6 +1008,7 @@ impl DesktopStore {
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
             self.sync_terminal_cwd_to_active_project();
+            self.refresh_local_skills();
             self.refresh_db_stats();
         }
     }
@@ -1084,6 +1154,7 @@ impl DesktopStore {
 
         let snap = inspect_workspace_git(&canonical);
         self.apply_git_snapshot(&tid, snap);
+        self.refresh_local_skills();
 
         let _ = self.db.seed_snapshot(&self.current_snapshot());
         self.refresh_db_stats();
@@ -1718,6 +1789,10 @@ impl DesktopStore {
                     self.toggle_right_dock(RightDockTab::Diff);
                     return None;
                 }
+                "/tree" => {
+                    self.toggle_right_dock(RightDockTab::SessionTree);
+                    return None;
+                }
                 "/terminal" | "/term" => {
                     self.terminal_open = !self.terminal_open;
                     return None;
@@ -1774,12 +1849,25 @@ impl DesktopStore {
         } else {
             let refs: Vec<String> = chips
                 .iter()
-                .map(|c| {
-                    let clean = c.label.trim_start_matches('@');
-                    if c.detail.is_empty() || c.detail == clean || c.detail == "Workspace file" {
-                        clean.to_string()
-                    } else {
-                        format!("{clean} ({})", c.detail)
+                .map(|c| match c.kind {
+                    ContextChipKind::Skill => {
+                        let name = c.label.trim_start_matches('$');
+                        if c.detail.is_empty() {
+                            format!("Skill ${name}")
+                        } else {
+                            format!("Skill ${name} (read instructions from {})", c.detail)
+                        }
+                    }
+                    _ => {
+                        let clean = c.label.trim_start_matches('@');
+                        if c.detail.is_empty()
+                            || c.detail == clean
+                            || c.detail == "Workspace file"
+                        {
+                            clean.to_string()
+                        } else {
+                            format!("{clean} ({})", c.detail)
+                        }
                     }
                 })
                 .collect();
@@ -2651,6 +2739,11 @@ impl AppState {
         let trimmed = raw_text.trim();
         if let Some(cmd) = trimmed.split_whitespace().next() {
             match cmd {
+                "/compare" => {
+                    let arg = trimmed.strip_prefix("/compare").unwrap_or("").trim().to_owned();
+                    self.spawn_parallel_worktree_compare(arg, cx);
+                    return;
+                }
                 "/agent" => {
                     let arg = trimmed.strip_prefix("/agent").unwrap_or("").trim();
                     if let Some(backend) = AgentBackend::from_alias(arg) {
@@ -2960,6 +3053,196 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Spawns 2 isolated Git Worktree threads for the active real Git project and dispatches
+    /// the same prompt in parallel to two distinct local backends (for side-by-side Diff compare).
+    pub fn spawn_parallel_worktree_compare(&mut self, raw_prompt: String, cx: &mut Context<Self>) {
+        let prompt = raw_prompt.trim().to_owned();
+        if prompt.is_empty() {
+            self.store.push_toast(
+                ToastLevel::Info,
+                "Usage: /compare <prompt>",
+                Some("Dispatches one prompt in parallel across 2 isolated Git worktree threads.".into()),
+            );
+            cx.notify();
+            return;
+        }
+        let Some((proj_id, proj_name, repo_dir)) = self.store.active_project().and_then(|p| {
+            let d = resolve_existing_dir(&p.root_path)?;
+            detect_git_branch(&d)?;
+            Some((p.id.clone(), p.name.clone(), d))
+        }) else {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "Open a local Git project first",
+                Some("Parallel Worktree compare requires a local Git repository.".into()),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(harness_bin) = find_qioqio_harness_bin() else {
+            self.store.push_toast(
+                ToastLevel::Error,
+                "qioqio-harness binary not found",
+                None,
+            );
+            cx.notify();
+            return;
+        };
+
+        let first = self.store.active_agent_backend;
+        let second = self
+            .store
+            .local_acp_backends
+            .iter()
+            .find(|b| b.backend != first && (b.installed || b.via_npx_fallback))
+            .map(|b| b.backend)
+            .unwrap_or(if first == AgentBackend::Native {
+                AgentBackend::AcpZcode
+            } else {
+                AgentBackend::Native
+            });
+
+        let pair = [first, second];
+        let proj_slug: String = proj_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let stamp = Uuid::new_v4().to_string()[..6].to_owned();
+        let prefix = self.store.config.worktree_prefix.clone();
+
+        for (slot, backend) in pair.into_iter().enumerate() {
+            let tid = format!("cmp-{stamp}-{}", slot + 1);
+            let branch = format!("{prefix}cmp-{stamp}-{}", backend.short_label().to_ascii_lowercase());
+            let safe_branch: String = branch
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect();
+            let wt_path = DesktopConfig::desktop_home_dir()
+                .join("worktrees")
+                .join(&proj_slug)
+                .join(&safe_branch);
+
+            let wt_res = git_worktree_add(&repo_dir, &branch, &wt_path);
+            let Ok(created_wt) = wt_res else {
+                if let Err(err) = wt_res {
+                    self.store.push_toast(
+                        ToastLevel::Error,
+                        format!("Worktree setup failed ({})", backend.short_label()),
+                        Some(err),
+                    );
+                }
+                continue;
+            };
+
+            let title = format!(
+                "[Compare · {}] {}",
+                backend.short_label(),
+                prompt.chars().take(36).collect::<String>()
+            );
+            let now = Utc::now().format("%H:%M").to_string();
+            let thread = Thread {
+                id: tid.clone(),
+                project_id: proj_id.clone(),
+                title,
+                status: SessionStatus::Streaming,
+                work_mode: self.store.config.default_work_mode,
+                model_id: self.store.config.default_model_id.clone(),
+                reasoning_effort: self.store.config.default_reasoning_effort,
+                workspace_strategy: WorkspaceStrategy::Worktree {
+                    branch: branch.clone(),
+                    path: created_wt.display().to_string(),
+                },
+                pinned: false,
+                unread: true,
+                diff_added: 0,
+                diff_removed: 0,
+                context_used_tokens: 0,
+                context_limit_tokens: 200_000,
+                updated_at: now.clone(),
+            };
+            let _ = self.store.db.upsert_thread(&thread);
+            self.store.threads.insert(0, thread);
+            let turn_id = format!("turn-{}", Uuid::new_v4());
+            let items = vec![
+                TimelineItem::UserMessage {
+                    id: format!("msg-{}", Uuid::new_v4()),
+                    text: prompt.clone(),
+                    chips: Vec::new(),
+                    timestamp: now,
+                },
+                TimelineItem::AssistantTurn {
+                    id: turn_id.clone(),
+                    model_id: backend.display_name().to_owned(),
+                    thinking: Some(ThinkingBlock {
+                        duration_ms: 0,
+                        text: String::new(),
+                        expanded: false,
+                        is_active: true,
+                    }),
+                    work_log: Vec::new(),
+                    work_log_collapsed: false,
+                    markdown: String::new(),
+                    is_streaming: true,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                    duration_ms: 0,
+                },
+            ];
+            self.store.timelines.insert(tid.clone(), items);
+            if slot == 0 {
+                self.store.select_thread(&tid);
+            }
+
+            let session_dir = DesktopConfig::desktop_home_dir()
+                .join("sessions")
+                .join(&tid);
+            let (_handle, mut rx) = spawn_live_harness_turn(
+                &self.store.runtime,
+                LiveTurnRequest {
+                    harness_bin: harness_bin.clone(),
+                    workdir: created_wt,
+                    thread_id: tid,
+                    turn_id,
+                    prompt: prompt.clone(),
+                    model_id: None,
+                    executor: backend.executor_flag().map(str::to_owned),
+                    session_dir: Some(session_dir),
+                    mock_script: None,
+                },
+            );
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                while let Some(ev) = rx.recv().await {
+                    let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
+                    let ok = weak.update(cx, |this, cx| {
+                        this.store.apply_live_turn_event(ev);
+                        if is_complete {
+                            this.refresh_live_git_diff(cx);
+                        }
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        self.store.push_toast(
+            ToastLevel::Success,
+            format!(
+                "Parallel Compare Launched: {} vs {}",
+                first.short_label(),
+                second.short_label()
+            ),
+            Some("Switch between the 2 Worktree threads to compare Diffs and merge the winner.".into()),
+        );
+        cx.notify();
     }
 
     /// Toggles the active thread between `Current checkout` and a real isolated Git Worktree.

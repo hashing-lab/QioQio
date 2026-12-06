@@ -17,8 +17,9 @@ pub fn render_surface_picker(
     _window: &mut Window,
     _cx: &App,
 ) -> impl IntoElement {
-    let entries: [(&str, LucideIcon, &str, &str); 7] = [
+    let entries: [(&str, LucideIcon, &str, &str); 8] = [
         ("diff", LucideIcon::Diff, "Diff", "D"),
+        ("tree", LucideIcon::GitBranch, "Event Tree & Blackboard", "E"),
         ("terminal", LucideIcon::Terminal, "Terminal", "T"),
         ("pr", LucideIcon::GitPullRequest, "Pull request", "P"),
         ("dev", LucideIcon::Bug, "Developer panel", "V"),
@@ -61,6 +62,9 @@ pub fn render_surface_picker(
                                 st.update(cx, |s, cx| {
                                     match action {
                                         "diff" => s.store.right_dock_tab = RightDockTab::Diff,
+                                        "tree" => {
+                                            s.store.right_dock_tab = RightDockTab::SessionTree;
+                                        }
                                         "terminal" => s.store.terminal_open = true,
                                         "pr" => s.store.git_modal_open = true,
                                         "dev" => {

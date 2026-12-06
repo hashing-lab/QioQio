@@ -102,13 +102,22 @@ pub fn classify_complexity_tier(prompt: &str) -> (AdaptiveComplexityTier, String
         "test",
         "build",
         "compile",
+        "verify",
+        "validate",
         "cargo",
         "pytest",
         "修复",
         "实现",
         "修改",
         "新增",
+        "写入",
+        "编写",
+        "保存",
+        "删除",
+        "校验",
+        "验证",
         "测试",
+        "运行",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
@@ -203,6 +212,14 @@ mod tests {
         assert!(plan.active_plugins.iter().any(|p| p == "m07_deterministic_verifier"));
         assert!(plan.active_plugins.iter().any(|p| p == "m10_safety_guard"));
         assert!(plan.deferred_plugins.iter().any(|p| p == "m11_multi_agent_orchestrator"));
+    }
+
+    #[test]
+    fn chinese_write_and_verify_prompt_stays_standard_with_m07_enabled() {
+        let cfg = PluginsConfig::default();
+        let plan = plan_adaptive_plugins("将多语言工作记录写入 records.json，使用工具读回，再完成校验。", &cfg);
+        assert_eq!(plan.tier, AdaptiveComplexityTier::Standard);
+        assert!(plan.active_plugins.iter().any(|p| p == "m07_deterministic_verifier"));
     }
 
     #[test]

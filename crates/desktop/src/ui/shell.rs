@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -123,6 +124,8 @@ pub struct DesktopShell {
     provider_url_input: Entity<InputState>,
     provider_key_input: Entity<InputState>,
     dry_run_model_input: Entity<InputState>,
+    remote_ws_url_input: Entity<InputState>,
+    remote_ws_token_input: Entity<InputState>,
     last_applied_dark: Option<bool>,
     last_applied_font_size: Option<f32>,
     _subscriptions: Vec<Subscription>,
@@ -165,6 +168,14 @@ impl DesktopShell {
         });
         let dry_run_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("api.anthropic.com"));
+        let remote_ws_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("ws://127.0.0.1:9090 or wss://host/ws")
+        });
+        let remote_ws_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Session token (memory-only)")
+        });
 
         let mut subs = Vec::new();
 
@@ -197,6 +208,8 @@ impl DesktopShell {
                     let last_token = val.split_whitespace().last().unwrap_or("");
                     let (popup, query) = if let Some(q) = last_token.strip_prefix('@') {
                         (Some(ComposerPopupKind::MentionFile), q.to_string())
+                    } else if let Some(q) = last_token.strip_prefix('$') {
+                        (Some(ComposerPopupKind::Skill), q.to_string())
                     } else if val.starts_with('/') && !val.contains(' ') {
                         (
                             Some(ComposerPopupKind::SlashCommand),
@@ -216,6 +229,11 @@ impl DesktopShell {
                             && s.store.workspace_files.is_empty()
                         {
                             s.refresh_live_git_diff(cx);
+                        }
+                        if popup == Some(ComposerPopupKind::Skill)
+                            && s.store.local_skills.is_empty()
+                        {
+                            s.store.refresh_local_skills();
                         }
                         if changed {
                             cx.notify();
@@ -289,6 +307,8 @@ impl DesktopShell {
             provider_url_input,
             provider_key_input,
             dry_run_model_input,
+            remote_ws_url_input,
+            remote_ws_token_input,
             last_applied_dark: None,
             last_applied_font_size: None,
             _subscriptions: subs,
@@ -346,6 +366,7 @@ impl Render for DesktopShell {
 
         let st_dock_surf = self.app_state.clone();
         let st_dock_diff = self.app_state.clone();
+        let st_dock_tree = self.app_state.clone();
         let st_dock_dev = self.app_state.clone();
         let st_dock_close = self.app_state.clone();
 
@@ -410,6 +431,24 @@ impl Render for DesktopShell {
                                         });
                                     }),
                             )
+                            .child(
+                                Button::new("dock-tab-tree")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::GitBranch))
+                                    .label("Tree / BB")
+                                    .bg(if right_dock_tab == RightDockTab::SessionTree {
+                                        palette.bg_row_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_dock_tree.update(cx, |s, cx| {
+                                            s.store.right_dock_tab = RightDockTab::SessionTree;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
                             .when(show_dev_tools, |row| {
                                 row.child(
                                     Button::new("dock-tab-dev")
@@ -458,6 +497,10 @@ impl Render for DesktopShell {
                         }
                         RightDockTab::Diff => {
                             render_diff_panel(&self.app_state, &palette, window, cx)
+                                .into_any_element()
+                        }
+                        RightDockTab::SessionTree => {
+                            render_session_tree_panel(&self.app_state, &palette, cx)
                                 .into_any_element()
                         }
                         RightDockTab::DevPanel => {
@@ -568,6 +611,8 @@ impl Render for DesktopShell {
                     provider_url: &self.provider_url_input,
                     provider_key: &self.provider_key_input,
                     dry_run_model: &self.dry_run_model_input,
+                    remote_ws_url: &self.remote_ws_url_input,
+                    remote_ws_token: &self.remote_ws_token_input,
                 },
                 &palette,
                 window,
@@ -577,10 +622,21 @@ impl Render for DesktopShell {
             PrimaryMode::Integrations => {
                 render_integrations_view(&self.app_state, &palette, cx).into_any_element()
             }
-            PrimaryMode::Settings => {
-                render_settings_view(&self.app_state, &palette, system_is_dark, cx)
-                    .into_any_element()
-            }
+            PrimaryMode::Settings => render_settings_view(
+                &self.app_state,
+                WorkspaceViewInputs {
+                    provider_name: &self.provider_name_input,
+                    provider_url: &self.provider_url_input,
+                    provider_key: &self.provider_key_input,
+                    dry_run_model: &self.dry_run_model_input,
+                    remote_ws_url: &self.remote_ws_url_input,
+                    remote_ws_token: &self.remote_ws_token_input,
+                },
+                &palette,
+                system_is_dark,
+                cx,
+            )
+            .into_any_element(),
         };
 
         let unified_top = use_unified_top_titlebar();
@@ -875,6 +931,261 @@ impl Render for DesktopShell {
                 )
             })
     }
+}
+
+fn render_session_tree_panel(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let events = store.active_thread_session_events();
+    let bb_entries = store.active_blackboard_entries();
+    let thread_title = store
+        .active_thread()
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| "No active thread".to_owned());
+    let strategy_label = store
+        .active_thread()
+        .map(|t| t.workspace_strategy.short_badge())
+        .unwrap_or_else(|| "Local".to_owned());
+    let workdir_label = store
+        .active_workdir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "No local project attached".to_owned());
+    let session_dir_label = store
+        .active_thread_session_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    let st_refresh = app_state.clone();
+
+    v_flex()
+        .size_full()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .id("dock-session-tree-scroll")
+        .p_3p5()
+        .gap_4()
+        // Active thread & worktree context summary
+        .child(
+            v_flex()
+                .gap_1()
+                .pb_3()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(palette.fs(12.5))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .truncate()
+                                .child(thread_title),
+                        )
+                        .child(
+                            Button::new("tree-panel-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::RefreshCw))
+                                .tooltip("Reload events.jsonl and blackboard.jsonl")
+                                .on_click(move |_, _, cx| {
+                                    st_refresh.update(cx, |_, cx| {
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fs(11.0))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(format!("{strategy_label} · {workdir_label}")),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fs(10.5))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(format!("Session: {session_dir_label}")),
+                ),
+        )
+        // Event Tree (events.jsonl) with Rewind
+        .child(
+            v_flex()
+                .gap_1p5()
+                .pb_3()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(palette.fs(12.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(format!("Event Tree ({})", events.len())),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fs(10.5))
+                                .text_color(palette.text_muted)
+                                .child("events.jsonl"),
+                        ),
+                )
+                .when(events.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .py_2()
+                            .text_size(palette.fs(11.5))
+                            .text_color(palette.text_muted)
+                            .child("No persisted Harness events yet. Send a turn in this thread to populate the event tree and enable Rewind."),
+                    )
+                })
+                .children(events.into_iter().rev().take(24).map(|ev| {
+                    let eid = ev.event_id.clone();
+                    let short_id: String = ev.event_id.chars().take(8).collect();
+                    let st_rw = app_state.clone();
+                    h_flex()
+                        .py_1p5()
+                        .px_2()
+                        .rounded_md()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_sm()
+                                                .bg(palette.bg_surface_elevated)
+                                                .text_size(palette.fs(10.0))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.accent)
+                                                .child(ev.kind),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fs(10.0))
+                                                .text_color(palette.text_muted)
+                                                .child(short_id),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(11.5))
+                                        .text_color(palette.text_secondary)
+                                        .truncate()
+                                        .child(ev.preview),
+                                ),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(
+                                format!("dock-ev-rw-{}", ev.event_id).into(),
+                            ))
+                            .ghost()
+                            .xsmall()
+                            .label("Rewind")
+                            .on_click(move |_, _, cx| {
+                                let target = eid.clone();
+                                st_rw.update(cx, |s, cx| {
+                                    s.store.rewind_active_thread_to_event(&target);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                })),
+        )
+        // Shared BlackboardStore entries (blackboard.jsonl)
+        .child(
+            v_flex()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(palette.fs(12.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(format!("Blackboard ({})", bb_entries.len())),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fs(10.5))
+                                .text_color(palette.text_muted)
+                                .child("blackboard.jsonl"),
+                        ),
+                )
+                .when(bb_entries.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .py_2()
+                            .text_size(palette.fs(11.5))
+                            .text_color(palette.text_muted)
+                            .child("No Blackboard entries found in session or .qioqio/blackboard.jsonl."),
+                    )
+                })
+                .children(bb_entries.into_iter().take(24).map(|entry| {
+                    v_flex()
+                        .py_1p5()
+                        .px_2()
+                        .gap_0p5()
+                        .rounded_md()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(11.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(entry.key),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(palette.fs(10.0))
+                                        .text_color(palette.text_muted)
+                                        .child(format!("{} · {}", entry.owner, entry.status)),
+                                ),
+                        )
+                        .when(!entry.preview.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_size(palette.fs(11.0))
+                                    .text_color(palette.text_secondary)
+                                    .truncate()
+                                    .child(entry.preview),
+                            )
+                        })
+                })),
+        )
 }
 
 #[cfg(test)]

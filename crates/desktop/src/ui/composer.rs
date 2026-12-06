@@ -247,9 +247,17 @@ pub fn render_composer(
                                         .border_1()
                                         .border_color(palette.border)
                                         .child(
-                                            Icon::new(LucideIcon::FileText)
-                                                .size(palette.icon(11.0))
-                                                .text_color(palette.accent),
+                                            Icon::new(match chip.kind {
+                                                ContextChipKind::Skill => LucideIcon::Sparkles,
+                                                ContextChipKind::PullRequest => {
+                                                    LucideIcon::GitPullRequest
+                                                }
+                                                ContextChipKind::File
+                                                | ContextChipKind::Paste
+                                                | ContextChipKind::Agent => LucideIcon::FileText,
+                                            })
+                                            .size(palette.icon(11.0))
+                                            .text_color(palette.accent),
                                         )
                                         .child(
                                             div()
@@ -1057,6 +1065,7 @@ fn render_composer_popup(
     let store = &app_state.read(cx).store;
     let query = store.composer_popup_query.trim().to_ascii_lowercase();
     let real_files = store.workspace_files.clone();
+    let local_skills = store.local_skills.clone();
     let header = match kind {
         ComposerPopupKind::MentionFile => {
             if real_files.is_empty() {
@@ -1065,6 +1074,7 @@ fn render_composer_popup(
                 "Workspace Files (@)"
             }
         }
+        ComposerPopupKind::Skill => "Local Skills ($)",
         ComposerPopupKind::SlashCommand => "Commands (/)",
         ComposerPopupKind::PullRequest => "Pull Requests (#)",
     };
@@ -1172,11 +1182,116 @@ fn render_composer_popup(
                 );
             }
         }
+        ComposerPopupKind::Skill => {
+            let candidates: Vec<_> = local_skills
+                .into_iter()
+                .filter(|sk| {
+                    query.is_empty()
+                        || sk.name.to_ascii_lowercase().contains(&query)
+                        || sk.description.to_ascii_lowercase().contains(&query)
+                })
+                .take(10)
+                .collect();
+
+            if candidates.is_empty() {
+                container = container.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("No local SKILL.md files found under workspace or $QIOQIO_HOME/skills"),
+                );
+            }
+            for sk in candidates {
+                let st = app_state.clone();
+                let inp = composer_input.clone();
+                let sk_name = sk.name.clone();
+                let sk_path = sk.path.display().to_string();
+                let sk_desc = if sk.description.is_empty() {
+                    sk.source_label.clone()
+                } else {
+                    sk.description.clone()
+                };
+                container = container.child(
+                    h_flex()
+                        .id(ElementId::Name(format!("sk-{}", sk.name).into()))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_lg()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, window, cx| {
+                            inp.update(cx, |i, cx| {
+                                let cur = i.value().to_string();
+                                let trimmed = cur
+                                    .rsplit_once('$')
+                                    .map(|(prefix, _)| prefix.to_string())
+                                    .unwrap_or(cur);
+                                i.set_value(trimmed, window, cx);
+                            });
+                            let name = sk_name.clone();
+                            let path = sk_path.clone();
+                            st.update(cx, |s, cx| {
+                                s.store.add_composer_chip(
+                                    ContextChipKind::Skill,
+                                    &format!("${name}"),
+                                    &path,
+                                );
+                                s.store.composer_popup = None;
+                                s.store.composer_popup_query.clear();
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(LucideIcon::Sparkles)
+                                        .size(palette.icon(12.0))
+                                        .text_color(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(format!("${}", sk.name)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
+                                .text_size(palette.fs(11.0))
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(sk_desc),
+                        ),
+                );
+            }
+        }
         ComposerPopupKind::SlashCommand => {
             let mut cmds: Vec<(&'static str, &'static str, Option<&'static str>)> = slash_commands()
                 .into_iter()
                 .map(|sc| (sc.command, sc.description, sc.shortcut))
                 .collect();
+            cmds.push((
+                "/compare",
+                "Run prompt in parallel across 2 isolated Git worktree agents (`/compare <prompt>`)",
+                None,
+            ));
+            cmds.push((
+                "/tree",
+                "Toggle Event Tree & Blackboard inspector in right dock",
+                None,
+            ));
             cmds.push((
                 "/agent",
                 "Switch backend (`/agent native|claude|codex|antigravity|zcode|pi`)",

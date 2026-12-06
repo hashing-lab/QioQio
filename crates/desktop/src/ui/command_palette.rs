@@ -34,6 +34,8 @@ pub fn render_command_palette(
     let st_git_url = app_state.clone();
     let st_welcome = app_state.clone();
     let st_diff = app_state.clone();
+    let st_tree = app_state.clone();
+    let st_compare = app_state.clone();
     let st_term = app_state.clone();
     let st_dev = app_state.clone();
     let st_theme = app_state.clone();
@@ -223,6 +225,35 @@ pub fn render_command_palette(
                                                 s.refresh_live_git_diff(cx);
                                             }
                                             s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-tree",
+                                    LucideIcon::GitBranch,
+                                    "Toggle Event Tree & Blackboard",
+                                    "Inspect thread events.jsonl with Rewind and shared BlackboardStore entries",
+                                    palette,
+                                    move |cx| {
+                                        st_tree.update(cx, |s, cx| {
+                                            s.store.toggle_right_dock(RightDockTab::SessionTree);
+                                            s.store.command_palette_open = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(rich_row(
+                                    "act-compare",
+                                    LucideIcon::GitPullRequest,
+                                    "Compare 2 Agents in Parallel Worktrees",
+                                    "Type a task prompt above and click to dispatch 2 isolated worktree threads",
+                                    palette,
+                                    move |cx| {
+                                        st_compare.update(cx, |s, cx| {
+                                            let prompt = s.store.command_palette_query.clone();
+                                            s.store.command_palette_open = false;
+                                            s.spawn_parallel_worktree_compare(prompt, cx);
                                             cx.notify();
                                         });
                                     },
