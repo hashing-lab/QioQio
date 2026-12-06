@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -101,6 +102,7 @@ pub fn render_primary_rail(
                         palette.text_muted
                     }),
             )
+            .test_support()
     };
 
     let unified_top = use_unified_top_titlebar();

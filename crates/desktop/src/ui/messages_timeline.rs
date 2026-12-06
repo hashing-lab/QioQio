@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -835,7 +836,8 @@ fn render_user_message(
                             Icon::new(LucideIcon::Copy)
                                 .size(palette.icon(13.5))
                                 .text_color(palette.text_muted),
-                        ),
+                        )
+                        .test_support(),
                 )
                 .child(
                     h_flex()
@@ -864,7 +866,8 @@ fn render_user_message(
                             Icon::new(LucideIcon::Undo2)
                                 .size(palette.icon(13.5))
                                 .text_color(palette.text_muted),
-                        ),
+                        )
+                        .test_support(),
                 ),
         )
 }
@@ -1164,7 +1167,8 @@ fn render_assistant_turn(
                                     Icon::new(LucideIcon::Copy)
                                         .size(palette.icon(14.0))
                                         .text_color(palette.text_muted),
-                                ),
+                                )
+                                .test_support(),
                         )
                         .child(
                             h_flex()
@@ -1189,7 +1193,8 @@ fn render_assistant_turn(
                                     Icon::new(LucideIcon::GitFork)
                                         .size(palette.icon(14.0))
                                         .text_color(palette.text_muted),
-                                ),
+                                )
+                                .test_support(),
                         )
                         .child(
                             div()

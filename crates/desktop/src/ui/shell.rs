@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -135,6 +136,12 @@ pub struct DesktopShell {
 }
 
 impl DesktopShell {
+    /// Returns the current text inside the workspace composer input (useful for UI automation tests).
+    #[must_use]
+    pub fn composer_value(&self, cx: &App) -> String {
+        self.composer_input.read(cx).value().to_string()
+    }
+
     pub fn new(
         app_state: Entity<AppState>,
         window: &mut Window,
@@ -1562,8 +1569,10 @@ fn render_agent_switch_modal(
                                     });
                                 }),
                         ),
-                ),
+                )
+                .test_support(),
         )
+        .test_support()
 }
 
 #[cfg(test)]

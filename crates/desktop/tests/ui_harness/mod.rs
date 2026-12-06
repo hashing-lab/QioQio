@@ -1,0 +1,340 @@
+//! Reusable headless GPUI UI test driver and common interaction scripts for `qioqio-desktop`.
+//!
+//! Runs the REAL `DesktopShell` view tree inside a deterministic headless `1360x900` GPUI test
+//! window (`#[gpui_kit::test]` + `gpui_kit::test::TestWindowExt`) with zero display server
+//! required (works identically on Linux CI, macOS CI, and local agent sandboxes).
+//!
+//! Agents adding new UI features or bug fixes should reuse `UiDriver` helpers here to assert
+//! element presence, clicks, keyboard shortcuts, popover open/close lifecycles, state updates,
+//! and geometric layout bounds.
+
+#![allow(dead_code)]
+
+use std::sync::Arc;
+
+use gpui_kit::base::Root;
+use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
+use gpui_kit::{
+    AppContext as _, Bounds, ElementId, Entity, Pixels, Point, Size, TestAppContext, WindowBounds,
+    WindowHandle, WindowOptions, px, size,
+};
+use tempfile::TempDir;
+
+use qioqio_desktop::domain::{PresetId, SessionStatus, TimelineItem};
+use qioqio_desktop::infra::logging::TracingRingBuffer;
+use qioqio_desktop::state::{AppState, DesktopStore, PrimaryMode};
+use qioqio_desktop::theme::apply_t3_theme;
+use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
+
+/// Default viewport matching standard desktop verification (`1360x900`).
+pub const DEFAULT_VIEWPORT: (f32, f32) = (1360.0, 900.0);
+
+/// High-level Playwright-style driver for headless `DesktopShell` UI automation.
+pub struct UiDriver {
+    pub handle: WindowHandle<Root>,
+    pub shell: Entity<DesktopShell>,
+    pub app_state: Entity<AppState>,
+    _tmp: TempDir,
+}
+
+impl UiDriver {
+    /// Launches a fresh isolated `DesktopShell` window (`1360x900`) with an in-memory SQLite DB
+    /// and temp TOML config. No network calls or background daemon spawns occur.
+    pub fn launch(cx: &mut TestAppContext) -> Self {
+        Self::launch_with_size(cx, size(px(DEFAULT_VIEWPORT.0), px(DEFAULT_VIEWPORT.1)))
+    }
+
+    /// Launches a fresh isolated `DesktopShell` window with a custom viewport size.
+    pub fn launch_with_size(cx: &mut TestAppContext, viewport: Size<Pixels>) -> Self {
+        let tmp = TempDir::new().expect("temp dir for headless UI test");
+        let cfg_path = tmp.path().join("desktop.toml");
+        let db_path = tmp.path().join("desktop.sqlite");
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime for UI test"),
+        );
+        let logs = TracingRingBuffer::new();
+        let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, true, logs);
+        store.config.auto_start_daemon = false;
+        let initial_theme = store.config.theme_mode;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_t3_theme(initial_theme, cx);
+            bind_global_keys(cx);
+        });
+
+        let app_state = cx.new(|_| AppState::new(store));
+        let app_for_win = app_state.clone();
+        let (handle, shell) = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: viewport,
+            };
+            let (win, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
+            )
+            .expect("open headless DesktopShell window");
+            (win.downcast::<Root>().expect("Root window"), view)
+        });
+
+        let driver = Self {
+            handle,
+            shell,
+            app_state,
+            _tmp: tmp,
+        };
+        driver.render(cx);
+        driver
+    }
+
+    /// Launches a `DesktopShell` preloaded with a deterministic simulator `PresetId`.
+    pub fn launch_with_preset(cx: &mut TestAppContext, preset: PresetId) -> Self {
+        let driver = Self::launch(cx);
+        driver.store_update(cx, |s| {
+            s.apply_preset(preset);
+        });
+        driver.render(cx);
+        driver
+    }
+
+    /// Launches a `DesktopShell` positioned on a brand-new empty thread (0 messages).
+    pub fn launch_empty_thread(cx: &mut TestAppContext) -> Self {
+        let driver = Self::launch(cx);
+        driver.store_update(cx, |s| {
+            s.primary_mode = PrimaryMode::Workspace;
+            s.create_thread(None, Some("UI Test Thread".to_owned()));
+        });
+        driver.render(cx);
+        driver
+    }
+
+    /// Forces a full layout + paint frame on the headless window.
+    pub fn render(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render headless frame");
+    }
+
+    /// Clicks an element by its GPUI `ElementId` and flushes the resulting frame.
+    pub fn click(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) {
+        let id = id.into();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.click(id, cx);
+            window.render_frame(cx);
+        })
+        .expect("click element in headless window");
+    }
+
+    /// Moves pointer onto an element to trigger hover styling and flushes the frame.
+    pub fn hover(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) {
+        let id = id.into();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.hover(id, cx);
+            window.render_frame(cx);
+        })
+        .expect("hover element in headless window");
+    }
+
+    /// Dispatches a named keystroke (e.g. `"escape"`, `"enter"`, `"backspace"`) and flushes.
+    pub fn press(&self, cx: &mut TestAppContext, key: &str) {
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .expect("press key in headless window");
+    }
+
+    /// Types text into the currently focused input and flushes the frame.
+    pub fn input(&self, cx: &mut TestAppContext, text: &str) {
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.input(text, cx);
+            window.render_frame(cx);
+        })
+        .expect("type text in headless window");
+    }
+
+    /// Returns `true` if an element with `id` was registered in the last completed frame.
+    pub fn exists(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) -> bool {
+        let id = id.into();
+        cx.update_window(self.handle.into(), |_, window, _| {
+            window.try_find(id).is_some()
+        })
+        .expect("query element existence")
+    }
+
+    /// Finds an element snapshot from the last completed frame (panics with registered IDs if absent).
+    pub fn find(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) -> ElementSnapshot {
+        let id = id.into();
+        cx.update_window(self.handle.into(), |_, window, _| window.find(id))
+            .expect("find element snapshot")
+    }
+
+    /// Returns the layout bounding box of an element in logical pixels.
+    pub fn bounds(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) -> Bounds<Pixels> {
+        self.find(cx, id).bounds()
+    }
+
+    /// Asserts an element exists and is visible with non-zero width and height.
+    pub fn assert_visible(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) {
+        let id = id.into();
+        let snap = self.find(cx, id.clone());
+        assert!(snap.visible(), "expected element `{id:?}` to be visible");
+        let b = snap.bounds();
+        assert!(
+            b.size.width > px(0.0) && b.size.height > px(0.0),
+            "expected element `{id:?}` to have non-zero size, got {:?}",
+            b.size
+        );
+    }
+
+    /// Asserts an element is NOT present in the current rendered frame.
+    pub fn assert_absent(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) {
+        let id = id.into();
+        assert!(
+            !self.exists(cx, id.clone()),
+            "expected element `{id:?}` to be absent from current frame"
+        );
+    }
+
+    /// Asserts two elements share the same vertical center line within `tolerance_px`.
+    pub fn assert_horizontally_aligned(
+        &self,
+        cx: &mut TestAppContext,
+        id_a: impl Into<ElementId>,
+        id_b: impl Into<ElementId>,
+        tolerance_px: f32,
+    ) {
+        let id_a = id_a.into();
+        let id_b = id_b.into();
+        let a = self.bounds(cx, id_a.clone());
+        let b = self.bounds(cx, id_b.clone());
+        let center_a = f32::from(a.origin.y) + f32::from(a.size.height) * 0.5;
+        let center_b = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+        let delta = (center_a - center_b).abs();
+        assert!(
+            delta <= tolerance_px,
+            "expected `{id_a:?}` (cy={center_a:.1}) and `{id_b:?}` (cy={center_b:.1}) to align horizontally within {tolerance_px:.1}px, got delta={delta:.1}px"
+        );
+    }
+
+    /// Reads immutable `DesktopStore` state.
+    pub fn store_read<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&DesktopStore) -> R,
+    ) -> R {
+        cx.update(|cx| f(&self.app_state.read(cx).store))
+    }
+
+    /// Mutates `DesktopStore` state, notifies GPUI observers, and re-renders a frame.
+    pub fn store_update<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut DesktopStore) -> R,
+    ) -> R {
+        let out = cx.update(|cx| {
+            self.app_state.update(cx, |s, cx| {
+                let res = f(&mut s.store);
+                cx.notify();
+                res
+            })
+        });
+        self.render(cx);
+        out
+    }
+
+    /// Returns the current text inside the workspace composer `TextareaState`.
+    pub fn composer_text(&self, cx: &mut TestAppContext) -> String {
+        cx.update(|cx| self.shell.read(cx).composer_value(cx))
+    }
+
+    // -------------------------------------------------------------------------
+    // Common QioQio Desktop Interaction Scripts
+    // -------------------------------------------------------------------------
+
+    /// Seeds one completed user + assistant turn directly into the active thread and re-renders.
+    /// Returns `(user_msg_id, assistant_turn_id)`.
+    pub fn seed_completed_turn(
+        &self,
+        cx: &mut TestAppContext,
+        user_prompt: &str,
+        assistant_reply: &str,
+    ) -> (String, String) {
+        let (uid, tid) = self.store_update(cx, |s| {
+            let (_thread_id, turn_id, _) = s
+                .submit_composer_text(user_prompt)
+                .expect("seed user turn");
+            s.stop_active_stream();
+            let active_tid = s.active_thread_id.clone().expect("active thread");
+            let mut user_id = String::new();
+            if let Some(items) = s.timelines.get_mut(&active_tid) {
+                for item in items.iter_mut() {
+                    match item {
+                        TimelineItem::UserMessage { id, .. } => {
+                            user_id = id.clone();
+                        }
+                        TimelineItem::AssistantTurn {
+                            id,
+                            markdown,
+                            is_streaming,
+                            thinking,
+                            duration_ms,
+                            ..
+                        } if *id == turn_id => {
+                            *markdown = assistant_reply.to_owned();
+                            *is_streaming = false;
+                            *duration_ms = 1400;
+                            if let Some(tb) = thinking {
+                                tb.is_active = false;
+                                tb.expanded = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            s.set_active_status(SessionStatus::Idle);
+            (user_id, turn_id)
+        });
+        (uid, tid)
+    }
+
+    /// Opens the unified Model & Reasoning popover from the composer trigger.
+    pub fn open_model_picker(&self, cx: &mut TestAppContext) {
+        self.click(cx, "cmp-model-btn");
+        self.assert_visible(cx, "mdl-picker-done");
+    }
+
+    /// Closes the unified Model & Reasoning popover via its explicit `Done` button.
+    pub fn close_model_picker(&self, cx: &mut TestAppContext) {
+        self.click(cx, "mdl-picker-done");
+        self.assert_absent(cx, "mdl-picker-done");
+    }
+
+    /// Opens the Agent selector popover below the composer.
+    pub fn open_agent_picker(&self, cx: &mut TestAppContext) {
+        self.click(cx, "cmp-backend-btn");
+        self.assert_visible(cx, "pop-backend-Native");
+    }
+
+    /// Opens the Codex-style permission mode popover beside the `+` button.
+    pub fn open_permission_picker(&self, cx: &mut TestAppContext) {
+        self.click(cx, "cmp-mode-btn");
+        self.assert_visible(cx, "pop-mode-Act");
+    }
+
+    /// Switches primary left-rail surface (`Workspace`, `Resources`, `Integrations`, `Settings`).
+    pub fn navigate_rail(&self, cx: &mut TestAppContext, mode: PrimaryMode) {
+        let id = format!("rail-mode-{}", mode.label());
+        self.click(cx, ElementId::Name(id.into()));
+    }
+}

@@ -1,0 +1,359 @@
+//! Headless GPUI UI interaction & layout regression tests for `qioqio-desktop`.
+//!
+//! Run with:
+//! ```bash
+//! cargo test -p qioqio-desktop --test ui_interactions
+//! ```
+
+mod ui_harness;
+
+use gpui_kit::{ElementId, TestAppContext};
+
+use qioqio_desktop::domain::{PresetId, ReasoningEffort, SidebarViewMode, TimelineItem, WorkMode};
+use qioqio_desktop::infra::service::AgentBackend;
+use qioqio_desktop::state::{LiveTurnEvent, PrimaryMode, ResourcesTab, SettingsTab};
+
+use ui_harness::UiDriver;
+
+/// Verifies the redesigned unified Model + Reasoning + Routing popover:
+/// - Clicking Provider rail filter keeps popover open
+/// - Clicking a Model selects it live AND keeps popover open (does not kick user out)
+/// - Clicking Reasoning effort selects it live AND keeps popover open
+/// - Clicking Routing (`Adaptive`) toggles M6 routing AND keeps popover open
+/// - Clicking `Done` dismisses the popover cleanly
+#[gpui_kit::test]
+fn ui_model_picker_stays_open_across_model_effort_routing_and_closes_on_done(
+    cx: &mut TestAppContext,
+) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    ui.open_model_picker(cx);
+    ui.assert_visible(cx, "mdl-rail-all");
+    ui.assert_visible(cx, "mdl-rail-claude");
+    ui.assert_visible(cx, "pop-eff-Max");
+    ui.assert_visible(cx, "mdl-route-adaptive");
+
+    // 1. Filter by Anthropic / Claude on left brand rail -> stays open
+    ui.click(cx, "mdl-rail-claude");
+    ui.assert_visible(cx, "mdl-picker-done");
+    assert_eq!(
+        ui.store_read(cx, |s| s.model_picker_provider.clone()).as_deref(),
+        Some("claude")
+    );
+
+    // 2. Click second Claude model (Claude Opus 4.5) -> selects model AND stays open
+    ui.click(cx, "pop-cat-mdl-1");
+    ui.assert_visible(cx, "mdl-picker-done");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        "claude-opus-4-5"
+    );
+
+    // 3. Click Reasoning effort Max -> updates effort AND stays open
+    ui.click(cx, "pop-eff-Max");
+    ui.assert_visible(cx, "mdl-picker-done");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().reasoning_effort),
+        ReasoningEffort::Max
+    );
+
+    // 4. Toggle M6 Adaptive Routing -> updates config AND stays open
+    ui.click(cx, "mdl-route-adaptive");
+    ui.assert_visible(cx, "mdl-picker-done");
+    assert!(ui.store_read(cx, |s| s.config.adaptive_plugin_routing));
+
+    // 5. Explicit Done button dismisses popover cleanly
+    ui.close_model_picker(cx);
+}
+
+/// Verifies single-agent session isolation and secondary confirmation modal:
+/// - Empty thread switches agents directly with zero confirmation modal
+/// - Active thread with messages opens `agent-switch-dialog` without mutating active agent
+/// - Cancel keeps current agent & thread untouched
+/// - Confirm creates a new thread bound to target agent and auto-sends compressed handoff context
+#[gpui_kit::test]
+fn ui_agent_switch_direct_when_empty_and_handoff_modal_when_active(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // 1. Empty thread -> direct switch to Claude Code without modal
+    ui.open_agent_picker(cx);
+    ui.click(cx, "pop-backend-AcpClaudeCode");
+    ui.assert_absent(cx, "agent-switch-dialog");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::AcpClaudeCode
+    );
+
+    // 2. Add a real conversation turn so session is now locked to Claude Code
+    let orig_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    ui.seed_completed_turn(
+        cx,
+        "Inspect the rate limiter middleware",
+        "Found sliding window bug in rate_limit.rs.",
+    );
+
+    // 3. Attempt to switch to Codex -> must open secondary confirmation dialog, NOT mutate agent
+    ui.open_agent_picker(cx);
+    ui.click(cx, "pop-backend-AcpCodex");
+    ui.assert_visible(cx, "agent-switch-dialog");
+    ui.assert_visible(cx, "agent-switch-confirm");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::AcpClaudeCode
+    );
+
+    // 4. Click Cancel -> dialog closes, original agent preserved
+    ui.click(cx, "agent-switch-cancel");
+    ui.assert_absent(cx, "agent-switch-dialog");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::AcpClaudeCode
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone().unwrap()),
+        orig_tid
+    );
+
+    // 5. Trigger switch again and Confirm -> opens brand-new Codex session with compressed handoff
+    ui.open_agent_picker(cx);
+    ui.click(cx, "pop-backend-AcpCodex");
+    ui.assert_visible(cx, "agent-switch-dialog");
+    ui.click(cx, "agent-switch-confirm");
+
+    ui.assert_absent(cx, "agent-switch-dialog");
+    let new_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    assert_ne!(new_tid, orig_tid, "confirming must create a new session");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::AcpCodex
+    );
+
+    let first_prompt_in_new_session = ui.store_read(cx, |s| {
+        s.active_timeline()
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    });
+    assert!(
+        first_prompt_in_new_session.contains("Claude Code → Codex"),
+        "expected handoff header in new session, got: {first_prompt_in_new_session}"
+    );
+    assert!(
+        first_prompt_in_new_session.contains("Inspect the rate limiter middleware"),
+        "expected compressed prior user goal in new session"
+    );
+}
+
+/// Verifies Codex-style permission switcher beside `+` on the composer action row.
+#[gpui_kit::test]
+fn ui_permission_mode_picker_switches_modes_cleanly(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // `+` attach button and permission mode pill sit on the same horizontal row as Send
+    ui.assert_visible(cx, "cmp-attach-btn");
+    ui.assert_visible(cx, "cmp-mode-btn");
+    ui.assert_visible(cx, "cmp-send-circle");
+    ui.assert_horizontally_aligned(cx, "cmp-attach-btn", "cmp-mode-btn", 4.0);
+    ui.assert_horizontally_aligned(cx, "cmp-mode-btn", "cmp-send-circle", 4.0);
+
+    // Switch Supervised -> Plan
+    ui.open_permission_picker(cx);
+    ui.click(cx, "pop-mode-Plan");
+    ui.assert_absent(cx, "pop-mode-Plan");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().work_mode),
+        WorkMode::Plan
+    );
+
+    // Switch Plan -> Full access (Auto)
+    ui.open_permission_picker(cx);
+    ui.click(cx, "pop-mode-Auto");
+    ui.assert_absent(cx, "pop-mode-Auto");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().work_mode),
+        WorkMode::Auto
+    );
+}
+
+/// Verifies message action bars:
+/// - Assistant `[Fork]` button creates a real branched thread truncated to that reply
+/// - User `[Revert]` button truncates timeline before that message and restores prompt to composer
+#[gpui_kit::test]
+fn ui_message_actions_fork_and_revert_restore_composer(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    let orig_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    let (_u1, t1) = ui.seed_completed_turn(cx, "Step one prompt", "Step one response");
+    let (u2, _t2) = ui.seed_completed_turn(cx, "Step two editable prompt", "Step two response");
+
+    // 1. Click Fork on the first assistant turn
+    let fork_id = ElementId::Name(format!("fork-turn-{t1}").into());
+    ui.assert_visible(cx, fork_id.clone());
+    ui.click(cx, fork_id);
+
+    let forked_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    assert_ne!(forked_tid, orig_tid);
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 2);
+
+    // 2. Return to original thread and click Revert on second user message
+    ui.store_update(cx, |s| s.select_thread(&orig_tid));
+    let revert_id = ElementId::Name(format!("usr-revert-btn-{u2}").into());
+    ui.assert_visible(cx, revert_id.clone());
+    ui.click(cx, revert_id);
+
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 2);
+    assert_eq!(ui.composer_text(cx), "Step two editable prompt");
+}
+
+/// Verifies auth error banner displays real actionable buttons (`Add API Key`, `Self-Check`, `Retry`, `Dismiss`)
+/// instead of legacy mock failover buttons.
+#[gpui_kit::test]
+fn ui_error_banner_auth_actions_navigate_to_providers_and_self_check(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    let (_uid, turn_id) = ui.seed_completed_turn(cx, "Hello QioQio", "");
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    ui.store_update(cx, |s| {
+        s.apply_live_turn_event(LiveTurnEvent::TurnError {
+            thread_id: tid.clone(),
+            turn_id: turn_id.clone(),
+            message: "fail-closed: no API key found for provider 'codex-cli'".to_owned(),
+        });
+    });
+
+    let err_id = ui.store_read(cx, |s| {
+        s.active_timeline()
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TimelineItem::ErrorBanner { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("error banner in timeline")
+    });
+
+    let retry_btn = ElementId::Name(format!("err-retry-{err_id}").into());
+    let providers_btn = ElementId::Name(format!("err-providers-{err_id}").into());
+    let selfcheck_btn = ElementId::Name(format!("err-selfcheck-{err_id}").into());
+    let legacy_mock_btn = ElementId::Name(format!("err-failover-{err_id}").into());
+
+    ui.assert_visible(cx, retry_btn);
+    ui.assert_visible(cx, providers_btn.clone());
+    ui.assert_visible(cx, selfcheck_btn.clone());
+    ui.assert_absent(cx, legacy_mock_btn);
+
+    // Click Self-Check -> lands on Settings -> Environment & Check
+    ui.click(cx, selfcheck_btn);
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::Environment)
+    );
+
+    // Return to Workspace and click Add API Key -> lands on Resources -> Providers with Add form open
+    ui.navigate_rail(cx, PrimaryMode::Workspace);
+    ui.click(cx, providers_btn);
+    assert_eq!(
+        ui.store_read(cx, |s| (
+            s.primary_mode,
+            s.resources_tab,
+            s.add_provider_open
+        )),
+        (PrimaryMode::Resources, ResourcesTab::Providers, true)
+    );
+}
+
+/// Enforces the anti-abuse redline in Desktop UI: abuse-blocked proxy templates (e.g. Antigravity
+/// reverse proxy) remain rendered in disabled state and clicking them cannot select/enable them.
+#[gpui_kit::test]
+fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch(cx);
+    ui.navigate_rail(cx, PrimaryMode::Resources);
+    ui.store_update(cx, |s| {
+        s.resources_tab = ResourcesTab::Providers;
+        s.add_provider_open = true;
+        s.add_provider_template = 0;
+    });
+
+    ui.assert_visible(cx, "add-prov-tpl-antigravity-reverse-proxy");
+    let before_tpl = ui.store_read(cx, |s| s.add_provider_template);
+    ui.click(cx, "add-prov-tpl-antigravity-reverse-proxy");
+    let after_tpl = ui.store_read(cx, |s| s.add_provider_template);
+    assert_eq!(
+        before_tpl, after_tpl,
+        "clicking abuse-blocked Antigravity reverse proxy entry must not select or enable it"
+    );
+    // Dedicated Unsupported Proxy Channels section also keeps the button strictly disabled
+    assert_eq!(
+        ui.find(cx, "res-blocked-btn-antigravity-reverse-proxy")
+            .disabled(),
+        Some(true)
+    );
+}
+
+/// Verifies visual layout & typography invariants:
+/// 1. Rail `Settings` bottom button aligns horizontally with Sidebar footer icons (`sb-ic-git`, `sb-ic-theme`)
+/// 2. Unified font size presets (`14 / 16 / 18 / 20`) apply cleanly via real Settings UI clicks
+#[gpui_kit::test]
+fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
+
+    // 1. Bottom bar horizontal alignment across Rail + Sidebar
+    ui.assert_visible(cx, "rail-mode-Settings");
+    ui.assert_visible(cx, "sb-ic-git");
+    ui.assert_visible(cx, "sb-ic-theme");
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-ic-git", 2.0);
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-ic-theme", 2.0);
+
+    // 2. Navigate to Settings -> General and click real font size presets (14 -> 20 -> 16)
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.store_update(cx, |s| s.settings_tab = SettingsTab::General);
+
+    ui.click(cx, "set-font-preset-14");
+    assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 14.0).abs() < 0.01);
+
+    ui.click(cx, "set-font-preset-20");
+    assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 20.0).abs() < 0.01);
+
+    ui.click(cx, "set-font-preset-16");
+    assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 16.0).abs() < 0.01);
+}
+
+/// Verifies Command Palette opens via Sidebar `Add Project` button and dismisses cleanly via back button.
+#[gpui_kit::test]
+fn ui_command_palette_opens_and_closes_cleanly(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch(cx);
+    ui.assert_absent(cx, "cmd-palette-card");
+
+    ui.click(cx, "sb-open-project");
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.assert_visible(cx, "cmd-pal-back");
+
+    ui.click(cx, "cmd-pal-back");
+    ui.assert_absent(cx, "cmd-palette-card");
+}
+
+/// Verifies Sidebar `Threads / Projects` segmented view switcher and `New Thread` button.
+#[gpui_kit::test]
+fn ui_sidebar_view_switcher_and_new_thread_flow(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
+
+    ui.click(cx, "sb-tab-projects");
+    assert_eq!(
+        ui.store_read(cx, |s| s.sidebar_view_mode),
+        SidebarViewMode::Projects
+    );
+
+    ui.click(cx, "sb-tab-threads");
+    assert_eq!(
+        ui.store_read(cx, |s| s.sidebar_view_mode),
+        SidebarViewMode::Workbench
+    );
+
+    let prev_tid = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.click(cx, "sb-new-thread");
+    let next_tid = ui.store_read(cx, |s| s.active_thread_id.clone());
+    assert_ne!(next_tid, prev_tid, "New Thread button must switch to a fresh draft thread");
+}

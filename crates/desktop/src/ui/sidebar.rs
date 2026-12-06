@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -322,7 +323,8 @@ pub fn render_sidebar(
                                     palette.text_muted
                                 })
                                 .child("Threads"),
-                        ),
+                        )
+                        .test_support(),
                 )
                 .child(
                     h_flex()
@@ -379,7 +381,8 @@ pub fn render_sidebar(
                                     palette.text_muted
                                 })
                                 .child("Projects"),
-                        ),
+                        )
+                        .test_support(),
                 ),
         )
         // Main Scrollable Body (Workbench Cards OR Projects Tree)
@@ -757,7 +760,8 @@ pub fn render_sidebar(
                                     Icon::new(LucideIcon::GitPullRequest)
                                         .size(palette.icon(15.5))
                                         .text_color(palette.text_muted),
-                                ),
+                                )
+                                .test_support(),
                         )
                         .child(
                             h_flex()
@@ -778,7 +782,8 @@ pub fn render_sidebar(
                                     Icon::new(LucideIcon::Sparkles)
                                         .size(palette.icon(15.5))
                                         .text_color(palette.text_muted),
-                                ),
+                                )
+                                .test_support(),
                         )
                         .when(show_dev_tools, |row| {
                             row.child(
@@ -841,7 +846,8 @@ pub fn render_sidebar(
                             })
                             .size(palette.icon(15.5))
                             .text_color(palette.text_muted),
-                        ),
+                        )
+                        .test_support(),
                 ),
         )
 }
