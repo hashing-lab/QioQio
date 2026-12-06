@@ -10,6 +10,7 @@ mod ui_harness;
 use gpui_kit::{ElementId, TestAppContext};
 
 use qioqio_desktop::domain::{PresetId, ReasoningEffort, SidebarViewMode, TimelineItem, WorkMode};
+use qioqio_desktop::infra::env_check::DetectedLocalCredential;
 use qioqio_desktop::infra::service::AgentBackend;
 use qioqio_desktop::state::{LiveTurnEvent, PrimaryMode, ResourcesTab, SettingsTab};
 
@@ -358,4 +359,68 @@ fn ui_sidebar_view_switcher_and_new_thread_flow(cx: &mut TestAppContext) {
     ui.click(cx, "sb-new-thread");
     let next_tid = ui.store_read(cx, |s| s.active_thread_id.clone());
     assert_ne!(next_tid, prev_tid, "New Thread button must switch to a fresh draft thread");
+}
+
+/// Verifies redesigned 1-step Add Provider form (single primary CTA, protocol toggles, cancel)
+/// and Detected Local Credentials one-click import strip.
+#[gpui_kit::test]
+fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch(cx);
+    ui.navigate_rail(cx, PrimaryMode::Resources);
+    ui.store_update(cx, |s| {
+        s.resources_tab = ResourcesTab::Providers;
+        s.detected_local_credentials = vec![
+            DetectedLocalCredential {
+                provider_id: "openrouter".to_owned(),
+                display_name: "OpenRouter".to_owned(),
+                base_url: "https://openrouter.ai/api/v1".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                local: false,
+                source_label: "Env · OPENROUTER_API_KEY".to_owned(),
+                masked_key: "sk-or-…4cc1".to_owned(),
+                api_key: Some("sk-or-test-key".to_owned()),
+            },
+            DetectedLocalCredential {
+                provider_id: "local-ollama".to_owned(),
+                display_name: "Local Ollama".to_owned(),
+                base_url: "http://127.0.0.1:11434/v1".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                local: true,
+                source_label: "Local · 127.0.0.1:11434".to_owned(),
+                masked_key: "No key required".to_owned(),
+                api_key: None,
+            },
+        ];
+    });
+
+    // 1. Detected Local Credentials strip + Import buttons visible
+    ui.assert_visible(cx, "res-detected-creds-section");
+    ui.assert_visible(cx, "res-import-all-creds");
+    ui.assert_visible(cx, "res-import-cred-openrouter");
+    ui.assert_visible(cx, "res-import-cred-local-ollama");
+    ui.assert_visible(cx, "res-prov-scan-creds");
+
+    // 2. Open Add Provider form -> header Add button hides (single primary CTA inside form)
+    ui.click(cx, "res-prov-add-toggle");
+    ui.assert_visible(cx, "add-prov-panel");
+    ui.assert_absent(cx, "res-prov-add-toggle");
+    ui.assert_visible(cx, "add-prov-submit");
+    ui.assert_visible(cx, "add-prov-cancel");
+
+    // 3. Clicking OpenRouter template updates protocol to openai-compat; manual Gemini toggle overrides it
+    ui.click(cx, "add-prov-tpl-openrouter");
+    assert_eq!(
+        ui.store_read(cx, |s| s.add_provider_protocol.clone()),
+        "openai-compat"
+    );
+    ui.click(cx, "add-prov-proto-gemini");
+    assert_eq!(
+        ui.store_read(cx, |s| s.add_provider_protocol.clone()),
+        "gemini"
+    );
+
+    // 4. Cancel closes form cleanly and restores header Add Provider button
+    ui.click(cx, "add-prov-cancel");
+    ui.assert_absent(cx, "add-prov-panel");
+    ui.assert_visible(cx, "res-prov-add-toggle");
 }

@@ -312,11 +312,13 @@ pub fn run_desktop_app() {
                 s.refresh_gateway_providers(cx);
                 s.refresh_gateway_control(cx);
                 s.refresh_gateway_integrations(cx);
+                s.scan_local_credentials(cx);
                 s.store.refresh_discovered_sessions();
             });
         } else if auto_daemon_allowed {
             app_state.update(cx, |s, cx| {
                 s.start_or_connect_qioqiod_silent(cx);
+                s.scan_local_credentials(cx);
             });
         }
 

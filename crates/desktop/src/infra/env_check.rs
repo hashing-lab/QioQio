@@ -595,9 +595,314 @@ pub fn run_migrate_legacy_credentials_blocking() -> Result<String, String> {
     Ok("Migrated credentials into Gateway OS Keychain (legacy file kept intact).".to_owned())
 }
 
+/// One compliant locally discovered API credential or local model server ready for 1-click import
+/// into `qioqiod` OS Keychain.
+///
+/// Compliance boundary: ONLY scans official provider environment variables, the user's own
+/// `$QIOQIO_HOME/credentials.toml` explicit `api_key` entries, and unauthenticated local loopback
+/// servers (Ollama / LM Studio). NEVER reads third-party IDE/CLI OAuth tokens or encrypted stores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedLocalCredential {
+    pub provider_id: String,
+    pub display_name: String,
+    pub base_url: String,
+    pub protocol: String,
+    pub local: bool,
+    pub source_label: String,
+    pub masked_key: String,
+    pub api_key: Option<String>,
+}
+
+/// Masks a raw API key for safe UI display (never exposes full secret).
+#[must_use]
+pub fn mask_api_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_owned();
+    }
+    let prefix: String = chars.iter().take(6).collect();
+    let suffix: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{prefix}…{suffix}")
+}
+
+fn provider_defaults_for_id(
+    raw_id: &str,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    let lower = raw_id.trim().to_ascii_lowercase();
+    if lower.contains("anthropic") || lower.contains("claude") {
+        (
+            "anthropic",
+            "Anthropic",
+            "https://api.anthropic.com",
+            "anthropic",
+        )
+    } else if lower.contains("openrouter") || lower.contains("open_router") {
+        (
+            "openrouter",
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            "openai-compat",
+        )
+    } else if lower.contains("openai") {
+        (
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            "openai-compat",
+        )
+    } else if lower.contains("deepseek") {
+        (
+            "deepseek",
+            "DeepSeek",
+            "https://api.deepseek.com/v1",
+            "openai-compat",
+        )
+    } else if lower.contains("gemini") || lower.contains("google") {
+        (
+            "google-gemini",
+            "Google Gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "openai-compat",
+        )
+    } else if lower.contains("zhipu") || lower.contains("bigmodel") || lower.contains("glm") {
+        (
+            "bigmodel-glm",
+            "BigModel (GLM Official)",
+            "https://open.bigmodel.cn/api/coding/paas/v4",
+            "openai-compat",
+        )
+    } else if lower.contains("moonshot") || lower.contains("kimi") {
+        (
+            "moonshot",
+            "Moonshot (Kimi)",
+            "https://api.moonshot.cn/v1",
+            "openai-compat",
+        )
+    } else if lower.contains("minimax") {
+        (
+            "minimax",
+            "MiniMax",
+            "https://api.minimax.chat/v1",
+            "openai-compat",
+        )
+    } else {
+        ("custom", "Custom Provider", "", "openai-compat")
+    }
+}
+
+fn is_forbidden_abuse_provider_id(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("antigravity")
+        || lower.contains("cursor")
+        || lower.contains("workbuddy")
+        || lower.contains("codex-cli")
+        || lower.contains("claude-code")
+}
+
+/// Parses compliant explicit `api_key` entries from a QioQio `credentials.toml` document.
+/// Strictly ignores `external_ref` and any forbidden third-party subscription/IDE proxy entries.
+#[must_use]
+pub fn parse_qioqio_credentials_toml(raw: &str) -> Vec<DetectedLocalCredential> {
+    let Ok(doc) = toml::from_str::<toml::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(providers) = doc.get("providers").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (prov_key, val) in providers {
+        if is_forbidden_abuse_provider_id(prov_key) {
+            continue;
+        }
+        let Some(tbl) = val.as_table() else {
+            continue;
+        };
+        // Never follow external_ref into third-party IDE/CLI token files.
+        if tbl
+            .get("external_ref")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let Some(api_key) = tbl
+            .get("api_key")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let (def_id, def_name, def_url, def_proto) = provider_defaults_for_id(prov_key);
+        let provider_id = if def_id == "custom" {
+            prov_key.trim().to_ascii_lowercase()
+        } else {
+            def_id.to_owned()
+        };
+        let display_name = if def_id == "custom" {
+            prov_key.trim().to_owned()
+        } else {
+            def_name.to_owned()
+        };
+        let base_url = tbl
+            .get("base_url")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| def_url.to_owned());
+        if base_url.is_empty() {
+            continue;
+        }
+        let protocol = tbl
+            .get("adapter_kind")
+            .and_then(toml::Value::as_str)
+            .map(|a| {
+                if a.eq_ignore_ascii_case("anthropic") {
+                    "anthropic".to_owned()
+                } else {
+                    "openai-compat".to_owned()
+                }
+            })
+            .unwrap_or_else(|| def_proto.to_owned());
+
+        out.push(DetectedLocalCredential {
+            provider_id,
+            display_name,
+            base_url,
+            protocol,
+            local: false,
+            source_label: "~/.qioqio/credentials.toml".to_owned(),
+            masked_key: mask_api_key(api_key),
+            api_key: Some(api_key.to_owned()),
+        });
+    }
+    out
+}
+
+fn probe_loopback_port(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+/// Scans compliant local credential sources on the host machine:
+/// 1. Standard official provider environment variables (`*_API_KEY`)
+/// 2. User's own `$QIOQIO_HOME/credentials.toml` explicit `api_key` entries
+/// 3. Local unauthenticated Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`) servers
+#[must_use]
+pub fn scan_local_compliant_credentials() -> Vec<DetectedLocalCredential> {
+    let mut found: Vec<DetectedLocalCredential> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    // 1. Official provider environment variables
+    const ENV_SPECS: &[(&str, &str)] = &[
+        ("ANTHROPIC_API_KEY", "anthropic"),
+        ("OPENAI_API_KEY", "openai"),
+        ("OPENROUTER_API_KEY", "openrouter"),
+        ("DEEPSEEK_API_KEY", "deepseek"),
+        ("GEMINI_API_KEY", "gemini"),
+        ("GOOGLE_API_KEY", "gemini"),
+        ("ZHIPU_API_KEY", "zhipu"),
+        ("BIGMODEL_API_KEY", "zhipu"),
+        ("MOONSHOT_API_KEY", "moonshot"),
+        ("MINIMAX_API_KEY", "minimax"),
+    ];
+    for &(env_var, hint) in ENV_SPECS {
+        if let Ok(raw) = std::env::var(env_var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let (pid, name, url, proto) = provider_defaults_for_id(hint);
+                if seen_ids.insert(pid.to_owned()) {
+                    found.push(DetectedLocalCredential {
+                        provider_id: pid.to_owned(),
+                        display_name: name.to_owned(),
+                        base_url: url.to_owned(),
+                        protocol: proto.to_owned(),
+                        local: false,
+                        source_label: format!("Env · {env_var}"),
+                        masked_key: mask_api_key(trimmed),
+                        api_key: Some(trimmed.to_owned()),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. User's own `~/.qioqio/credentials.toml` (explicit API keys only)
+    let mut cred_candidates = vec![qioqio_home_dir().join("credentials.toml")];
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let dot_qio = std::path::PathBuf::from(home.trim()).join(".qioqio/credentials.toml");
+        if !cred_candidates.contains(&dot_qio) {
+            cred_candidates.push(dot_qio);
+        }
+    }
+    for path in cred_candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            for cred in parse_qioqio_credentials_toml(&raw) {
+                if seen_ids.insert(cred.provider_id.clone()) {
+                    found.push(cred);
+                }
+            }
+        }
+    }
+
+    // 3. Local loopback model servers (Ollama / LM Studio)
+    if probe_loopback_port(11434) && seen_ids.insert("local-ollama".to_owned()) {
+        found.push(DetectedLocalCredential {
+            provider_id: "local-ollama".to_owned(),
+            display_name: "Local Ollama".to_owned(),
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            protocol: "openai-compat".to_owned(),
+            local: true,
+            source_label: "Local · 127.0.0.1:11434".to_owned(),
+            masked_key: "No key required".to_owned(),
+            api_key: None,
+        });
+    }
+    if probe_loopback_port(1234) && seen_ids.insert("local-lmstudio".to_owned()) {
+        found.push(DetectedLocalCredential {
+            provider_id: "local-lmstudio".to_owned(),
+            display_name: "LM Studio".to_owned(),
+            base_url: "http://127.0.0.1:1234/v1".to_owned(),
+            protocol: "openai-compat".to_owned(),
+            local: true,
+            source_label: "Local · 127.0.0.1:1234".to_owned(),
+            masked_key: "No key required".to_owned(),
+            api_key: None,
+        });
+    }
+
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_qioqio_credentials_toml_imports_explicit_keys_and_skips_forbidden_refs() {
+        let sample = r#"
+[providers.openrouter]
+api_key = "sk-or-v1-example-secret-1234"
+
+[providers.anthropic]
+external_ref = "claude:/home/user/.claude/credentials.json"
+
+[providers.antigravity-proxy]
+api_key = "should-be-ignored"
+"#;
+        let parsed = parse_qioqio_credentials_toml(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].provider_id, "openrouter");
+        assert_eq!(parsed[0].base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(parsed[0].masked_key, "sk-or-…1234");
+    }
 
     #[test]
     fn env_self_check_produces_structured_honest_report() {

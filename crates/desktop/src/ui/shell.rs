@@ -124,6 +124,7 @@ pub struct DesktopShell {
     commit_input: Entity<InputState>,
     provider_name_input: Entity<InputState>,
     provider_url_input: Entity<InputState>,
+    add_provider_key_input: Entity<InputState>,
     provider_key_input: Entity<InputState>,
     dry_run_model_input: Entity<InputState>,
     remote_ws_url_input: Entity<InputState>,
@@ -177,6 +178,11 @@ impl DesktopShell {
             cx.new(|cx| InputState::new(window, cx).placeholder("Anthropic"));
         let provider_url_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("https://api.anthropic.com"));
+        let add_provider_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("API key (stored in OS Keychain; optional for Ollama)")
+        });
         let provider_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -342,6 +348,7 @@ impl DesktopShell {
             commit_input,
             provider_name_input,
             provider_url_input,
+            add_provider_key_input,
             provider_key_input,
             dry_run_model_input,
             remote_ws_url_input,
@@ -647,6 +654,7 @@ impl Render for DesktopShell {
                 WorkspaceViewInputs {
                     provider_name: &self.provider_name_input,
                     provider_url: &self.provider_url_input,
+                    add_provider_key: &self.add_provider_key_input,
                     provider_key: &self.provider_key_input,
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,
@@ -665,6 +673,7 @@ impl Render for DesktopShell {
                 WorkspaceViewInputs {
                     provider_name: &self.provider_name_input,
                     provider_url: &self.provider_url_input,
+                    add_provider_key: &self.add_provider_key_input,
                     provider_key: &self.provider_key_input,
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,

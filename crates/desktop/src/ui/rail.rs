@@ -75,6 +75,9 @@ pub fn render_primary_rail(
             .on_click(move |_, _, cx| {
                 st.update(cx, |s, cx| {
                     s.store.primary_mode = mode;
+                    if mode == PrimaryMode::Resources {
+                        s.scan_local_credentials(cx);
+                    }
                     if s.store.http_client.gateway_config().is_some() {
                         match mode {
                             PrimaryMode::Resources => {

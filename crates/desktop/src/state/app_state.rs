@@ -12,8 +12,9 @@ use crate::infra::config::{
 };
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::env_check::{
-    EnvCheckReport, EnvFixAction, run_env_self_check_blocking,
-    run_migrate_legacy_credentials_blocking, run_npm_global_install_blocking,
+    DetectedLocalCredential, EnvCheckReport, EnvFixAction,
+    run_env_self_check_blocking, run_migrate_legacy_credentials_blocking,
+    run_npm_global_install_blocking, scan_local_compliant_credentials,
 };
 use crate::infra::git::{
     WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
@@ -259,6 +260,12 @@ pub struct DesktopStore {
     pub selected_provider_id: Option<String>,
     pub add_provider_open: bool,
     pub add_provider_template: usize,
+    pub add_provider_protocol: String,
+    pub add_provider_error: Option<String>,
+    pub add_provider_submitting: bool,
+    pub detected_local_credentials: Vec<DetectedLocalCredential>,
+    pub scanning_local_credentials: bool,
+    pub importing_credential_id: Option<String>,
     pub provider_confirm_remove_id: Option<String>,
     pub provider_test_results: HashMap<String, qioqio_contract::api::ProviderTestResult>,
     pub live_subscriptions: Vec<qioqio_contract::api::SubscriptionAccount>,
@@ -529,6 +536,12 @@ impl DesktopStore {
             selected_provider_id: initial_selected_provider,
             add_provider_open: false,
             add_provider_template: 0,
+            add_provider_protocol: "anthropic".to_owned(),
+            add_provider_error: None,
+            add_provider_submitting: false,
+            detected_local_credentials: Vec::new(),
+            scanning_local_credentials: false,
+            importing_credential_id: None,
             provider_confirm_remove_id: None,
             provider_test_results: HashMap::new(),
             live_subscriptions: Vec::new(),
@@ -5589,15 +5602,39 @@ impl AppState {
     }
 
     /// Creates a provider on live `qioqiod` Gateway Control API and refreshes the provider list.
-    /// If `qioqiod` is not yet connected, automatically discovers or starts the local `qioqiod`
-    /// daemon before creating the provider so first-click setup works seamlessly.
     pub fn create_gateway_provider(
-        &self,
+        &mut self,
         req: CreateGatewayProviderRequest,
         cx: &mut Context<Self>,
     ) {
+        self.create_gateway_provider_with_key(req, None, false, cx);
+    }
+
+    /// One-step provider creation:
+    /// 1. Auto-discovers or launches local `qioqiod` if disconnected.
+    /// 2. Creates the provider via `POST /api/providers`.
+    /// 3. If `api_key` is provided, immediately stores it in OS Keychain via `PUT /api/providers/{id}/key`.
+    /// 4. Automatically runs a connectivity test when a key (or local provider) is present.
+    /// 5. Only closes the Add Provider form on success; preserves form inputs and displays inline error on failure.
+    pub fn create_gateway_provider_with_key(
+        &mut self,
+        req: CreateGatewayProviderRequest,
+        api_key: Option<String>,
+        from_add_form: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if from_add_form {
+            self.store.add_provider_submitting = true;
+            self.store.add_provider_error = None;
+            cx.notify();
+        }
         let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let provider_id = req.id.clone();
+        let provider_id_ui = req.id.clone();
+        let is_local = req.local;
+        let clean_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             if client.gateway_config().is_none() {
@@ -5618,28 +5655,91 @@ impl AppState {
                     client.configure_gateway(Some(ep));
                 }
             }
-            let res = client.create_provider(&req).await;
-            let _ = tx.send(res);
+
+            let create_res = client.create_provider(&req).await;
+            let created_or_exists = match create_res {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    // If importing a key for an already-registered provider, proceed to save key cleanly.
+                    if clean_key.is_some()
+                        && (msg.to_ascii_lowercase().contains("already exists")
+                            || msg.contains("409"))
+                    {
+                        Ok(())
+                    } else {
+                        Err(msg)
+                    }
+                }
+            };
+            if let Err(err_msg) = created_or_exists {
+                let _ = tx.send(Err(err_msg));
+                return;
+            }
+
+            let mut key_saved = false;
+            if let Some(ref key) = clean_key {
+                if let Err(err) = client.put_provider_key(&provider_id, key).await {
+                    let _ = tx.send(Err(format!(
+                        "Provider created, but saving API key to OS Keychain failed: {err}"
+                    )));
+                    return;
+                }
+                key_saved = true;
+            }
+
+            let test_res = if key_saved || is_local {
+                client.test_provider(&provider_id, None).await.ok()
+            } else {
+                None
+            };
+            let _ = tx.send(Ok((key_saved, test_res)));
         });
+
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    if from_add_form {
+                        this.store.add_provider_submitting = false;
+                    }
+                    if this.store.importing_credential_id.as_deref()
+                        == Some(provider_id_ui.as_str())
+                    {
+                        this.store.importing_credential_id = None;
+                    }
                     match result {
-                        Ok(_) => {
+                        Ok((key_saved, test_res)) => {
+                            if from_add_form {
+                                this.store.add_provider_open = false;
+                                this.store.add_provider_error = None;
+                            }
+                            this.store.selected_provider_id = Some(provider_id_ui.clone());
+                            if let Some(tr) = test_res {
+                                this.store
+                                    .provider_test_results
+                                    .insert(provider_id_ui.clone(), tr);
+                            }
                             this.store.push_toast(
                                 ToastLevel::Success,
-                                format!("Created provider '{provider_id}'"),
+                                if key_saved {
+                                    format!("Added '{provider_id_ui}' & saved key to OS Keychain")
+                                } else {
+                                    format!("Added provider '{provider_id_ui}'")
+                                },
                                 None,
                             );
                             this.refresh_gateway_providers(cx);
                             this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
+                            if from_add_form {
+                                this.store.add_provider_error = Some(err.clone());
+                            }
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Create provider '{provider_id}' failed"),
-                                Some(err.to_string()),
+                                format!("Create provider '{provider_id_ui}' failed"),
+                                Some(err),
                             );
                         }
                     }
@@ -5648,6 +5748,80 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Scans compliant local credential sources (official env vars, `~/.qioqio/credentials.toml`
+    /// explicit API keys, and local Ollama / LM Studio servers) on a background thread.
+    pub fn scan_local_credentials(&mut self, cx: &mut Context<Self>) {
+        if self.store.scanning_local_credentials {
+            return;
+        }
+        self.store.scanning_local_credentials = true;
+        cx.notify();
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let found = scan_local_compliant_credentials();
+            let _ = tx.send(found);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(found) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.scanning_local_credentials = false;
+                    this.store.detected_local_credentials = found;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// One-click imports a locally detected compliant credential into `qioqiod` + OS Keychain.
+    pub fn import_detected_credential(
+        &mut self,
+        cred: DetectedLocalCredential,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.importing_credential_id = Some(cred.provider_id.clone());
+        let req = CreateGatewayProviderRequest {
+            id: cred.provider_id,
+            name: cred.display_name,
+            base_url: cred.base_url,
+            protocol: cred.protocol,
+            local: cred.local,
+        };
+        self.create_gateway_provider_with_key(req, cred.api_key, false, cx);
+    }
+
+    /// One-click imports all unimported locally detected compliant credentials into `qioqiod` + OS Keychain.
+    pub fn import_all_detected_credentials(&mut self, cx: &mut Context<Self>) {
+        let existing_ready: std::collections::HashSet<String> = self
+            .store
+            .live_providers
+            .iter()
+            .filter(|p| p.key_stored || p.is_local())
+            .map(|p| p.id.clone())
+            .collect();
+        let pending: Vec<DetectedLocalCredential> = self
+            .store
+            .detected_local_credentials
+            .iter()
+            .filter(|c| !existing_ready.contains(&c.provider_id))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            self.store.push_toast(
+                ToastLevel::Info,
+                "All detected credentials are already imported",
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        for cred in pending {
+            self.import_detected_credential(cred, cx);
+        }
     }
 
     /// Deletes a provider from live `qioqiod` Gateway Control API and refreshes the provider list.

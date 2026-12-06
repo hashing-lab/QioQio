@@ -25,6 +25,7 @@ use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 pub struct WorkspaceViewInputs<'a> {
     pub provider_name: &'a Entity<InputState>,
     pub provider_url: &'a Entity<InputState>,
+    pub add_provider_key: &'a Entity<InputState>,
     pub provider_key: &'a Entity<InputState>,
     pub dry_run_model: &'a Entity<InputState>,
     pub remote_ws_url: &'a Entity<InputState>,
@@ -332,6 +333,12 @@ pub fn render_resources_view(
             clamped
         }
     };
+    let add_protocol = store.add_provider_protocol.clone();
+    let add_error = store.add_provider_error.clone();
+    let add_submitting = store.add_provider_submitting;
+    let detected_creds = store.detected_local_credentials.clone();
+    let scanning_creds = store.scanning_local_credentials;
+    let importing_cred_id = store.importing_credential_id.clone();
     let confirm_remove_pid = store.provider_confirm_remove_id.clone();
     let test_results = store.provider_test_results.clone();
     let live_subs = store.live_subscriptions.clone();
@@ -362,6 +369,7 @@ pub fn render_resources_view(
 
     let name_in = inputs.provider_name.clone();
     let url_in = inputs.provider_url.clone();
+    let add_key_in = inputs.add_provider_key.clone();
     let key_in = inputs.provider_key.clone();
     let dry_in = inputs.dry_run_model.clone();
 
@@ -422,11 +430,28 @@ pub fn render_resources_view(
                                     }
                                 };
                                 let st_start_gw = app_state.clone();
+                                let st_scan_creds = app_state.clone();
+                                let st_import_all = app_state.clone();
+                                let st_cancel_add = app_state.clone();
                                 let gw_disconnected = live_gw.is_none();
                                 let tpl_name_in = name_in.clone();
                                 let tpl_url_in = url_in.clone();
+                                let tpl_key_in = add_key_in.clone();
                                 let create_name_in = name_in.clone();
                                 let create_url_in = url_in.clone();
+                                let create_key_in = add_key_in.clone();
+                                let existing_provider_ids: std::collections::HashSet<String> =
+                                    live_providers.iter().map(|p| p.id.clone()).collect();
+                                let existing_ready_ids: std::collections::HashSet<String> =
+                                    live_providers
+                                        .iter()
+                                        .filter(|p| p.key_stored || p.is_local())
+                                        .map(|p| p.id.clone())
+                                        .collect();
+                                let unimported_count = detected_creds
+                                    .iter()
+                                    .filter(|c| !existing_ready_ids.contains(&c.provider_id))
+                                    .count();
 
                                 v_flex()
                                     .gap_5()
@@ -456,6 +481,22 @@ pub fn render_resources_view(
                                                         )
                                                     })
                                                     .child(
+                                                        Button::new("res-prov-scan-creds")
+                                                            .outline()
+                                                            .small()
+                                                            .disabled(scanning_creds)
+                                                            .label(if scanning_creds {
+                                                                "Scanning…"
+                                                            } else {
+                                                                "Scan Credentials"
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                st_scan_creds.update(cx, |s, cx| {
+                                                                    s.scan_local_credentials(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
                                                         Button::new("res-prov-refresh")
                                                             .outline()
                                                             .small()
@@ -468,50 +509,232 @@ pub fn render_resources_view(
                                                                         s.store.http_client.configure_gateway(Some(ep));
                                                                     }
                                                                     s.refresh_gateway_providers(cx);
+                                                                    s.scan_local_credentials(cx);
                                                                 });
                                                             }),
                                                     )
-                                                    .child(
-                                                        Button::new("res-prov-add-toggle")
-                                                            .primary()
-                                                            .small()
-                                                            .label(if add_open {
-                                                                "Close Form"
-                                                            } else {
-                                                                "Add Provider"
-                                                            })
-                                                            .on_click(move |_, window, cx| {
-                                                                let tpl = &PROVIDER_TEMPLATES[0];
-                                                                if !add_open {
+                                                    .when(!add_open, |row| {
+                                                        row.child(
+                                                            Button::new("res-prov-add-toggle")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Add Provider")
+                                                                .on_click(move |_, window, cx| {
+                                                                    let tpl = &PROVIDER_TEMPLATES[0];
                                                                     tpl_name_in.update(cx, |i, cx| {
                                                                         i.set_value(tpl.name, window, cx);
                                                                     });
                                                                     tpl_url_in.update(cx, |i, cx| {
                                                                         i.set_value(tpl.base_url, window, cx);
                                                                     });
-                                                                }
-                                                                st_toggle_add.update(cx, |s, cx| {
-                                                                    s.store.add_provider_open = !s.store.add_provider_open;
-                                                                    s.store.add_provider_template = 0;
-                                                                    cx.notify();
-                                                                });
-                                                            }),
-                                                    ),
+                                                                    tpl_key_in.update(cx, |i, cx| {
+                                                                        i.set_value("", window, cx);
+                                                                    });
+                                                                    st_toggle_add.update(cx, |s, cx| {
+                                                                        s.store.add_provider_open = true;
+                                                                        s.store.add_provider_template = 0;
+                                                                        s.store.add_provider_protocol =
+                                                                            tpl.protocol.to_owned();
+                                                                        s.store.add_provider_error = None;
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                        )
+                                                    }),
                                             ),
                                     )
-                                    // Generic multi-provider creation panel (flat, hairline-bounded)
-                                    .when(add_open, |col| {
-                                        let tpl = &PROVIDER_TEMPLATES[add_tpl_idx];
-                                        let protocol = tpl.protocol.to_owned();
-                                        let is_local = tpl.local;
-                                        let fallback_id = tpl.id.to_owned();
+                                    // Detected local compliant credentials strip (env vars, ~/.qioqio/credentials.toml, local Ollama/LM Studio)
+                                    .when(!detected_creds.is_empty(), |col| {
                                         col.child(
                                             v_flex()
-                                                .py_4()
-                                                .gap_3()
-                                                .border_t_1()
-                                                .border_b_1()
+                                                .id("res-detected-creds-section")
+                                                .p_3p5()
+                                                .gap_2p5()
+                                                .rounded_xl()
+                                                .bg(palette.bg_surface)
+                                                .border_1()
                                                 .border_color(palette.border_subtle)
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            v_flex()
+                                                                .gap(px(1.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fonts.sm)
+                                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                        .text_color(palette.text_primary)
+                                                                        .child(format!(
+                                                                            "Detected Local Credentials ({})",
+                                                                            detected_creds.len()
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fs(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child("Compliant env API keys, ~/.qioqio/credentials.toml, and local model servers — 1-click import to OS Keychain."),
+                                                                ),
+                                                        )
+                                                        .when(unimported_count > 1, |hdr| {
+                                                            hdr.child(
+                                                                Button::new("res-import-all-creds")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label(format!(
+                                                                        "Import All ({unimported_count})"
+                                                                    ))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        st_import_all.update(cx, |s, cx| {
+                                                                            s.import_all_detected_credentials(cx);
+                                                                        });
+                                                                    }),
+                                                            )
+                                                        }),
+                                                )
+                                                .children(detected_creds.iter().map(|cred| {
+                                                    let already_imported = existing_ready_ids
+                                                        .contains(&cred.provider_id);
+                                                    let is_busy = importing_cred_id.as_deref()
+                                                        == Some(cred.provider_id.as_str());
+                                                    let cred_clone = cred.clone();
+                                                    let st_imp = app_state.clone();
+                                                    let brand = BrandIcon::for_provider_or_model(
+                                                        &format!(
+                                                            "{} {}",
+                                                            cred.provider_id, cred.display_name
+                                                        ),
+                                                    );
+                                                    h_flex()
+                                                        .py_2()
+                                                        .gap_3()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .border_t_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_2p5()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .child(render_brand_icon(
+                                                                    brand,
+                                                                    palette.icon(16.0),
+                                                                    palette,
+                                                                ))
+                                                                .child(
+                                                                    v_flex()
+                                                                        .min_w_0()
+                                                                        .gap(px(1.0))
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .items_center()
+                                                                                .gap_2()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_size(palette.fonts.sm)
+                                                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                        .text_color(palette.text_primary)
+                                                                                        .child(cred.display_name.clone()),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_size(palette.fs(11.0))
+                                                                                        .text_color(palette.text_muted)
+                                                                                        .child(cred.masked_key.clone()),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(palette.fs(11.0))
+                                                                                .text_color(palette.text_muted)
+                                                                                .truncate()
+                                                                                .child(format!(
+                                                                                    "{} · {}",
+                                                                                    cred.source_label, cred.base_url
+                                                                                )),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(if already_imported {
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .px_2()
+                                                                .child(
+                                                                    Icon::new(LucideIcon::Check)
+                                                                        .size(palette.icon(12.5))
+                                                                        .text_color(palette.success),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fs(11.5))
+                                                                        .text_color(palette.success)
+                                                                        .child("Imported"),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            Button::new(ElementId::Name(
+                                                                format!(
+                                                                    "res-import-cred-{}",
+                                                                    cred.provider_id
+                                                                )
+                                                                .into(),
+                                                            ))
+                                                            .outline()
+                                                            .xsmall()
+                                                            .disabled(is_busy)
+                                                            .label(if is_busy {
+                                                                "Importing…"
+                                                            } else if cred.local {
+                                                                "Connect Local"
+                                                            } else {
+                                                                "Import to Keychain"
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                let c = cred_clone.clone();
+                                                                st_imp.update(cx, |s, cx| {
+                                                                    s.import_detected_credential(c, cx);
+                                                                });
+                                                            })
+                                                            .into_any_element()
+                                                        })
+                                                }))
+                                                .test_support(),
+                                        )
+                                    })
+                                    // One-step multi-provider creation panel (Name + Protocol + URL + API Key)
+                                    .when(add_open, |col| {
+                                        let tpl = &PROVIDER_TEMPLATES[add_tpl_idx];
+                                        let is_local = tpl.local;
+                                        let fallback_id = tpl.id.to_owned();
+                                        let fallback_name = tpl.name.to_owned();
+                                        let fallback_url = tpl.base_url.to_owned();
+                                        let current_proto = if add_protocol.trim().is_empty() {
+                                            tpl.protocol.to_owned()
+                                        } else {
+                                            add_protocol.clone()
+                                        };
+                                        let submit_proto = current_proto.clone();
+                                        let protocols: &[(&str, &str)] = &[
+                                            ("openai-compat", "OpenAI Compat"),
+                                            ("anthropic", "Anthropic"),
+                                            ("gemini", "Gemini"),
+                                        ];
+                                        col.child(
+                                            v_flex()
+                                                .id("add-prov-panel")
+                                                .p_4()
+                                                .gap_3p5()
+                                                .rounded_xl()
+                                                .bg(palette.bg_surface)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                // Row 1: Template selector chips
                                                 .child(
                                                     h_flex()
                                                         .flex_wrap()
@@ -552,11 +775,14 @@ pub fn render_resources_view(
                                                                             .into_any_element();
                                                                     }
                                                                     let active = idx == add_tpl_idx;
+                                                                    let already_configured =
+                                                                        existing_provider_ids.contains(t.id);
                                                                     let st_t = app_state.clone();
                                                                     let n_in = name_in.clone();
                                                                     let u_in = url_in.clone();
                                                                     let t_name = t.name;
                                                                     let t_url = t.base_url;
+                                                                    let t_proto = t.protocol;
                                                                     h_flex()
                                                                         .id(ElementId::Name(
                                                                             format!("add-prov-tpl-{}", t.id).into(),
@@ -588,6 +814,9 @@ pub fn render_resources_view(
                                                                             });
                                                                             st_t.update(cx, |s, cx| {
                                                                                 s.store.add_provider_template = idx;
+                                                                                s.store.add_provider_protocol =
+                                                                                    t_proto.to_owned();
+                                                                                s.store.add_provider_error = None;
                                                                                 cx.notify();
                                                                             });
                                                                         })
@@ -597,12 +826,21 @@ pub fn render_resources_view(
                                                                             palette,
                                                                         ))
                                                                         .child(t.label)
+                                                                        .when(already_configured, |chip| {
+                                                                            chip.child(
+                                                                                div()
+                                                                                    .size(px(5.5))
+                                                                                    .rounded_full()
+                                                                                    .bg(palette.success),
+                                                                            )
+                                                                        })
                                                                         .test_support()
                                                                         .into_any_element()
                                                                 },
                                                             ),
                                                         ),
                                                 )
+                                                // Row 2: Display Name + API Base URL
                                                 .child(
                                                     h_flex()
                                                         .gap_3()
@@ -631,13 +869,130 @@ pub fn render_resources_view(
                                                                         .child("API Base URL"),
                                                                 )
                                                                 .child(Input::new(&url_in).small()),
+                                                        ),
+                                                )
+                                                // Row 3: Protocol selector + API Key (one-step Keychain save)
+                                                .child(
+                                                    h_flex()
+                                                        .gap_3()
+                                                        .items_end()
+                                                        .child(
+                                                            v_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fs(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child("Protocol"),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_1()
+                                                                        .children(protocols.iter().map(
+                                                                            |(proto_val, proto_lbl)| {
+                                                                                let is_sel =
+                                                                                    current_proto == *proto_val;
+                                                                                let st_p = app_state.clone();
+                                                                                let pv = (*proto_val).to_owned();
+                                                                                Button::new(ElementId::Name(
+                                                                                    format!(
+                                                                                        "add-prov-proto-{proto_val}"
+                                                                                    )
+                                                                                    .into(),
+                                                                                ))
+                                                                                .outline()
+                                                                                .xsmall()
+                                                                                .when(is_sel, |b| {
+                                                                                    b.bg(palette.bg_row_active)
+                                                                                })
+                                                                                .label(*proto_lbl)
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    let next = pv.clone();
+                                                                                    st_p.update(cx, |s, cx| {
+                                                                                        s.store.add_provider_protocol =
+                                                                                            next;
+                                                                                        cx.notify();
+                                                                                    });
+                                                                                })
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fs(11.5))
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(if is_local {
+                                                                            "API Key (Optional · Local)"
+                                                                        } else {
+                                                                            "API Key (Stored in OS Keychain)"
+                                                                        }),
+                                                                )
+                                                                .child(Input::new(&add_key_in).small()),
+                                                        ),
+                                                )
+                                                // Inline validation / server error feedback (never silent!)
+                                                .when_some(add_error.clone(), |panel, err_msg| {
+                                                    panel.child(
+                                                        h_flex()
+                                                            .id("add-prov-error")
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .rounded_lg()
+                                                            .bg(palette.danger_soft)
+                                                            .child(
+                                                                Icon::new(LucideIcon::CircleAlert)
+                                                                    .size(palette.icon(13.5))
+                                                                    .text_color(palette.danger),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fonts.xs)
+                                                                    .text_color(palette.danger)
+                                                                    .child(err_msg),
+                                                            )
+                                                            .test_support(),
+                                                    )
+                                                })
+                                                // Footer actions: Cancel (ghost) + Create & Save (single primary CTA)
+                                                .child(
+                                                    h_flex()
+                                                        .pt_1()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .child(
+                                                            Button::new("add-prov-cancel")
+                                                                .ghost()
+                                                                .small()
+                                                                .disabled(add_submitting)
+                                                                .label("Cancel")
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_cancel_add.update(cx, |s, cx| {
+                                                                        s.store.add_provider_open = false;
+                                                                        s.store.add_provider_error = None;
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
                                                         )
                                                         .child(
                                                             Button::new("add-prov-submit")
                                                                 .primary()
                                                                 .small()
-                                                                .label("Create")
-                                                                .on_click(move |_, _, cx| {
+                                                                .disabled(add_submitting)
+                                                                .label(if add_submitting {
+                                                                    "Saving…"
+                                                                } else {
+                                                                    "Create & Save"
+                                                                })
+                                                                .on_click(move |_, window, cx| {
                                                                     let raw_name = create_name_in
                                                                         .read(cx)
                                                                         .value()
@@ -646,11 +1001,34 @@ pub fn render_resources_view(
                                                                         .read(cx)
                                                                         .value()
                                                                         .to_string();
-                                                                    if raw_url.trim().is_empty() {
+                                                                    let raw_key = create_key_in
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+
+                                                                    // If opened from an external jump (e.g. ErrorBanner) where
+                                                                    // inputs were still empty, fall back cleanly to active template.
+                                                                    let effective_url = if raw_url.trim().is_empty() {
+                                                                        fallback_url.clone()
+                                                                    } else {
+                                                                        raw_url.trim().to_owned()
+                                                                    };
+                                                                    if effective_url.is_empty()
+                                                                        || (!effective_url.starts_with("http://")
+                                                                            && !effective_url.starts_with("https://"))
+                                                                    {
+                                                                        st_create.update(cx, |s, cx| {
+                                                                            s.store.add_provider_error = Some(
+                                                                                "Please enter a valid API Base URL starting with http:// or https://"
+                                                                                    .to_owned(),
+                                                                            );
+                                                                            cx.notify();
+                                                                        });
                                                                         return;
                                                                     }
+
                                                                     let clean_name = if raw_name.trim().is_empty() {
-                                                                        fallback_id.clone()
+                                                                        fallback_name.clone()
                                                                     } else {
                                                                         raw_name.trim().to_owned()
                                                                     };
@@ -658,22 +1036,32 @@ pub fn render_resources_view(
                                                                         &clean_name,
                                                                         &fallback_id,
                                                                     );
+                                                                    let key_opt = (!raw_key.trim().is_empty())
+                                                                        .then(|| raw_key.trim().to_owned());
+                                                                    if key_opt.is_some() {
+                                                                        create_key_in.update(cx, |i, cx| {
+                                                                            i.set_value("", window, cx);
+                                                                        });
+                                                                    }
                                                                     let req = CreateGatewayProviderRequest {
-                                                                        id: id.clone(),
+                                                                        id,
                                                                         name: clean_name,
-                                                                        base_url: raw_url.trim().to_owned(),
-                                                                        protocol: protocol.clone(),
+                                                                        base_url: effective_url,
+                                                                        protocol: submit_proto.clone(),
                                                                         local: is_local,
                                                                     };
                                                                     st_create.update(cx, |s, cx| {
-                                                                        s.store.add_provider_open = false;
-                                                                        s.store.selected_provider_id = Some(id);
-                                                                        s.create_gateway_provider(req, cx);
-                                                                        cx.notify();
+                                                                        s.create_gateway_provider_with_key(
+                                                                            req,
+                                                                            key_opt,
+                                                                            true,
+                                                                            cx,
+                                                                        );
                                                                     });
                                                                 }),
                                                         ),
-                                                ),
+                                                )
+                                                .test_support(),
                                         )
                                     })
                                     .children(live_err.map(|err| {
@@ -687,13 +1075,13 @@ pub fn render_resources_view(
                                         v_flex()
                                             .border_t_1()
                                             .border_color(palette.border_subtle)
-                                            .when(live_providers.is_empty(), |this| {
+                                            .when(live_providers.is_empty() && !add_open, |this| {
                                                 this.child(
                                                     div()
                                                         .py_6()
                                                         .text_size(palette.fs(13.0))
                                                         .text_color(palette.text_muted)
-                                                        .child("No providers configured yet. Click Add Provider to register a model endpoint."),
+                                                        .child("No providers configured yet. Click Add Provider or Scan Credentials to register a model endpoint."),
                                                 )
                                             })
                                             .children(live_providers.iter().map(|prov| {
