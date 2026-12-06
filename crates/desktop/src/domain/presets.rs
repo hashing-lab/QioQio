@@ -44,6 +44,22 @@ pub fn catalog_models() -> Vec<ModelOption> {
             context_limit: 128_000,
             supports_reasoning: true,
         },
+        ModelOption {
+            id: "glm-4.7".into(),
+            display_name: "GLM 4.7".into(),
+            provider: "Zhipu".into(),
+            short_badge: "GLM 4.7".into(),
+            context_limit: 128_000,
+            supports_reasoning: true,
+        },
+        ModelOption {
+            id: "openrouter/free".into(),
+            display_name: "OpenRouter Free".into(),
+            provider: "OpenRouter".into(),
+            short_badge: "OR Free".into(),
+            context_limit: 128_000,
+            supports_reasoning: false,
+        },
     ]
 }
 

@@ -5,8 +5,12 @@ QioQio Desktop ships a real headless GPUI UI test harness powered by `gpui-kit` 
 ## Quick Commands
 
 ```bash
-# Fast headless UI interaction & layout regression suite + unified font audit
+# Fast offline headless UI interaction & layout regression suite + unified font audit (~1.5s)
 ./crates/desktop/scripts/run-ui-tests.sh
+
+# Real LLM E2E: headless DesktopShell UI -> real qioqio-harness -> real OpenRouter (`openrouter/free`)
+# Reads key from QIOQIO_TEST_OPENROUTER_API_KEY, OPENROUTER_API_KEY, or ~/.qioqio/test-openrouter.env
+./crates/desktop/scripts/run-ui-tests.sh --live
 
 # Full desktop verification (clippy -D warnings + all unit/integration/UI tests)
 ./crates/desktop/scripts/run-ui-tests.sh --all
