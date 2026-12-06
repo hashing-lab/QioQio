@@ -94,29 +94,39 @@ pub fn render_composer(
             )
         });
 
-    let active_model_label = dynamic_acp_models
-        .iter()
-        .find(|c| c.value == model_id)
-        .map(|c| c.label.clone())
-        .or_else(|| {
-            live_catalog
-                .iter()
-                .find(|m| m.id == model_id)
-                .map(|m| {
-                    if m.label.trim().is_empty() {
-                        m.id.clone()
-                    } else {
-                        m.label.clone()
-                    }
-                })
-        })
-        .or_else(|| {
-            catalog_models()
-                .into_iter()
-                .find(|m| m.id == model_id)
-                .map(|m| m.short_badge)
-        })
-        .unwrap_or_else(|| model_id.clone());
+    let active_model_label = if active_backend != AgentBackend::Native {
+        dynamic_acp_models
+            .iter()
+            .find(|c| c.value == model_id)
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| {
+                if store.acp_probe_in_flight.contains(&active_backend) {
+                    format!("{}…", active_backend.short_label())
+                } else if !dynamic_acp_models.is_empty() {
+                    dynamic_acp_models[0].label.clone()
+                } else {
+                    model_id.clone()
+                }
+            })
+    } else {
+        live_catalog
+            .iter()
+            .find(|m| m.id == model_id)
+            .map(|m| {
+                if m.label.trim().is_empty() {
+                    m.id.clone()
+                } else {
+                    m.label.clone()
+                }
+            })
+            .or_else(|| {
+                catalog_models()
+                    .into_iter()
+                    .find(|m| m.id == model_id)
+                    .map(|m| m.short_badge)
+            })
+            .unwrap_or_else(|| model_id.clone())
+    };
 
     let locale = store.active_locale();
     let mode_text = match work_mode {
@@ -580,14 +590,32 @@ fn build_model_popover(
     let active_id = active_model_id.to_string();
     let app = app_state.clone();
     let search_in = model_search_input.clone();
-    let trigger_brand = BrandIcon::for_provider_or_model(active_model_id);
+    let trigger_brand = if active_backend != AgentBackend::Native {
+        let model_brand = BrandIcon::for_provider_or_model(active_model_id);
+        if model_brand == BrandIcon::QioQio {
+            BrandIcon::for_agent_backend(active_backend)
+        } else {
+            model_brand
+        }
+    } else {
+        BrandIcon::for_provider_or_model(active_model_id)
+    };
     let trigger_label = active_model_label.to_string();
     let trigger_effort = current_effort.label();
 
+    let st_trigger_probe = app_state.clone();
     let trigger_btn = Button::new("cmp-model-btn")
         .ghost()
         .small()
         .rounded(px(999.0))
+        .on_click(move |_, _, cx| {
+            st_trigger_probe.update(cx, |s, cx| {
+                let b = s.store.active_agent_backend;
+                if b != AgentBackend::Native {
+                    s.probe_acp_models_for_backend(b, false, cx);
+                }
+            });
+        })
         .child(
             h_flex()
                 .items_center()
@@ -622,116 +650,205 @@ fn build_model_popover(
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let store_snap = &app.read(cx).store;
+            let locale = store_snap.active_locale();
+            let live_backend = store_snap.active_agent_backend;
+            let is_acp = live_backend != AgentBackend::Native;
+            let live_acp_models = if is_acp {
+                store_snap.dynamic_acp_models_for_active_backend()
+            } else {
+                dynamic_acp_models.clone()
+            };
+            let is_probing_acp = is_acp && store_snap.acp_probe_in_flight.contains(&live_backend);
+            let acp_probe_err = if is_acp {
+                store_snap.acp_probe_errors.get(&live_backend).cloned()
+            } else {
+                None
+            };
             let query = store_snap.model_picker_query.trim().to_ascii_lowercase();
-            let selected_provider = store_snap.model_picker_provider.clone();
+            let selected_provider = if is_acp {
+                None
+            } else {
+                store_snap.model_picker_provider.clone()
+            };
             let cur_model_id = store_snap
                 .active_thread()
                 .map(|t| t.model_id.clone())
                 .unwrap_or_else(|| active_id.clone());
-            let cur_model_short = dynamic_acp_models
-                .iter()
-                .find(|c| c.value == cur_model_id)
-                .map(|c| c.label.clone())
-                .or_else(|| {
-                    live_catalog
-                        .iter()
-                        .find(|m| m.id == cur_model_id)
-                        .map(|m| {
-                            if m.label.trim().is_empty() {
-                                m.id.clone()
-                            } else {
-                                m.label.clone()
-                            }
-                        })
-                })
-                .or_else(|| {
-                    catalog_models()
-                        .into_iter()
-                        .find(|m| m.id == cur_model_id)
-                        .map(|m| m.short_badge)
-                })
-                .unwrap_or_else(|| cur_model_id.clone());
+            let cur_model_short = if is_acp {
+                live_acp_models
+                    .iter()
+                    .find(|c| c.value == cur_model_id)
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| cur_model_id.clone())
+            } else {
+                live_catalog
+                    .iter()
+                    .find(|m| m.id == cur_model_id)
+                    .map(|m| {
+                        if m.label.trim().is_empty() {
+                            m.id.clone()
+                        } else {
+                            m.label.clone()
+                        }
+                    })
+                    .or_else(|| {
+                        catalog_models()
+                            .into_iter()
+                            .find(|m| m.id == cur_model_id)
+                            .map(|m| m.short_badge)
+                    })
+                    .unwrap_or_else(|| cur_model_id.clone())
+            };
             let cur_effort = store_snap
                 .active_thread()
                 .map(|t| t.reasoning_effort)
                 .unwrap_or(current_effort);
             let cur_adaptive = store_snap.config.adaptive_plugin_routing;
 
-            // Assemble unified deduplicated list: Live ACP -> Gateway Catalog -> Built-in
+            // Assemble deduplicated list:
+            // - ACP mode: STRICTLY live models advertised by the active ACP adapter's `session/new`
+            //   (never mix static built-in catalog or unrelated Gateway providers).
+            // - Native (`QioQio`) mode: Gateway catalog + active subscriptions/providers + built-in fallback.
             let mut seen = std::collections::HashSet::new();
             let mut rows: Vec<PickerModelRow> = Vec::new();
 
-            for choice in &dynamic_acp_models {
-                if seen.insert(choice.value.clone()) {
-                    let hint = choice.group.as_deref().unwrap_or(&choice.value);
-                    let brand = BrandIcon::for_provider_or_model(&format!(
-                        "{} {} {}",
-                        choice.label, choice.value, hint
-                    ));
-                    let subtitle = match &choice.group {
-                        Some(grp) if !grp.trim().is_empty() => {
-                            format!("{grp} · {}", choice.value)
+            if is_acp {
+                for choice in &live_acp_models {
+                    if seen.insert(choice.value.clone()) {
+                        let hint = choice.group.as_deref().unwrap_or(&choice.value);
+                        let inferred_brand = BrandIcon::for_provider_or_model(&format!(
+                            "{} {} {}",
+                            choice.label, choice.value, hint
+                        ));
+                        let brand = if inferred_brand == BrandIcon::QioQio {
+                            BrandIcon::for_agent_backend(live_backend)
+                        } else {
+                            inferred_brand
+                        };
+                        let subtitle = match (
+                            choice.group.as_deref().filter(|s| !s.trim().is_empty()),
+                            choice.description.as_deref().filter(|s| !s.trim().is_empty()),
+                        ) {
+                            (Some(grp), Some(desc)) => {
+                                format!("{grp} · {} · {desc}", choice.value)
+                            }
+                            (Some(grp), None) => format!("{grp} · {}", choice.value),
+                            (None, Some(desc)) => format!("{} · {desc}", choice.value),
+                            (None, None) => {
+                                format!("{} ACP · {}", live_backend.short_label(), choice.value)
+                            }
+                        };
+                        rows.push(PickerModelRow {
+                            id: choice.value.clone(),
+                            label: choice.label.clone(),
+                            subtitle,
+                            provider_key: provider_filter_key(brand),
+                            brand,
+                            is_live_acp: true,
+                        });
+                    }
+                }
+            } else {
+                for m in &live_catalog {
+                    if seen.insert(m.id.clone()) {
+                        let prov_str = if m.providers.is_empty() {
+                            "Gateway".to_owned()
+                        } else {
+                            m.providers.join(", ")
+                        };
+                        let brand =
+                            BrandIcon::for_provider_or_model(&format!("{} {}", m.id, prov_str));
+                        let label = if m.label.trim().is_empty() {
+                            m.id.clone()
+                        } else {
+                            m.label.clone()
+                        };
+                        let subtitle = if m.context.trim().is_empty() {
+                            format!("{prov_str} · {}", m.id)
+                        } else {
+                            format!("{prov_str} · {} · {}", m.id, m.context.trim())
+                        };
+                        rows.push(PickerModelRow {
+                            id: m.id.clone(),
+                            label,
+                            subtitle,
+                            provider_key: provider_filter_key(brand),
+                            brand,
+                            is_live_acp: false,
+                        });
+                    }
+                }
+
+                // Also surface live models from connected OAuth subscriptions & discovered providers
+                for sub in &store_snap.live_subscriptions {
+                    if !sub.enabled || !sub.token_stored {
+                        continue;
+                    }
+                    let sub_models = sub.available_models.iter().cloned().chain(
+                        sub.discovered_models
+                            .iter()
+                            .filter(|m| m.available)
+                            .map(|m| m.id.clone()),
+                    );
+                    for mid in sub_models {
+                        if seen.insert(mid.clone()) {
+                            let brand = BrandIcon::for_provider_or_model(&format!(
+                                "{mid} {}",
+                                sub.adapter_id
+                            ));
+                            rows.push(PickerModelRow {
+                                id: mid.clone(),
+                                label: mid.clone(),
+                                subtitle: format!("{} (OAuth) · {mid}", sub.label),
+                                provider_key: provider_filter_key(brand),
+                                brand,
+                                is_live_acp: false,
+                            });
                         }
-                        _ => format!("{} · {}", active_backend.short_label(), choice.value),
-                    };
-                    rows.push(PickerModelRow {
-                        id: choice.value.clone(),
-                        label: choice.label.clone(),
-                        subtitle,
-                        provider_key: provider_filter_key(brand),
-                        brand,
-                        is_live_acp: true,
-                    });
+                    }
                 }
-            }
-
-            for m in &live_catalog {
-                if seen.insert(m.id.clone()) {
-                    let prov_str = if m.providers.is_empty() {
-                        "Gateway".to_owned()
-                    } else {
-                        m.providers.join(", ")
-                    };
-                    let brand =
-                        BrandIcon::for_provider_or_model(&format!("{} {}", m.id, prov_str));
-                    let label = if m.label.trim().is_empty() {
-                        m.id.clone()
-                    } else {
-                        m.label.clone()
-                    };
-                    let subtitle = if m.context.trim().is_empty() {
-                        format!("{prov_str} · {}", m.id)
-                    } else {
-                        format!("{prov_str} · {} · {}", m.id, m.context.trim())
-                    };
-                    rows.push(PickerModelRow {
-                        id: m.id.clone(),
-                        label,
-                        subtitle,
-                        provider_key: provider_filter_key(brand),
-                        brand,
-                        is_live_acp: false,
-                    });
+                for prov in &store_snap.live_providers {
+                    if !prov.enabled || (!prov.key_stored && !prov.is_local()) {
+                        continue;
+                    }
+                    if let Some(ref discovered) = prov.discovered_models {
+                        for mid in discovered {
+                            if seen.insert(mid.clone()) {
+                                let brand = BrandIcon::for_provider_or_model(&format!(
+                                    "{mid} {} {}",
+                                    prov.id, prov.name
+                                ));
+                                rows.push(PickerModelRow {
+                                    id: mid.clone(),
+                                    label: mid.clone(),
+                                    subtitle: format!("{} · {mid}", prov.display_name()),
+                                    provider_key: provider_filter_key(brand),
+                                    brand,
+                                    is_live_acp: false,
+                                });
+                            }
+                        }
+                    }
                 }
-            }
 
-            for m in catalog_models() {
-                if seen.insert(m.id.clone()) {
-                    let brand =
-                        BrandIcon::for_provider_or_model(&format!("{} {}", m.id, m.provider));
-                    let ctx_label = if m.context_limit >= 1_000_000 {
-                        format!("{}M", m.context_limit / 1_000_000)
-                    } else {
-                        format!("{}k", m.context_limit / 1_000)
-                    };
-                    rows.push(PickerModelRow {
-                        id: m.id.clone(),
-                        label: m.display_name,
-                        subtitle: format!("{} · {} · {}", m.provider, m.id, ctx_label),
-                        provider_key: provider_filter_key(brand),
-                        brand,
-                        is_live_acp: false,
-                    });
+                for m in catalog_models() {
+                    if seen.insert(m.id.clone()) {
+                        let brand =
+                            BrandIcon::for_provider_or_model(&format!("{} {}", m.id, m.provider));
+                        let ctx_label = if m.context_limit >= 1_000_000 {
+                            format!("{}M", m.context_limit / 1_000_000)
+                        } else {
+                            format!("{}k", m.context_limit / 1_000)
+                        };
+                        rows.push(PickerModelRow {
+                            id: m.id.clone(),
+                            label: m.display_name,
+                            subtitle: format!("{} · {} · {}", m.provider, m.id, ctx_label),
+                            provider_key: provider_filter_key(brand),
+                            brand,
+                            is_live_acp: false,
+                        });
+                    }
                 }
             }
 
@@ -776,6 +893,8 @@ fn build_model_popover(
             let pop_done = pop.clone();
             let st_std = app.clone();
             let st_adapt = app.clone();
+            let st_acp_refresh = app.clone();
+            let st_acp_retry = app.clone();
 
             let render_model_row =
                 |idx: usize, prefix: &'static str, row: PickerModelRow| {
@@ -844,12 +963,13 @@ fn build_model_popover(
                 };
 
             h_flex()
-                .w(px(612.0))
+                .w(px(if is_acp { 576.0 } else { 612.0 }))
                 .h(px(364.0))
                 .items_stretch()
                 .overflow_hidden()
-                // Column 1: Compact Provider Brand Rail
-                .child(
+                // Column 1: Compact Provider Brand Rail (Native Gateway mode only; ACP mode lists ONLY that adapter's live models)
+                .when(!is_acp, |outer| {
+                    outer.child(
                     v_flex()
                         .w(px(46.0))
                         .flex_shrink_0()
@@ -926,7 +1046,8 @@ fn build_model_popover(
                                 .child(render_brand_icon(*brand, palette.icon(16.0), &palette))
                                 .test_support()
                         })),
-                )
+                    )
+                })
                 // Column 2: Searchable Model Catalog
                 .child(
                     v_flex()
@@ -996,54 +1117,173 @@ fn build_model_popover(
                                 .overflow_y_scrollbar()
                                 .p_1p5()
                                 .gap_0p5()
-                                .when(!live_rows.is_empty(), |col| {
+                                .when(is_acp, |col| {
                                     col.child(
                                         h_flex()
                                             .px_2p5()
                                             .py_1()
                                             .items_center()
-                                            .gap_1p5()
+                                            .justify_between()
+                                            .gap_2()
                                             .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(palette.success),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(if is_probing_acp {
+                                                                palette.warning
+                                                            } else if acp_probe_err.is_some() {
+                                                                palette.danger
+                                                            } else {
+                                                                palette.success
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(10.5))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text_muted)
+                                                            .truncate()
+                                                            .child(if locale == Locale::ZhCn {
+                                                                format!(
+                                                                    "{} ACP 实时模型",
+                                                                    live_backend.short_label()
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "Live {} ACP Models",
+                                                                    live_backend.short_label()
+                                                                )
+                                                            }),
+                                                    ),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(palette.fs(10.5))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!(
-                                                        "Live {} Models",
-                                                        active_backend.short_label()
-                                                    )),
+                                                h_flex()
+                                                    .id("mdl-acp-refresh")
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                                    .on_click(move |_, _, cx| {
+                                                        st_acp_refresh.update(cx, |s, cx| {
+                                                            s.probe_acp_models_for_backend(
+                                                                live_backend,
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    })
+                                                    .child(
+                                                        Icon::new(LucideIcon::RefreshCw)
+                                                            .size(palette.icon(11.0))
+                                                            .text_color(palette.text_muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(10.5))
+                                                            .text_color(palette.text_muted)
+                                                            .child(if is_probing_acp {
+                                                                if locale == Locale::ZhCn {
+                                                                    "查询中…"
+                                                                } else {
+                                                                    "Probing…"
+                                                                }
+                                                            } else if locale == Locale::ZhCn {
+                                                                "刷新"
+                                                            } else {
+                                                                "Refresh"
+                                                            }),
+                                                    )
+                                                    .test_support(),
                                             ),
                                     )
                                     .children(live_rows.into_iter().enumerate().map(|(i, r)| {
                                         render_model_row(i, "pop-acp-mdl", r)
                                     }))
-                                    .when(!catalog_rows.is_empty(), |c| {
-                                        c.child(
-                                            div()
-                                                .my_1()
-                                                .border_t_1()
-                                                .border_color(palette.border_subtle),
-                                        )
-                                    })
                                 })
-                                .children(catalog_rows.into_iter().enumerate().map(|(i, r)| {
-                                    render_model_row(i, "pop-cat-mdl", r)
-                                }))
+                                .when(!is_acp, |col| {
+                                    col.children(catalog_rows.into_iter().enumerate().map(|(i, r)| {
+                                        render_model_row(i, "pop-cat-mdl", r)
+                                    }))
+                                })
                                 .when(total_shown == 0, |col| {
                                     col.child(
-                                        div()
+                                        v_flex()
                                             .px_3()
                                             .py_6()
-                                            .text_center()
-                                            .text_size(palette.fonts.xs)
-                                            .text_color(palette.text_muted)
-                                            .child("No models match your filter"),
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_center()
+                                                    .text_size(palette.fonts.xs)
+                                                    .text_color(if acp_probe_err.is_some() {
+                                                        palette.danger
+                                                    } else {
+                                                        palette.text_muted
+                                                    })
+                                                    .child(if is_probing_acp {
+                                                        if locale == Locale::ZhCn {
+                                                            format!(
+                                                                "正在从 {} ACP 实时获取模型列表…",
+                                                                live_backend.short_label()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Probing live models from {} ACP…",
+                                                                live_backend.short_label()
+                                                            )
+                                                        }
+                                                    } else if let Some(ref err) = acp_probe_err {
+                                                        err.clone()
+                                                    } else if is_acp && query.is_empty() {
+                                                        if locale == Locale::ZhCn {
+                                                            format!(
+                                                                "{} ACP 尚未返回可选模型（点击上方「刷新」重试）",
+                                                                live_backend.short_label()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "No selectable models reported by {} ACP yet (click Refresh)",
+                                                                live_backend.short_label()
+                                                            )
+                                                        }
+                                                    } else if locale == Locale::ZhCn {
+                                                        "没有匹配的模型".to_owned()
+                                                    } else {
+                                                        "No models match your filter".to_owned()
+                                                    }),
+                                            )
+                                            .when(is_acp && !is_probing_acp && query.is_empty(), |box_el| {
+                                                box_el.child(
+                                                    Button::new("mdl-acp-empty-retry")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(Icon::new(LucideIcon::RefreshCw))
+                                                        .label(if locale == Locale::ZhCn {
+                                                            "重新获取 ACP 模型"
+                                                        } else {
+                                                            "Fetch Live ACP Models"
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            st_acp_retry.update(cx, |s, cx| {
+                                                                s.probe_acp_models_for_backend(
+                                                                    live_backend,
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                            }),
                                     )
                                 }),
                         )
@@ -1416,7 +1656,9 @@ fn build_backend_popover(
                         .hover(|s| s.bg(palette.bg_row_hover))
                         .on_click(move |_, window, cx| {
                             st.update(cx, |s, cx| {
-                                s.store.request_agent_backend_switch(b);
+                                if s.store.request_agent_backend_switch(b) {
+                                    s.probe_acp_models_for_backend(b, false, cx);
+                                }
                                 cx.notify();
                             });
                             pop_close.update(cx, |p, cx| p.dismiss(window, cx));
