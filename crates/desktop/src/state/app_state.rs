@@ -3010,118 +3010,150 @@ impl AppState {
                 return;
             }
 
-            // Priority 2: Real local `qioqio-harness` subprocess against an existing local workspace
-            let live_dir = self.store.active_workdir();
-            let allow_live = !self.store.config.use_in_memory_db
-                || std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_ok();
-            if allow_live
-                && let Some(workdir) = live_dir
-                && let Some(harness_bin) = find_qioqio_harness_bin()
-            {
-                let rt = self.store.runtime.clone();
-                let (model_id, work_mode) = self
-                    .store
-                    .active_thread()
-                    .map(|t| (Some(t.model_id.clone()), t.work_mode))
-                    .unwrap_or((None, self.store.config.default_work_mode));
-                let effective_prompt = match work_mode {
-                    WorkMode::Plan => format!(
-                        "[Mode: Plan — inspect and propose a concrete plan before modifying files]\n\n{prompt}"
-                    ),
-                    WorkMode::Act | WorkMode::Auto => prompt,
-                };
-                let executor = self
-                    .store
-                    .active_agent_backend
-                    .executor_flag()
-                    .map(str::to_string);
-                let safe_tid: String = thread_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
+            // Priority 2: Real local `qioqio-harness` subprocess (never silently fall back to mock
+            // replies for real users; when no local project is open yet, run in a real scratch dir).
+            let use_mock_only = self.store.config.use_in_memory_db
+                && std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_err();
+            if !use_mock_only {
+                if let Some(harness_bin) = find_qioqio_harness_bin() {
+                    let workdir = self.store.active_workdir().unwrap_or_else(|| {
+                        let scratch = DesktopConfig::desktop_home_dir().join("scratch");
+                        let _ = std::fs::create_dir_all(&scratch);
+                        scratch
+                    });
+                    let rt = self.store.runtime.clone();
+                    let (raw_model_id, work_mode) = self
+                        .store
+                        .active_thread()
+                        .map(|t| (t.model_id.clone(), t.work_mode))
+                        .unwrap_or_else(|| {
+                            (
+                                self.store.config.default_model_id.clone(),
+                                self.store.config.default_work_mode,
+                            )
+                        });
+                    // Only forward `--model` when it is not the untouched placeholder default
+                    // (or when explicitly chosen from an ACP backend's live model catalog), so
+                    // Gateway/user `~/.qioqio/config.toml` and ACP adapter defaults work directly.
+                    let active_backend = self.store.active_agent_backend;
+                    let model_id = if active_backend == AgentBackend::Native {
+                        if raw_model_id == self.store.config.default_model_id
+                            && raw_model_id == "claude-sonnet-4-5"
+                        {
+                            None
                         } else {
-                            '_'
+                            Some(raw_model_id)
+                        }
+                    } else {
+                        let dynamic = self.store.dynamic_acp_models_for_active_backend();
+                        dynamic
+                            .iter()
+                            .any(|c| c.value == raw_model_id)
+                            .then_some(raw_model_id)
+                    };
+                    let effective_prompt = match work_mode {
+                        WorkMode::Plan => format!(
+                            "[Mode: Plan — inspect and propose a concrete plan before modifying files]\n\n{prompt}"
+                        ),
+                        WorkMode::Act | WorkMode::Auto => prompt,
+                    };
+                    let executor = active_backend.executor_flag().map(str::to_string);
+                    let safe_tid: String = thread_id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let session_dir = DesktopConfig::desktop_home_dir()
+                        .join("sessions")
+                        .join(if safe_tid.is_empty() {
+                            "default"
+                        } else {
+                            &safe_tid
+                        });
+                    if self.store.config.auto_checkpoint
+                        && detect_git_branch(&workdir).is_some()
+                        && let Ok(cp) = git_create_checkpoint(&workdir)
+                    {
+                        let turn_idx = self
+                            .store
+                            .timelines
+                            .get(&thread_id)
+                            .map(|v| {
+                                v.iter()
+                                    .filter(|i| matches!(i, TimelineItem::CheckpointMarker { .. }))
+                                    .count()
+                                    + 1
+                            })
+                            .unwrap_or(1);
+                        let marker = TimelineItem::CheckpointMarker {
+                            id: format!("cp-{}", Uuid::new_v4()),
+                            turn_index: turn_idx,
+                            git_ref: cp.git_ref,
+                            files_changed: cp.files_changed,
+                            added: cp.added,
+                            removed: cp.removed,
+                            summary: format!(
+                                "Auto-checkpoint before turn ({} file(s) changed)",
+                                cp.files_changed
+                            ),
+                        };
+                        if let Some(items) = self.store.timelines.get_mut(&thread_id) {
+                            let insert_pos = items.len().saturating_sub(2);
+                            items.insert(insert_pos, marker);
+                        }
+                    }
+                    let adaptive_plugins = self.store.config.adaptive_plugin_routing;
+                    let (handle, mut rx) = spawn_live_harness_turn(
+                        &rt,
+                        LiveTurnRequest {
+                            harness_bin,
+                            workdir,
+                            thread_id,
+                            turn_id,
+                            prompt: effective_prompt,
+                            model_id,
+                            executor,
+                            session_dir: Some(session_dir),
+                            mock_script: None,
+                            adaptive_plugins,
+                        },
+                    );
+                    self.store.active_live_turn = Some(handle);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        while let Some(ev) = rx.recv().await {
+                            let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
+                            let ok = weak.update(cx, |this, cx| {
+                                this.store.apply_live_turn_event(ev);
+                                if is_complete {
+                                    this.refresh_live_git_diff(cx);
+                                }
+                                cx.notify();
+                            });
+                            if ok.is_err() {
+                                break;
+                            }
                         }
                     })
-                    .collect();
-                let session_dir = DesktopConfig::desktop_home_dir()
-                    .join("sessions")
-                    .join(if safe_tid.is_empty() {
-                        "default"
-                    } else {
-                        &safe_tid
-                    });
-                if self.store.config.auto_checkpoint
-                    && detect_git_branch(&workdir).is_some()
-                    && let Ok(cp) = git_create_checkpoint(&workdir)
-                {
-                    let turn_idx = self
-                        .store
-                        .timelines
-                        .get(&thread_id)
-                        .map(|v| {
-                            v.iter()
-                                .filter(|i| matches!(i, TimelineItem::CheckpointMarker { .. }))
-                                .count()
-                                + 1
-                        })
-                        .unwrap_or(1);
-                    let marker = TimelineItem::CheckpointMarker {
-                        id: format!("cp-{}", Uuid::new_v4()),
-                        turn_index: turn_idx,
-                        git_ref: cp.git_ref,
-                        files_changed: cp.files_changed,
-                        added: cp.added,
-                        removed: cp.removed,
-                        summary: format!(
-                            "Auto-checkpoint before turn ({} file(s) changed)",
-                            cp.files_changed
-                        ),
-                    };
-                    if let Some(items) = self.store.timelines.get_mut(&thread_id) {
-                        let insert_pos = items.len().saturating_sub(2);
-                        items.insert(insert_pos, marker);
-                    }
-                }
-                let adaptive_plugins = self.store.config.adaptive_plugin_routing;
-                let (handle, mut rx) = spawn_live_harness_turn(
-                    &rt,
-                    LiveTurnRequest {
-                        harness_bin,
-                        workdir,
+                    .detach();
+                    return;
+                } else if !DesktopConfig::dev_mock_enabled() {
+                    self.store.apply_live_turn_event(LiveTurnEvent::TurnError {
                         thread_id,
                         turn_id,
-                        prompt: effective_prompt,
-                        model_id,
-                        executor,
-                        session_dir: Some(session_dir),
-                        mock_script: None,
-                        adaptive_plugins,
-                    },
-                );
-                self.store.active_live_turn = Some(handle);
-                let weak = cx.entity().downgrade();
-                cx.spawn(async move |_, cx| {
-                    while let Some(ev) = rx.recv().await {
-                        let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
-                        let ok = weak.update(cx, |this, cx| {
-                            this.store.apply_live_turn_event(ev);
-                            if is_complete {
-                                this.refresh_live_git_diff(cx);
-                            }
-                            cx.notify();
-                        });
-                        if ok.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-                return;
+                        message: "qioqio-harness binary not found next to QioQio.app or on PATH. Rebuild with ./gateway/packaging/build-app.sh or set QIOQIO_HARNESS_BIN.".to_owned(),
+                    });
+                    cx.notify();
+                    return;
+                }
             }
 
-            // Priority 3: Deterministic offline mock stream (demo presets & in-memory tests)
+            // Priority 3: Deterministic offline mock stream (ONLY for QIOQIO_DEV_MOCK=1 or in-memory tests)
             let (rt, generation, delay_ms) = (
                 self.store.runtime.clone(),
                 self.store.sim_generation,

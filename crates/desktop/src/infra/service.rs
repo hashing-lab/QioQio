@@ -688,6 +688,8 @@ fn find_tool_binary(bin: &str) -> Option<PathBuf> {
             }
         }
     }
+    extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    extra_dirs.push(PathBuf::from("/usr/local/bin"));
     for dir in extra_dirs {
         let candidate = dir.join(bin);
         if candidate.is_file() {
