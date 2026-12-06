@@ -1928,6 +1928,102 @@ impl DesktopStore {
         false
     }
 
+    /// Resolves `(--provider, --model)` for a Native (`QioQio`) `qioqio-harness` turn.
+    /// Prevents stale non-API CLI providers in `~/.qioqio/config.toml` (such as `codex-cli`)
+    /// from blocking turns when the user picked a model or already has a ready Gateway provider.
+    #[must_use]
+    pub fn resolve_native_provider_and_model(
+        &self,
+        raw_model_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        fn infer_canonical_provider(model_id: &str) -> Option<&'static str> {
+            let s = model_id.trim().to_ascii_lowercase();
+            if s.contains("claude")
+                || s.contains("sonnet")
+                || s.contains("opus")
+                || s.contains("haiku")
+            {
+                Some("anthropic")
+            } else if s.contains("gpt")
+                || s.contains("codex")
+                || s.starts_with("o1")
+                || s.starts_with("o3")
+                || s.starts_with("o4")
+            {
+                Some("openai")
+            } else if s.contains("deepseek") {
+                Some("deepseek")
+            } else if s.contains("gemini") {
+                Some("gemini")
+            } else if s.contains("glm") || s.contains("zhipu") {
+                Some("zhipu")
+            } else if s.contains("minimax") {
+                Some("minimax")
+            } else if s.contains("kimi") || s.contains("moonshot") {
+                Some("moonshot")
+            } else if s.contains("openrouter") {
+                Some("openrouter")
+            } else {
+                None
+            }
+        }
+
+        let is_ready_provider = |p: &&GatewayProviderSummary| {
+            p.enabled && !p.health.eq_ignore_ascii_case("down") && (p.key_stored || p.is_local())
+        };
+
+        // 1. Exact Gateway catalog model -> ready provider match
+        if let Some(cat) = self.live_model_catalog.iter().find(|m| m.id == raw_model_id) {
+            for pid in &cat.providers {
+                if let Some(ready) = self
+                    .live_providers
+                    .iter()
+                    .find(|p| p.id == *pid && is_ready_provider(p))
+                {
+                    return (Some(ready.id.clone()), Some(raw_model_id.to_owned()));
+                }
+            }
+        }
+
+        let inferred = infer_canonical_provider(raw_model_id);
+        let is_untouched_default = raw_model_id == self.config.default_model_id
+            && raw_model_id == "claude-sonnet-4-5";
+
+        // 2. Match inferred canonical provider against ready Gateway providers
+        if let Some(canon) = inferred
+            && let Some(ready) = self.live_providers.iter().find(|p| {
+                is_ready_provider(p)
+                    && (p.id.eq_ignore_ascii_case(canon)
+                        || p.id.to_ascii_lowercase().contains(canon)
+                        || p.display_name().to_ascii_lowercase().contains(canon))
+            })
+        {
+            return (Some(ready.id.clone()), Some(raw_model_id.to_owned()));
+        }
+
+        // 3. Explicit user-selected model: forward both inferred provider and model id
+        if !is_untouched_default {
+            return (inferred.map(str::to_owned), Some(raw_model_id.to_owned()));
+        }
+
+        // 4. Untouched default model: if user has ANY ready Gateway provider, use it rather than
+        //    letting a stale CLI provider in `~/.qioqio/config.toml` fail closed.
+        if let Some(ready) = self.live_providers.iter().find(|p| is_ready_provider(p)) {
+            return (Some(ready.id.clone()), None);
+        }
+
+        (None, None)
+    }
+
+    /// Returns the last user prompt in the active thread (used by the ErrorBanner Retry action).
+    #[must_use]
+    pub fn last_user_prompt(&self) -> Option<String> {
+        self.active_timeline().iter().rev().find_map(|item| match item {
+            TimelineItem::UserMessage { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+    }
+
     pub fn cancel_agent_backend_switch(&mut self) {
         self.pending_agent_switch = None;
     }
@@ -2815,18 +2911,33 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    let lower_msg = message.to_ascii_lowercase();
+                    let is_auth_err = lower_msg.contains("401")
+                        || lower_msg.contains("api key")
+                        || lower_msg.contains("auth");
+                    let cli_provider_hint = lower_msg.contains("'codex-cli'")
+                        || lower_msg.contains("'claude-code'")
+                        || lower_msg.contains("'antigravity'");
+                    let enriched_detail = if is_auth_err && cli_provider_hint {
+                        format!(
+                            "{message}\n\nTip: To run local Codex / Claude Code / Antigravity without an API key, switch the Agent selector (bottom-right) to that ACP agent — or configure an API key under Resources → Providers."
+                        )
+                    } else {
+                        message.clone()
+                    };
                     items.push(TimelineItem::ErrorBanner {
                         id: format!("live-err-{}", &Uuid::new_v4().to_string()[..6]),
-                        error_kind: if message.to_ascii_lowercase().contains("401")
-                            || message.to_ascii_lowercase().contains("api key")
-                            || message.to_ascii_lowercase().contains("auth")
-                        {
+                        error_kind: if is_auth_err {
                             ErrorKind::AuthExpired
                         } else {
                             ErrorKind::SandboxTimeout
                         },
-                        title: "Live Harness Execution Failed".into(),
-                        detail: message.clone(),
+                        title: if is_auth_err {
+                            "Provider API Key Required".into()
+                        } else {
+                            "Live Harness Execution Failed".into()
+                        },
+                        detail: enriched_detail,
                         recoverable: true,
                         dismissed: false,
                     });
@@ -3397,24 +3508,23 @@ impl AppState {
                                 self.store.config.default_work_mode,
                             )
                         });
-                    // Only forward `--model` when it is not the untouched placeholder default
-                    // (or when explicitly chosen from an ACP backend's live model catalog), so
-                    // Gateway/user `~/.qioqio/config.toml` and ACP adapter defaults work directly.
+                    // Resolve provider & model for Native (`QioQio`) vs ACP turns:
+                    // - Native: prefer the ready Gateway provider matching the chosen model (or any
+                    //   ready Keychain/local Gateway provider when on the untouched default), so a
+                    //   stale non-API CLI provider like `codex-cli` in `~/.qioqio/config.toml` does
+                    //   not hijack the turn.
+                    // - ACP: only forward `--model` when it belongs to the active ACP adapter's live
+                    //   model list, and omit `--provider` so the ACP adapter uses its own auth.
                     let active_backend = self.store.active_agent_backend;
-                    let model_id = if active_backend == AgentBackend::Native {
-                        if raw_model_id == self.store.config.default_model_id
-                            && raw_model_id == "claude-sonnet-4-5"
-                        {
-                            None
-                        } else {
-                            Some(raw_model_id)
-                        }
+                    let (provider, model_id) = if active_backend == AgentBackend::Native {
+                        self.store.resolve_native_provider_and_model(&raw_model_id)
                     } else {
                         let dynamic = self.store.dynamic_acp_models_for_active_backend();
-                        dynamic
+                        let acp_model = dynamic
                             .iter()
                             .any(|c| c.value == raw_model_id)
-                            .then_some(raw_model_id)
+                            .then_some(raw_model_id);
+                        (None, acp_model)
                     };
                     let effective_prompt = match work_mode {
                         WorkMode::Plan => format!(
@@ -3481,6 +3591,7 @@ impl AppState {
                             thread_id,
                             turn_id,
                             prompt: effective_prompt,
+                            provider,
                             model_id,
                             executor,
                             session_dir: Some(session_dir),
@@ -3804,6 +3915,7 @@ impl AppState {
                     thread_id: tid,
                     turn_id,
                     prompt: prompt.clone(),
+                    provider: None,
                     model_id: None,
                     executor: backend.executor_flag().map(str::to_owned),
                     session_dir: Some(session_dir),
@@ -6177,5 +6289,52 @@ mod tests {
         store.cancel_agent_backend_switch();
         assert!(store.pending_agent_switch.is_none());
         assert_eq!(store.active_agent_backend, AgentBackend::AcpClaudeCode);
+    }
+
+    #[test]
+    fn resolve_native_provider_prefers_ready_gateway_and_infers_model_provider() {
+        let mut store = test_store();
+        // Explicit model with no gateway providers infers canonical provider
+        assert_eq!(
+            store.resolve_native_provider_and_model("deepseek-reasoner"),
+            (
+                Some("deepseek".to_owned()),
+                Some("deepseek-reasoner".to_owned())
+            )
+        );
+        // Ready Gateway provider overrides untouched placeholder default
+        store.live_providers.push(GatewayProviderSummary {
+            id: "zhipu-main".to_owned(),
+            name: "Zhipu GLM".to_owned(),
+            base_url: "https://open.bigmodel.cn/api/paas/v4".to_owned(),
+            protocol: "openai-compat".to_owned(),
+            enabled: true,
+            local: Some(false),
+            auth_type: None,
+            key_stored: true,
+            health: "ok".to_owned(),
+            p50: Some(120.0),
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec!["glm-5.3-flash".to_owned()]),
+        });
+        assert_eq!(
+            store.resolve_native_provider_and_model("claude-sonnet-4-5"),
+            (Some("zhipu-main".to_owned()), None)
+        );
+        assert_eq!(
+            store.resolve_native_provider_and_model("glm-5.3-flash"),
+            (
+                Some("zhipu-main".to_owned()),
+                Some("glm-5.3-flash".to_owned())
+            )
+        );
+
+        let _ = store.create_thread(None, Some("Retry Check".into()));
+        assert!(store.submit_composer_text("Explain this error").is_some());
+        assert_eq!(
+            store.last_user_prompt().as_deref(),
+            Some("Explain this error")
+        );
     }
 }

@@ -157,6 +157,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
             thread_id: tid.clone(),
             turn_id: turn_id.clone(),
             prompt,
+            provider: None,
             model_id: None,
             executor: None,
             session_dir: None,

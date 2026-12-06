@@ -376,6 +376,7 @@ pub struct LiveTurnRequest {
     pub thread_id: String,
     pub turn_id: String,
     pub prompt: String,
+    pub provider: Option<String>,
     pub model_id: Option<String>,
     pub executor: Option<String>,
     pub session_dir: Option<PathBuf>,
@@ -394,6 +395,7 @@ pub fn spawn_live_harness_turn(
         thread_id,
         turn_id,
         prompt,
+        provider,
         model_id,
         executor,
         session_dir,
@@ -425,6 +427,9 @@ pub fn spawn_live_harness_turn(
             if existing_log.is_file() {
                 cmd.arg("--resume").arg(existing_log);
             }
+        }
+        if let Some(p) = provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--provider").arg(p);
         }
         if let Some(m) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--model").arg(m);

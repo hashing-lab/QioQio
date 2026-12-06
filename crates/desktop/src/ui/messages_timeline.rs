@@ -17,7 +17,7 @@ use crate::domain::*;
 use crate::infra::config::DesktopConfig;
 use crate::infra::markdown::{MarkdownBlock, TextSpan, parse_markdown};
 use crate::infra::syntax::SyntaxHighlighter;
-use crate::state::AppState;
+use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 
@@ -2123,9 +2123,11 @@ fn render_error_banner(
     palette: &T3Palette,
 ) -> impl IntoElement {
     let id_dismiss = id.to_string();
+    let id_retry_dismiss = id.to_string();
     let st_dismiss = app_state.clone();
     let st_retry = app_state.clone();
-    let st_switch = app_state.clone();
+    let st_providers = app_state.clone();
+    let st_selfcheck = app_state.clone();
 
     v_flex()
         .w_full()
@@ -2174,8 +2176,10 @@ fn render_error_banner(
                 .child(detail.to_string()),
         )
         .when(recoverable, |this| {
+            let is_auth = error_kind == ErrorKind::AuthExpired;
             this.child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new(ElementId::Name(format!("err-retry-{id}").into()))
@@ -2184,29 +2188,51 @@ fn render_error_banner(
                             .icon(Icon::new(LucideIcon::RefreshCw))
                             .label("Retry")
                             .on_click(move |_, _, cx| {
+                                let bid = id_retry_dismiss.clone();
                                 st_retry.update(cx, |s, cx| {
-                                    s.store.set_active_status(SessionStatus::Idle);
-                                    s.submit_prompt_and_stream(
-                                        "Retry last turn after transient error".to_string(),
-                                        cx,
-                                    );
+                                    let prompt = s.store.last_user_prompt();
+                                    s.store.dismiss_error_banner(&bid);
+                                    if let Some(last_prompt) = prompt {
+                                        s.submit_prompt_and_stream(last_prompt, cx);
+                                    } else {
+                                        s.store.push_toast(
+                                            ToastLevel::Info,
+                                            "No previous prompt to retry",
+                                            None,
+                                        );
+                                        cx.notify();
+                                    }
                                 });
                             }),
                     )
+                    .when(is_auth, |row| {
+                        row.child(
+                            Button::new(ElementId::Name(format!("err-providers-{id}").into()))
+                                .outline()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::KeyRound))
+                                .label("Add API Key")
+                                .on_click(move |_, _, cx| {
+                                    st_providers.update(cx, |s, cx| {
+                                        s.store.primary_mode = PrimaryMode::Resources;
+                                        s.store.resources_tab = ResourcesTab::Providers;
+                                        s.store.add_provider_open = true;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    })
                     .child(
-                        Button::new(ElementId::Name(format!("err-failover-{id}").into()))
+                        Button::new(ElementId::Name(format!("err-selfcheck-{id}").into()))
                             .outline()
                             .xsmall()
-                            .label("Switch to GPT-5.3 Codex")
+                            .icon(Icon::new(LucideIcon::ShieldAlert))
+                            .label("Self-Check")
                             .on_click(move |_, _, cx| {
-                                st_switch.update(cx, |s, cx| {
-                                    s.store.set_active_model("gpt-5-3-codex");
-                                    s.store.set_active_status(SessionStatus::Idle);
-                                    s.store.push_toast(
-                                        ToastLevel::Success,
-                                        "Switched to GPT-5.3 Codex failover",
-                                        None,
-                                    );
+                                st_selfcheck.update(cx, |s, cx| {
+                                    s.store.primary_mode = PrimaryMode::Settings;
+                                    s.store.settings_tab = SettingsTab::Environment;
+                                    s.refresh_env_self_check(cx);
                                     cx.notify();
                                 });
                             }),
