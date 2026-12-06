@@ -12,7 +12,7 @@ use crate::infra::config::{
 };
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::env_check::{
-    DetectedLocalCredential, EnvCheckReport, EnvFixAction,
+    DetectedCredentialKind, DetectedLocalCredential, EnvCheckReport, EnvFixAction,
     run_env_self_check_blocking, run_migrate_legacy_credentials_blocking,
     run_npm_global_install_blocking, scan_local_compliant_credentials,
 };
@@ -43,6 +43,20 @@ use crate::state::live_turn::{
     spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingOAuthFlow {
+    pub account_id: String,
+    pub adapter_id: String,
+    pub label: String,
+    pub auth_method: String,
+    pub authorize_url: Option<String>,
+    pub verification_uri: Option<String>,
+    pub user_code: Option<String>,
+    pub state: String,
+    pub busy: bool,
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAgentSwitch {
@@ -269,6 +283,7 @@ pub struct DesktopStore {
     pub provider_confirm_remove_id: Option<String>,
     pub provider_test_results: HashMap<String, qioqio_contract::api::ProviderTestResult>,
     pub live_subscriptions: Vec<qioqio_contract::api::SubscriptionAccount>,
+    pub pending_oauth_flow: Option<PendingOAuthFlow>,
     pub live_model_catalog: Vec<qioqio_contract::api::Model>,
     pub live_dry_run_result: Option<qioqio_contract::api::PolicyDecision>,
     pub live_dry_run_error: Option<String>,
@@ -545,6 +560,7 @@ impl DesktopStore {
             provider_confirm_remove_id: None,
             provider_test_results: HashMap::new(),
             live_subscriptions: Vec::new(),
+            pending_oauth_flow: None,
             live_model_catalog: Vec::new(),
             live_dry_run_result: None,
             live_dry_run_error: None,
@@ -5777,13 +5793,130 @@ impl AppState {
         .detach();
     }
 
-    /// One-click imports a locally detected compliant credential into `qioqiod` + OS Keychain.
+    /// One-click imports a locally detected credential (API key, Local server, or OAuth subscription)
+    /// into `qioqiod` OS Keychain / SubscriptionStore.
     pub fn import_detected_credential(
         &mut self,
         cred: DetectedLocalCredential,
         cx: &mut Context<Self>,
     ) {
         self.store.importing_credential_id = Some(cred.provider_id.clone());
+        if cred.kind == DetectedCredentialKind::OAuthSubscription {
+            let Some(access_token) = cred
+                .api_key
+                .clone()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            else {
+                self.store.importing_credential_id = None;
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    format!("Cannot import '{}'", cred.display_name),
+                    Some("No OAuth access token found in credential file.".to_owned()),
+                );
+                cx.notify();
+                return;
+            };
+            cx.notify();
+            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+            let sub_id = cred.provider_id.clone();
+            let display_name = cred.display_name.clone();
+            let adapter_id = cred
+                .adapter_id
+                .clone()
+                .unwrap_or_else(|| "openai_chatgpt".to_owned());
+            let provider_family = if adapter_id == "claude_oauth" {
+                "anthropic"
+            } else {
+                "openai"
+            };
+            let refresh_token = cred.refresh_token.clone();
+            let identity = cred.account_identity.clone();
+            let plan_type = cred.plan_type.clone();
+            let models = cred.models.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                if client.gateway_config().is_none() {
+                    let discovered = tokio::task::spawn_blocking(|| {
+                        crate::infra::service::discover_local_gateway_endpoint().or_else(|| {
+                            let res = crate::infra::service::start_local_qioqiod_blocking();
+                            if res.ok {
+                                crate::infra::service::discover_local_gateway_endpoint()
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(ep) = discovered {
+                        client.configure_gateway(Some(ep));
+                    }
+                }
+
+                let create_payload = serde_json::json!({
+                    "id": sub_id,
+                    "providerId": provider_family,
+                    "adapterId": adapter_id,
+                    "label": display_name,
+                    "enabled": true,
+                    "authMethod": "oauth_pkce",
+                    "availableModels": models,
+                });
+                if let Err(err) = client.create_subscription(create_payload).await {
+                    let msg = err.to_string();
+                    if !(msg.to_ascii_lowercase().contains("already exists")
+                        || msg.contains("409"))
+                    {
+                        let _ = tx.send(Err(msg));
+                        return;
+                    }
+                }
+                let complete_payload = serde_json::json!({
+                    "directAccessToken": access_token,
+                    "directRefreshToken": refresh_token,
+                    "accountIdentity": identity,
+                    "planType": plan_type,
+                });
+                let res = client
+                    .import_subscription_tokens(&sub_id, complete_payload)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            let weak = cx.entity().downgrade();
+            let label_ui = cred.display_name;
+            cx.spawn(async move |_, cx| {
+                if let Ok(result) = rx.await {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.store.importing_credential_id = None;
+                        match result {
+                            Ok(()) => {
+                                this.store.push_toast(
+                                    ToastLevel::Success,
+                                    format!("Imported OAuth subscription '{label_ui}'"),
+                                    Some("Ready on local /v1/chat/completions & /v1/messages proxy.".to_owned()),
+                                );
+                                this.refresh_gateway_providers(cx);
+                            }
+                            Err(err) => {
+                                this.store.push_toast(
+                                    ToastLevel::Error,
+                                    format!("Import '{label_ui}' failed"),
+                                    Some(err),
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
         let req = CreateGatewayProviderRequest {
             id: cred.provider_id,
             name: cred.display_name,
@@ -5794,7 +5927,7 @@ impl AppState {
         self.create_gateway_provider_with_key(req, cred.api_key, false, cx);
     }
 
-    /// One-click imports all unimported locally detected compliant credentials into `qioqiod` + OS Keychain.
+    /// One-click imports all unimported locally detected credentials into `qioqiod`.
     pub fn import_all_detected_credentials(&mut self, cx: &mut Context<Self>) {
         let existing_ready: std::collections::HashSet<String> = self
             .store
@@ -5802,6 +5935,13 @@ impl AppState {
             .iter()
             .filter(|p| p.key_stored || p.is_local())
             .map(|p| p.id.clone())
+            .chain(
+                self.store
+                    .live_subscriptions
+                    .iter()
+                    .filter(|s| s.token_stored && s.enabled)
+                    .map(|s| s.id.clone()),
+            )
             .collect();
         let pending: Vec<DetectedLocalCredential> = self
             .store
@@ -5822,6 +5962,328 @@ impl AppState {
         for cred in pending {
             self.import_detected_credential(cred, cx);
         }
+    }
+
+    /// Starts an interactive OAuth PKCE or Device Auth subscription login in `qioqiod`.
+    pub fn start_oauth_login(
+        &mut self,
+        adapter_id: &str,
+        label: &str,
+        auth_method: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let adapter_id = adapter_id.to_owned();
+        let label = label.to_owned();
+        let auth_method = auth_method.to_owned();
+        let account_id = format!(
+            "oauth-{}-{}",
+            adapter_id.replace('_', "-"),
+            &Uuid::new_v4().simple().to_string()[..6]
+        );
+        let provider_id = if adapter_id == "claude_oauth" {
+            "anthropic"
+        } else {
+            "openai"
+        };
+        self.store.pending_oauth_flow = Some(PendingOAuthFlow {
+            account_id: account_id.clone(),
+            adapter_id: adapter_id.clone(),
+            label: label.clone(),
+            auth_method: auth_method.clone(),
+            authorize_url: None,
+            verification_uri: None,
+            user_code: None,
+            state: String::new(),
+            busy: true,
+            error: None,
+        });
+        cx.notify();
+
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let acc_id_bg = account_id.clone();
+        let adapter_bg = adapter_id.clone();
+        let label_bg = label.clone();
+        let method_bg = auth_method.clone();
+        rt.spawn(async move {
+            if client.gateway_config().is_none() {
+                let discovered = tokio::task::spawn_blocking(|| {
+                    crate::infra::service::discover_local_gateway_endpoint().or_else(|| {
+                        let res = crate::infra::service::start_local_qioqiod_blocking();
+                        if res.ok {
+                            crate::infra::service::discover_local_gateway_endpoint()
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(ep) = discovered {
+                    client.configure_gateway(Some(ep));
+                }
+            }
+            let create_payload = serde_json::json!({
+                "id": acc_id_bg,
+                "providerId": provider_id,
+                "adapterId": adapter_bg,
+                "label": label_bg,
+                "enabled": true,
+                "authMethod": method_bg,
+            });
+            if let Err(err) = client.create_subscription(create_payload).await {
+                let _ = tx.send(Err(err.to_string()));
+                return;
+            }
+            let res = client
+                .start_subscription_auth(&acc_id_bg)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(started) => {
+                            let url_to_open = started
+                                .authorize_url
+                                .clone()
+                                .or_else(|| started.verification_uri.clone());
+                            if let Some(ref url) = url_to_open {
+                                open_url_in_browser_best_effort(url);
+                            }
+                            this.store.pending_oauth_flow = Some(PendingOAuthFlow {
+                                account_id,
+                                adapter_id,
+                                label,
+                                auth_method,
+                                authorize_url: started.authorize_url,
+                                verification_uri: started.verification_uri,
+                                user_code: started.user_code,
+                                state: started.state,
+                                busy: false,
+                                error: None,
+                            });
+                            this.refresh_gateway_providers(cx);
+                        }
+                        Err(err) => {
+                            if let Some(ref mut flow) = this.store.pending_oauth_flow {
+                                flow.busy = false;
+                                flow.error = Some(err.clone());
+                            }
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Start OAuth login failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Completes an active OAuth PKCE (pasted callback URL or code) or polls Device Auth.
+    pub fn complete_oauth_login(&mut self, raw_code_input: String, cx: &mut Context<Self>) {
+        let Some(flow) = self.store.pending_oauth_flow.clone() else {
+            return;
+        };
+        let is_device = flow.auth_method == "device_auth";
+        let (code_opt, state_opt) = parse_oauth_callback_input(&raw_code_input, &flow.state);
+        if !is_device && code_opt.is_none() {
+            if let Some(ref mut f) = self.store.pending_oauth_flow {
+                f.error = Some("Paste the authorization code or callback URL first.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(ref mut f) = self.store.pending_oauth_flow {
+            f.busy = true;
+            f.error = None;
+        }
+        cx.notify();
+
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let acc_id = flow.account_id.clone();
+        let label_ui = flow.label.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let payload = if is_device {
+                serde_json::json!({ "state": flow.state })
+            } else {
+                serde_json::json!({
+                    "code": code_opt,
+                    "state": state_opt,
+                })
+            };
+            let res = client
+                .complete_subscription_auth(&acc_id, payload)
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(ref val) = res
+                && val.get("status").and_then(|v| v.as_str()) == Some("completed")
+            {
+                let _ = client.discover_subscription_models(&acc_id).await;
+            }
+            let _ = tx.send(res);
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(val) => {
+                            let status = val
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("completed");
+                            if status == "pending" || status == "slow_down" {
+                                if let Some(ref mut f) = this.store.pending_oauth_flow {
+                                    f.busy = false;
+                                    f.error = Some("Still waiting for browser confirmation… click Poll Status again after approving.".to_owned());
+                                }
+                            } else if status == "expired" || status == "denied" {
+                                if let Some(ref mut f) = this.store.pending_oauth_flow {
+                                    f.busy = false;
+                                    f.error = Some(format!("OAuth flow {status}. Start again."));
+                                }
+                            } else {
+                                this.store.pending_oauth_flow = None;
+                                this.store.push_toast(
+                                    ToastLevel::Success,
+                                    format!("Connected '{label_ui}' OAuth account"),
+                                    Some("Available on local /v1/chat/completions & /v1/messages proxy.".to_owned()),
+                                );
+                                this.refresh_gateway_providers(cx);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ref mut f) = this.store.pending_oauth_flow {
+                                f.busy = false;
+                                f.error = Some(err.clone());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_subscription_account(&self, id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let id_bg = id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.refresh_subscription(&id_bg).await.map_err(|e| e.to_string()));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match res {
+                        Ok(acc) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Refreshed '{}'", acc.label),
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                        }
+                        Err(err) => this.store.push_toast(
+                            ToastLevel::Error,
+                            format!("Refresh '{id}' failed"),
+                            Some(err),
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn discover_subscription_models_action(&self, id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let id_bg = id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(
+                client
+                    .discover_subscription_models(&id_bg)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match res {
+                        Ok(acc) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "Discovered {} model(s) for '{}'",
+                                    acc.available_models.len(),
+                                    acc.label
+                                ),
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                        }
+                        Err(err) => this.store.push_toast(
+                            ToastLevel::Error,
+                            format!("Discover models for '{id}' failed"),
+                            Some(err),
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn delete_subscription_account(&self, id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let id_bg = id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let _ = tx.send(client.delete_subscription(&id_bg).await.map_err(|e| e.to_string()));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match res {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Removed subscription '{id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                        }
+                        Err(err) => this.store.push_toast(
+                            ToastLevel::Error,
+                            format!("Remove '{id}' failed"),
+                            Some(err),
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Deletes a provider from live `qioqiod` Gateway Control API and refreshes the provider list.
@@ -6278,6 +6740,59 @@ impl AppState {
             cx.notify();
         }
     }
+}
+
+/// Extracts `(code, state)` from a pasted OAuth callback URL (`http://localhost:1455/auth/callback?code=...&state=...`),
+/// Claude Code's `code#state` format, or a bare authorization code.
+fn parse_oauth_callback_input(raw: &str, expected_state: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, Some(expected_state.to_owned()));
+    }
+    if trimmed.contains("code=") {
+        let query = trimmed.split_once('?').map_or(trimmed, |(_, q)| q);
+        let query = query.split_once('#').map_or(query, |(q, _)| q);
+        let mut code = None;
+        let mut state = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "code" && !v.trim().is_empty() {
+                    code = Some(v.trim().to_owned());
+                } else if k == "state" && !v.trim().is_empty() {
+                    state = Some(v.trim().to_owned());
+                }
+            }
+        }
+        return (
+            code,
+            state.or_else(|| (!expected_state.is_empty()).then(|| expected_state.to_owned())),
+        );
+    }
+    if let Some((c, s)) = trimmed.split_once('#') {
+        let code = (!c.trim().is_empty()).then(|| c.trim().to_owned());
+        let state = (!s.trim().is_empty())
+            .then(|| s.trim().to_owned())
+            .or_else(|| (!expected_state.is_empty()).then(|| expected_state.to_owned()));
+        return (code, state);
+    }
+    (
+        Some(trimmed.to_owned()),
+        (!expected_state.is_empty()).then(|| expected_state.to_owned()),
+    )
+}
+
+fn open_url_in_browser_best_effort(url: &str) {
+    if cfg!(test) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
 }
 
 #[cfg(test)]

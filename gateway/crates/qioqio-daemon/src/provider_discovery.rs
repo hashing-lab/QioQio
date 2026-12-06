@@ -343,6 +343,7 @@ pub async fn scan_local_providers(
         raw.extend(scan_cc_switch_json(home));
         raw.extend(scan_claude_settings(home));
         raw.extend(scan_codex_config(home));
+        raw.extend(scan_zcode_config(home));
         raw.extend(scan_opencode_config(home));
         raw.extend(scan_pi_models(home));
         raw.extend(scan_magpie_providers(home));
@@ -962,6 +963,149 @@ fn scan_codex_config(home: &Path) -> Vec<RawCandidate> {
         api_key,
         models: toml_extract.model.into_iter().collect(),
     }]
+}
+
+fn zcode_template_default_base_url(template_id: &str) -> Option<&'static str> {
+    match template_id.trim().to_ascii_lowercase().as_str() {
+        "deepseek" => Some("https://api.deepseek.com/v1"),
+        "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "openai" => Some("https://api.openai.com/v1"),
+        "anthropic" => Some("https://api.anthropic.com"),
+        "volcengine-agent-plan" | "volcengine" => Some("https://ark.cn-beijing.volces.com/api/v3"),
+        "opencode-go-messages" => Some("https://opencode.ai/zen/v1"),
+        "bigmodel" | "zhipu" => Some("https://open.bigmodel.cn/api/paas/v4"),
+        "moonshot" => Some("https://api.moonshot.cn/v1"),
+        "minimax" => Some("https://api.minimax.chat/v1"),
+        _ => None,
+    }
+}
+
+fn scan_zcode_config(home: &Path) -> Vec<RawCandidate> {
+    let mut out = Vec::new();
+    let provider_cfg_path = home.join(".zcode/v2/provider_config.json");
+    if let Some(json) = read_json_file(&provider_cfg_path)
+        && let Some(rules) = json
+            .pointer("/config/providerConfigRules/providerRules")
+            .and_then(Value::as_array)
+    {
+        let display_path = format_display_path(&provider_cfg_path, Some(home));
+        for rule in rules {
+            let Some(obj) = rule.as_object() else {
+                continue;
+            };
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(cfg) = obj.get("config").and_then(Value::as_object) else {
+                continue;
+            };
+            let access = cfg.get("access").and_then(Value::as_object);
+            let api_key = non_empty_str(
+                access
+                    .and_then(|a| a.get("apiKey").or_else(|| a.get("api_key")))
+                    .and_then(Value::as_str),
+            );
+            let Some(api_key) = api_key else {
+                continue;
+            };
+            let api_obj = cfg.get("api").and_then(Value::as_object);
+            let template_id = obj
+                .get("templateId")
+                .or_else(|| obj.get("providerId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let base_url = non_empty_str(
+                api_obj
+                    .and_then(|a| a.get("baseUrl").or_else(|| a.get("baseURL")))
+                    .and_then(Value::as_str),
+            )
+            .or_else(|| zcode_template_default_base_url(template_id).map(ToString::to_string));
+            let Some(base_url) = base_url else {
+                continue;
+            };
+            let api_type = api_obj
+                .and_then(|a| a.get("type"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    if template_id.contains("messages") || template_id == "anthropic" {
+                        Some("anthropic")
+                    } else {
+                        None
+                    }
+                });
+            let protocol = infer_protocol(api_type, &base_url);
+            let name = non_empty_str(obj.get("providerName").and_then(Value::as_str))
+                .or_else(|| non_empty_str(obj.get("providerId").and_then(Value::as_str)))
+                .unwrap_or_else(|| "ZCode Provider".to_string());
+            let mut models = Vec::new();
+            for field in ["personalModelIds", "modelOrder"] {
+                if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
+                    for m in arr {
+                        if let Some(s) = non_empty_str(m.as_str()) {
+                            models.push(s);
+                        }
+                    }
+                }
+            }
+            out.push(RawCandidate {
+                source: "agent",
+                source_label: "ZCode".to_string(),
+                config_path: display_path.clone(),
+                name: format!("{name} (ZCode)"),
+                base_url,
+                protocol,
+                local: false,
+                api_key: Some(api_key),
+                models,
+            });
+        }
+    }
+
+    let cfg_path = home.join(".zcode/v2/config.json");
+    if let Some(json) = read_json_file(&cfg_path)
+        && let Some(providers) = json.get("provider").and_then(Value::as_object)
+    {
+        let display_path = format_display_path(&cfg_path, Some(home));
+        for (key, val) in providers {
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            let opts = obj.get("options").and_then(Value::as_object);
+            let Some(api_key) = non_empty_str(
+                opts.and_then(|o| o.get("apiKey").or_else(|| o.get("api_key")))
+                    .and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let Some(base_url) = non_empty_str(
+                opts.and_then(|o| o.get("baseURL").or_else(|| o.get("baseUrl")))
+                    .and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let kind = obj.get("kind").and_then(Value::as_str);
+            let protocol = infer_protocol(kind, &base_url);
+            let name = non_empty_str(obj.get("name").and_then(Value::as_str))
+                .unwrap_or_else(|| key.clone());
+            let models = obj
+                .get("models")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            out.push(RawCandidate {
+                source: "agent",
+                source_label: "ZCode".to_string(),
+                config_path: display_path.clone(),
+                name: format!("{name} (ZCode)"),
+                base_url,
+                protocol,
+                local: false,
+                api_key: Some(api_key),
+                models,
+            });
+        }
+    }
+    out
 }
 
 fn scan_opencode_config(home: &Path) -> Vec<RawCandidate> {

@@ -595,14 +595,32 @@ pub fn run_migrate_legacy_credentials_blocking() -> Result<String, String> {
     Ok("Migrated credentials into Gateway OS Keychain (legacy file kept intact).".to_owned())
 }
 
-/// One compliant locally discovered API credential or local model server ready for 1-click import
-/// into `qioqiod` OS Keychain.
+/// Kind of locally discovered credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetectedCredentialKind {
+    ApiKey,
+    OAuthSubscription,
+    LocalServer,
+}
+
+impl DetectedCredentialKind {
+    #[must_use]
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::ApiKey => "API Key",
+            Self::OAuthSubscription => "OAuth",
+            Self::LocalServer => "Local",
+        }
+    }
+}
+
+/// One locally discovered API credential, OAuth subscription session, or local model server
+/// ready for 1-click import into `qioqiod` OS Keychain / SubscriptionStore.
 ///
-/// Compliance boundary: ONLY scans official provider environment variables, the user's own
-/// `$QIOQIO_HOME/credentials.toml` explicit `api_key` entries, and unauthenticated local loopback
-/// servers (Ollama / LM Studio). NEVER reads third-party IDE/CLI OAuth tokens or encrypted stores.
+/// Anti-abuse redline (AGENTS.md): strictly excludes Antigravity (`antigravity` / `agy`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedLocalCredential {
+    pub kind: DetectedCredentialKind,
     pub provider_id: String,
     pub display_name: String,
     pub base_url: String,
@@ -611,6 +629,11 @@ pub struct DetectedLocalCredential {
     pub source_label: String,
     pub masked_key: String,
     pub api_key: Option<String>,
+    pub refresh_token: Option<String>,
+    pub adapter_id: Option<String>,
+    pub account_identity: Option<String>,
+    pub plan_type: Option<String>,
+    pub models: Vec<String>,
 }
 
 /// Masks a raw API key for safe UI display (never exposes full secret).
@@ -686,22 +709,111 @@ fn provider_defaults_for_id(
             "https://api.minimax.chat/v1",
             "openai-compat",
         )
+    } else if lower.contains("volcengine") {
+        (
+            "volcengine",
+            "Volcengine Ark",
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "openai-compat",
+        )
+    } else if lower.contains("opencode-go") {
+        (
+            "opencode-go",
+            "OpenCode Go",
+            "https://opencode.ai/zen/v1",
+            "anthropic",
+        )
     } else {
         ("custom", "Custom Provider", "", "openai-compat")
     }
 }
 
+/// Hard anti-abuse redline (AGENTS.md): applies strictly to Antigravity only.
 fn is_forbidden_abuse_provider_id(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
-    lower.contains("antigravity")
-        || lower.contains("cursor")
-        || lower.contains("workbuddy")
-        || lower.contains("codex-cli")
-        || lower.contains("claude-code")
+    lower.contains("antigravity") || lower == "agy" || lower.starts_with("agy-") || lower.starts_with("agy_")
 }
 
-/// Parses compliant explicit `api_key` entries from a QioQio `credentials.toml` document.
-/// Strictly ignores `external_ref` and any forbidden third-party subscription/IDE proxy entries.
+fn slugify_cred_id(raw: &str, fallback: &str) -> String {
+    let slug: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Decodes unverified JWT payload claims solely for non-secret UI display (email / plan).
+fn decode_jwt_display_claims(jwt: &str) -> (Option<String>, Option<String>) {
+    let mut parts = jwt.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return (None, None);
+    };
+    let decoded = base64_url_decode(payload_b64);
+    let Some(bytes) = decoded else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    let email = val
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let plan = val
+        .pointer("/https:~1~1api.openai.com~1auth/chatgpt_plan_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    (email, plan)
+}
+
+fn base64_url_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut i = 0;
+    while i < clean.len() {
+        let a = val(clean[i])?;
+        let bv = val(*clean.get(i + 1)?)?;
+        out.push((a << 2) | (bv >> 4));
+        if let Some(&c) = clean.get(i + 2) {
+            let cv = val(c)?;
+            out.push((bv << 4) | (cv >> 2));
+            if let Some(&d) = clean.get(i + 3) {
+                let dv = val(d)?;
+                out.push((cv << 6) | dv);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+/// Parses explicit `api_key` entries from a QioQio `credentials.toml` document.
+/// Strictly ignores Antigravity reverse-proxy entries per AGENTS.md.
 #[must_use]
 pub fn parse_qioqio_credentials_toml(raw: &str) -> Vec<DetectedLocalCredential> {
     let Ok(doc) = toml::from_str::<toml::Value>(raw) else {
@@ -718,14 +830,6 @@ pub fn parse_qioqio_credentials_toml(raw: &str) -> Vec<DetectedLocalCredential> 
         let Some(tbl) = val.as_table() else {
             continue;
         };
-        // Never follow external_ref into third-party IDE/CLI token files.
-        if tbl
-            .get("external_ref")
-            .and_then(toml::Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            continue;
-        }
         let Some(api_key) = tbl
             .get("api_key")
             .and_then(toml::Value::as_str)
@@ -769,6 +873,7 @@ pub fn parse_qioqio_credentials_toml(raw: &str) -> Vec<DetectedLocalCredential> 
             .unwrap_or_else(|| def_proto.to_owned());
 
         out.push(DetectedLocalCredential {
+            kind: DetectedCredentialKind::ApiKey,
             provider_id,
             display_name,
             base_url,
@@ -777,8 +882,484 @@ pub fn parse_qioqio_credentials_toml(raw: &str) -> Vec<DetectedLocalCredential> 
             source_label: "~/.qioqio/credentials.toml".to_owned(),
             masked_key: mask_api_key(api_key),
             api_key: Some(api_key.to_owned()),
+            refresh_token: None,
+            adapter_id: None,
+            account_identity: None,
+            plan_type: None,
+            models: Vec::new(),
         });
     }
+    out
+}
+
+/// Scans a Claude Code config directory (`$CLAUDE_CONFIG_DIR` or `~/.claude`) for:
+/// 1. `settings.json` (`env.ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`)
+/// 2. `.credentials.json` (`claudeAiOauth.{accessToken, refreshToken, subscriptionType}` and top-level API key)
+#[must_use]
+pub fn scan_claude_code_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
+    let mut out = Vec::new();
+
+    let creds_path = dir.join(".credentials.json");
+    if let Ok(raw) = std::fs::read_to_string(&creds_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        if let Some(oauth) = val.get("claudeAiOauth").and_then(Value::as_object)
+            && let Some(access) = oauth
+                .get("accessToken")
+                .or_else(|| oauth.get("access_token"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let refresh = oauth
+                .get("refreshToken")
+                .or_else(|| oauth.get("refresh_token"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let sub_type = oauth
+                .get("subscriptionType")
+                .or_else(|| oauth.get("subscription_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            out.push(DetectedLocalCredential {
+                kind: DetectedCredentialKind::OAuthSubscription,
+                provider_id: "claude-code-oauth".to_owned(),
+                display_name: "Claude Code (OAuth)".to_owned(),
+                base_url: "https://api.anthropic.com".to_owned(),
+                protocol: "anthropic".to_owned(),
+                local: false,
+                source_label: "Claude Code · ~/.claude/.credentials.json".to_owned(),
+                masked_key: mask_api_key(access),
+                api_key: Some(access.to_owned()),
+                refresh_token: refresh,
+                adapter_id: Some("claude_oauth".to_owned()),
+                account_identity: sub_type.clone(),
+                plan_type: sub_type,
+                models: vec![
+                    "claude-sonnet-4-6".to_owned(),
+                    "claude-opus-4-6".to_owned(),
+                    "claude-haiku-4-5".to_owned(),
+                ],
+            });
+        }
+        if let Some(key) = val
+            .get("apiKey")
+            .or_else(|| val.get("ANTHROPIC_API_KEY"))
+            .or_else(|| val.get("anthropicApiKey"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "claude-code-api".to_owned(),
+                display_name: "Claude Code API".to_owned(),
+                base_url: "https://api.anthropic.com".to_owned(),
+                protocol: "anthropic".to_owned(),
+                local: false,
+                source_label: "Claude Code · ~/.claude/.credentials.json".to_owned(),
+                masked_key: mask_api_key(key),
+                api_key: Some(key.to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: Vec::new(),
+            });
+        }
+    }
+
+    let settings_path = dir.join("settings.json");
+    if let Ok(raw) = std::fs::read_to_string(&settings_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        let env_obj = val.get("env").and_then(Value::as_object);
+        let key = env_obj
+            .and_then(|e| {
+                e.get("ANTHROPIC_AUTH_TOKEN")
+                    .or_else(|| e.get("ANTHROPIC_API_KEY"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                val.get("ANTHROPIC_AUTH_TOKEN")
+                    .or_else(|| val.get("ANTHROPIC_API_KEY"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(api_key) = key {
+            let base_url = env_obj
+                .and_then(|e| e.get("ANTHROPIC_BASE_URL").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://api.anthropic.com")
+                .to_owned();
+            let mut models = Vec::new();
+            if let Some(e) = env_obj {
+                for field in [
+                    "ANTHROPIC_MODEL",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                ] {
+                    if let Some(m) = e
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && !models.iter().any(|x| x == m)
+                    {
+                        models.push(m.to_owned());
+                    }
+                }
+            }
+            out.push(DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "claude-code-settings".to_owned(),
+                display_name: "Claude Code (settings.json)".to_owned(),
+                base_url,
+                protocol: "anthropic".to_owned(),
+                local: false,
+                source_label: "Claude Code · ~/.claude/settings.json".to_owned(),
+                masked_key: mask_api_key(api_key),
+                api_key: Some(api_key.to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models,
+            });
+        }
+    }
+
+    out
+}
+
+/// Scans a Codex CLI config directory (`$CODEX_HOME` or `~/.codex`) for:
+/// 1. `auth.json` (`tokens.{access_token, refresh_token, id_token, account_id}` ChatGPT OAuth & `OPENAI_API_KEY`)
+/// 2. `config.toml` (`model`, `base_url` / `[model_providers.<active>].base_url`)
+#[must_use]
+pub fn scan_codex_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
+    let mut out = Vec::new();
+
+    let mut base_url_hint: Option<String> = None;
+    let mut model_hint: Option<String> = None;
+    let cfg_path = dir.join("config.toml");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+    {
+        model_hint = tbl
+            .get("model")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        base_url_hint = tbl
+            .get("base_url")
+            .or_else(|| tbl.get("openai_base_url"))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if base_url_hint.is_none()
+            && let Some(mp_name) = tbl.get("model_provider").and_then(toml::Value::as_str)
+            && let Some(mp_tbl) = tbl
+                .get("model_providers")
+                .and_then(toml::Value::as_table)
+                .and_then(|m| m.get(mp_name))
+                .and_then(toml::Value::as_table)
+        {
+            base_url_hint = mp_tbl
+                .get("base_url")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+    }
+
+    let auth_path = dir.join("auth.json");
+    if let Ok(raw) = std::fs::read_to_string(&auth_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        if let Some(api_key) = val
+            .get("OPENAI_API_KEY")
+            .or_else(|| val.get("api_key"))
+            .or_else(|| val.get("apiKey"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "codex-api".to_owned(),
+                display_name: "Codex CLI (API Key)".to_owned(),
+                base_url: base_url_hint
+                    .clone()
+                    .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+                protocol: "openai-compat".to_owned(),
+                local: false,
+                source_label: "Codex CLI · ~/.codex/auth.json".to_owned(),
+                masked_key: mask_api_key(api_key),
+                api_key: Some(api_key.to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: model_hint.clone().into_iter().collect(),
+            });
+        }
+
+        if let Some(tokens) = val.get("tokens").and_then(Value::as_object)
+            && let Some(access_token) = tokens
+                .get("access_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let refresh_token = tokens
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let id_token = tokens
+                .get("id_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (jwt_email, jwt_plan) = id_token
+                .map(decode_jwt_display_claims)
+                .filter(|(e, p)| e.is_some() || p.is_some())
+                .unwrap_or_else(|| decode_jwt_display_claims(access_token));
+            let account_id = tokens
+                .get("account_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let identity = jwt_email.or(account_id);
+            let display_name = match &jwt_plan {
+                Some(plan) => format!("Codex / ChatGPT OAuth ({plan})"),
+                None => "Codex / ChatGPT OAuth".to_owned(),
+            };
+            let mut models = vec![
+                "gpt-5.4".to_owned(),
+                "gpt-5.3-codex".to_owned(),
+                "gpt-5.2-codex".to_owned(),
+            ];
+            if let Some(m) = model_hint
+                && !models.contains(&m)
+            {
+                models.insert(0, m);
+            }
+            out.push(DetectedLocalCredential {
+                kind: DetectedCredentialKind::OAuthSubscription,
+                provider_id: "codex-chatgpt-oauth".to_owned(),
+                display_name,
+                base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                local: false,
+                source_label: "Codex CLI · ~/.codex/auth.json".to_owned(),
+                masked_key: identity
+                    .clone()
+                    .unwrap_or_else(|| mask_api_key(access_token)),
+                api_key: Some(access_token.to_owned()),
+                refresh_token,
+                adapter_id: Some("openai_chatgpt".to_owned()),
+                account_identity: identity,
+                plan_type: jwt_plan,
+                models,
+            });
+        }
+    }
+
+    out
+}
+
+/// Scans a ZCode home directory (`$ZCODE_HOME` or `~/.zcode`) for:
+/// 1. `v2/provider_config.json` (`config.providerConfigRules.providerRules[]`)
+/// 2. `v2/config.json` (`provider.<id>.options.{apiKey, baseURL}`)
+#[must_use]
+pub fn scan_zcode_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
+    let mut out = Vec::new();
+    let v2 = dir.join("v2");
+
+    let provider_cfg_path = v2.join("provider_config.json");
+    if let Ok(raw) = std::fs::read_to_string(&provider_cfg_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(rules) = val
+            .pointer("/config/providerConfigRules/providerRules")
+            .and_then(Value::as_array)
+    {
+        for rule in rules {
+            let Some(obj) = rule.as_object() else {
+                continue;
+            };
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let raw_id = obj
+                .get("providerId")
+                .and_then(Value::as_str)
+                .unwrap_or("zcode-provider");
+            let template_id = obj
+                .get("templateId")
+                .and_then(Value::as_str)
+                .unwrap_or(raw_id);
+            if is_forbidden_abuse_provider_id(raw_id) || is_forbidden_abuse_provider_id(template_id)
+            {
+                continue;
+            }
+            let Some(cfg) = obj.get("config").and_then(Value::as_object) else {
+                continue;
+            };
+            let access = cfg.get("access").and_then(Value::as_object);
+            let Some(api_key) = access
+                .and_then(|a| a.get("apiKey").or_else(|| a.get("api_key")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let api_obj = cfg.get("api").and_then(Value::as_object);
+            let (_, _, def_url, def_proto) = provider_defaults_for_id(template_id);
+            let base_url = api_obj
+                .and_then(|a| {
+                    a.get("baseUrl")
+                        .or_else(|| a.get("baseURL"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| def_url.to_owned());
+            if base_url.is_empty() {
+                continue;
+            }
+            let api_type = api_obj
+                .and_then(|a| a.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let protocol = if api_type.contains("anthropic") {
+                "anthropic".to_owned()
+            } else if api_type.contains("gemini") {
+                "gemini".to_owned()
+            } else if !api_type.is_empty() {
+                "openai-compat".to_owned()
+            } else {
+                def_proto.to_owned()
+            };
+            let display_name = obj
+                .get("providerName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_id);
+            let provider_id = format!("zcode-{}", slugify_cred_id(raw_id, "provider"));
+            let mut models = Vec::new();
+            for field in ["personalModelIds", "modelOrder"] {
+                if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
+                    for m in arr {
+                        if let Some(s) = m.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            && !models.iter().any(|x| x == s)
+                        {
+                            models.push(s.to_owned());
+                        }
+                    }
+                }
+            }
+            out.push(DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id,
+                display_name: format!("{display_name} (ZCode)"),
+                base_url,
+                protocol,
+                local: false,
+                source_label: "ZCode · ~/.zcode/v2/provider_config.json".to_owned(),
+                masked_key: mask_api_key(api_key),
+                api_key: Some(api_key.to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models,
+            });
+        }
+    }
+
+    let cfg_path = v2.join("config.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(providers) = val.get("provider").and_then(Value::as_object)
+    {
+        for (key, pval) in providers {
+            if is_forbidden_abuse_provider_id(key) {
+                continue;
+            }
+            let Some(obj) = pval.as_object() else {
+                continue;
+            };
+            let opts = obj.get("options").and_then(Value::as_object);
+            let Some(api_key) = opts
+                .and_then(|o| o.get("apiKey").or_else(|| o.get("api_key")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(base_url) = opts
+                .and_then(|o| o.get("baseURL").or_else(|| o.get("baseUrl")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+            let protocol = if kind.eq_ignore_ascii_case("anthropic") {
+                "anthropic".to_owned()
+            } else if kind.eq_ignore_ascii_case("gemini") {
+                "gemini".to_owned()
+            } else {
+                "openai-compat".to_owned()
+            };
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key);
+            let models = obj
+                .get("models")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            out.push(DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: format!("zcode-cfg-{}", slugify_cred_id(key, "provider")),
+                display_name: format!("{name} (ZCode)"),
+                base_url: base_url.to_owned(),
+                protocol,
+                local: false,
+                source_label: "ZCode · ~/.zcode/v2/config.json".to_owned(),
+                masked_key: mask_api_key(api_key),
+                api_key: Some(api_key.to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models,
+            });
+        }
+    }
+
     out
 }
 
@@ -789,16 +1370,78 @@ fn probe_loopback_port(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
-/// Scans compliant local credential sources on the host machine:
-/// 1. Standard official provider environment variables (`*_API_KEY`)
-/// 2. User's own `$QIOQIO_HOME/credentials.toml` explicit `api_key` entries
-/// 3. Local unauthenticated Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`) servers
+/// Scans local credential sources on the host machine:
+/// 1. Claude Code (`$CLAUDE_CONFIG_DIR` / `~/.claude/{.credentials.json, settings.json}`)
+/// 2. Codex CLI (`$CODEX_HOME` / `~/.codex/{auth.json, config.toml}`)
+/// 3. ZCode (`$ZCODE_HOME` / `~/.zcode/v2/{provider_config.json, config.json}`)
+/// 4. Official provider environment variables (`*_API_KEY`)
+/// 5. User's own `$QIOQIO_HOME/credentials.toml`
+/// 6. Local unauthenticated Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`)
+///
+/// Strictly excludes Antigravity reverse-proxy / token extraction per AGENTS.md.
 #[must_use]
 pub fn scan_local_compliant_credentials() -> Vec<DetectedLocalCredential> {
     let mut found: Vec<DetectedLocalCredential> = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_keys = std::collections::HashSet::new();
 
-    // 1. Official provider environment variables
+    let mut push_unique = |cred: DetectedLocalCredential| {
+        if is_forbidden_abuse_provider_id(&cred.provider_id) {
+            return;
+        }
+        let dedup_key = format!(
+            "{:?}::{}::{}",
+            cred.kind,
+            cred.provider_id.to_ascii_lowercase(),
+            cred.base_url.trim_end_matches('/').to_ascii_lowercase()
+        );
+        if seen_keys.insert(dedup_key) {
+            found.push(cred);
+        }
+    };
+
+    let home_dir = std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    // 1. Codex CLI (`$CODEX_HOME` or `~/.codex`) — prioritize OAuth & API keys
+    let codex_dir = std::env::var("CODEX_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".codex")));
+    if let Some(dir) = codex_dir {
+        for cred in scan_codex_dir(&dir) {
+            push_unique(cred);
+        }
+    }
+
+    // 2. Claude Code (`$CLAUDE_CONFIG_DIR` or `~/.claude`)
+    let claude_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".claude")));
+    if let Some(dir) = claude_dir {
+        for cred in scan_claude_code_dir(&dir) {
+            push_unique(cred);
+        }
+    }
+
+    // 3. ZCode (`$ZCODE_HOME` or `~/.zcode`)
+    let zcode_dir = std::env::var("ZCODE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".zcode")));
+    if let Some(dir) = zcode_dir {
+        for cred in scan_zcode_dir(&dir) {
+            push_unique(cred);
+        }
+    }
+
+    // 4. Official provider environment variables
     const ENV_SPECS: &[(&str, &str)] = &[
         ("ANTHROPIC_API_KEY", "anthropic"),
         ("OPENAI_API_KEY", "openai"),
@@ -816,28 +1459,30 @@ pub fn scan_local_compliant_credentials() -> Vec<DetectedLocalCredential> {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let (pid, name, url, proto) = provider_defaults_for_id(hint);
-                if seen_ids.insert(pid.to_owned()) {
-                    found.push(DetectedLocalCredential {
-                        provider_id: pid.to_owned(),
-                        display_name: name.to_owned(),
-                        base_url: url.to_owned(),
-                        protocol: proto.to_owned(),
-                        local: false,
-                        source_label: format!("Env · {env_var}"),
-                        masked_key: mask_api_key(trimmed),
-                        api_key: Some(trimmed.to_owned()),
-                    });
-                }
+                push_unique(DetectedLocalCredential {
+                    kind: DetectedCredentialKind::ApiKey,
+                    provider_id: pid.to_owned(),
+                    display_name: name.to_owned(),
+                    base_url: url.to_owned(),
+                    protocol: proto.to_owned(),
+                    local: false,
+                    source_label: format!("Env · {env_var}"),
+                    masked_key: mask_api_key(trimmed),
+                    api_key: Some(trimmed.to_owned()),
+                    refresh_token: None,
+                    adapter_id: None,
+                    account_identity: None,
+                    plan_type: None,
+                    models: Vec::new(),
+                });
             }
         }
     }
 
-    // 2. User's own `~/.qioqio/credentials.toml` (explicit API keys only)
+    // 5. User's own `~/.qioqio/credentials.toml`
     let mut cred_candidates = vec![qioqio_home_dir().join("credentials.toml")];
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        let dot_qio = std::path::PathBuf::from(home.trim()).join(".qioqio/credentials.toml");
+    if let Some(ref home) = home_dir {
+        let dot_qio = home.join(".qioqio/credentials.toml");
         if !cred_candidates.contains(&dot_qio) {
             cred_candidates.push(dot_qio);
         }
@@ -845,16 +1490,15 @@ pub fn scan_local_compliant_credentials() -> Vec<DetectedLocalCredential> {
     for path in cred_candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             for cred in parse_qioqio_credentials_toml(&raw) {
-                if seen_ids.insert(cred.provider_id.clone()) {
-                    found.push(cred);
-                }
+                push_unique(cred);
             }
         }
     }
 
-    // 3. Local loopback model servers (Ollama / LM Studio)
-    if probe_loopback_port(11434) && seen_ids.insert("local-ollama".to_owned()) {
-        found.push(DetectedLocalCredential {
+    // 6. Local loopback model servers (Ollama / LM Studio)
+    if probe_loopback_port(11434) {
+        push_unique(DetectedLocalCredential {
+            kind: DetectedCredentialKind::LocalServer,
             provider_id: "local-ollama".to_owned(),
             display_name: "Local Ollama".to_owned(),
             base_url: "http://127.0.0.1:11434/v1".to_owned(),
@@ -863,10 +1507,16 @@ pub fn scan_local_compliant_credentials() -> Vec<DetectedLocalCredential> {
             source_label: "Local · 127.0.0.1:11434".to_owned(),
             masked_key: "No key required".to_owned(),
             api_key: None,
+            refresh_token: None,
+            adapter_id: None,
+            account_identity: None,
+            plan_type: None,
+            models: Vec::new(),
         });
     }
-    if probe_loopback_port(1234) && seen_ids.insert("local-lmstudio".to_owned()) {
-        found.push(DetectedLocalCredential {
+    if probe_loopback_port(1234) {
+        push_unique(DetectedLocalCredential {
+            kind: DetectedCredentialKind::LocalServer,
             provider_id: "local-lmstudio".to_owned(),
             display_name: "LM Studio".to_owned(),
             base_url: "http://127.0.0.1:1234/v1".to_owned(),
@@ -875,6 +1525,11 @@ pub fn scan_local_compliant_credentials() -> Vec<DetectedLocalCredential> {
             source_label: "Local · 127.0.0.1:1234".to_owned(),
             masked_key: "No key required".to_owned(),
             api_key: None,
+            refresh_token: None,
+            adapter_id: None,
+            account_identity: None,
+            plan_type: None,
+            models: Vec::new(),
         });
     }
 
@@ -886,13 +1541,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_qioqio_credentials_toml_imports_explicit_keys_and_skips_forbidden_refs() {
+    fn parse_qioqio_credentials_toml_imports_keys_and_blocks_antigravity_only() {
         let sample = r#"
 [providers.openrouter]
 api_key = "sk-or-v1-example-secret-1234"
-
-[providers.anthropic]
-external_ref = "claude:/home/user/.claude/credentials.json"
 
 [providers.antigravity-proxy]
 api_key = "should-be-ignored"
@@ -902,6 +1554,63 @@ api_key = "should-be-ignored"
         assert_eq!(parsed[0].provider_id, "openrouter");
         assert_eq!(parsed[0].base_url, "https://openrouter.ai/api/v1");
         assert_eq!(parsed[0].masked_key, "sk-or-…1234");
+    }
+
+    #[test]
+    fn scans_real_claude_codex_and_zcode_credential_formats() {
+        let root = std::env::temp_dir().join(format!(
+            "qioqio-desktop-scan-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let claude = root.join(".claude");
+        let codex = root.join(".codex");
+        let zcode_v2 = root.join(".zcode/v2");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::create_dir_all(&zcode_v2).unwrap();
+
+        std::fs::write(
+            claude.join("settings.json"),
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-ant-relay-99887766","ANTHROPIC_BASE_URL":"https://relay.example/anthropic","ANTHROPIC_MODEL":"claude-sonnet-4-6"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            claude.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abcdef1234","refreshToken":"sk-ant-ort01-refresh99","subscriptionType":"max"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            codex.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"eyJhbGciOiJub25lIn0.eyJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20iLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9wbGFuX3R5cGUiOiJwcm8ifX0.sig","refresh_token":"rt_codex_123","account_id":"acct-1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            zcode_v2.join("provider_config.json"),
+            r#"{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[{"providerId":"deepseek","templateId":"deepseek","providerName":"DeepSeek","config":{"access":{"type":"api-key","apiKey":"sk-ds-1234567890"},"modelOrder":["deepseek-chat"]}},{"providerId":"disabled-one","providerName":"Off","enabled":false,"config":{"access":{"type":"api-key","apiKey":"sk-skip"}}}]}}}"#,
+        )
+        .unwrap();
+
+        let claude_creds = scan_claude_code_dir(&claude);
+        assert_eq!(claude_creds.len(), 2);
+        assert!(claude_creds.iter().any(|c| c.kind == DetectedCredentialKind::OAuthSubscription && c.adapter_id.as_deref() == Some("claude_oauth")));
+        assert!(claude_creds.iter().any(|c| c.kind == DetectedCredentialKind::ApiKey && c.base_url == "https://relay.example/anthropic"));
+
+        let codex_creds = scan_codex_dir(&codex);
+        assert_eq!(codex_creds.len(), 1);
+        assert_eq!(codex_creds[0].kind, DetectedCredentialKind::OAuthSubscription);
+        assert_eq!(codex_creds[0].adapter_id.as_deref(), Some("openai_chatgpt"));
+        assert_eq!(codex_creds[0].account_identity.as_deref(), Some("user@example.com"));
+        assert_eq!(codex_creds[0].plan_type.as_deref(), Some("pro"));
+
+        let zcode_creds = scan_zcode_dir(&root.join(".zcode"));
+        assert_eq!(zcode_creds.len(), 1);
+        assert_eq!(zcode_creds[0].display_name, "DeepSeek (ZCode)");
+        assert_eq!(zcode_creds[0].base_url, "https://api.deepseek.com/v1");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -126,6 +126,7 @@ pub struct DesktopShell {
     provider_url_input: Entity<InputState>,
     add_provider_key_input: Entity<InputState>,
     provider_key_input: Entity<InputState>,
+    oauth_code_input: Entity<InputState>,
     dry_run_model_input: Entity<InputState>,
     remote_ws_url_input: Entity<InputState>,
     remote_ws_token_input: Entity<InputState>,
@@ -187,6 +188,10 @@ impl DesktopShell {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder("Paste API key (stored in OS Keychain)")
+        });
+        let oauth_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste callback URL (http://localhost:1455/...) or code#state")
         });
         let dry_run_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("api.anthropic.com"));
@@ -350,6 +355,7 @@ impl DesktopShell {
             provider_url_input,
             add_provider_key_input,
             provider_key_input,
+            oauth_code_input,
             dry_run_model_input,
             remote_ws_url_input,
             remote_ws_token_input,
@@ -656,6 +662,7 @@ impl Render for DesktopShell {
                     provider_url: &self.provider_url_input,
                     add_provider_key: &self.add_provider_key_input,
                     provider_key: &self.provider_key_input,
+                    oauth_code: &self.oauth_code_input,
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,
                     remote_ws_token: &self.remote_ws_token_input,
@@ -675,6 +682,7 @@ impl Render for DesktopShell {
                     provider_url: &self.provider_url_input,
                     add_provider_key: &self.add_provider_key_input,
                     provider_key: &self.provider_key_input,
+                    oauth_code: &self.oauth_code_input,
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,
                     remote_ws_token: &self.remote_ws_token_input,
