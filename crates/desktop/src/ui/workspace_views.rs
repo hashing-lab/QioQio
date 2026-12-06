@@ -215,15 +215,24 @@ fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &T3Palette) -
 }
 
 /// Flat, native left sub-navigation column shared by Resources, Integrations, and Settings.
+/// Includes compact Back-to-Workspace and primary mode links since the left 48px rail was merged into Orca sidebar/status bar.
+#[allow(clippy::too_many_arguments)]
 fn render_subnav_column<T: Copy + PartialEq + 'static>(
+    app_state: &Entity<AppState>,
+    locale: crate::i18n::Locale,
+    current_mode: PrimaryMode,
     title: &'static str,
     items: &[(T, &'static str)],
     active: T,
     palette: &T3Palette,
     on_select: impl Fn(T, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let st_ws = app_state.clone();
+    let st_res = app_state.clone();
+    let st_int = app_state.clone();
+
     v_flex()
-        .w(px(220.0))
+        .w(px(228.0))
         .h_full()
         .flex_shrink_0()
         .px_3()
@@ -233,10 +242,152 @@ fn render_subnav_column<T: Copy + PartialEq + 'static>(
         .border_r_1()
         .border_color(palette.border_subtle)
         .child(
+            v_flex()
+                .pb_2p5()
+                .mb_1p5()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    h_flex()
+                        .id("rail-mode-Workspace")
+                        .cursor_pointer()
+                        .px_2()
+                        .h(px(28.0))
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_md()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, _, cx| {
+                            st_ws.update(cx, |s, cx| {
+                                s.store.primary_mode = PrimaryMode::Workspace;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(LucideIcon::ArrowLeft)
+                                .size(palette.icon(13.0))
+                                .text_color(palette.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(t(locale, UiText::BackToWorkspace)),
+                        )
+                        .test_support(),
+                )
+                .child(
+                    h_flex()
+                        .id("rail-mode-Resources")
+                        .cursor_pointer()
+                        .px_2()
+                        .h(px(28.0))
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_md()
+                        .bg(if current_mode == PrimaryMode::Resources {
+                            palette.bg_row_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| {
+                            if current_mode == PrimaryMode::Resources {
+                                s
+                            } else {
+                                s.bg(palette.bg_row_hover)
+                            }
+                        })
+                        .on_click(move |_, _, cx| {
+                            st_res.update(cx, |s, cx| {
+                                s.store.primary_mode = PrimaryMode::Resources;
+                                s.scan_local_credentials(cx);
+                                if s.store.http_client.gateway_config().is_some() {
+                                    s.refresh_gateway_providers(cx);
+                                    s.refresh_gateway_control(cx);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(LucideIcon::Cpu)
+                                .size(palette.icon(13.0))
+                                .text_color(if current_mode == PrimaryMode::Resources {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .text_color(if current_mode == PrimaryMode::Resources {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(t(locale, UiText::SidebarNavProviders)),
+                        )
+                        .test_support(),
+                )
+                .child(
+                    h_flex()
+                        .id("rail-mode-Integrations")
+                        .cursor_pointer()
+                        .px_2()
+                        .h(px(28.0))
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_md()
+                        .bg(if current_mode == PrimaryMode::Integrations {
+                            palette.bg_row_active
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| {
+                            if current_mode == PrimaryMode::Integrations {
+                                s
+                            } else {
+                                s.bg(palette.bg_row_hover)
+                            }
+                        })
+                        .on_click(move |_, _, cx| {
+                            st_int.update(cx, |s, cx| {
+                                s.store.primary_mode = PrimaryMode::Integrations;
+                                if s.store.http_client.gateway_config().is_some() {
+                                    s.refresh_gateway_integrations(cx);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(LucideIcon::Blocks)
+                                .size(palette.icon(13.0))
+                                .text_color(if current_mode == PrimaryMode::Integrations {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .text_color(if current_mode == PrimaryMode::Integrations {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(t(locale, UiText::SidebarNavAgents)),
+                        )
+                        .test_support(),
+                ),
+        )
+        .child(
             div()
                 .px_2()
-                .pb_2()
-                .text_size(palette.fs(12.0))
+                .pb_1p5()
+                .text_size(palette.fonts.micro)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.text_muted)
                 .child(title),
@@ -250,7 +401,7 @@ fn render_subnav_column<T: Copy + PartialEq + 'static>(
                 .px_2p5()
                 .py_1p5()
                 .rounded_md()
-                .text_size(palette.fs(13.0))
+                .text_size(palette.fonts.sm)
                 .font_weight(if selected {
                     gpui_kit::FontWeight::MEDIUM
                 } else {
@@ -380,6 +531,9 @@ pub fn render_resources_view(
         .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
+            app_state,
+            locale,
+            PrimaryMode::Resources,
             t(locale, UiText::ModeResources),
             &subnav_items,
             active_tab,
@@ -2692,6 +2846,9 @@ pub fn render_integrations_view(
         .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
+            app_state,
+            int_locale,
+            PrimaryMode::Integrations,
             t(int_locale, UiText::ModeIntegrations),
             &subnav_items,
             active_tab,
@@ -3670,6 +3827,9 @@ pub fn render_settings_view(
         .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
+            app_state,
+            locale,
+            PrimaryMode::Settings,
             t(locale, UiText::ModeSettings),
             &subnav_items,
             active_tab,

@@ -218,10 +218,19 @@ pub enum UiText {
 
     // Title bar & chat header
     HeaderApprovals,
+    HeaderFiles,
     HeaderDiff,
     HeaderTerminal,
     HeaderDevTools,
     HeaderNewThread,
+
+    // Unified sidebar & global status bar
+    SidebarNavProviders,
+    SidebarNavAgents,
+    BackToWorkspace,
+    StatusGwOnline,
+    StatusGwOffline,
+    StatusDev,
 
     // Composer & permissions
     ComposerPlaceholder,
@@ -367,10 +376,17 @@ mod tests {
         UiText::SidebarThemeTooltip,
         UiText::SidebarSettingsTooltip,
         UiText::HeaderApprovals,
+        UiText::HeaderFiles,
         UiText::HeaderDiff,
         UiText::HeaderTerminal,
         UiText::HeaderDevTools,
         UiText::HeaderNewThread,
+        UiText::SidebarNavProviders,
+        UiText::SidebarNavAgents,
+        UiText::BackToWorkspace,
+        UiText::StatusGwOnline,
+        UiText::StatusGwOffline,
+        UiText::StatusDev,
         UiText::ComposerPlaceholder,
         UiText::ComposerSend,
         UiText::ComposerStop,

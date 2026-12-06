@@ -109,31 +109,49 @@ fn render_presets_tab(
     palette: &T3Palette,
     cx: &App,
 ) -> impl IntoElement {
-    let current = app_state.read(cx).store.current_preset;
-    let dev_mock = DesktopConfig::dev_mock_enabled();
+    let store = &app_state.read(cx).store;
+    let current = store.current_preset;
+    let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
     let st_showcase = app_state.clone();
     let st_clean = app_state.clone();
+    let st_unlock = app_state.clone();
 
     v_flex()
         .w_full()
         .min_w_0()
         .gap_2()
         .when(!dev_mock, |col| {
-            col.child(section_title("DEVELOPER MOCK DATA (LOCKED)", palette))
+            col.child(section_title("MOCK WORKBENCH PRESETS", palette))
                 .child(
-                    div()
+                    v_flex()
                         .p_3()
+                        .gap_2()
                         .rounded_lg()
                         .bg(palette.bg_surface)
                         .border_1()
-                        .border_color(palette.border)
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.text_muted)
-                        .child("Launch with QIOQIO_DEV_MOCK=1 to unlock one-click Mock Showcase injection and scenario presets for UI inspection."),
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_muted)
+                                .child("Enable fast-iteration mock presets for UI inspection, or launch with QIOQIO_DEV_MOCK=1."),
+                        )
+                        .child(
+                            Button::new("dev-enable-mock-mode")
+                                .primary()
+                                .xsmall()
+                                .label("Enable Mock Presets")
+                                .on_click(move |_, _, cx| {
+                                    st_unlock.update(cx, |s, cx| {
+                                        s.store.dev_mock_mode = true;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 )
         })
         .when(dev_mock, |col| {
-            col.child(section_title("DEVELOPER MOCK SHOWCASE (QIOQIO_DEV_MOCK=1)", palette))
+            col.child(section_title("DEVELOPER MOCK SHOWCASE (ACTIVE)", palette))
                 .child(
                     h_flex()
                         .gap_2()

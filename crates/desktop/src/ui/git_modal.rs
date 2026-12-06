@@ -61,7 +61,7 @@ pub fn render_git_modal(
                 cx.notify();
             });
         })
-        .child(
+        .child(crate::ui::motion::animate_modal_card(
             v_flex()
                 .id("git-modal-card")
                 .w(px(520.0))
@@ -316,5 +316,6 @@ pub fn render_git_modal(
                                 }),
                         ),
                 ),
-        )
+            "anim-git-modal-card",
+        ))
 }

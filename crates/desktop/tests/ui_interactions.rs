@@ -298,21 +298,68 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "res-prov-start-daemon");
 }
 
-/// Verifies visual layout & typography invariants:
-/// 1. Rail `Settings` bottom button aligns horizontally with Sidebar footer icons (`sb-ic-git`, `sb-ic-theme`)
-/// 2. Unified font size presets (`14 / 16 / 18 / 20`) apply cleanly via real Settings UI clicks
+/// Verifies Phase 1 Orca layout, bottom status bar alignment & typography invariants:
+/// 1. 28px StatusBar controls (`rail-mode-Settings`, `sb-status-gw`, `sb-status-lang`, `sb-status-theme`, `sb-status-dev`)
+///    align horizontally and stay inside the status bar
+/// 2. Bottom bar quick toggles switch locale, Obsidian/Studio theme, and unlock the Dev Drawer
+/// 3. Sidebar search toggle reveals search input and unified font size presets (`14 / 16 / 18 / 20`) apply cleanly
 #[gpui_kit::test]
 fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{RightDockTab, ThemePreference};
+    use qioqio_desktop::i18n::Locale;
+
     let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
 
-    // 1. Bottom bar horizontal alignment across Rail + Sidebar
+    // 1. 28px Global Bottom Status Bar horizontal alignment & containment
+    ui.assert_visible(cx, "global-status-bar");
     ui.assert_visible(cx, "rail-mode-Settings");
-    ui.assert_visible(cx, "sb-ic-git");
-    ui.assert_visible(cx, "sb-ic-theme");
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-ic-git", 2.0);
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-ic-theme", 2.0);
+    ui.assert_visible(cx, "sb-status-gw");
+    ui.assert_visible(cx, "sb-status-lang");
+    ui.assert_visible(cx, "sb-status-theme");
+    ui.assert_visible(cx, "sb-status-dev");
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-gw", 2.0);
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-lang", 2.0);
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-theme", 2.0);
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-dev", 2.0);
 
-    // 2. Navigate to Settings -> General and click real font size presets (14 -> 20 -> 16)
+    // 2. Quick Theme & Language toggles in StatusBar
+    let before_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    ui.click(cx, "sb-status-lang");
+    let after_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    assert_ne!(before_loc, after_loc, "sb-status-lang must toggle EN <-> ZH live");
+    ui.click(cx, "sb-status-lang");
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale), before_loc);
+
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Dark
+    );
+    ui.click(cx, "sb-status-theme");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Light
+    );
+    ui.click(cx, "sb-status-theme");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Dark
+    );
+    let _ = Locale::EnUs;
+
+    // 3. Clicking bottom-bar Dev toggles DevPanel and unlocks mock presets cleanly
+    ui.click(cx, "sb-status-dev");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab, s.dev_mock_mode)),
+        (true, RightDockTab::DevPanel, true)
+    );
+    ui.assert_visible(cx, "dock-tab-files");
+
+    // 4. Sidebar search toggle opens filter input cleanly
+    ui.assert_visible(cx, "sb-search-toggle");
+    ui.click(cx, "sb-search-toggle");
+    assert!(ui.store_read(cx, |s| s.sidebar_search_open));
+
+    // 5. Navigate to Settings -> General via StatusBar and test font size presets (14 -> 20 -> 16)
     ui.navigate_rail(cx, PrimaryMode::Settings);
     ui.store_update(cx, |s| s.settings_tab = SettingsTab::General);
 

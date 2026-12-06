@@ -3,7 +3,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -27,12 +27,7 @@ pub fn render_terminal_drawer(
     window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
-    let radii = window_corner_radii(window, cx);
     let store = &app_state.read(cx).store;
-    let rail_open = store.rail_open;
-    let sidebar_open = store.sidebar_open;
-    let right_dock_open = store.right_dock_open;
-    let approvals_open = store.approvals_drawer_open;
     let active_idx = store.active_terminal_idx;
     let pty_shell = store
         .terminals
@@ -81,12 +76,6 @@ pub fn render_terminal_drawer(
         .relative()
         .size_full()
         .bg(palette.bg_terminal)
-        .when(!rail_open && !sidebar_open, |this| {
-            this.rounded_bl(radii.bottom_left)
-        })
-        .when(!right_dock_open && !approvals_open, |this| {
-            this.rounded_br(radii.bottom_right)
-        })
         .border_t_1()
         .border_color(palette.border)
         // Clean flat 28px header bar (never overlaps line 0 of terminal output)
