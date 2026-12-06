@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
@@ -126,6 +126,7 @@ pub struct DesktopShell {
     dry_run_model_input: Entity<InputState>,
     remote_ws_url_input: Entity<InputState>,
     remote_ws_token_input: Entity<InputState>,
+    blackboard_note_input: Entity<InputState>,
     last_applied_dark: Option<bool>,
     last_applied_font_size: Option<f32>,
     _subscriptions: Vec<Subscription>,
@@ -175,6 +176,9 @@ impl DesktopShell {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder("Session token (memory-only)")
+        });
+        let blackboard_note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("key=value (append Blackboard note)")
         });
 
         let mut subs = Vec::new();
@@ -309,6 +313,7 @@ impl DesktopShell {
             dry_run_model_input,
             remote_ws_url_input,
             remote_ws_token_input,
+            blackboard_note_input,
             last_applied_dark: None,
             last_applied_font_size: None,
             _subscriptions: subs,
@@ -499,10 +504,13 @@ impl Render for DesktopShell {
                             render_diff_panel(&self.app_state, &palette, window, cx)
                                 .into_any_element()
                         }
-                        RightDockTab::SessionTree => {
-                            render_session_tree_panel(&self.app_state, &palette, cx)
-                                .into_any_element()
-                        }
+                        RightDockTab::SessionTree => render_session_tree_panel(
+                            &self.app_state,
+                            &self.blackboard_note_input,
+                            &palette,
+                            cx,
+                        )
+                        .into_any_element(),
                         RightDockTab::DevPanel => {
                             render_dev_panel(&self.app_state, &palette, window, cx)
                                 .into_any_element()
@@ -935,12 +943,16 @@ impl Render for DesktopShell {
 
 fn render_session_tree_panel(
     app_state: &Entity<AppState>,
+    blackboard_note_input: &Entity<InputState>,
     palette: &T3Palette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let events = store.active_thread_session_events();
     let bb_entries = store.active_blackboard_entries();
+    let is_worktree = store
+        .active_thread()
+        .is_some_and(|t| t.workspace_strategy.is_worktree());
     let thread_title = store
         .active_thread()
         .map(|t| t.title.clone())
@@ -958,6 +970,11 @@ fn render_session_tree_panel(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "—".to_owned());
     let st_refresh = app_state.clone();
+    let st_wt_merge = app_state.clone();
+    let st_wt_clean = app_state.clone();
+    let st_bb_add = app_state.clone();
+    let bb_in = blackboard_note_input.clone();
+    let bb_in_submit = blackboard_note_input.clone();
 
     v_flex()
         .size_full()
@@ -1012,7 +1029,36 @@ fn render_session_tree_panel(
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(format!("Session: {session_dir_label}")),
-                ),
+                )
+                .when(is_worktree, |col| {
+                    col.child(
+                        h_flex()
+                            .pt_1p5()
+                            .gap_1p5()
+                            .child(
+                                Button::new("tree-wt-merge")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Merge → Base")
+                                    .on_click(move |_, _, cx| {
+                                        st_wt_merge.update(cx, |s, cx| {
+                                            s.merge_active_worktree_live(cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("tree-wt-clean")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clean Worktree")
+                                    .on_click(move |_, _, cx| {
+                                        st_wt_clean.update(cx, |s, cx| {
+                                            s.remove_active_worktree_live(cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                }),
         )
         // Event Tree (events.jsonl) with Rewind
         .child(
@@ -1154,6 +1200,29 @@ fn render_session_tree_panel(
                                 .text_size(palette.fs(10.5))
                                 .text_color(palette.text_muted)
                                 .child("blackboard.jsonl"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(Input::new(&bb_in).small()))
+                        .child(
+                            Button::new("dock-bb-add")
+                                .outline()
+                                .xsmall()
+                                .label("Add")
+                                .on_click(move |_, window, cx| {
+                                    let raw = bb_in_submit.read(cx).value().to_string();
+                                    if raw.trim().is_empty() {
+                                        return;
+                                    }
+                                    bb_in_submit.update(cx, |i, cx| i.set_value("", window, cx));
+                                    st_bb_add.update(cx, |s, cx| {
+                                        s.store.add_blackboard_note(&raw);
+                                        cx.notify();
+                                    });
+                                }),
                         ),
                 )
                 .when(bb_entries.is_empty(), |col| {

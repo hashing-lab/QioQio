@@ -14,6 +14,7 @@ use crate::domain::{
     ContextChipKind, ReasoningEffort, ToastLevel, WorkMode, catalog_models, mention_files,
     sample_prs, slash_commands,
 };
+use crate::infra::config::DesktopConfig;
 use crate::infra::service::{AcpBackendStatus, AgentBackend};
 use crate::state::{AcpConfigChoice, AppState, ComposerPopupKind};
 use crate::theme::T3Palette;
@@ -1066,6 +1067,7 @@ fn render_composer_popup(
     let query = store.composer_popup_query.trim().to_ascii_lowercase();
     let real_files = store.workspace_files.clone();
     let local_skills = store.local_skills.clone();
+    let recent_commits = store.recent_git_commits.clone();
     let header = match kind {
         ComposerPopupKind::MentionFile => {
             if real_files.is_empty() {
@@ -1076,7 +1078,13 @@ fn render_composer_popup(
         }
         ComposerPopupKind::Skill => "Local Skills ($)",
         ComposerPopupKind::SlashCommand => "Commands (/)",
-        ComposerPopupKind::PullRequest => "Pull Requests (#)",
+        ComposerPopupKind::PullRequest => {
+            if !recent_commits.is_empty() {
+                "Recent Commits (#)"
+            } else {
+                "Git Refs / PRs (#)"
+            }
+        }
     };
 
     let mut container = v_flex()
@@ -1373,25 +1381,70 @@ fn render_composer_popup(
             }
         }
         ComposerPopupKind::PullRequest => {
-            for (pr, title) in sample_prs() {
+            let candidates: Vec<(String, String)> = if !recent_commits.is_empty() {
+                recent_commits
+                    .into_iter()
+                    .filter(|(sha, subj)| {
+                        query.is_empty()
+                            || sha.to_ascii_lowercase().contains(&query)
+                            || subj.to_ascii_lowercase().contains(&query)
+                    })
+                    .take(8)
+                    .map(|(sha, subj)| (format!("#{sha}"), subj))
+                    .collect()
+            } else if DesktopConfig::dev_mock_enabled() {
+                sample_prs()
+                    .into_iter()
+                    .map(|(pr, title)| (pr.to_owned(), title.to_owned()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            if candidates.is_empty() {
+                container = container.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("No recent Git commits in active workspace"),
+                );
+            }
+            for (ref_label, title) in candidates {
                 let st = app_state.clone();
+                let inp = composer_input.clone();
+                let rl = ref_label.clone();
+                let tl = title.clone();
                 container = container.child(
                     h_flex()
-                        .id(ElementId::Name(format!("pr-{pr}").into()))
+                        .id(ElementId::Name(format!("pr-{ref_label}").into()))
                         .cursor_pointer()
                         .px_2p5()
                         .py_1p5()
                         .rounded_lg()
                         .justify_between()
+                        .gap_2()
                         .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
+                            inp.update(cx, |i, cx| {
+                                let cur = i.value().to_string();
+                                let trimmed = cur
+                                    .rsplit_once('#')
+                                    .map(|(prefix, _)| prefix.to_string())
+                                    .unwrap_or(cur);
+                                i.set_value(trimmed, window, cx);
+                            });
+                            let r = rl.clone();
+                            let t = tl.clone();
                             st.update(cx, |s, cx| {
                                 s.store.add_composer_chip(
                                     ContextChipKind::PullRequest,
-                                    pr,
-                                    title,
+                                    &r,
+                                    &t,
                                 );
                                 s.store.composer_popup = None;
+                                s.store.composer_popup_query.clear();
                                 cx.notify();
                             });
                         })
@@ -1400,12 +1453,16 @@ fn render_composer_popup(
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
-                                .child(pr),
+                                .child(ref_label),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_right()
                                 .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
+                                .truncate()
                                 .child(title),
                         ),
                 );
