@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use crate::domain::{ContextChipKind, ThemePreference, ToastLevel, UiDensity};
 use crate::infra::config::WindowCloseBehavior;
+use crate::infra::env_check::{EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
 use crate::state::{AppState, IntegrationsTab, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
@@ -2748,6 +2749,9 @@ pub fn render_settings_view(
             move |tab, cx| {
                 st_nav.update(cx, |s, cx| {
                     s.store.settings_tab = tab;
+                    if tab == SettingsTab::Environment {
+                        s.refresh_env_self_check(cx);
+                    }
                     if matches!(tab, SettingsTab::Gateway | SettingsTab::Models | SettingsTab::StorageToml)
                         && s.store.http_client.gateway_config().is_some()
                     {
@@ -2998,6 +3002,294 @@ pub fn render_settings_view(
                                         )),
                                 )
                                 .into_any_element(),
+                            SettingsTab::Environment => {
+                                let report = store.env_check_report.clone();
+                                let running = store.env_check_running;
+                                let busy_id = store.env_fix_busy_id.clone();
+                                let st_recheck = app_state.clone();
+                                let st_autofix = app_state.clone();
+                                let has_auto = report
+                                    .as_ref()
+                                    .is_some_and(crate::infra::env_check::EnvCheckReport::has_safe_auto_fixes);
+                                let blocking = report.as_ref().map_or(
+                                    0,
+                                    crate::infra::env_check::EnvCheckReport::blocking_count,
+                                );
+                                let warnings = report.as_ref().map_or(
+                                    0,
+                                    crate::infra::env_check::EnvCheckReport::warning_count,
+                                );
+                                let ready = report.as_ref().map_or(
+                                    0,
+                                    crate::infra::env_check::EnvCheckReport::ready_count,
+                                );
+                                let optional_missing = report.as_ref().map_or(
+                                    0,
+                                    crate::infra::env_check::EnvCheckReport::optional_missing_count,
+                                );
+                                let checked_at = report
+                                    .as_ref()
+                                    .map(|r| r.checked_at.clone())
+                                    .unwrap_or_else(|| "pending".to_owned());
+
+                                let banner_color = if report.is_none() {
+                                    palette.text_muted
+                                } else if blocking > 0 {
+                                    palette.danger
+                                } else if warnings > 0 {
+                                    palette.warning
+                                } else {
+                                    palette.success
+                                };
+                                let banner_text = if report.is_none() {
+                                    "Running live environment self-check…".to_owned()
+                                } else if blocking > 0 {
+                                    format!(
+                                        "{blocking} blocking issue(s) must be fixed before live chat turns can succeed (checked {checked_at})."
+                                    )
+                                } else if warnings > 0 {
+                                    format!(
+                                        "0 blocking issues · {warnings} item(s) need attention · {ready} ready (checked {checked_at})."
+                                    )
+                                } else {
+                                    format!(
+                                        "Environment ready for live chat & coding · {ready} ready, {optional_missing} optional missing (checked {checked_at})."
+                                    )
+                                };
+
+                                v_flex()
+                                    .gap_5()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_4()
+                                            .child(
+                                                v_flex().flex_1().min_w_0().child(
+                                                    flat_section_heading(
+                                                        "Environment & Self-Check",
+                                                        Some("Honest live audit of runtime binaries, API keys / ACP agents, and CLI tools — with one-click repair."),
+                                                        palette,
+                                                    ),
+                                                ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .flex_shrink_0()
+                                                    .when(has_auto, |row| {
+                                                        row.child(
+                                                            Button::new("env-chk-autofix")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Auto-Fix Safe Items")
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_autofix.update(cx, |s, cx| {
+                                                                        s.run_safe_env_auto_fixes(cx);
+                                                                    });
+                                                                }),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new("env-chk-recheck")
+                                                            .outline()
+                                                            .small()
+                                                            .label(if running {
+                                                                "Checking…"
+                                                            } else {
+                                                                "Re-check All"
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                st_recheck.update(cx, |s, cx| {
+                                                                    s.refresh_env_self_check(cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    // Honest top summary banner + counts
+                                    .child(
+                                        v_flex()
+                                            .p_3p5()
+                                            .gap_2()
+                                            .rounded_xl()
+                                            .bg(palette.bg_surface)
+                                            .border_1()
+                                            .border_color(if blocking > 0 {
+                                                palette.danger
+                                            } else if warnings > 0 {
+                                                palette.warning
+                                            } else {
+                                                palette.border
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(8.0))
+                                                            .h(px(8.0))
+                                                            .rounded_full()
+                                                            .bg(banner_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fonts.sm)
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_primary)
+                                                            .child(banner_text),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_6()
+                                                    .pt_1()
+                                                    .child(metric_col("Blocking", &blocking.to_string(), palette))
+                                                    .child(metric_col("Attention", &warnings.to_string(), palette))
+                                                    .child(metric_col("Ready", &ready.to_string(), palette))
+                                                    .child(metric_col(
+                                                        "Optional missing",
+                                                        &optional_missing.to_string(),
+                                                        palette,
+                                                    )),
+                                            ),
+                                    )
+                                    // Categorized live check items
+                                    .when_some(report, |col, rep| {
+                                        col.children(EnvCheckCategory::ALL.into_iter().map(|cat| {
+                                            let cat_items: Vec<_> = rep
+                                                .items
+                                                .iter()
+                                                .filter(|i| i.category == cat)
+                                                .cloned()
+                                                .collect();
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .pb_1()
+                                                        .text_size(palette.fonts.sm)
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_primary)
+                                                        .child(cat.label()),
+                                                )
+                                                .children(cat_items.into_iter().map(|item| {
+                                                    let (dot_color, badge_bg, badge_fg) =
+                                                        match item.severity {
+                                                            EnvCheckSeverity::Ready => (
+                                                                palette.success,
+                                                                palette.success_soft,
+                                                                palette.success,
+                                                            ),
+                                                            EnvCheckSeverity::Blocking => (
+                                                                palette.danger,
+                                                                palette.danger_soft,
+                                                                palette.danger,
+                                                            ),
+                                                            EnvCheckSeverity::Warning => (
+                                                                palette.warning,
+                                                                palette.warning_soft,
+                                                                palette.warning,
+                                                            ),
+                                                            EnvCheckSeverity::OptionalMissing => (
+                                                                palette.text_muted,
+                                                                palette.bg_surface,
+                                                                palette.text_muted,
+                                                            ),
+                                                        };
+                                                    let is_busy = busy_id.as_deref()
+                                                        == Some(item.id.as_str());
+                                                    let item_id = item.id.clone();
+                                                    let sev = item.severity;
+                                                    let st_fix = app_state.clone();
+                                                    h_flex()
+                                                        .py_3()
+                                                        .gap_3()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .border_t_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_0p5()
+                                                                .child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap_2()
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(7.0))
+                                                                                .h(px(7.0))
+                                                                                .rounded_full()
+                                                                                .flex_shrink_0()
+                                                                                .bg(dot_color),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(palette.fonts.sm)
+                                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                .text_color(palette.text_primary)
+                                                                                .child(item.title),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .px_1p5()
+                                                                                .py(px(1.0))
+                                                                                .rounded_sm()
+                                                                                .bg(badge_bg)
+                                                                                .text_size(palette.fonts.micro)
+                                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                .text_color(badge_fg)
+                                                                                .child(item.severity.label()),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .pl_3p5()
+                                                                        .text_size(palette.fonts.xs)
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(item.detail),
+                                                                ),
+                                                        )
+                                                        .when_some(item.fix_action, |row, act| {
+                                                            let lbl = if is_busy {
+                                                                "Working…".to_owned()
+                                                            } else {
+                                                                act.button_label()
+                                                            };
+                                                            let btn_id = ElementId::Name(
+                                                                format!("env-fix-{}", item_id).into(),
+                                                            );
+                                                            let btn = match sev {
+                                                                EnvCheckSeverity::Blocking => {
+                                                                    Button::new(btn_id).primary().small()
+                                                                }
+                                                                EnvCheckSeverity::Ready => {
+                                                                    Button::new(btn_id).ghost().small()
+                                                                }
+                                                                _ => Button::new(btn_id).outline().small(),
+                                                            };
+                                                            row.child(
+                                                                btn.disabled(is_busy)
+                                                                    .label(lbl)
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let id = item_id.clone();
+                                                                        let a = act.clone();
+                                                                        st_fix.update(cx, |s, cx| {
+                                                                            s.run_env_fix_action(id, a, cx);
+                                                                        });
+                                                                    }),
+                                                            )
+                                                        })
+                                                }))
+                                        }))
+                                    })
+                                    .into_any_element()
+                            }
                             SettingsTab::Gateway => v_flex()
                                 .gap_5()
                                 .child(flat_section_heading(

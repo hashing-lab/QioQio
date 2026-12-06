@@ -75,6 +75,10 @@ pub fn render_chat_header(
     let pending_approvals = store.pending_approvals_count();
     let approvals_open = store.approvals_drawer_open;
     let gw_live = store.http_client.gateway_config().is_some();
+    let env_blocking = store
+        .env_check_report
+        .as_ref()
+        .map_or(0, crate::infra::env_check::EnvCheckReport::blocking_count);
     let proxy_enabled = store
         .live_runtime_status
         .as_ref()
@@ -355,9 +359,31 @@ pub fn render_chat_header(
                                 .on_click(move |_, _, cx| {
                                     st_health.update(cx, |s, cx| {
                                         s.store.primary_mode = PrimaryMode::Settings;
-                                        s.store.settings_tab = SettingsTab::Gateway;
+                                        s.store.settings_tab = SettingsTab::Environment;
+                                        s.refresh_env_self_check(cx);
                                         cx.notify();
                                     });
+                                })
+                                .when(env_blocking > 0, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(palette.danger),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(palette.fs(12.0))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(palette.danger)
+                                                    .child(format!("{env_blocking} check")),
+                                            ),
+                                    )
                                 })
                                 .child(
                                     h_flex()

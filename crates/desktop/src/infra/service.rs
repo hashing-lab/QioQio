@@ -664,7 +664,7 @@ pub struct AcpBackendStatus {
     pub binary_path: Option<PathBuf>,
 }
 
-fn find_tool_binary(bin: &str) -> Option<PathBuf> {
+pub fn find_tool_binary(bin: &str) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(bin);

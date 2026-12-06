@@ -1316,6 +1316,11 @@ fn render_composer_popup(
                 None,
             ));
             cmds.push((
+                "/doctor",
+                "Open Environment & Self-Check to audit missing tools/keys and one-click repair",
+                None,
+            ));
+            cmds.push((
                 "/daemon",
                 "Start or connect local unified `qioqiod` daemon",
                 None,

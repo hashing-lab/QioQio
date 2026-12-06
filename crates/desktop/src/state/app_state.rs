@@ -11,6 +11,10 @@ use crate::infra::config::{
     DesktopConfig, RemoteDaemonProfile, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowCloseBehavior,
 };
 use crate::infra::db::{DbStats, DesktopDb};
+use crate::infra::env_check::{
+    EnvCheckReport, EnvFixAction, run_env_self_check_blocking,
+    run_migrate_legacy_credentials_blocking, run_npm_global_install_blocking,
+};
 use crate::infra::git::{
     WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
     git_commit_staged, git_create_checkpoint, git_init_new_project, git_list_branches,
@@ -118,6 +122,7 @@ impl IntegrationsTab {
 pub enum SettingsTab {
     #[default]
     General,
+    Environment,
     Appearance,
     Models,
     Gateway,
@@ -126,8 +131,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
+        Self::Environment,
         Self::Gateway,
         Self::Models,
         Self::GitWorktrees,
@@ -137,6 +143,7 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::General | Self::Appearance => "General & Appearance",
+            Self::Environment => "Environment & Check",
             Self::Gateway => "Security & Approvals",
             Self::Models => "Network & Service",
             Self::GitWorktrees => "Workspace & Git",
@@ -261,6 +268,9 @@ pub struct DesktopStore {
     pub live_diagnostics_error: Option<String>,
     pub live_harness_doctor: Option<HarnessDoctorSnapshot>,
     pub live_harness_doctor_error: Option<String>,
+    pub env_check_report: Option<EnvCheckReport>,
+    pub env_check_running: bool,
+    pub env_fix_busy_id: Option<String>,
     pub high_risk_confirm_id: Option<String>,
 }
 
@@ -329,6 +339,7 @@ impl DesktopStore {
             .to_ascii_lowercase()
             .as_str()
         {
+            "env" | "environment" | "check" | "doctor" => SettingsTab::Environment,
             "security" | "approvals" | "gateway" => SettingsTab::Gateway,
             "network" | "service" => SettingsTab::Models,
             "workspace" | "git" => SettingsTab::GitWorktrees,
@@ -522,6 +533,9 @@ impl DesktopStore {
             live_diagnostics_error: None,
             live_harness_doctor: None,
             live_harness_doctor_error: None,
+            env_check_report: None,
+            env_check_running: false,
+            env_fix_busy_id: None,
             high_risk_confirm_id: None,
         };
         store.deduplicate_empty_draft_threads();
@@ -2935,6 +2949,13 @@ impl AppState {
                 }
                 "/daemon" => {
                     self.start_or_connect_qioqiod(cx);
+                    return;
+                }
+                "/doctor" | "/check" => {
+                    self.store.primary_mode = PrimaryMode::Settings;
+                    self.store.settings_tab = SettingsTab::Environment;
+                    self.refresh_env_self_check(cx);
+                    cx.notify();
                     return;
                 }
                 "/status" => {
@@ -5383,6 +5404,211 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Runs a live, honest environment self-check off the UI thread (Core Runtime, Credentials,
+    /// ACP Agents, and Workspace CLI Tools) and updates `DesktopStore::env_check_report`.
+    pub fn refresh_env_self_check(&mut self, cx: &mut Context<Self>) {
+        self.store.env_check_running = true;
+        cx.notify();
+        let rt = self.store.runtime.clone();
+        let gw_cfg = self.store.http_client.gateway_config();
+        let gw_connected = gw_cfg.is_some();
+        let gw_url = gw_cfg.map(|c| c.base_url);
+        let gw_ready_providers = self
+            .store
+            .live_providers
+            .iter()
+            .filter(|p| p.enabled && (p.key_stored || p.is_local()))
+            .count();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let report = run_env_self_check_blocking(gw_connected, gw_url, gw_ready_providers);
+            let acp = probe_local_acp_backends();
+            let _ = tx.send((report, acp));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((report, acp)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.env_check_running = false;
+                    this.store.env_check_report = Some(report);
+                    this.store.local_acp_backends = acp;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Executes one user-triggered repair/install action from the Environment Self-Check page.
+    pub fn run_env_fix_action(
+        &mut self,
+        item_id: String,
+        action: EnvFixAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            EnvFixAction::StartDaemon => {
+                self.start_or_connect_qioqiod(cx);
+                let weak = cx.entity().downgrade();
+                let rt = self.store.runtime.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    let _ = tx.send(());
+                });
+                cx.spawn(async move |_, cx| {
+                    if rx.await.is_ok() {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.refresh_env_self_check(cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            EnvFixAction::OpenProviders => {
+                self.store.primary_mode = PrimaryMode::Resources;
+                self.store.resources_tab = ResourcesTab::Providers;
+                cx.notify();
+            }
+            EnvFixAction::OpenAgentsTab => {
+                self.store.primary_mode = PrimaryMode::Integrations;
+                self.store.integrations_tab = IntegrationsTab::Agents;
+                cx.notify();
+            }
+            EnvFixAction::InitLocalCa => {
+                self.init_local_ca(cx);
+                let weak = cx.entity().downgrade();
+                let rt = self.store.runtime.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    let _ = tx.send(());
+                });
+                cx.spawn(async move |_, cx| {
+                    if rx.await.is_ok() {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.refresh_env_self_check(cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            EnvFixAction::CopyInstallCommand { command, .. } => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command.clone()));
+                self.store.push_toast(
+                    ToastLevel::Info,
+                    "Copied install command",
+                    Some(command),
+                );
+                cx.notify();
+            }
+            EnvFixAction::MigrateLegacyCredentials => {
+                self.store.env_fix_busy_id = Some(item_id);
+                cx.notify();
+                let rt = self.store.runtime.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn_blocking(move || {
+                    let _ = tx.send(run_migrate_legacy_credentials_blocking());
+                });
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.store.env_fix_busy_id = None;
+                            match res {
+                                Ok(msg) => {
+                                    this.store.push_toast(
+                                        ToastLevel::Success,
+                                        "Credentials Migrated",
+                                        Some(msg),
+                                    );
+                                    this.refresh_gateway_providers(cx);
+                                }
+                                Err(err) => {
+                                    this.store.push_toast(
+                                        ToastLevel::Error,
+                                        "Migration Failed",
+                                        Some(err),
+                                    );
+                                }
+                            }
+                            this.refresh_env_self_check(cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            EnvFixAction::InstallNpmPackage { package, binary } => {
+                self.store.env_fix_busy_id = Some(item_id);
+                self.store.push_toast(
+                    ToastLevel::Info,
+                    format!("Installing {package}…"),
+                    Some("Running `npm install -g` in background".to_owned()),
+                );
+                cx.notify();
+                let rt = self.store.runtime.clone();
+                let pkg = package.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn_blocking(move || {
+                    let _ = tx.send(run_npm_global_install_blocking(&pkg, &binary));
+                });
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    if let Ok(res) = rx.await {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.store.env_fix_busy_id = None;
+                            match res {
+                                Ok(msg) => {
+                                    this.store.push_toast(
+                                        ToastLevel::Success,
+                                        format!("Installed {package}"),
+                                        Some(msg),
+                                    );
+                                }
+                                Err(err) => {
+                                    this.store.push_toast(
+                                        ToastLevel::Error,
+                                        format!("Install {package} Failed"),
+                                        Some(err),
+                                    );
+                                }
+                            }
+                            this.refresh_env_self_check(cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Runs safe, non-destructive automatic fixes (starting `qioqiod` & migrating legacy credentials).
+    pub fn run_safe_env_auto_fixes(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.store.env_check_report.clone() else {
+            self.refresh_env_self_check(cx);
+            return;
+        };
+        let mut ran_any = false;
+        for item in report.items {
+            match item.fix_action {
+                Some(EnvFixAction::StartDaemon) => {
+                    ran_any = true;
+                    self.run_env_fix_action(item.id, EnvFixAction::StartDaemon, cx);
+                }
+                Some(EnvFixAction::MigrateLegacyCredentials) => {
+                    ran_any = true;
+                    self.run_env_fix_action(item.id, EnvFixAction::MigrateLegacyCredentials, cx);
+                }
+                _ => {}
+            }
+        }
+        if !ran_any {
+            self.refresh_env_self_check(cx);
+        }
     }
 
     /// Gracefully detaches any live Harness session bridge and returns to mock mode.

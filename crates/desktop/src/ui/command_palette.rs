@@ -33,6 +33,7 @@ pub fn render_command_palette(
     let st_local_dir = app_state.clone();
     let st_git_url = app_state.clone();
     let st_welcome = app_state.clone();
+    let st_env = app_state.clone();
     let st_diff = app_state.clone();
     let st_tree = app_state.clone();
     let st_compare = app_state.clone();
@@ -198,6 +199,22 @@ pub fn render_command_palette(
                                         .text_color(palette.text_muted)
                                         .child("Actions"),
                                 )
+                                .child(rich_row(
+                                    "act-env-check",
+                                    LucideIcon::Activity,
+                                    "Environment Self-Check & Repair",
+                                    "Audit runtime binaries, API keys, ACP agents & CLI tools with one-click fix",
+                                    palette,
+                                    move |cx| {
+                                        st_env.update(cx, |s, cx| {
+                                            s.store.primary_mode = crate::state::PrimaryMode::Settings;
+                                            s.store.settings_tab = crate::state::SettingsTab::Environment;
+                                            s.store.command_palette_open = false;
+                                            s.refresh_env_self_check(cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
                                 .child(rich_row(
                                     "act-welcome",
                                     LucideIcon::Sparkles,

@@ -372,6 +372,10 @@ pub fn render_empty_hero_header(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let has_project = store.active_project().is_some();
+    let env_blocking = store
+        .env_check_report
+        .as_ref()
+        .map_or(0, crate::infra::env_check::EnvCheckReport::blocking_count);
     let project_name = store
         .active_project()
         .map(|p| p.name.clone())
@@ -420,32 +424,44 @@ pub fn render_empty_hero_header(
             }))
             .into_any_element()
     } else {
-        let real_starters: &[(&str, &str)] = if has_project {
-            &[
-                (
-                    "Explain repo architecture",
-                    "Summarize this repository's architecture, main modules, and build/test commands.",
-                ),
-                (
-                    "Run tests & diagnose",
-                    "Run the workspace test suite and summarize any failures or warnings.",
-                ),
-                ("Review git diff", "__OPEN_DIFF__"),
-                ("Event Tree & Blackboard", "__OPEN_TREE__"),
-            ]
+        let mut real_starters: Vec<(String, &'static str, bool)> = Vec::new();
+        if env_blocking > 0 {
+            real_starters.push((
+                format!("Fix {env_blocking} setup issue(s)"),
+                "__OPEN_ENV_CHECK__",
+                true,
+            ));
         } else {
-            &[
-                ("Open local project…", "__OPEN_PALETTE__"),
-                ("Connect qioqiod", "__START_DAEMON__"),
-                ("Event Tree & Blackboard", "__OPEN_TREE__"),
-            ]
-        };
+            real_starters.push((
+                "Environment check".to_owned(),
+                "__OPEN_ENV_CHECK__",
+                false,
+            ));
+        }
+        if has_project {
+            real_starters.push((
+                "Explain repo architecture".to_owned(),
+                "Summarize this repository's architecture, main modules, and build/test commands.",
+                false,
+            ));
+            real_starters.push((
+                "Run tests & diagnose".to_owned(),
+                "Run the workspace test suite and summarize any failures or warnings.",
+                false,
+            ));
+            real_starters.push(("Review git diff".to_owned(), "__OPEN_DIFF__", false));
+            real_starters.push(("Event Tree & Blackboard".to_owned(), "__OPEN_TREE__", false));
+        } else {
+            real_starters.push(("Open local project…".to_owned(), "__OPEN_PALETTE__", false));
+            real_starters.push(("Connect qioqiod".to_owned(), "__START_DAEMON__", false));
+            real_starters.push(("Event Tree & Blackboard".to_owned(), "__OPEN_TREE__", false));
+        }
         h_flex()
             .pt_2()
             .flex_wrap()
             .justify_center()
             .gap_1p5()
-            .children(real_starters.iter().enumerate().map(|(idx, &(label, action))| {
+            .children(real_starters.into_iter().enumerate().map(|(idx, (label, action, urgent))| {
                 let st = app_state.clone();
                 div()
                     .id(ElementId::Name(format!("empty-starter-{idx}").into()))
@@ -453,11 +469,23 @@ pub fn render_empty_hero_header(
                     .px_2p5()
                     .py_1()
                     .rounded_full()
-                    .bg(palette.bg_surface)
+                    .bg(if urgent {
+                        palette.danger_soft
+                    } else {
+                        palette.bg_surface
+                    })
                     .border_1()
-                    .border_color(palette.border)
+                    .border_color(if urgent {
+                        palette.danger
+                    } else {
+                        palette.border
+                    })
                     .text_size(palette.fs(11.0))
-                    .text_color(palette.text_muted)
+                    .text_color(if urgent {
+                        palette.danger
+                    } else {
+                        palette.text_muted
+                    })
                     .hover(|s| {
                         s.bg(palette.bg_surface_elevated)
                             .text_color(palette.text_primary)
@@ -465,6 +493,12 @@ pub fn render_empty_hero_header(
                     })
                     .on_click(move |_, _, cx| {
                         st.update(cx, |s, cx| match action {
+                            "__OPEN_ENV_CHECK__" => {
+                                s.store.primary_mode = crate::state::PrimaryMode::Settings;
+                                s.store.settings_tab = crate::state::SettingsTab::Environment;
+                                s.refresh_env_self_check(cx);
+                                cx.notify();
+                            }
                             "__OPEN_DIFF__" => {
                                 s.store.right_dock_open = true;
                                 s.store.right_dock_tab = RightDockTab::Diff;
