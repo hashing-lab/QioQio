@@ -3,6 +3,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
@@ -294,11 +295,7 @@ fn render_settings_tab_body(
                                     ))
                                     .xsmall()
                                     .outline()
-                                    .bg(if active {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
+                                    .when(active, |b| b.bg(palette.bg_row_active))
                                     .label(lbl)
                                     .on_click(move |_, _, cx| {
                                         st_f.update(cx, |s, cx| {

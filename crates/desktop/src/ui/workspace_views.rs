@@ -2915,11 +2915,7 @@ pub fn render_settings_view(
                                                             ))
                                                             .small()
                                                             .outline()
-                                                            .bg(if active {
-                                                                palette.bg_row_active
-                                                            } else {
-                                                                gpui_kit::transparent_black()
-                                                            })
+                                                            .when(active, |b| b.bg(palette.bg_row_active))
                                                             .label(lbl)
                                                             .on_click(move |_, _, cx| {
                                                                 st_p.update(cx, |s, cx| {

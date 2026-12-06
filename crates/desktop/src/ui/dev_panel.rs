@@ -307,11 +307,7 @@ fn render_state_tab(
                                 .xsmall()
                                 .outline()
                                 .label(mode.label())
-                                .bg(if selected {
-                                    palette.accent_soft
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
+                                .when(selected, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| {
                                         s.store.set_active_work_mode(mode);
@@ -348,11 +344,7 @@ fn render_state_tab(
                         .xsmall()
                         .outline()
                         .label(format!("{p}%"))
-                        .bg(if ctx_pct == p {
-                            palette.accent_soft
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
+                        .when(ctx_pct == p, |b| b.bg(palette.accent_soft))
                         .on_click(move |_, _, cx| {
                             st.update(cx, |s, cx| {
                                 s.store.set_context_usage_percent(p);
@@ -378,11 +370,7 @@ fn render_state_tab(
                                 .xsmall()
                                 .outline()
                                 .label(format!("{ms}ms"))
-                                .bg(if stream_delay == ms {
-                                    palette.accent_soft
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
+                                .when(stream_delay == ms, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| {
                                         s.store.config.mock_stream_delay_ms = ms;
@@ -463,11 +451,7 @@ fn render_inject_tab(
                                 .xsmall()
                                 .outline()
                                 .label(k.label())
-                                .bg(if k == tool_kind {
-                                    palette.accent_soft
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
+                                .when(k == tool_kind, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| {
                                         s.store.dev_inject_tool_kind = k;
@@ -487,11 +471,7 @@ fn render_inject_tab(
                                     .xsmall()
                                     .outline()
                                     .label(ts.label())
-                                    .bg(if ts == tool_status {
-                                        palette.accent_soft
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
+                                    .when(ts == tool_status, |b| b.bg(palette.accent_soft))
                                     .on_click(move |_, _, cx| {
                                         st.update(cx, |s, cx| {
                                             s.store.dev_inject_tool_status = ts;
@@ -840,11 +820,7 @@ fn render_layout_tab(
                                 .xsmall()
                                 .outline()
                                 .label(m.label())
-                                .bg(if m == http_mode {
-                                    palette.accent_soft
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
+                                .when(m == http_mode, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| s.set_http_mode(m, cx));
                                 })
