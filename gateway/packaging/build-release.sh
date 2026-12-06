@@ -20,6 +20,12 @@ echo
 command -v cargo >/dev/null 2>&1 || { echo "MISSING: cargo"; exit 1; }
 mkdir -p "$STAGE_DIR"
 
+# sccache 编译 objc2-app-kit 这类巨型生成绑定时会打满文件描述符（EMFILE: Too many open files）。
+# 打包管线直接调用 rustc 绕过 sccache：cargo 将空值 RUSTC_WRAPPER 视为禁用，
+# 且优先级高于 ~/.cargo/config.toml 里的 rustc-wrapper 配置。
+export RUSTC_WRAPPER=""
+export RUSTC_WORKSPACE_WRAPPER=""
+
 echo "== step 1/5: quick gates (contract + desktop) =="
 (cd "$WORKSPACE_ROOT" && cargo test -p qioqio-contract -p qioqio-desktop -q)
 
