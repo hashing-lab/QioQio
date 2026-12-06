@@ -67,7 +67,8 @@ pub use journal::{
     WatchdogLease,
 };
 pub use keychain::{
-    FakeKeychain, KeyRef, KeychainBackend, PROVIDER_KEY_SERVICE, SecretString, SecurityCliKeychain,
+    FakeKeychain, FileVaultKeychain, KeyRef, KeychainBackend, PROVIDER_KEY_SERVICE, SecretString,
+    SecurityCliKeychain, default_platform_keychain,
 };
 pub use model::{PROXY_KEYS, ProxySnapshot, ServiceSnapshot};
 pub use process::{

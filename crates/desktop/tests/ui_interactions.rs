@@ -367,7 +367,7 @@ fn ui_sidebar_view_switcher_and_new_thread_flow(cx: &mut TestAppContext) {
 /// and Detected Local Credentials one-click import strip.
 #[gpui_kit::test]
 fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestAppContext) {
-    let ui = UiDriver::launch(cx);
+    let ui = UiDriver::launch_with_size(cx, gpui_kit::size(gpui_kit::px(1280.0), gpui_kit::px(980.0)));
     ui.navigate_rail(cx, PrimaryMode::Resources);
     ui.store_update(cx, |s| {
         s.resources_tab = ResourcesTab::Providers;
@@ -431,6 +431,21 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
     ui.assert_visible(cx, "res-import-cred-local-ollama");
     ui.assert_visible(cx, "res-prov-scan-creds");
 
+    // 1a. Strict layout containment guard: Import All and every row button must stay strictly inside card bounds
+    let card_bounds = ui.find(cx, "res-detected-creds-section").bounds();
+    for btn_id in [
+        "res-import-all-creds",
+        "res-import-cred-codex-chatgpt-oauth",
+        "res-import-cred-zcode-deepseek",
+        "res-import-cred-local-ollama",
+    ] {
+        let b = ui.find(cx, btn_id).bounds();
+        assert!(
+            b.left() >= card_bounds.left() && b.right() <= card_bounds.right(),
+            "button '{btn_id}' ({b:?}) overflowed Detected Local Credentials card bounds ({card_bounds:?})"
+        );
+    }
+
     // 1b. Subscription Accounts OAuth buttons & CLIProxyAPI Local Proxy card visible
     ui.assert_visible(cx, "res-subscriptions-section");
     ui.assert_visible(cx, "res-oauth-codex-device");
@@ -439,6 +454,14 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
     ui.assert_visible(cx, "res-local-proxy-panel");
     ui.assert_visible(cx, "res-proxy-copy-openai");
     ui.assert_visible(cx, "res-proxy-copy-anthropic");
+    let proxy_bounds = ui.find(cx, "res-local-proxy-panel").bounds();
+    for btn_id in ["res-proxy-copy-openai", "res-proxy-copy-anthropic"] {
+        let b = ui.find(cx, btn_id).bounds();
+        assert!(
+            b.left() >= proxy_bounds.left() && b.right() <= proxy_bounds.right(),
+            "button '{btn_id}' ({b:?}) overflowed Local Proxy card bounds ({proxy_bounds:?})"
+        );
+    }
 
     // 2. Open Add Provider form -> header Add button hides (single primary CTA inside form)
     ui.click(cx, "res-prov-add-toggle");
@@ -463,4 +486,195 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
     ui.click(cx, "add-prov-cancel");
     ui.assert_absent(cx, "add-prov-panel");
     ui.assert_visible(cx, "res-prov-add-toggle");
+}
+
+/// Real end-to-end GPUI UI + live `qioqiod` test using the production platform Keychain
+/// (`test_keychain: false` -> `FileVaultKeychain` 0600 vault on Linux):
+/// Verifies clicking `Import OAuth` and `Import All (N)` in the actual Desktop UI genuinely
+/// persists both OAuth subscriptions and API keys into `qioqiod`, transitions buttons to
+/// `Imported`, and produces zero error toasts.
+#[gpui_kit::test]
+fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
+    cx: &mut TestAppContext,
+) {
+    use std::time::{Duration, Instant};
+
+    use qioqio_desktop::domain::ToastLevel;
+    use qioqio_desktop::infra::http_client::GatewayEndpointConfig;
+    use qioqio_gateway_daemon::ServeOptions;
+    use qioqiod::{SubsystemMode, UnifiedDaemonOptions, UnifiedDaemonRuntime};
+
+    let ui = UiDriver::launch(cx);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let gw_home = tmp.path().join("gw-home");
+    std::fs::create_dir_all(&gw_home).expect("mkdir gw-home");
+
+    let rt = ui.store_read(cx, |s| s.runtime.clone());
+    let (daemon, control_port, token) = rt.block_on(async {
+        let daemon = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
+            mode: SubsystemMode::Unified,
+            gateway: ServeOptions {
+                ephemeral_ports: true,
+                // Exercise the REAL platform Keychain backend (Linux 0600 FileVaultKeychain),
+                // NOT the in-memory FakeKeychain!
+                test_keychain: false,
+                home_override: Some(gw_home.clone()),
+                ..ServeOptions::default()
+            },
+            session_registry_path: None,
+        })
+        .await
+        .expect("start real qioqiod with platform keychain");
+        let ports = daemon.gateway_ports().expect("gateway ports");
+        let token_path = daemon
+            .gateway_runtime()
+            .expect("gw runtime")
+            .paths
+            .control_token_file();
+        let token = std::fs::read_to_string(&token_path)
+            .expect("read token")
+            .trim()
+            .to_owned();
+        (daemon, ports.control, token)
+    });
+
+    ui.navigate_rail(cx, PrimaryMode::Resources);
+    ui.store_update(cx, |s| {
+        s.resources_tab = ResourcesTab::Providers;
+        s.http_client
+            .configure_gateway(Some(GatewayEndpointConfig::loopback(
+                control_port,
+                Some(token.clone()),
+            )));
+        s.toasts.clear();
+        s.detected_local_credentials = vec![
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::OAuthSubscription,
+                provider_id: "codex-chatgpt-oauth".to_owned(),
+                display_name: "Codex / ChatGPT OAuth (plus)".to_owned(),
+                base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                local: false,
+                source_label: "Codex CLI · ~/.codex/auth.json".to_owned(),
+                masked_key: "user@privaterelay.example.com".to_owned(),
+                api_key: Some("oauth-live-access-token".to_owned()),
+                refresh_token: Some("oauth-live-refresh-token".to_owned()),
+                adapter_id: Some("openai_chatgpt".to_owned()),
+                account_identity: Some("user@privaterelay.example.com".to_owned()),
+                plan_type: Some("plus".to_owned()),
+                models: vec!["gpt-5.3-codex".to_owned()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "claude-code-settings".to_owned(),
+                display_name: "Claude Code (settings.json)".to_owned(),
+                base_url: "https://open.bigmodel.cn/api/anthropic".to_owned(),
+                protocol: "anthropic".to_owned(),
+                local: false,
+                source_label: "Claude Code · ~/.claude/settings.json".to_owned(),
+                masked_key: "sk-ant…R7Jz".to_owned(),
+                api_key: Some("sk-ant-test-key-123456".to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["glm-5".to_owned()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "zcode-deepseek".to_owned(),
+                display_name: "DeepSeek (ZCode)".to_owned(),
+                base_url: "https://api.deepseek.com/v1".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                local: false,
+                source_label: "ZCode · ~/.zcode/v2/provider_config.json".to_owned(),
+                masked_key: "sk-ds-…38f7".to_owned(),
+                api_key: Some("sk-ds-test-key-987654".to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["deepseek-chat".to_owned()],
+            },
+        ];
+    });
+
+    // 1. Click single-row `Import OAuth` button -> must import into live qioqiod SubscriptionStore
+    ui.click(cx, "res-import-cred-codex-chatgpt-oauth");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        let imported = ui.store_read(cx, |s| {
+            s.live_subscriptions
+                .iter()
+                .any(|sub| sub.id == "codex-chatgpt-oauth" && sub.token_stored)
+        });
+        if imported {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        ui.store_read(cx, |s| s
+            .live_subscriptions
+            .iter()
+            .any(|sub| sub.id == "codex-chatgpt-oauth" && sub.token_stored)),
+        "expected codex-chatgpt-oauth to be imported with token_stored=true; toasts={:?}",
+        ui.store_read(cx, |s| s.toasts.clone())
+    );
+    ui.assert_absent(cx, "res-import-cred-codex-chatgpt-oauth");
+
+    // 2. Click `Import All (2)` -> must sequentially import both remaining API-key providers
+    ui.click(cx, "res-import-all-creds");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        let both_ready = ui.store_read(cx, |s| {
+            s.live_providers
+                .iter()
+                .any(|p| p.id == "claude-code-settings" && p.key_stored)
+                && s.live_providers
+                    .iter()
+                    .any(|p| p.id == "zcode-deepseek" && p.key_stored)
+        });
+        if both_ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (providers_ready, error_toasts) = ui.store_read(cx, |s| {
+        let ready: Vec<String> = s
+            .live_providers
+            .iter()
+            .filter(|p| p.key_stored)
+            .map(|p| p.id.clone())
+            .collect();
+        let errs: Vec<String> = s
+            .toasts
+            .iter()
+            .filter(|t| t.level == ToastLevel::Error)
+            .map(|t| format!("{}: {:?}", t.title, t.detail))
+            .collect();
+        (ready, errs)
+    });
+    assert!(
+        error_toasts.is_empty(),
+        "expected zero error toasts during live Import/Import All, got: {error_toasts:?}"
+    );
+    assert!(
+        providers_ready.contains(&"claude-code-settings".to_owned()),
+        "missing claude-code-settings in ready providers: {providers_ready:?}"
+    );
+    assert!(
+        providers_ready.contains(&"zcode-deepseek".to_owned()),
+        "missing zcode-deepseek in ready providers: {providers_ready:?}"
+    );
+    // All 3 rows are now marked Imported -> Import All button must disappear
+    ui.assert_absent(cx, "res-import-all-creds");
+    ui.assert_absent(cx, "res-import-cred-claude-code-settings");
+    ui.assert_absent(cx, "res-import-cred-zcode-deepseek");
+
+    rt.block_on(async {
+        let _ = daemon.shutdown().await;
+    });
 }

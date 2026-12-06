@@ -455,15 +455,26 @@ pub fn render_resources_view(
                                     .gap_5()
                                     .child(
                                         h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_wrap()
                                             .justify_between()
                                             .items_center()
-                                            .child(flat_section_heading(
-                                                "Providers & Accounts",
-                                                Some(&conn_sub),
-                                                palette,
-                                            ))
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(flat_section_heading(
+                                                        "Providers & Accounts",
+                                                        Some(&conn_sub),
+                                                        palette,
+                                                    )),
+                                            )
                                             .child(
                                                 h_flex()
+                                                    .flex_shrink_0()
+                                                    .flex_wrap()
                                                     .gap_2()
                                                     .when(gw_disconnected, |row| {
                                                         row.child(
@@ -546,6 +557,9 @@ pub fn render_resources_view(
                                         col.child(
                                             v_flex()
                                                 .id("res-detected-creds-section")
+                                                .w_full()
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .p_3p5()
                                                 .gap_2p5()
                                                 .rounded_xl()
@@ -554,11 +568,15 @@ pub fn render_resources_view(
                                                 .border_color(palette.border_subtle)
                                                 .child(
                                                     h_flex()
+                                                        .w_full()
+                                                        .min_w_0()
                                                         .items_center()
                                                         .justify_between()
-                                                        .gap_2()
+                                                        .gap_3()
                                                         .child(
                                                             v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
                                                                 .gap(px(1.0))
                                                                 .child(
                                                                     div()
@@ -574,22 +592,26 @@ pub fn render_resources_view(
                                                                     div()
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
-                                                                        .child("Scanned from Claude Code (~/.claude), Codex (~/.codex), ZCode (~/.zcode/v2), env vars, ~/.qioqio/credentials.toml & local servers."),
+                                                                        .child("Claude Code (~/.claude), Codex (~/.codex), ZCode (~/.zcode/v2), env vars & local servers."),
                                                                 ),
                                                         )
                                                         .when(unimported_count > 1, |hdr| {
                                                             hdr.child(
-                                                                Button::new("res-import-all-creds")
-                                                                    .outline()
-                                                                    .xsmall()
-                                                                    .label(format!(
-                                                                        "Import All ({unimported_count})"
-                                                                    ))
-                                                                    .on_click(move |_, _, cx| {
-                                                                        st_import_all.update(cx, |s, cx| {
-                                                                            s.import_all_detected_credentials(cx);
-                                                                        });
-                                                                    }),
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .child(
+                                                                        Button::new("res-import-all-creds")
+                                                                            .outline()
+                                                                            .xsmall()
+                                                                            .label(format!(
+                                                                                "Import All ({unimported_count})"
+                                                                            ))
+                                                                            .on_click(move |_, _, cx| {
+                                                                                st_import_all.update(cx, |s, cx| {
+                                                                                    s.import_all_detected_credentials(cx);
+                                                                                });
+                                                                            }),
+                                                                    ),
                                                             )
                                                         }),
                                                 )
@@ -607,6 +629,8 @@ pub fn render_resources_view(
                                                         ),
                                                     );
                                                     h_flex()
+                                                        .w_full()
+                                                        .min_w_0()
                                                         .py_2()
                                                         .gap_3()
                                                         .items_center()
@@ -619,14 +643,21 @@ pub fn render_resources_view(
                                                                 .gap_2p5()
                                                                 .min_w_0()
                                                                 .flex_1()
-                                                                .child(render_brand_icon(
-                                                                    brand,
-                                                                    palette.icon(16.0),
-                                                                    palette,
-                                                                ))
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .child(render_brand_icon(
+                                                                            brand,
+                                                                            palette.icon(16.0),
+                                                                            palette,
+                                                                        )),
+                                                                )
                                                                 .child(
                                                                     v_flex()
+                                                                        .flex_1()
                                                                         .min_w_0()
+                                                                        .overflow_hidden()
                                                                         .gap(px(1.0))
                                                                         .child(
                                                                             h_flex()
@@ -676,7 +707,7 @@ pub fn render_resources_view(
                                                                         ),
                                                                 ),
                                                         )
-                                                        .child(if already_imported {
+                                                        .child(div().flex_shrink_0().child(if already_imported {
                                                             h_flex()
                                                                 .items_center()
                                                                 .gap_1()
@@ -720,7 +751,7 @@ pub fn render_resources_view(
                                                                 });
                                                             })
                                                             .into_any_element()
-                                                        })
+                                                        }))
                                                 }))
                                                 .test_support(),
                                         )
@@ -1221,16 +1252,22 @@ pub fn render_resources_view(
 
                                         v_flex()
                                             .id("res-subscriptions-section")
+                                            .w_full()
+                                            .min_w_0()
                                             .pt_2()
                                             .gap_2p5()
                                             .child(
                                                 h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
                                                     .items_center()
                                                     .justify_between()
                                                     .flex_wrap()
                                                     .gap_2()
                                                     .child(
                                                         v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
                                                             .gap(px(1.0))
                                                             .child(
                                                                 div()
@@ -1591,6 +1628,8 @@ pub fn render_resources_view(
 
                                         v_flex()
                                             .id("res-local-proxy-panel")
+                                            .w_full()
+                                            .min_w_0()
                                             .p_3p5()
                                             .gap_2p5()
                                             .rounded_xl()
