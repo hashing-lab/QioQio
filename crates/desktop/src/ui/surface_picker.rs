@@ -41,7 +41,7 @@ pub fn render_surface_picker(
                     div()
                         .w_full()
                         .text_center()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child("Open a surface"),
@@ -95,7 +95,7 @@ pub fn render_surface_picker(
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(palette.fonts.xs)
                                             .text_color(palette.text_secondary)
                                             .child(label),
                                     ),

@@ -473,7 +473,7 @@ pub fn render_sidebar(
                             .w_full()
                             .py_8()
                             .text_center()
-                            .text_xs()
+                            .text_size(palette.fonts.xs)
                             .text_color(palette.text_muted)
                             .child("No threads yet"),
                     )
@@ -670,7 +670,7 @@ pub fn render_sidebar(
                                                     ))
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(palette.fonts.xs)
                                                             .font_weight(
                                                                 gpui_kit::FontWeight::MEDIUM,
                                                             )
@@ -1044,7 +1044,7 @@ fn render_workbench_card(
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(palette.fonts.xs)
                     .font_weight(if is_active {
                         gpui_kit::FontWeight::MEDIUM
                     } else {
@@ -1069,7 +1069,7 @@ fn render_workbench_card(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
+                            .text_size(palette.fonts.xs)
                             .font_weight(if is_active {
                                 gpui_kit::FontWeight::MEDIUM
                             } else {

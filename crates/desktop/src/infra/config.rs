@@ -9,10 +9,16 @@ use crate::domain::{
 };
 use crate::infra::http_client::GatewayEndpointConfig;
 
-pub const UI_FONT_SIZE_MIN: f32 = 12.0;
-pub const UI_FONT_SIZE_MAX: f32 = 19.0;
-pub const UI_FONT_SIZE_DEFAULT: f32 = 14.0;
-pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 3;
+pub const UI_FONT_SIZE_MIN: f32 = 14.0;
+pub const UI_FONT_SIZE_MAX: f32 = 20.0;
+pub const UI_FONT_SIZE_DEFAULT: f32 = 16.0;
+pub const UI_FONT_SIZE_PRESETS: &[(&str, f32)] = &[
+    ("14", 14.0),
+    ("16", 16.0),
+    ("18", 18.0),
+    ("20", 20.0),
+];
+pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 4;
 
 /// Controls what happens when the user closes the main Desktop window.
 /// Closing the UI window NEVER terminates `qioqiod`.
@@ -97,7 +103,7 @@ impl Default for DesktopConfig {
             accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,
             font_size_ui: UI_FONT_SIZE_DEFAULT,
-            font_size_code: 13.0,
+            font_size_code: 14.5,
             sidebar_width: 268.0,
             right_dock_width: 460.0,
             terminal_height: 220.0,
@@ -158,10 +164,10 @@ impl DesktopConfig {
         }
     }
 
-    /// Scale multiplier relative to the `14.0px` default baseline (`14.0px` => exact `1.0x`).
+    /// Scale multiplier relative to the `14.0px` design reference (`14->1.00`, `16->1.14`, `18->1.29`, `20->1.43`).
     #[must_use]
     pub fn ui_scale(&self) -> f32 {
-        self.clamped_ui_font_size() / UI_FONT_SIZE_DEFAULT
+        self.clamped_ui_font_size() / 14.0
     }
 
     /// Returns `true` only when `QIOQIO_DEV_MOCK=1|true|on|yes` is explicitly set,
@@ -231,9 +237,12 @@ impl DesktopConfig {
             .with_context(|| format!("failed reading TOML config at {}", path.display()))?;
         let mut cfg = Self::from_toml_str(&raw)?;
         if cfg.config_schema_version < CURRENT_DESKTOP_CONFIG_VERSION {
-            if (cfg.font_size_ui - 13.0).abs() < 0.01 || (cfg.font_size_ui - 15.0).abs() < 0.01 {
+            if (cfg.font_size_ui - 13.0).abs() < 0.01
+                || (cfg.font_size_ui - 14.0).abs() < 0.01
+                || (cfg.font_size_ui - 15.0).abs() < 0.01
+            {
                 cfg.font_size_ui = UI_FONT_SIZE_DEFAULT;
-                cfg.font_size_code = 13.0;
+                cfg.font_size_code = 14.5;
             }
             if (cfg.sidebar_width - 280.0).abs() < 0.5 {
                 cfg.sidebar_width = 268.0;
@@ -317,8 +326,8 @@ mod tests {
     #[test]
     fn ui_font_size_defaults_larger_and_clamps_bounds() {
         let mut cfg = DesktopConfig::default();
-        assert_eq!(cfg.clamped_ui_font_size(), 14.0);
-        assert!((cfg.ui_scale() - 1.0).abs() < 0.001);
+        assert_eq!(cfg.clamped_ui_font_size(), 16.0);
+        assert!((cfg.ui_scale() - (16.0 / 14.0)).abs() < 0.001);
 
         cfg.font_size_ui = 8.0;
         assert_eq!(cfg.clamped_ui_font_size(), UI_FONT_SIZE_MIN);
@@ -326,19 +335,19 @@ mod tests {
         cfg.font_size_ui = 32.0;
         assert_eq!(cfg.clamped_ui_font_size(), UI_FONT_SIZE_MAX);
 
-        // Legacy v0/v2 default configs migrate once to calibrated 14.0; explicit v3 12.5 is preserved.
+        // Legacy v0..v3 default configs migrate once to calibrated 16.0; explicit v4 14.0 is preserved.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("legacy.toml");
-        fs::write(&path, "font_size_ui = 15.0\nfont_size_code = 14.0\n").unwrap();
+        fs::write(&path, "font_size_ui = 14.0\nfont_size_code = 13.0\n").unwrap();
         let migrated = DesktopConfig::load_or_default(&path).expect("migrate legacy");
         assert_eq!(migrated.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
-        assert_eq!(migrated.font_size_ui, 14.0);
+        assert_eq!(migrated.font_size_ui, 16.0);
 
         let mut explicit_small = migrated;
-        explicit_small.font_size_ui = 12.5;
+        explicit_small.font_size_ui = 14.0;
         explicit_small.save(&path).expect("save explicit small");
         let reloaded = DesktopConfig::load_or_default(&path).expect("reload explicit small");
-        assert_eq!(reloaded.font_size_ui, 12.5);
+        assert_eq!(reloaded.font_size_ui, 14.0);
     }
 
     #[test]

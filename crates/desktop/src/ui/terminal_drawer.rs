@@ -442,7 +442,7 @@ pub fn render_terminal_drawer(
                 .items_center()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(palette.success)
                         .child("➜"),

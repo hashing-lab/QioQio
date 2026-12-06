@@ -181,7 +181,7 @@ pub fn render_composer(
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(palette.fonts.xs)
                                             .text_color(palette.text_secondary)
                                             .truncate()
                                             .child(qm.text),
@@ -596,7 +596,7 @@ fn build_model_popover(
                                     }))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(palette.fonts.xs)
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_primary)
                                             .truncate()
@@ -661,7 +661,7 @@ fn build_model_popover(
                                 }))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(m.display_name),
@@ -775,7 +775,7 @@ fn build_backend_popover(
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(palette.fonts.xs)
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_primary)
                                                 .child(b.display_name()),
@@ -863,7 +863,7 @@ fn build_effort_popover(
                         }))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_primary)
                                 .child(effort.label()),
                         )
@@ -944,7 +944,7 @@ fn build_mode_popover(
                                 .gap(px(1.0))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(title),
@@ -1012,14 +1012,14 @@ fn build_context_ring_popover(
                         .justify_between()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .child("Context Window"),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(ring_color)
                                 .child(format!("{ctx_pct}%")),
@@ -1131,7 +1131,7 @@ fn render_composer_popup(
                     div()
                         .px_2p5()
                         .py_1p5()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .child("No matching files"),
                 );
@@ -1175,7 +1175,7 @@ fn render_composer_popup(
                         })
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_primary)
                                 .truncate()
                                 .child(format!("@{path}")),
@@ -1206,7 +1206,7 @@ fn render_composer_popup(
                     div()
                         .px_2p5()
                         .py_1p5()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .child("No local SKILL.md files found under workspace or $QIOQIO_HOME/skills"),
                 );
@@ -1266,7 +1266,7 @@ fn render_composer_popup(
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(format!("${}", sk.name)),
@@ -1357,14 +1357,14 @@ fn render_composer_popup(
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.accent)
                                         .child(command),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .text_color(palette.text_secondary)
                                         .child(description),
                                 ),
@@ -1406,7 +1406,7 @@ fn render_composer_popup(
                     div()
                         .px_2p5()
                         .py_1p5()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .child("No recent Git commits in active workspace"),
                 );
@@ -1450,7 +1450,7 @@ fn render_composer_popup(
                         })
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(ref_label),

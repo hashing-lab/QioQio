@@ -230,7 +230,7 @@ pub fn render_diff_panel(
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .text_color(palette.text_primary)
                                         .truncate()
                                         .child(file.path.clone()),
@@ -346,7 +346,7 @@ pub fn render_diff_panel(
                     }
                     None => div()
                         .p_6()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .child("No working tree changes in this thread. Inject a Checkpoint + Diff from the Developer Panel.")
                         .into_any_element(),
