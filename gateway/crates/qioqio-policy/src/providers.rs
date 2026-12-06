@@ -375,7 +375,7 @@ impl ProviderRegistry {
             // 未知 provider id：没有安全的自动选择。
             return None;
         }
-        if primary.is_some_and(|p| p.usable()) {
+        if primary.is_some_and(ProviderMeta::usable) {
             let primary = primary.unwrap();
             return Some(RouteTarget {
                 provider: primary.id.clone(),

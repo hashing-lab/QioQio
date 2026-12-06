@@ -8,8 +8,6 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
 
-use crate::domain::ToastLevel;
-use crate::infra::git::resolve_existing_dir;
 use crate::state::AppState;
 use crate::theme::T3Palette;
 
@@ -21,10 +19,13 @@ pub fn render_git_modal(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
-    let is_real_repo = store
-        .active_project()
-        .and_then(|p| resolve_existing_dir(&p.root_path))
-        .is_some();
+    let is_real_repo = store.active_workdir().is_some();
+    let active_worktree = store.active_thread().and_then(|t| match &t.workspace_strategy {
+        crate::domain::WorkspaceStrategy::Worktree { branch, path } => {
+            Some((branch.clone(), path.clone()))
+        }
+        crate::domain::WorkspaceStrategy::Local => None,
+    });
     let branch = store
         .active_project()
         .map(|p| p.default_branch.clone())
@@ -81,7 +82,7 @@ pub fn render_git_modal(
                                 .gap_2()
                                 .child(
                                     Icon::new(LucideIcon::GitPullRequest)
-                                        .size(px(15.0))
+                                        .size(palette.icon(15.0))
                                         .text_color(palette.accent),
                                 )
                                 .child(
@@ -105,6 +106,68 @@ pub fn render_git_modal(
                                 }),
                         ),
                 )
+                .when_some(active_worktree, |card, (wt_branch, wt_path)| {
+                    let st_merge = app_state.clone();
+                    let st_rm = app_state.clone();
+                    card.child(
+                        h_flex()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .child(format!("Isolated Worktree · {wt_branch}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fs(11.0))
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(wt_path),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("git-wt-merge")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Merge to Base")
+                                            .on_click(move |_, _, cx| {
+                                                st_merge.update(cx, |s, cx| {
+                                                    s.merge_active_worktree_live(cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("git-wt-remove")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Remove")
+                                            .on_click(move |_, _, cx| {
+                                                st_rm.update(cx, |s, cx| {
+                                                    s.remove_active_worktree_live(cx);
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
                 .when(is_real_repo && !branches.is_empty(), |card| {
                     let cur_branch = branch.clone();
                     card.child(
@@ -130,7 +193,7 @@ pub fn render_git_modal(
                                             .px_2()
                                             .py_0p5()
                                             .rounded_md()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .border_1()
                                             .border_color(if is_cur {
                                                 palette.accent
@@ -223,11 +286,7 @@ pub fn render_git_modal(
                             Button::new("git-commit-go")
                                 .primary()
                                 .small()
-                                .label(if is_real_repo {
-                                    "Commit"
-                                } else {
-                                    "Mock Commit"
-                                })
+                                .label("Commit")
                                 .on_click(move |_, window, cx| {
                                     let msg = inp_commit.read(cx).value().to_string();
                                     inp_commit.update(cx, |i, cx| i.set_value("", window, cx));
@@ -241,47 +300,17 @@ pub fn render_git_modal(
                                 .primary()
                                 .small()
                                 .icon(Icon::new(LucideIcon::GitPullRequest))
-                                .label("Create Mock PR")
+                                .label("Push & Create PR")
                                 .on_click(move |_, _, cx| {
                                     let msg = inp_pr.read(cx).value().to_string();
                                     let title = if msg.trim().is_empty() {
-                                        "feat(desktop): T3 Code GPUI workspace".to_string()
+                                        format!("feat: {branch_pr}")
                                     } else {
                                         msg
                                     };
-                                    let br = branch_pr.clone();
-                                    let (rt, client) = {
-                                        let s = &st_pr.read(cx).store;
-                                        (s.runtime.clone(), s.http_client.clone())
-                                    };
-                                    let (tx, rx) = tokio::sync::oneshot::channel();
-                                    rt.spawn(async move {
-                                        let _ = tx
-                                            .send(client.create_mock_pull_request(&br, &title).await);
-                                    });
-                                    let weak = st_pr.downgrade();
                                     st_pr.update(cx, |s, cx| {
                                         s.store.git_modal_open = false;
-                                        cx.spawn(async move |_, cx| {
-                                            if let Ok(res) = rx.await {
-                                                let _ = weak.update(cx, |s, cx| {
-                                                    match res {
-                                                        Ok(url) => s.store.push_toast(
-                                                            ToastLevel::Success,
-                                                            "Pull Request Created (Mock)",
-                                                            Some(url),
-                                                        ),
-                                                        Err(e) => s.store.push_toast(
-                                                            ToastLevel::Error,
-                                                            "PR Creation Failed",
-                                                            Some(e.to_string()),
-                                                        ),
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            }
-                                        })
-                                        .detach();
+                                        s.push_and_create_pr_live(title, cx);
                                         cx.notify();
                                     });
                                 }),

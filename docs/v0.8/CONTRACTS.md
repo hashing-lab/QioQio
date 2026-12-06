@@ -82,3 +82,18 @@ Root workspace (`Cargo.toml`, `resolver = "3"`, `edition = "2024"`, `rust-versio
   1. Before formal M4 Unified Desktop UI expansion begins, first establish QioQio's overall visual direction, information architecture (IA), lightweight Design System, and shared GPUI component specification.
   2. Execute Tauri Dashboard migration, GPUI real-data wiring, and overall UI visual refinement as **one unified product design process** (avoid migrating first and rewriting UI afterward).
   3. Completely **remove Tauri dependencies** (and retire the legacy Tauri shell once parity & platform verification pass) during M4 so Tauri is never carried forward into future releases.
+
+## 7. Compliance & Anti-Abuse Redline Contract (Non-Negotiable)
+
+QioQio strictly prohibits implementing, shipping, or enabling reverse-proxy / credential-extraction adapters for any service or subscription flow explicitly classified as abuse or a Terms of Service violation by its official vendor:
+
+1. **Antigravity Reverse Proxy Explicitly Forbidden**:
+   - NEVER reverse-proxy Google Antigravity private endpoints (e.g. `v1internal:*`), NEVER embed or reuse Antigravity's private OAuth `clientSecret`, NEVER extract Antigravity IDE/CLI local OAuth tokens or keyring sessions to expose an OpenAI/Anthropic-compatible API relay, and NEVER spoof official Antigravity client headers/fingerprints.
+   - Only official, sanctioned integration is permitted: invoking the local official `agy acp` protocol directly under `Integrations -> ACP Coding Agents` (`acp:antigravity`).
+2. **Other Explicitly Prohibited Abuse Patterns**:
+   - **Subscription-to-API Reverse Proxying / Account Pooling**: Turning personal coding/chat subscriptions (Antigravity, Claude Code subscription OAuth, Cursor, ZCode, WorkBuddy, etc.) into third-party API relays or multi-user shared token pools.
+   - **Local Client Credential / Session Theft**: Reading or decrypting third-party desktop/CLI local SQLite databases, encrypted credential stores, or private session files to replay requests outside the official client.
+   - **Embedded Secret / Client Spoofing**: Hardcoding third-party official client secrets or MITM-tampering with official login/token exchange flows.
+3. **Desktop UI Presentation Rule**:
+   - In `Resources -> Providers & Accounts` (Provider templates & Subscription Accounts), abuse-blocked reverse-proxy entries (including Antigravity reverse proxy and analogous vendor-prohibited subscription relays) MUST be rendered in a permanent **`disabled`** state with hover tooltip **`QioQio 不支持滥用`**.
+   - They MUST NOT be clickable, configurable, or bypassable via UI flags or hidden settings.

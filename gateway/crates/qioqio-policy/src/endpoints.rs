@@ -816,8 +816,8 @@ mod tests {
     fn route_def(path: &str, methods: &[&str], protocols: &[&str]) -> EndpointRouteDef {
         EndpointRouteDef {
             path: path.into(),
-            methods: methods.iter().map(|s| s.to_string()).collect(),
-            protocols: protocols.iter().map(|s| s.to_string()).collect(),
+            methods: methods.iter().map(std::string::ToString::to_string).collect(),
+            protocols: protocols.iter().map(std::string::ToString::to_string).collect(),
             enabled: true,
         }
     }

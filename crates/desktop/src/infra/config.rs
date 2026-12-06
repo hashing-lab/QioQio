@@ -9,9 +9,35 @@ use crate::domain::{
 };
 use crate::infra::http_client::GatewayEndpointConfig;
 
+pub const UI_FONT_SIZE_MIN: f32 = 12.0;
+pub const UI_FONT_SIZE_MAX: f32 = 20.0;
+pub const UI_FONT_SIZE_DEFAULT: f32 = 15.0;
+pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 2;
+
+/// Controls what happens when the user closes the main Desktop window.
+/// Closing the UI window NEVER terminates `qioqiod`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowCloseBehavior {
+    #[default]
+    Quit,
+    HideToBackground,
+}
+
+impl WindowCloseBehavior {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quit => "Quit UI (keep qioqiod running)",
+            Self::HideToBackground => "Hide window to background",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
+    #[serde(default)]
+    pub config_schema_version: u32,
     pub theme_mode: ThemePreference,
     pub accent_hex: String,
     pub density: UiDensity,
@@ -32,6 +58,10 @@ pub struct DesktopConfig {
     pub dev_panel_open_on_start: bool,
     pub show_developer_tools: bool,
     pub use_in_memory_db: bool,
+    /// Window close behavior (`quit` vs `hide_to_background`); never stops `qioqiod`.
+    pub close_behavior: WindowCloseBehavior,
+    /// Automatically detect and start local `qioqiod` on desktop launch.
+    pub auto_start_daemon: bool,
     /// Optional live `qioqiod` Gateway Control API base URL (e.g. `http://127.0.0.1:18082`).
     pub gateway_base_url: Option<String>,
     /// Optional path to the `0600` Bearer token file for Gateway Control API (never stores raw secrets in TOML).
@@ -45,12 +75,13 @@ pub struct DesktopConfig {
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
+            config_schema_version: CURRENT_DESKTOP_CONFIG_VERSION,
             theme_mode: ThemePreference::System,
             accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,
-            font_size_ui: 13.0,
-            font_size_code: 12.5,
-            sidebar_width: 268.0,
+            font_size_ui: UI_FONT_SIZE_DEFAULT,
+            font_size_code: 14.0,
+            sidebar_width: 280.0,
             right_dock_width: 460.0,
             terminal_height: 220.0,
             diff_view_mode: DiffViewMode::Unified,
@@ -65,6 +96,8 @@ impl Default for DesktopConfig {
             dev_panel_open_on_start: false,
             show_developer_tools: false,
             use_in_memory_db: false,
+            close_behavior: WindowCloseBehavior::Quit,
+            auto_start_daemon: true,
             gateway_base_url: None,
             gateway_token_path: None,
             harness_ipc_target: None,
@@ -93,7 +126,37 @@ impl DesktopConfig {
     }
 
     pub fn default_db_path() -> PathBuf {
-        Self::desktop_home_dir().join("desktop_mock.db")
+        Self::desktop_home_dir().join("desktop.db")
+    }
+
+    /// Returns the configured UI font size clamped to the safe range (`12.0..=20.0`).
+    #[must_use]
+    pub fn clamped_ui_font_size(&self) -> f32 {
+        if self.font_size_ui.is_finite() {
+            self.font_size_ui.clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX)
+        } else {
+            UI_FONT_SIZE_DEFAULT
+        }
+    }
+
+    /// Scale multiplier relative to the legacy `13.0px` baseline (default `15.0px` => `~1.154x`).
+    #[must_use]
+    pub fn ui_scale(&self) -> f32 {
+        self.clamped_ui_font_size() / 13.0
+    }
+
+    /// Returns `true` only when `QIOQIO_DEV_MOCK=1|true|on|yes` is explicitly set,
+    /// unlocking developer-only Mock Showcase injection controls inside Developer Panel.
+    #[must_use]
+    pub fn dev_mock_enabled() -> bool {
+        std::env::var("QIOQIO_DEV_MOCK")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+            .unwrap_or(false)
     }
 
     /// Resolves live Gateway Control API settings by reading the Bearer token from
@@ -147,7 +210,19 @@ impl DesktopConfig {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed reading TOML config at {}", path.display()))?;
-        Self::from_toml_str(&raw)
+        let mut cfg = Self::from_toml_str(&raw)?;
+        if cfg.config_schema_version < CURRENT_DESKTOP_CONFIG_VERSION {
+            if (cfg.font_size_ui - 13.0).abs() < 0.01 {
+                cfg.font_size_ui = UI_FONT_SIZE_DEFAULT;
+                cfg.font_size_code = 14.0;
+            }
+            if (cfg.sidebar_width - 268.0).abs() < 0.5 {
+                cfg.sidebar_width = 280.0;
+            }
+            cfg.config_schema_version = CURRENT_DESKTOP_CONFIG_VERSION;
+            let _ = cfg.save(path);
+        }
+        Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -194,6 +269,33 @@ mod tests {
         let pretty = loaded.to_toml_string().expect("pretty toml");
         assert!(pretty.contains("theme_mode = \"light\""));
         assert!(pretty.contains("mock_stream_delay_ms = 90"));
+    }
+
+    #[test]
+    fn ui_font_size_defaults_larger_and_clamps_bounds() {
+        let mut cfg = DesktopConfig::default();
+        assert_eq!(cfg.clamped_ui_font_size(), 15.0);
+        assert!(cfg.ui_scale() > 1.15);
+
+        cfg.font_size_ui = 8.0;
+        assert_eq!(cfg.clamped_ui_font_size(), UI_FONT_SIZE_MIN);
+
+        cfg.font_size_ui = 32.0;
+        assert_eq!(cfg.clamped_ui_font_size(), UI_FONT_SIZE_MAX);
+
+        // Legacy v0 config with old 13.0 default migrates once to 15.0; explicit v2 13.0 is preserved.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy.toml");
+        fs::write(&path, "font_size_ui = 13.0\nfont_size_code = 12.5\n").unwrap();
+        let migrated = DesktopConfig::load_or_default(&path).expect("migrate legacy");
+        assert_eq!(migrated.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
+        assert_eq!(migrated.font_size_ui, 15.0);
+
+        let mut explicit_small = migrated;
+        explicit_small.font_size_ui = 13.0;
+        explicit_small.save(&path).expect("save explicit small");
+        let reloaded = DesktopConfig::load_or_default(&path).expect("reload explicit small");
+        assert_eq!(reloaded.font_size_ui, 13.0);
     }
 
     #[test]

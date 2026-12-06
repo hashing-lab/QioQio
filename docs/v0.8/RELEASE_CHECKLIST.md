@@ -1,6 +1,6 @@
 # QioQio v0.8 Unified Architecture — Release, Migration & Rollback Checklist
 
-Updated: 2026-12-05 | Branch: `main` (`origin/main` @ `git@github.com:hashing-lab/QioQio.git`)
+Updated: 2026-12-06 | Version: `0.8.0` | Branch: `main` (`origin/main` @ `git@github.com:hashing-lab/QioQio.git`)
 
 ## 1. Unified Build & Startup Verification
 
@@ -83,7 +83,7 @@ Every integrated parallel task (`B1`–`B4`, `C1`–`C4`, `D1`–`D3`) landed vi
 | Routing & Policy Rules | **Wired (`D3`)** | Live `GET /api/rules` + `PATCH /api/rules/{id}` enable/disable toggle in `SettingsTab::Gateway` |
 | Capability Approvals (Shared Approval Surface) | **Wired (`D3`)** | Live `GET /api/capabilities/approvals` + `POST .../decide` alongside Harness tool HITL |
 | Live Harness Session Attach / Switch | **Wired (`D1`/`D2`/`D3`)** | `HarnessSessionBridge` IPC + startup auto-discovery (`qioqiod-sessions.json`) + Sidebar quick-attach |
-| System Proxy Toggle / CA Install / Browser Pairing UI | **Deferred to M4 Design Gate** | Backend Control APIs remain 100% intact in `qioqio-gateway-daemon`; UI deferred to unified M4 design pass |
+| System Proxy Toggle / CA Install / Browser Pairing UI | **Wired (v0.8.0)** | System Proxy restore/re-apply/offline emergency restore + Local Root CA status/init/copy in `Settings -> Network & Service`; live `qioqiod` status + extension pairing approve/reject in `Integrations -> Browser Extension` |
 | Legacy Tauri Shell (`gateway/app/src-tauri`) | **Removed (M4.3)** | Deleted cleanly after M4.3 parity & rollback anchor `backup/pre-tauri-removal-02ff4ba`; zero `tauri`/`wry`/`tao` dependencies remain |
 
 ---
@@ -97,11 +97,12 @@ Every integrated parallel task (`B1`–`B4`, `C1`–`C4`, `D1`–`D3`) landed vi
 - `evals/v08_regression_suite.json` (`2/2`, `Pass@1 = 1.0`, ordered trajectory checks) & `evals/core_regression_suite.json` (`7/7` tasks / `14/14` trials, `Pass@1 = 1.0`): **PASS**
 - Real online native LLM streaming smoke (`qioqio-harness chat --print --output-format stream-json --provider anthropic --model glm-5.3-flash` via `open.bigmodel.cn`): **PASS** (live token-by-token `reasoning_delta` chunks + verified `final_result` `STREAM_OK`, 16 output tokens, exit 0, zero secret leakage)
 - Real Linux Wayland GPUI live launch & screenshot pipeline (`qioqiod serve --mode unified --ephemeral-ports` + `qioqio-desktop` on `wayland-0` + `spectacle -b -n -a`): **PASS** (window rendered cleanly; 1 minor inline-code paragraph right-edge wrap clipping noted for M4 design pass)
-- Real ACP live delegation (`claude-agent-acp` v0.113.0 `haiku` persistent fail→same-session-retry→pass + `pi-acp` v0.0.35 `glm-5.3` + first self-hosted bugfix `935e410`): **PASS**
+- Real ACP live delegation (**5/5 verified 2026-12-06**): `claude-agent-acp` v0.113.0 (`haiku`, 5-turn persistent fail→same-session-retry→pass), `pi-acp` v0.0.35 (`glm-5.3`), `zcode-acp-server` (`GLM-5.3-Flash`, `HARNESS_ZCODE_OK`), `agy acp` (`antigravity-acp`, `HARNESS_AGY_OK`), and `codex-acp` (`HARNESS_CODEX_OK`): **PASS**
+- Linux `qioqio-platform` native `/proc/net/tcp` + `/proc/<pid>/fd` socket-attribution parity (`qioqio-platform` 129/129): **PASS**
 
 ### Pending / Requires Target Environment Verification (Honest Disclosure)
 - [ ] **macOS Real GUI Re-Verification**: Verify Stage 1 unified top `TitleBar` + centered traffic lights (no overlap with logo/sidebar), top-left drag, native App Menu Bar (`Cmd+Q/H/W/M/,`), and Dock reopen on macOS host.
 - [ ] **macOS Real OS Keychain**: `SecurityCliKeychain` live read/write/migrate round-trip on macOS (Linux uses `FakeKeychain` / `QIOQIO_KEYCHAIN_FILE` opt-in).
 - [x] **Real Online LLM Native Streaming Smoke**: Verified live (`glm-5.3-flash` via `stream-json`, 2026-12-05). Multi-endpoint live online failover smoke remains optional (already covered end-to-end against dual loopback SSE servers).
 - [ ] **Real OS System Proxy Takeover & Rollback**: Host network proxy switch verification on macOS.
-- [ ] **Known Linux Host Test Deltas**: `qioqio-platform` `macos_resolver_live_loopback_uses_zero_ps_and_hits_caches` (Linux `netstat_calls` 2 vs 1) and `qioqio-gateway-daemon` `stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_end` (host DNS latency flake `"timeout"` vs `"dns_failed"`). Assertions intentionally left unmodified.
+- [x] **Linux Host `qioqio-platform` Socket Attribution**: Resolved natively via `/proc/net/tcp` + `/proc/<pid>/fd` (`129/129 PASS`). Only the external DNS latency flake in `qioqio-gateway-daemon` (`stage08_network_watchdog_quic_pinning_upstream_and_attribution_end_to_end`) depends on host resolver speed.

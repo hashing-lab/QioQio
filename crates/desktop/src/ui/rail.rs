@@ -53,8 +53,8 @@ pub fn render_primary_rail(
         div()
             .id(ElementId::Name(format!("rail-mode-{label}").into()))
             .cursor_pointer()
-            .w(px(34.0))
-            .h(px(34.0))
+            .w(px(38.0))
+            .h(px(38.0))
             .rounded_md()
             .flex()
             .items_center()
@@ -94,7 +94,7 @@ pub fn render_primary_rail(
             })
             .child(
                 Icon::new(icon)
-                    .size(px(16.0))
+                    .size(palette.icon(17.5))
                     .text_color(if selected {
                         palette.accent
                     } else {
@@ -107,7 +107,7 @@ pub fn render_primary_rail(
     let radii = window_corner_radii(window, cx);
 
     v_flex()
-        .w(px(48.0))
+        .w(px(54.0))
         .h_full()
         .flex_shrink_0()
         .pb_2p5()
@@ -131,11 +131,11 @@ pub fn render_primary_rail(
                     .border_color(palette.border_subtle)
                     .child(
                         div()
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(30.0))
+                            .h(px(30.0))
                             .rounded_md()
                             .overflow_hidden()
-                            .child(img(logo_path).size(px(26.0))),
+                            .child(img(logo_path).size(px(30.0))),
                     ),
             )
         })

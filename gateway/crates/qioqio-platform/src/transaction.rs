@@ -504,7 +504,7 @@ impl SystemProxyTransaction {
             socks_port: self.payload.expected_socks_port(),
         })?;
         let probe_result = startup_probe.map(|probe| probe());
-        if verify.ok && probe_result.as_ref().is_none_or(|probe| probe.is_ok()) {
+        if verify.ok && probe_result.as_ref().is_none_or(std::result::Result::is_ok) {
             self.update(|payload| {
                 payload.phase = Phase::Active.as_str().to_string();
                 payload.notes.push("verified".into());

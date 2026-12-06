@@ -74,7 +74,7 @@ fn default_version() -> u32 {
 fn default_allowed() -> Vec<String> {
     DEFAULT_ALLOWED_MODELS
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect()
 }
 fn default_entry() -> ModelEntry {
@@ -152,7 +152,7 @@ impl ModelsDocument {
         if self.allowed_models.is_empty() {
             DEFAULT_ALLOWED_MODELS.to_vec()
         } else {
-            self.allowed_models.iter().map(|s| s.as_str()).collect()
+            self.allowed_models.iter().map(String::as_str).collect()
         }
     }
 }
@@ -278,7 +278,7 @@ impl ModelSelectionStrategy {
                     .unwrap_or_else(|| DEFAULT_PROVIDER.to_string()),
                 model: DEFAULT_MODEL.to_string(),
                 source: SelectionSource::Default,
-                session_id: non_empty(input.session_id).map(|s| s.to_string()),
+                session_id: non_empty(input.session_id).map(std::string::ToString::to_string),
             },
         }
     }
@@ -308,7 +308,7 @@ impl ModelSelectionStrategy {
             }),
             model: entry.model.clone(),
             source,
-            session_id: non_empty(session_id).map(|s| s.to_string()),
+            session_id: non_empty(session_id).map(std::string::ToString::to_string),
         })
     }
 

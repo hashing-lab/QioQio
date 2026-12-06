@@ -1,10 +1,15 @@
 //! 4-layer declarative TOML profile loader (`$unset` merge) and 4-D task recommender.
 
+pub mod adaptive;
 pub mod error;
 pub mod loader;
 pub mod recommender;
 pub mod schema;
 
+pub use adaptive::{
+    AdaptiveComplexityTier, AdaptivePluginPlan, HEAVY_COORDINATION_PLUGINS,
+    SAFETY_CRITICAL_PLUGINS, classify_complexity_tier, plan_adaptive_plugins,
+};
 pub use error::{ProfileError, ProfileResult};
 pub use loader::{
     APPEND_DIRECTIVE, CORE_DEFAULTS_TOML, CliOp, CliOverrides, FiveLayerSources, LoadedProfile,

@@ -64,7 +64,7 @@ pub fn render_settings_modal(
                                 .gap_2()
                                 .child(
                                     Icon::new(LucideIcon::Settings)
-                                        .size(px(15.0))
+                                        .size(palette.icon(15.0))
                                         .text_color(palette.accent),
                                 )
                                 .child(
@@ -264,6 +264,51 @@ fn render_settings_tab_body(
                             });
                         }),
                 )
+                .child({
+                    let current_font = cfg.clamped_ui_font_size();
+                    let presets: &[(&str, f32)] = &[
+                        ("13px", 13.0),
+                        ("15px", 15.0),
+                        ("16.5px", 16.5),
+                        ("18px", 18.0),
+                    ];
+                    h_flex()
+                        .pt_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(format!("Interface Font Size ({current_font:.1}px)")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .children(presets.iter().map(|&(lbl, sz)| {
+                                    let active = (current_font - sz).abs() < 0.25;
+                                    let st_f = app_state.clone();
+                                    Button::new(ElementId::Name(
+                                        format!("modal-font-{lbl}").into(),
+                                    ))
+                                    .xsmall()
+                                    .outline()
+                                    .bg(if active {
+                                        palette.bg_row_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .label(lbl)
+                                    .on_click(move |_, _, cx| {
+                                        st_f.update(cx, |s, cx| {
+                                            s.store.set_ui_font_size(sz);
+                                            cx.notify();
+                                        });
+                                    })
+                                })),
+                        )
+                })
                 .into_any_element()
         }
         SettingsTab::Models => {
@@ -332,7 +377,7 @@ fn render_settings_tab_body(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(if live_gw.is_some() {
                                     palette.success
                                 } else {
@@ -342,7 +387,7 @@ fn render_settings_tab_body(
                         )
                         .children(live_err.map(|err| {
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.danger)
                                 .child(err)
                         }))
@@ -374,7 +419,7 @@ fn render_settings_tab_body(
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(palette.fs(11.0))
                                                 .text_color(palette.text_muted)
                                                 .child(prov.base_url),
                                         ),
@@ -424,7 +469,7 @@ fn render_settings_tab_body(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(palette.fs(10.5))
                                 .text_color(palette.text_muted)
                                 .child(coverage_note),
                         )
@@ -434,7 +479,7 @@ fn render_settings_tab_body(
                                 .map(|c| format!("${c:.4}"))
                                 .unwrap_or_else(|| "unpriced".to_owned());
                             div()
-                                .text_size(px(10.5))
+                                .text_size(palette.fs(10.5))
                                 .text_color(palette.text_secondary)
                                 .child(format!(
                                     "{} · {} req · {} in / {} out · {}",
@@ -487,7 +532,7 @@ fn render_settings_tab_body(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .child(format!("{}k ctx", m.context_limit / 1000)),
                         )
@@ -529,7 +574,7 @@ fn render_settings_tab_body(
                 )
                 .children(ctrl_err.map(|err| {
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.danger)
                         .child(err)
                 }))
@@ -557,7 +602,7 @@ fn render_settings_tab_body(
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(palette.fs(10.5))
                                 .text_color(palette.text_muted)
                                 .child(format!(
                                     "System Proxy: {:?} · Upstream: {:?}",
@@ -597,7 +642,7 @@ fn render_settings_tab_body(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(palette.fs(10.5))
                                         .text_color(palette.text_muted)
                                         .child(format!(
                                             "origin: {:?} · 24h hits: {}",
@@ -665,7 +710,7 @@ fn render_settings_tab_body(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(palette.fs(10.5))
                                         .text_color(palette.text_muted)
                                         .child(appr.side_effects_hint),
                                 ),
@@ -767,13 +812,13 @@ fn render_settings_tab_body(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_muted)
                         .child(format!("Config: {}", store.config_path.display())),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_muted)
                         .child(format!("SQLite (rusqlite): {}", store.db.path_label())),
                 )
@@ -784,7 +829,7 @@ fn render_settings_tab_body(
                         .bg(palette.bg_code)
                         .border_1()
                         .border_color(palette.border)
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_secondary)
                         .child(toml_text),
                 )

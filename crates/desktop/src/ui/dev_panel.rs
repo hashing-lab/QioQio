@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 
 use crate::domain::*;
+use crate::infra::config::DesktopConfig;
 use crate::infra::http_client::MockHttpMode;
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
@@ -44,7 +45,7 @@ pub fn render_dev_panel(
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .font_weight(if selected {
                             gpui_kit::FontWeight::SEMIBOLD
                         } else {
@@ -97,7 +98,7 @@ pub fn render_dev_panel(
 
 fn section_title(text: &str, palette: &T3Palette) -> gpui_kit::Div {
     div()
-        .text_size(px(10.0))
+        .text_size(palette.fs(10.0))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(palette.text_muted)
         .child(text.to_string())
@@ -109,68 +110,116 @@ fn render_presets_tab(
     cx: &App,
 ) -> impl IntoElement {
     let current = app_state.read(cx).store.current_preset;
+    let dev_mock = DesktopConfig::dev_mock_enabled();
+    let st_showcase = app_state.clone();
+    let st_clean = app_state.clone();
 
     v_flex()
         .w_full()
         .min_w_0()
         .gap_2()
-        .child(section_title("ONE-CLICK SCENARIO PRESETS (10)", palette))
-        .children(PresetId::ALL.into_iter().map(|preset| {
-            let active = preset == current;
-            let st = app_state.clone();
-            v_flex()
-                .id(ElementId::Name(format!("dev-preset-{preset:?}").into()))
-                .w_full()
-                .min_w_0()
-                .cursor_pointer()
-                .p_2p5()
-                .gap_0p5()
-                .rounded_lg()
-                .bg(if active {
-                    palette.accent_soft
-                } else {
-                    palette.bg_surface
-                })
-                .border_1()
-                .border_color(if active {
-                    palette.accent
-                } else {
-                    palette.border
-                })
-                .hover(|s| s.bg(palette.bg_row_hover))
-                .on_click(move |_, _, cx| {
-                    st.update(cx, |s, cx| {
-                        s.store.apply_preset(preset);
-                        cx.notify();
-                    });
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(preset.title()),
-                        )
-                        .when(active, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(palette.accent)
-                                    .child("ACTIVE"),
-                            )
-                        }),
-                )
+        .when(!dev_mock, |col| {
+            col.child(section_title("DEVELOPER MOCK DATA (LOCKED)", palette))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_xs()
                         .text_color(palette.text_muted)
-                        .child(preset.description()),
+                        .child("Launch with QIOQIO_DEV_MOCK=1 to unlock one-click Mock Showcase injection and scenario presets for UI inspection."),
                 )
-        }))
+        })
+        .when(dev_mock, |col| {
+            col.child(section_title("DEVELOPER MOCK SHOWCASE (QIOQIO_DEV_MOCK=1)", palette))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("dev-load-mock-showcase")
+                                .primary()
+                                .small()
+                                .label("Load Mock Showcase")
+                                .on_click(move |_, _, cx| {
+                                    st_showcase.update(cx, |s, cx| {
+                                        s.store.load_mock_showcase();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("dev-reset-clean")
+                                .outline()
+                                .small()
+                                .label("Reset to Clean")
+                                .on_click(move |_, _, cx| {
+                                    st_clean.update(cx, |s, cx| {
+                                        s.store.reset_to_clean_workspace();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .child(section_title("ONE-CLICK SCENARIO PRESETS (10)", palette))
+                .children(PresetId::ALL.into_iter().map(|preset| {
+                    let active = preset == current;
+                    let st = app_state.clone();
+                    v_flex()
+                        .id(ElementId::Name(format!("dev-preset-{preset:?}").into()))
+                        .w_full()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .p_2p5()
+                        .gap_0p5()
+                        .rounded_lg()
+                        .bg(if active {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_surface
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.apply_preset(preset);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(preset.title()),
+                                )
+                                .when(active, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(palette.fs(10.0))
+                                            .text_color(palette.accent)
+                                            .child("ACTIVE"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fs(11.0))
+                                .text_color(palette.text_muted)
+                                .child(preset.description()),
+                        )
+                }))
+        })
 }
 
 fn render_state_tab(
@@ -236,7 +285,7 @@ fn render_state_tab(
                                 .child(div().size(px(6.0)).rounded_full().bg(dot))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .text_color(palette.text_primary)
                                         .child(status.label()),
                                 )
@@ -711,7 +760,7 @@ fn render_layout_tab(
                 .child(section_title("QIOQIOD GATEWAY & HARNESS TRANSPORT", palette))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(if live_gw.is_some() {
                             palette.success
                         } else {
@@ -724,7 +773,7 @@ fn render_layout_tab(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(if live_session_id.is_some() {
                             palette.success
                         } else {
@@ -829,7 +878,7 @@ fn render_layout_tab(
                             } else {
                                 palette.warning
                             })
-                            .text_size(px(11.0))
+                            .text_size(palette.fs(11.0))
                             .text_color(palette.text_secondary)
                             .child(format!(
                                 "HTTP {} ({}ms) · {}",
@@ -845,7 +894,7 @@ fn render_layout_tab(
                             .bg(palette.danger_soft)
                             .border_1()
                             .border_color(palette.danger)
-                            .text_size(px(11.0))
+                            .text_size(palette.fs(11.0))
                             .text_color(palette.danger)
                             .child(err),
                     )
@@ -904,33 +953,52 @@ fn render_inspectors_tab(
                             palette,
                         ))
                         .child(
-                            Button::new("insp-sessions-scan")
-                                .outline()
-                                .xsmall()
-                                .label("Scan")
-                                .on_click(move |_, _, cx| {
-                                    st_scan_sessions.update(cx, |s, cx| {
-                                        let count = s.store.refresh_discovered_sessions();
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            format!("Found {count} hosted qioqiod sessions"),
-                                            None,
-                                        );
-                                        cx.notify();
-                                    });
-                                }),
+                            h_flex()
+                                .gap_1()
+                                .child({
+                                    let st_ws_remote = app_state.clone();
+                                    Button::new("insp-remote-ws-attach")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Attach WS")
+                                        .on_click(move |_, _, cx| {
+                                            let url = std::env::var("QIOQIO_REMOTE_WS_URL")
+                                                .unwrap_or_else(|_| "ws://127.0.0.1:8787".to_owned());
+                                            let token = std::env::var("QIOQIO_REMOTE_WS_TOKEN").ok();
+                                            st_ws_remote.update(cx, |s, cx| {
+                                                s.attach_remote_ws_session(url, token, cx);
+                                            });
+                                        })
+                                })
+                                .child(
+                                    Button::new("insp-sessions-scan")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Scan")
+                                        .on_click(move |_, _, cx| {
+                                            st_scan_sessions.update(cx, |s, cx| {
+                                                let count = s.store.refresh_discovered_sessions();
+                                                s.store.push_toast(
+                                                    ToastLevel::Info,
+                                                    format!("Found {count} hosted qioqiod sessions"),
+                                                    None,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
                         ),
                 )
                 .children(discovered_err.map(|err| {
                     div()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.danger)
                         .child(err)
                 }))
                 .when(discovered_sessions.is_empty(), |this| {
                     this.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(palette.fs(10.5))
                             .text_color(palette.text_muted)
                             .child("No hosted sessions discovered yet (click Scan when qioqiod is running)."),
                     )
@@ -952,7 +1020,7 @@ fn render_inspectors_tab(
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(format!(
@@ -962,7 +1030,7 @@ fn render_inspectors_tab(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(palette.fs(10.0))
                                         .text_color(palette.text_muted)
                                         .child(format!(
                                             "clients: {} · pending HITL: {}",
@@ -1020,7 +1088,7 @@ fn render_inspectors_tab(
                 )
                 .children(live_usage_err.map(|err| {
                     div()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.danger)
                         .child(err)
                 }))
@@ -1030,7 +1098,7 @@ fn render_inspectors_tab(
                     let tout: u64 = report.buckets.iter().map(|b| b.tokens_out).sum();
                     this.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(palette.fs(10.5))
                             .text_color(palette.text_secondary)
                             .child(format!(
                                 "buckets: {} · reqs: {} · tokens: {} in / {} out",
@@ -1055,7 +1123,7 @@ fn render_inspectors_tab(
                         .map(|l| format!("{l:.0}ms"))
                         .unwrap_or_else(|| "-".to_owned());
                     div()
-                        .text_size(px(10.0))
+                        .text_size(palette.fs(10.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(format!(
@@ -1083,7 +1151,7 @@ fn render_inspectors_tab(
                                 .gap_1p5()
                                 .child(
                                     Icon::new(LucideIcon::Database)
-                                        .size(px(12.0))
+                                        .size(palette.icon(12.0))
                                         .text_color(palette.accent),
                                 )
                                 .child(section_title("SQLITE (RUSQLITE WAL)", palette)),
@@ -1119,7 +1187,7 @@ fn render_inspectors_tab(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_secondary)
                         .child(format!(
                             "projects: {} · threads: {} · items: {} · diffs: {} (mode: {})",
@@ -1132,14 +1200,14 @@ fn render_inspectors_tab(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(palette.fs(10.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(db.path_label),
                 )
                 .children(db.recent_queries.into_iter().take(4).map(|q| {
                     div()
-                        .text_size(px(10.0))
+                        .text_size(palette.fs(10.0))
                         .text_color(palette.text_muted)
                         .child(format!("[{}] {} — {}", q.timestamp, q.operation, q.detail))
                 })),
@@ -1192,7 +1260,7 @@ fn render_inspectors_tab(
                         .p_2()
                         .rounded_md()
                         .bg(palette.bg_code)
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.text_secondary)
                         .child(toml_preview),
                 ),
@@ -1212,7 +1280,7 @@ fn render_inspectors_tab(
                 ))
                 .children(http_traces.into_iter().take(5).map(|tr| {
                     div()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.text_secondary)
                         .child(format!(
                             "[{}] {} {} -> {} ({}ms) {}",
@@ -1258,7 +1326,7 @@ fn render_inspectors_tab(
                     };
                     h_flex()
                         .gap_1p5()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .child(div().text_color(palette.text_muted).child(entry.timestamp))
                         .child(div().text_color(lvl_color).child(entry.level))
                         .child(

@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::domain::{RightDockTab, ToastLevel};
 use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
-use crate::theme::{T3Palette, apply_t3_theme_resolved};
+use crate::theme::{T3Palette, apply_t3_theme_resolved, apply_ui_font_size, rem_size_for_ui_font};
 use crate::ui::approvals_drawer::render_approvals_drawer;
 use crate::ui::chat_header::render_chat_header;
 use crate::ui::command_palette::render_command_palette;
@@ -124,6 +124,7 @@ pub struct DesktopShell {
     provider_key_input: Entity<InputState>,
     dry_run_model_input: Entity<InputState>,
     last_applied_dark: Option<bool>,
+    last_applied_font_size: Option<f32>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -147,7 +148,7 @@ impl DesktopShell {
                 .placeholder("Run shell command (git status, cargo check, ls, clear)...")
         });
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search threads, actions, or mock presets...")
+            InputState::new(window, cx).placeholder("Search threads, actions, or paste Git URL...")
         });
         let commit_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -289,6 +290,7 @@ impl DesktopShell {
             provider_key_input,
             dry_run_model_input,
             last_applied_dark: None,
+            last_applied_font_size: None,
             _subscriptions: subs,
         }
     }
@@ -313,12 +315,19 @@ impl Render for DesktopShell {
             .config
             .theme_mode
             .resolve_dark(system_is_dark);
-        if self.last_applied_dark != Some(resolved_dark) {
+        let font_size_ui = self.app_state.read(cx).store.config.clamped_ui_font_size();
+        let theme_changed = self.last_applied_dark != Some(resolved_dark);
+        if theme_changed {
             self.last_applied_dark = Some(resolved_dark);
             apply_t3_theme_resolved(resolved_dark, cx);
         }
+        if theme_changed || self.last_applied_font_size != Some(font_size_ui) {
+            self.last_applied_font_size = Some(font_size_ui);
+            apply_ui_font_size(font_size_ui, cx);
+            window.set_rem_size(rem_size_for_ui_font(font_size_ui));
+        }
         let store = &self.app_state.read(cx).store;
-        let palette = T3Palette::for_resolved_dark(resolved_dark);
+        let palette = T3Palette::for_resolved_dark(resolved_dark).with_font_size(font_size_ui);
         let primary_mode = store.primary_mode;
         let rail_open = store.rail_open;
         let sidebar_open = store.sidebar_open;
@@ -838,7 +847,7 @@ impl Render for DesktopShell {
                                         .when_some(toast.detail, |inner, detail| {
                                             inner.child(
                                                 div()
-                                                    .text_size(px(11.0))
+                                                    .text_size(palette.fs(11.0))
                                                     .text_color(palette.text_muted)
                                                     .truncate()
                                                     .child(detail),
@@ -858,7 +867,7 @@ impl Render for DesktopShell {
                                         })
                                         .child(
                                             Icon::new(LucideIcon::X)
-                                                .size(px(12.0))
+                                                .size(palette.icon(12.0))
                                                 .text_color(palette.text_muted),
                                         ),
                                 )

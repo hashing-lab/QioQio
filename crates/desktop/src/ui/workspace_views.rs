@@ -4,7 +4,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -12,6 +13,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{ThemePreference, ToastLevel, UiDensity};
+use crate::infra::config::WindowCloseBehavior;
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
 use crate::state::{AppState, IntegrationsTab, ResourcesTab, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
@@ -24,6 +26,9 @@ pub struct WorkspaceViewInputs<'a> {
     pub dry_run_model: &'a Entity<InputState>,
 }
 
+/// Mandatory hover tooltip for all vendor-prohibited / abuse-blocked proxy entries.
+pub const ANTI_ABUSE_TOOLTIP: &str = "QioQio 不支持滥用";
+
 struct ProviderTemplate {
     label: &'static str,
     id: &'static str,
@@ -31,6 +36,7 @@ struct ProviderTemplate {
     base_url: &'static str,
     protocol: &'static str,
     local: bool,
+    abuse_blocked: bool,
 }
 
 const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
@@ -41,6 +47,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.anthropic.com",
         protocol: "anthropic",
         local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "OpenAI",
@@ -49,6 +56,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.openai.com/v1",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "DeepSeek",
@@ -57,6 +65,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.deepseek.com/v1",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "Gemini",
@@ -65,6 +74,43 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "BigModel",
+        id: "bigmodel-glm",
+        name: "BigModel (GLM Official)",
+        base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "OpenRouter",
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Moonshot",
+        id: "moonshot",
+        name: "Moonshot (Kimi)",
+        base_url: "https://api.moonshot.cn/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "MiniMax",
+        id: "minimax",
+        name: "MiniMax",
+        base_url: "https://api.minimax.chat/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "Ollama",
@@ -73,6 +119,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "http://127.0.0.1:11434/v1",
         protocol: "openai-compat",
         local: true,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "Custom",
@@ -81,6 +128,40 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.example.com/v1",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Antigravity (Proxy)",
+        id: "antigravity-reverse-proxy",
+        name: "Antigravity Reverse Proxy",
+        base_url: "",
+        protocol: "blocked",
+        local: false,
+        abuse_blocked: true,
+    },
+];
+
+struct BlockedAbuseChannel {
+    id: &'static str,
+    title: &'static str,
+    official_reason: &'static str,
+}
+
+const BLOCKED_ABUSE_CHANNELS: &[BlockedAbuseChannel] = &[
+    BlockedAbuseChannel {
+        id: "antigravity-reverse-proxy",
+        title: "Antigravity (Reverse Proxy)",
+        official_reason: "官方明确禁止反代私有端点或复用本地 OAuth Token；合规接入请使用 Integrations → Antigravity ACP",
+    },
+    BlockedAbuseChannel {
+        id: "claude-subscription-proxy",
+        title: "Claude Subscription (OAuth Relay)",
+        official_reason: "官方明确禁止将个人订阅 OAuth 凭证反代为第三方 API 或号池；请使用 Anthropic 官方 API Key",
+    },
+    BlockedAbuseChannel {
+        id: "local-client-credential-proxy",
+        title: "Third-Party Client Credential Proxy (Cursor / ZCode / WorkBuddy)",
+        official_reason: "禁止提取第三方客户端本地加密凭证/SQLite 或伪装官方客户端头进行 API 反代",
     },
 ];
 
@@ -145,7 +226,7 @@ fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &T3Palette) -
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.0))
+        .text_size(palette.fs(11.0))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(tint)
         .child(mono)
@@ -173,7 +254,7 @@ fn render_subnav_column<T: Copy + PartialEq + 'static>(
             div()
                 .px_2()
                 .pb_2()
-                .text_size(px(12.0))
+                .text_size(palette.fs(12.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.text_muted)
                 .child(title),
@@ -187,7 +268,7 @@ fn render_subnav_column<T: Copy + PartialEq + 'static>(
                 .px_2p5()
                 .py_1p5()
                 .rounded_md()
-                .text_size(px(13.0))
+                .text_size(palette.fs(13.0))
                 .font_weight(if selected {
                     gpui_kit::FontWeight::MEDIUM
                 } else {
@@ -221,7 +302,7 @@ fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette
         .pb_1()
         .child(
             div()
-                .text_size(px(15.0))
+                .text_size(palette.fs(15.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
                 .child(title.to_owned()),
@@ -229,7 +310,7 @@ fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette
         .when_some(subtitle, |this, sub| {
             this.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(palette.fs(12.0))
                     .text_color(palette.text_muted)
                     .child(sub.to_owned()),
             )
@@ -251,9 +332,16 @@ pub fn render_resources_view(
     let live_providers = store.live_providers.clone();
     let selected_pid = store.selected_provider_id.clone();
     let add_open = store.add_provider_open;
-    let add_tpl_idx = store
-        .add_provider_template
-        .min(PROVIDER_TEMPLATES.len().saturating_sub(1));
+    let add_tpl_idx = {
+        let clamped = store
+            .add_provider_template
+            .min(PROVIDER_TEMPLATES.len().saturating_sub(1));
+        if PROVIDER_TEMPLATES[clamped].abuse_blocked {
+            0
+        } else {
+            clamped
+        }
+    };
     let confirm_remove_pid = store.provider_confirm_remove_id.clone();
     let test_results = store.provider_test_results.clone();
     let live_subs = store.live_subscriptions.clone();
@@ -421,6 +509,25 @@ pub fn render_resources_view(
                                                         .children(
                                                             PROVIDER_TEMPLATES.iter().enumerate().map(
                                                                 |(idx, t)| {
+                                                                    if t.abuse_blocked {
+                                                                        return div()
+                                                                            .id(ElementId::Name(
+                                                                                format!("add-prov-tpl-{}", t.id).into(),
+                                                                            ))
+                                                                            .cursor_not_allowed()
+                                                                            .opacity(0.45)
+                                                                            .px_2p5()
+                                                                            .py_1()
+                                                                            .rounded_md()
+                                                                            .text_size(palette.fs(12.0))
+                                                                            .text_color(palette.text_muted)
+                                                                            .tooltip(|window, cx| {
+                                                                                Tooltip::new(ANTI_ABUSE_TOOLTIP)
+                                                                                    .build(window, cx)
+                                                                            })
+                                                                            .child(t.label)
+                                                                            .into_any_element();
+                                                                    }
                                                                     let active = idx == add_tpl_idx;
                                                                     let st_t = app_state.clone();
                                                                     let n_in = name_in.clone();
@@ -435,7 +542,7 @@ pub fn render_resources_view(
                                                                         .px_2p5()
                                                                         .py_1()
                                                                         .rounded_md()
-                                                                        .text_size(px(12.0))
+                                                                        .text_size(palette.fs(12.0))
                                                                         .bg(if active {
                                                                             palette.bg_row_active
                                                                         } else {
@@ -460,6 +567,7 @@ pub fn render_resources_view(
                                                                             });
                                                                         })
                                                                         .child(t.label)
+                                                                        .into_any_element()
                                                                 },
                                                             ),
                                                         ),
@@ -474,7 +582,7 @@ pub fn render_resources_view(
                                                                 .gap_1()
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(11.5))
+                                                                        .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
                                                                         .child("Display Name"),
                                                                 )
@@ -487,7 +595,7 @@ pub fn render_resources_view(
                                                                 .gap_1()
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(11.5))
+                                                                        .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
                                                                         .child("API Base URL"),
                                                                 )
@@ -539,7 +647,7 @@ pub fn render_resources_view(
                                     })
                                     .children(live_err.map(|err| {
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(palette.fs(12.0))
                                             .text_color(palette.danger)
                                             .child(err)
                                     }))
@@ -552,7 +660,7 @@ pub fn render_resources_view(
                                                 this.child(
                                                     div()
                                                         .py_6()
-                                                        .text_size(px(13.0))
+                                                        .text_size(palette.fs(13.0))
                                                         .text_color(palette.text_muted)
                                                         .child("No providers configured yet. Click Add Provider to register a model endpoint."),
                                                 )
@@ -620,14 +728,14 @@ pub fn render_resources_view(
                                                                     .min_w_0()
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(13.5))
+                                                                            .text_size(palette.fs(13.5))
                                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                             .text_color(palette.text_primary)
                                                                             .child(prov.display_name().to_owned()),
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(12.0))
+                                                                            .text_size(palette.fs(12.0))
                                                                             .text_color(palette.text_muted)
                                                                             .child(format!(
                                                                                 "{} · {}",
@@ -651,13 +759,13 @@ pub fn render_resources_view(
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(12.0))
+                                                                    .text_size(palette.fs(12.0))
                                                                     .text_color(palette.text_secondary)
                                                                     .child(status_text),
                                                             )
                                                             .child(
                                                                 Icon::new(LucideIcon::ChevronRight)
-                                                                    .size(px(13.0))
+                                                                    .size(palette.icon(13.0))
                                                                     .text_color(palette.text_muted),
                                                             ),
                                                     )
@@ -670,7 +778,7 @@ pub fn render_resources_view(
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
                                                     .child("Subscription Accounts"),
@@ -678,7 +786,7 @@ pub fn render_resources_view(
                                             .when(live_subs.is_empty(), |col| {
                                                 col.child(
                                                     div()
-                                                        .text_size(px(12.0))
+                                                        .text_size(palette.fs(12.0))
                                                         .text_color(palette.text_muted)
                                                         .child("No OAuth or subscription accounts connected."),
                                                 )
@@ -695,14 +803,14 @@ pub fn render_resources_view(
                                                             .gap_0p5()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(13.0))
+                                                                    .text_size(palette.fs(13.0))
                                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                     .text_color(palette.text_primary)
                                                                     .child(sub.label),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(12.0))
+                                                                    .text_size(palette.fs(12.0))
                                                                     .text_color(palette.text_muted)
                                                                     .child(
                                                                         sub.account_identity
@@ -712,9 +820,74 @@ pub fn render_resources_view(
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_secondary)
                                                             .child(format!("{:?}", sub.auth_status)),
+                                                    )
+                                            })),
+                                    )
+                                    // Vendor-prohibited reverse-proxy / credential-relay channels (permanently disabled)
+                                    .child(
+                                        v_flex()
+                                            .pt_3()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(palette.fs(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child("Unsupported Proxy Channels"),
+                                            )
+                                            .children(BLOCKED_ABUSE_CHANNELS.iter().map(|ch| {
+                                                h_flex()
+                                                    .id(ElementId::Name(
+                                                        format!("res-blocked-channel-{}", ch.id).into(),
+                                                    ))
+                                                    .cursor_not_allowed()
+                                                    .opacity(0.55)
+                                                    .py_2p5()
+                                                    .gap_3()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(ANTI_ABUSE_TOOLTIP)
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fs(13.0))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.text_secondary)
+                                                                    .child(ch.title),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fs(12.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(ch.official_reason),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                Button::new(ElementId::Name(
+                                                                    format!("res-blocked-btn-{}", ch.id)
+                                                                        .into(),
+                                                                ))
+                                                                .outline()
+                                                                .small()
+                                                                .disabled(true)
+                                                                .label("Disabled"),
+                                                            ),
                                                     )
                                             })),
                                     )
@@ -739,7 +912,7 @@ pub fn render_resources_view(
                                             .border_color(palette.border_subtle)
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .text_size(palette.fs(12.5))
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(palette.text_primary)
                                                     .child("Route Dry-Run"),
@@ -773,7 +946,7 @@ pub fn render_resources_view(
                                             )
                                             .children(dry_run_err.map(|err| {
                                                 div()
-                                                    .text_size(px(12.0))
+                                                    .text_size(palette.fs(12.0))
                                                     .text_color(palette.danger)
                                                     .child(err)
                                             }))
@@ -791,7 +964,7 @@ pub fn render_resources_view(
                                                     .unwrap_or_else(|| "unchanged".into());
                                                 col.child(
                                                     div()
-                                                        .text_size(px(12.0))
+                                                        .text_size(palette.fs(12.0))
                                                         .text_color(palette.text_secondary)
                                                         .child(format!(
                                                             "Decision: {} · Rule: {} · Target: {} ({}) — {}",
@@ -811,7 +984,7 @@ pub fn render_resources_view(
                                             .child(
                                                 div()
                                                     .pb_1()
-                                                    .text_size(px(13.0))
+                                                    .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
                                                     .child(format!("Routing Rules ({})", live_rules.len())),
@@ -820,7 +993,7 @@ pub fn render_resources_view(
                                                 this.child(
                                                     div()
                                                         .py_4()
-                                                        .text_size(px(13.0))
+                                                        .text_size(palette.fs(13.0))
                                                         .text_color(palette.text_muted)
                                                         .child("No routing rules loaded from qioqiod."),
                                                 )
@@ -846,14 +1019,14 @@ pub fn render_resources_view(
                                                             .gap_0p5()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(13.5))
+                                                                    .text_size(palette.fs(13.5))
                                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                     .text_color(palette.text_primary)
                                                                     .child(rule.name),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(12.0))
+                                                                    .text_size(palette.fs(12.0))
                                                                     .text_color(palette.text_muted)
                                                                     .child(format!(
                                                                         "{} · {} hits (24h)",
@@ -949,7 +1122,7 @@ pub fn render_resources_view(
                                                 .child(
                                                     div()
                                                         .pb_1()
-                                                        .text_size(px(13.0))
+                                                        .text_size(palette.fs(13.0))
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(palette.text_primary)
                                                         .child(format!(
@@ -981,13 +1154,13 @@ pub fn render_resources_view(
                                                         .border_color(palette.border_subtle)
                                                         .child(
                                                             div()
-                                                                .text_size(px(13.0))
+                                                                .text_size(palette.fs(13.0))
                                                                 .text_color(palette.text_primary)
                                                                 .child(title),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.0))
+                                                                .text_size(palette.fs(12.0))
                                                                 .text_color(palette.text_muted)
                                                                 .child(format!("{provs} · {ctx}")),
                                                         )
@@ -1063,7 +1236,7 @@ pub fn render_resources_view(
                                             .child(
                                                 div()
                                                     .pb_1()
-                                                    .text_size(px(13.0))
+                                                    .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
                                                     .child(format!(
@@ -1075,7 +1248,7 @@ pub fn render_resources_view(
                                                 this.child(
                                                     div()
                                                         .py_4()
-                                                        .text_size(px(12.5))
+                                                        .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
                                                         .child("No Gateway requests recorded yet."),
                                                 )
@@ -1130,13 +1303,13 @@ pub fn render_resources_view(
                                                     })
                                                     .child(
                                                         div()
-                                                            .text_size(px(13.0))
+                                                            .text_size(palette.fs(13.0))
                                                             .text_color(palette.text_primary)
                                                             .child(format!("{model} · {prov}")),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_muted)
                                                             .child(format!("HTTP {status} · {lat}")),
                                                     )
@@ -1184,7 +1357,7 @@ pub fn render_resources_view(
                                 .border_color(palette.border_subtle)
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(palette.fs(13.0))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .child("Request Detail"),
@@ -1298,7 +1471,7 @@ fn render_provider_inspector(
                 .border_color(palette.border_subtle)
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(palette.fs(13.0))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(prov.display_name().to_owned()),
@@ -1336,14 +1509,14 @@ fn render_provider_inspector(
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(palette.fs(12.5))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child("Enabled"),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(palette.fs(11.5))
                                         .text_color(palette.text_muted)
                                         .child(format!(
                                             "{} · {}",
@@ -1374,14 +1547,14 @@ fn render_provider_inspector(
                         .border_color(palette.border_subtle)
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(palette.fs(12.5))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child("API Key (OS Keychain)"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(palette.fs(11.5))
                                 .text_color(palette.text_muted)
                                 .child(if prov.key_stored {
                                     "Key stored in OS Keychain. Never echoed or saved to TOML."
@@ -1443,7 +1616,7 @@ fn render_provider_inspector(
                         .border_color(palette.border_subtle)
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(palette.fs(12.5))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child("Connectivity & Models"),
@@ -1489,7 +1662,7 @@ fn render_provider_inspector(
                             };
                             col.child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(palette.fs(12.0))
                                     .text_color(if res.ok {
                                         palette.success
                                     } else {
@@ -1504,13 +1677,13 @@ fn render_provider_inspector(
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(palette.fs(11.5))
                                             .text_color(palette.text_muted)
                                             .child(format!("Discovered models ({})", discovered.len())),
                                     )
                                     .children(discovered.into_iter().take(8).map(|m| {
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(palette.fs(12.0))
                                             .text_color(palette.text_secondary)
                                             .child(m)
                                     })),
@@ -1640,7 +1813,7 @@ pub fn render_integrations_view(
                         .gap_5()
                         .children(live_err.map(|err| {
                             div()
-                                .text_size(px(12.0))
+                                .text_size(palette.fs(12.0))
                                 .text_color(palette.danger)
                                 .child(err)
                         }))
@@ -1711,7 +1884,7 @@ pub fn render_integrations_view(
                                                                             .gap_2()
                                                                             .child(
                                                                                 div()
-                                                                                    .text_size(px(13.5))
+                                                                                    .text_size(palette.fs(13.5))
                                                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                                     .text_color(palette.text_primary)
                                                                                     .child(b.display_name()),
@@ -1729,7 +1902,7 @@ pub fn render_integrations_view(
                                                                                     )
                                                                                     .child(
                                                                                         div()
-                                                                                            .text_size(px(11.5))
+                                                                                            .text_size(palette.fs(11.5))
                                                                                             .text_color(palette.text_muted)
                                                                                             .child(status_text),
                                                                                     ),
@@ -1737,7 +1910,7 @@ pub fn render_integrations_view(
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(11.5))
+                                                                            .text_size(palette.fs(11.5))
                                                                             .text_color(palette.text_muted)
                                                                             .truncate()
                                                                             .child(detail_line),
@@ -1746,7 +1919,7 @@ pub fn render_integrations_view(
                                                             .child(if is_active {
                                                                 div()
                                                                     .px_2()
-                                                                    .text_size(px(12.0))
+                                                                    .text_size(palette.fs(12.0))
                                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                     .text_color(palette.accent)
                                                                     .child("Active")
@@ -1806,7 +1979,7 @@ pub fn render_integrations_view(
                                                         col.child(
                                                             div()
                                                                 .py_6()
-                                                                .text_size(px(13.0))
+                                                                .text_size(palette.fs(13.0))
                                                                 .text_color(palette.text_muted)
                                                                 .child("No external agents discovered by qioqiod yet."),
                                                         )
@@ -1835,14 +2008,14 @@ pub fn render_integrations_view(
                                                                     .gap_0p5()
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(13.5))
+                                                                            .text_size(palette.fs(13.5))
                                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                             .text_color(palette.text_primary)
                                                                             .child(agent.name),
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(12.0))
+                                                                            .text_size(palette.fs(12.0))
                                                                             .text_color(palette.text_muted)
                                                                             .child(format!(
                                                                                 "{:?}{model_note} · {}",
@@ -1867,7 +2040,7 @@ pub fn render_integrations_view(
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(12.0))
+                                                                            .text_size(palette.fs(12.0))
                                                                             .text_color(palette.text_secondary)
                                                                             .child(state_text),
                                                                     ),
@@ -1909,7 +2082,7 @@ pub fn render_integrations_view(
                                             .child(
                                                 div()
                                                     .pb_1()
-                                                    .text_size(px(13.0))
+                                                    .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
                                                     .child(format!("Discovered Skills ({})", skills.len())),
@@ -1918,7 +2091,7 @@ pub fn render_integrations_view(
                                                 col.child(
                                                     div()
                                                         .py_3()
-                                                        .text_size(px(12.5))
+                                                        .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
                                                         .child("No skills scanned yet. Click Scan Capabilities to index local SKILL.md files."),
                                                 )
@@ -1934,14 +2107,14 @@ pub fn render_integrations_view(
                                                             .justify_between()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(13.0))
+                                                                    .text_size(palette.fs(13.0))
                                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                     .text_color(palette.text_primary)
                                                                     .child(sk.name),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.5))
+                                                                    .text_size(palette.fs(11.5))
                                                                     .text_color(palette.text_muted)
                                                                     .child(sk.source_label),
                                                             ),
@@ -1949,7 +2122,7 @@ pub fn render_integrations_view(
                                                     .when(!sk.description.is_empty(), |c| {
                                                         c.child(
                                                             div()
-                                                                .text_size(px(12.0))
+                                                                .text_size(palette.fs(12.0))
                                                                 .text_color(palette.text_secondary)
                                                                 .child(sk.description),
                                                         )
@@ -1962,7 +2135,7 @@ pub fn render_integrations_view(
                                             .child(
                                                 div()
                                                     .pb_1()
-                                                    .text_size(px(13.0))
+                                                    .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
                                                     .child(format!("MCP Servers ({})", mcps.len())),
@@ -1971,7 +2144,7 @@ pub fn render_integrations_view(
                                                 col.child(
                                                     div()
                                                         .py_3()
-                                                        .text_size(px(12.5))
+                                                        .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
                                                         .child("No MCP servers detected."),
                                                 )
@@ -1988,14 +2161,14 @@ pub fn render_integrations_view(
                                                             .gap_0p5()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(13.0))
+                                                                    .text_size(palette.fs(13.0))
                                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                     .text_color(palette.text_primary)
                                                                     .child(srv.name),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(12.0))
+                                                                    .text_size(palette.fs(12.0))
                                                                     .text_color(palette.text_muted)
                                                                     .child(format!(
                                                                         "{} · {}",
@@ -2005,7 +2178,7 @@ pub fn render_integrations_view(
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_secondary)
                                                             .child(srv.connection_status),
                                                     )
@@ -2013,7 +2186,13 @@ pub fn render_integrations_view(
                                     )
                                     .into_any_element()
                             }
-                            IntegrationsTab::Browser => v_flex()
+                            IntegrationsTab::Browser => {
+                                let gw_endpoint_label = store
+                                    .http_client
+                                    .gateway_config()
+                                    .map(|ep| format!("Connected to {} · Ready for pairing", ep.base_url));
+                                let st_ext_start = app_state.clone();
+                                v_flex()
                                 .gap_4()
                                 .child(
                                     h_flex()
@@ -2025,16 +2204,45 @@ pub fn render_integrations_view(
                                             palette,
                                         ))
                                         .child(
-                                            Button::new("int-ext-refresh")
-                                                .outline()
-                                                .small()
-                                                .label("Refresh")
-                                                .on_click(move |_, _, cx| {
-                                                    st_refresh.update(cx, |s, cx| {
-                                                        s.refresh_gateway_integrations(cx);
-                                                    });
-                                                }),
+                                            h_flex()
+                                                .gap_2()
+                                                .when(gw_endpoint_label.is_none(), |row| {
+                                                    row.child(
+                                                        Button::new("int-ext-start-gw")
+                                                            .primary()
+                                                            .small()
+                                                            .label("Start qioqiod")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_ext_start.update(cx, |s, cx| {
+                                                                    s.start_or_connect_qioqiod(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("int-ext-refresh")
+                                                        .outline()
+                                                        .small()
+                                                        .label("Refresh")
+                                                        .on_click(move |_, _, cx| {
+                                                            st_refresh.update(cx, |s, cx| {
+                                                                s.refresh_gateway_integrations(cx);
+                                                            });
+                                                        }),
+                                                ),
                                         ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(12.0))
+                                        .text_color(if gw_endpoint_label.is_some() {
+                                            palette.success
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .child(gw_endpoint_label.unwrap_or_else(|| {
+                                            "qioqiod is not connected. Start qioqiod before pairing the Chrome extension.".to_owned()
+                                        })),
                                 )
                                 .child(
                                     v_flex()
@@ -2044,7 +2252,7 @@ pub fn render_integrations_view(
                                             col.child(
                                                 div()
                                                     .py_6()
-                                                    .text_size(px(13.0))
+                                                    .text_size(palette.fs(13.0))
                                                     .text_color(palette.text_muted)
                                                     .child("No pending browser extension pairing requests. Start pairing from the QioQio Chrome extension to approve here."),
                                             )
@@ -2065,7 +2273,7 @@ pub fn render_integrations_view(
                                                         .gap_0p5()
                                                         .child(
                                                             div()
-                                                                .text_size(px(13.5))
+                                                                .text_size(palette.fs(13.5))
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                 .text_color(palette.text_primary)
                                                                 .child(
@@ -2075,7 +2283,7 @@ pub fn render_integrations_view(
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.0))
+                                                                .text_size(palette.fs(12.0))
                                                                 .text_color(palette.text_muted)
                                                                 .child(sess.extension_origin),
                                                         ),
@@ -2114,7 +2322,8 @@ pub fn render_integrations_view(
                                                 )
                                         })),
                                 )
-                                .into_any_element(),
+                                .into_any_element()
+                            }
                             IntegrationsTab::Endpoints => v_flex()
                                 .gap_5()
                                 .child(flat_section_heading(
@@ -2128,7 +2337,7 @@ pub fn render_integrations_view(
                                         .child(
                                             div()
                                                 .pb_1()
-                                                .text_size(px(13.0))
+                                                .text_size(palette.fs(13.0))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(palette.text_primary)
                                                 .child(format!(
@@ -2140,7 +2349,7 @@ pub fn render_integrations_view(
                                             col.child(
                                                 div()
                                                     .py_3()
-                                                    .text_size(px(12.5))
+                                                    .text_size(palette.fs(12.5))
                                                     .text_color(palette.text_muted)
                                                     .child("No endpoints loaded from qioqiod."),
                                             )
@@ -2167,14 +2376,14 @@ pub fn render_integrations_view(
                                                         .gap_0p5()
                                                         .child(
                                                             div()
-                                                                .text_size(px(13.0))
+                                                                .text_size(palette.fs(13.0))
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                 .text_color(palette.text_primary)
                                                                 .child(ep.id.clone()),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.0))
+                                                                .text_size(palette.fs(12.0))
                                                                 .text_color(palette.text_muted)
                                                                 .child(format!(
                                                                     "{} · {}",
@@ -2264,7 +2473,7 @@ pub fn render_integrations_view(
                                             .child(
                                                 div()
                                                     .pb_1()
-                                                    .text_size(px(13.0))
+                                                    .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
                                                     .child(format!(
@@ -2277,7 +2486,7 @@ pub fn render_integrations_view(
                                                     .py_2p5()
                                                     .border_t_1()
                                                     .border_color(palette.border_subtle)
-                                                    .text_size(px(12.5))
+                                                    .text_size(palette.fs(12.5))
                                                     .text_color(palette.text_secondary)
                                                     .child(if snap.global.is_empty() {
                                                         "No global bypass hosts configured.".to_owned()
@@ -2305,7 +2514,7 @@ pub fn render_integrations_view(
                                                         .border_color(palette.border_subtle)
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.5))
+                                                                .text_size(palette.fs(12.5))
                                                                 .text_color(palette.text_primary)
                                                                 .child(format!(
                                                                     "{label} · {}",
@@ -2314,7 +2523,7 @@ pub fn render_integrations_view(
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.5))
+                                                                .text_size(palette.fs(11.5))
                                                                 .text_color(palette.text_muted)
                                                                 .child(if br.enabled {
                                                                     "Active"
@@ -2444,6 +2653,7 @@ pub fn render_settings_view(
                                     h_flex()
                                         .w_full()
                                         .min_w_0()
+                                        .items_stretch()
                                         .gap_3()
                                         .child(theme_option(
                                             "Follow System",
@@ -2466,7 +2676,7 @@ pub fn render_settings_view(
                                         ))
                                         .child(theme_option(
                                             "QioQio Cream",
-                                            "Warm paper · ink · cat-eye blue",
+                                            "Warm paper · ink · blue",
                                             rgb(0xFAF7F2).into(),
                                             rgb(0x326DA0).into(),
                                             cfg.theme_mode == ThemePreference::Light,
@@ -2481,7 +2691,7 @@ pub fn render_settings_view(
                                         ))
                                         .child(theme_option(
                                             "QioQio Midnight",
-                                            "Warm charcoal · ivory · cat-eye blue",
+                                            "Warm charcoal · ivory · blue",
                                             rgb(0x15181D).into(),
                                             rgb(0x78B4E5).into(),
                                             cfg.theme_mode == ThemePreference::Dark,
@@ -2499,6 +2709,103 @@ pub fn render_settings_view(
                                     v_flex()
                                         .border_t_1()
                                         .border_color(palette.border_subtle)
+                                        .child({
+                                            let current_font = cfg.clamped_ui_font_size();
+                                            let presets: &[(&str, f32)] = &[
+                                                ("Small", 13.0),
+                                                ("Default", 15.0),
+                                                ("Large", 16.5),
+                                                ("XL", 18.0),
+                                            ];
+                                            let st_dec = app_state.clone();
+                                            let st_inc = app_state.clone();
+                                            h_flex()
+                                                .py_3p5()
+                                                .gap_4()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(13.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child("Interface font size"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child("Scales workspace text, code blocks, and icons in real time."),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .flex_shrink_0()
+                                                        .children(presets.iter().map(|&(lbl, sz)| {
+                                                            let active = (current_font - sz).abs() < 0.25;
+                                                            let st_p = app_state.clone();
+                                                            Button::new(ElementId::Name(
+                                                                format!("set-font-preset-{lbl}").into(),
+                                                            ))
+                                                            .small()
+                                                            .outline()
+                                                            .bg(if active {
+                                                                palette.bg_row_active
+                                                            } else {
+                                                                gpui_kit::transparent_black()
+                                                            })
+                                                            .label(lbl)
+                                                            .on_click(move |_, _, cx| {
+                                                                st_p.update(cx, |s, cx| {
+                                                                    s.store.set_ui_font_size(sz);
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                        }))
+                                                        .child(
+                                                            Button::new("set-font-dec")
+                                                                .ghost()
+                                                                .small()
+                                                                .label("−")
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_dec.update(cx, |s, cx| {
+                                                                        let next = s.store.config.clamped_ui_font_size() - 0.5;
+                                                                        s.store.set_ui_font_size(next);
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .min_w(px(44.0))
+                                                                .text_center()
+                                                                .text_size(palette.fs(12.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(format!("{current_font:.1}px")),
+                                                        )
+                                                        .child(
+                                                            Button::new("set-font-inc")
+                                                                .ghost()
+                                                                .small()
+                                                                .label("+")
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_inc.update(cx, |s, cx| {
+                                                                        let next = s.store.config.clamped_ui_font_size() + 0.5;
+                                                                        s.store.set_ui_font_size(next);
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
+                                        })
                                         .child(setting_toggle_row(
                                             "Compact thread rows",
                                             "Show denser vertical spacing in the Workspace sidebar.",
@@ -2524,6 +2831,42 @@ pub fn render_settings_view(
                                                     cx.notify();
                                                 });
                                             },
+                                        ))
+                                        .child(setting_toggle_row(
+                                            "Hide window on close",
+                                            "Keep UI process alive in background when closing the window (closing UI never stops qioqiod).",
+                                            "set-view-close-behavior",
+                                            cfg.close_behavior == WindowCloseBehavior::HideToBackground,
+                                            palette,
+                                            {
+                                                let st_close = app_state.clone();
+                                                move |v, cx| {
+                                                    st_close.update(cx, |s, cx| {
+                                                        s.store.set_close_behavior(if v {
+                                                            WindowCloseBehavior::HideToBackground
+                                                        } else {
+                                                            WindowCloseBehavior::Quit
+                                                        });
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            },
+                                        ))
+                                        .child(setting_toggle_row(
+                                            "Auto-start local qioqiod on launch",
+                                            "Automatically connect or launch the local unified daemon for multi-turn sessions and Gateway.",
+                                            "set-view-auto-daemon",
+                                            cfg.auto_start_daemon,
+                                            palette,
+                                            {
+                                                let st_auto = app_state.clone();
+                                                move |v, cx| {
+                                                    st_auto.update(cx, |s, cx| {
+                                                        s.store.set_auto_start_daemon(v);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            },
                                         )),
                                 )
                                 .into_any_element(),
@@ -2540,7 +2883,7 @@ pub fn render_settings_view(
                                         .child(
                                             div()
                                                 .pb_1()
-                                                .text_size(px(13.0))
+                                                .text_size(palette.fs(13.0))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(palette.text_primary)
                                                 .child(format!(
@@ -2556,7 +2899,7 @@ pub fn render_settings_view(
                                                         .py_4()
                                                         .border_t_1()
                                                         .border_color(palette.border_subtle)
-                                                        .text_size(px(12.5))
+                                                        .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
                                                         .child("No completed approval decisions recorded in this session."),
                                                 )
@@ -2575,20 +2918,20 @@ pub fn render_settings_view(
                                                             .gap_0p5()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(13.0))
+                                                                    .text_size(palette.fs(13.0))
                                                                     .text_color(palette.text_primary)
                                                                     .child(format!("Harness · {tool}")),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(12.0))
+                                                                    .text_size(palette.fs(12.0))
                                                                     .text_color(palette.text_muted)
                                                                     .child(format!("{tier:?} · {preview}")),
                                                             ),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_secondary)
                                                             .child(dec.label()),
                                                     )
@@ -2606,7 +2949,7 @@ pub fn render_settings_view(
                                                         .gap_0p5()
                                                         .child(
                                                             div()
-                                                                .text_size(px(13.0))
+                                                                .text_size(palette.fs(13.0))
                                                                 .text_color(palette.text_primary)
                                                                 .child(format!(
                                                                     "Gateway · {}",
@@ -2615,14 +2958,14 @@ pub fn render_settings_view(
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(12.0))
+                                                                .text_size(palette.fs(12.0))
                                                                 .text_color(palette.text_muted)
                                                                 .child(appr.side_effects_hint),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(12.0))
+                                                        .text_size(palette.fs(12.0))
                                                         .text_color(palette.text_secondary)
                                                         .child(appr.status),
                                                 )
@@ -2661,14 +3004,14 @@ pub fn render_settings_view(
                                                     .gap_0p5()
                                                     .child(
                                                         div()
-                                                            .text_size(px(13.5))
+                                                            .text_size(palette.fs(13.5))
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(palette.text_primary)
                                                             .child("System Proxy Takeover"),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_muted)
                                                             .child(proxy_summary),
                                                     ),
@@ -2748,6 +3091,83 @@ pub fn render_settings_view(
                                                     ),
                                             ),
                                     )
+                                    .child({
+                                        let ca_status = crate::infra::service::inspect_local_ca_status();
+                                        let ca_path_str = ca_status.cert_path.display().to_string();
+                                        let ca_path_copy = ca_path_str.clone();
+                                        let st_ca_init = app_state.clone();
+                                        let st_ca_copy = app_state.clone();
+                                        v_flex()
+                                            .py_3p5()
+                                            .gap_3()
+                                            .border_b_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(13.5))
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_primary)
+                                                            .child("Local Gateway Root CA"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(12.0))
+                                                            .text_color(if ca_status.initialized {
+                                                                palette.success
+                                                            } else {
+                                                                palette.text_muted
+                                                            })
+                                                            .child(if ca_status.initialized {
+                                                                format!("Initialized · {ca_path_str}")
+                                                            } else {
+                                                                format!("Not initialized · Expected at {ca_path_str}")
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("set-net-ca-init")
+                                                            .outline()
+                                                            .small()
+                                                            .label(if ca_status.initialized {
+                                                                "Verify / Re-check CA"
+                                                            } else {
+                                                                "Initialize Local CA"
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                st_ca_init.update(cx, |s, cx| {
+                                                                    s.init_local_ca(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("set-net-ca-copy")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Copy CA Path")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        ca_path_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                st_ca_copy.update(cx, |s, cx| {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Info,
+                                                                        "CA path copied",
+                                                                        Some(ca_path_copy.clone()),
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                    })
                                     .into_any_element()
                             }
                             SettingsTab::GitWorktrees => v_flex()
@@ -2787,24 +3207,135 @@ pub fn render_settings_view(
                                             palette,
                                         ))
                                         .child(
-                                            Button::new("set-diag-run")
-                                                .outline()
-                                                .small()
-                                                .label(if diag_running {
-                                                    "Running…"
-                                                } else {
-                                                    "Run Diagnostics"
+                                            h_flex()
+                                                .gap_2()
+                                                .child({
+                                                    let st_doc = app_state.clone();
+                                                    Button::new("set-diag-doctor")
+                                                        .outline()
+                                                        .small()
+                                                        .label("Run Harness Doctor")
+                                                        .on_click(move |_, _, cx| {
+                                                            st_doc.update(cx, |s, cx| {
+                                                                s.run_harness_doctor(cx);
+                                                            });
+                                                        })
                                                 })
-                                                .on_click(move |_, _, cx| {
-                                                    st_diag.update(cx, |s, cx| {
-                                                        s.run_gateway_diagnostics(cx);
-                                                    });
-                                                }),
+                                                .child(
+                                                    Button::new("set-diag-run")
+                                                        .outline()
+                                                        .small()
+                                                        .label(if diag_running {
+                                                            "Running…"
+                                                        } else {
+                                                            "Run Gateway Checks"
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            st_diag.update(cx, |s, cx| {
+                                                                s.run_gateway_diagnostics(cx);
+                                                            });
+                                                        }),
+                                                ),
                                         ),
                                 )
+                                .when_some(store.live_harness_doctor_error.clone(), |col, err| {
+                                    col.child(
+                                        div()
+                                            .text_size(palette.fs(12.0))
+                                            .text_color(palette.danger)
+                                            .child(err),
+                                    )
+                                })
+                                .when_some(store.live_harness_doctor.clone(), |col, doc| {
+                                    col.child(
+                                        v_flex()
+                                            .border_t_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(flat_info_row(
+                                                "Auth Authority",
+                                                &format!(
+                                                    "{} ({} gateway providers)",
+                                                    doc.auth_authority, doc.registered_providers
+                                                ),
+                                                palette,
+                                            ))
+                                            .child(flat_info_row(
+                                                "qioqiod Daemon",
+                                                &format!(
+                                                    "{} · {} hosted sessions",
+                                                    doc.daemon_status, doc.hosted_session_count
+                                                ),
+                                                palette,
+                                            ))
+                                            .child(flat_info_row(
+                                                "ACP Adapters",
+                                                &format!(
+                                                    "{}/{} on PATH ({})",
+                                                    doc.acp_ready_count,
+                                                    doc.acp_total_count,
+                                                    doc.acp_summary
+                                                ),
+                                                palette,
+                                            )),
+                                    )
+                                })
+                                .child({
+                                    let events = store.active_thread_session_events();
+                                    v_flex()
+                                        .when(!events.is_empty(), |col| {
+                                            col.gap_1()
+                                                .pt_2()
+                                                .border_t_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(12.5))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(palette.text_primary)
+                                                        .child(format!(
+                                                            "Active Thread Event Tree ({} events)",
+                                                            events.len()
+                                                        )),
+                                                )
+                                                .children(events.into_iter().rev().take(6).map(|ev| {
+                                                    let eid = ev.event_id.clone();
+                                                    let st_rw = app_state.clone();
+                                                    h_flex()
+                                                        .py_1()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(11.5))
+                                                                .text_color(palette.text_secondary)
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "[{}] {}",
+                                                                    ev.kind, ev.preview
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new(ElementId::Name(
+                                                                format!("ev-rewind-{}", ev.event_id).into(),
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Rewind here")
+                                                            .on_click(move |_, _, cx| {
+                                                                let target = eid.clone();
+                                                                st_rw.update(cx, |s, cx| {
+                                                                    s.store.rewind_active_thread_to_event(&target);
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                        )
+                                                }))
+                                        })
+                                })
                                 .children(diag_err.map(|err| {
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(palette.fs(12.0))
                                         .text_color(palette.danger)
                                         .child(err)
                                 }))
@@ -2825,14 +3356,14 @@ pub fn render_settings_view(
                                                             .gap_0p5()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(13.0))
+                                                                    .text_size(palette.fs(13.0))
                                                                     .text_color(palette.text_primary)
                                                                     .child(chk.title),
                                                             )
                                                             .when_some(chk.detail, |c, d| {
                                                                 c.child(
                                                                     div()
-                                                                        .text_size(px(11.5))
+                                                                        .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
                                                                         .child(d),
                                                                 )
@@ -2840,7 +3371,7 @@ pub fn render_settings_view(
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(palette.fs(12.0))
                                                             .text_color(if chk.ok {
                                                                 palette.success
                                                             } else {
@@ -2896,13 +3427,13 @@ fn detail_kv(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement 
         .gap_0p5()
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(palette.fs(11.5))
                 .text_color(palette.text_muted)
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(palette.fs(12.5))
                 .text_color(palette.text_primary)
                 .child(value.to_owned()),
         )
@@ -2918,13 +3449,13 @@ fn flat_info_row(label: &str, value: &str, palette: &T3Palette) -> impl IntoElem
         .border_color(palette.border_subtle)
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(palette.fs(13.0))
                 .text_color(palette.text_primary)
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(palette.fs(12.0))
                 .text_color(palette.text_muted)
                 .child(value.to_owned()),
         )
@@ -2949,13 +3480,13 @@ fn setting_toggle_row(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(palette.fs(13.5))
                         .text_color(palette.text_primary)
                         .child(title.to_owned()),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(palette.fs(12.0))
                         .text_color(palette.text_muted)
                         .child(subtitle.to_owned()),
                 ),
@@ -2972,13 +3503,13 @@ fn metric_col(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement
         .gap_0p5()
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(palette.fs(11.5))
                 .text_color(palette.text_muted)
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .text_size(px(18.0))
+                .text_size(palette.fs(18.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
                 .child(value.to_owned()),
@@ -3021,7 +3552,7 @@ fn theme_option(
                 .items_center()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(palette.fs(13.0))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .child(title.to_owned()),
@@ -3049,8 +3580,34 @@ fn theme_option(
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(palette.fs(12.0))
                 .text_color(palette.text_muted)
                 .child(subtitle.to_owned()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anti_abuse_redlines_block_antigravity_reverse_proxy() {
+        assert_eq!(ANTI_ABUSE_TOOLTIP, "QioQio 不支持滥用");
+        assert!(
+            PROVIDER_TEMPLATES
+                .iter()
+                .any(|t| t.id == "antigravity-reverse-proxy" && t.abuse_blocked),
+            "Antigravity reverse-proxy template must remain disabled"
+        );
+        assert!(
+            BLOCKED_ABUSE_CHANNELS
+                .iter()
+                .any(|c| c.id == "antigravity-reverse-proxy"),
+            "Antigravity reverse-proxy must be listed in blocked channels"
+        );
+        assert!(
+            !PROVIDER_TEMPLATES[0].abuse_blocked,
+            "default provider template must remain a compliant API provider"
+        );
+    }
 }

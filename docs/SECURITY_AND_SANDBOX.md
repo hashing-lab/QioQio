@@ -105,3 +105,24 @@
 3. **`run_local_sandboxed_pty` 在 `ctx.sandbox == None` 时的默认配置**：正常经由 `HarnessEngine` 运行时，`ToolContext.sandbox` 始终挂载当前 Profile 的 `SandboxProvider`（含完整 `network_mode` 与 `fail_closed` 配置）；若在脱离引擎的裸调用或单元测试中 `ctx.sandbox` 为 `None`，`BashPtyTool` 会使用 `LocalSandboxConfig::default()` 调用 `run_local_sandboxed_pty`。
 4. **`path_guard` TOCTOU 与标量键作用域**：`crates/plugins/src/m10_safety_guard/path_guard.rs` 仅针对结构化文件工具的标量路径键（`path`、`file_path`、`cwd`、`dir`）及 `apply_patch` 补丁头执行前置校验；用户态 `canonicalize_with_nonexistent_tail` 与实际系统调用之间存在固有 TOCTOU 窗口，由底层 OS 沙箱目录写/读边界兜底防逃逸。
 5. **`M10` 分层脱敏阈值（`.env* >= 8` vs 显式高置信秘密 `>= 4`）**：`collect_workspace_env_secrets` 与 `add_literals` 对 `.env*`/环境自动猜测保留 `>= 8` 字符阈值以避免误报，而 `/seed`、`/login` 与 `credentials.toml` 等显式高置信来源经 `register_explicit_secrets` 支持 `>= 4` 字符短秘密脱敏（排除 `true`/`false`/`null`/`none`）。
+
+---
+
+## 六、合规与反滥用红线（Anti-Abuse Redlines）
+
+QioQio 明确拒绝任何官方服务条款（ToS）明文禁止或明确认定为滥用/封号风险的反代、伪装与凭证提取机制。以下红线对 Gateway、Harness 与 Desktop 全仓强制生效，不得以任何开关、插件或“实验模式”绕过：
+
+### 6.1 官方明确认定为滥用的禁止情形
+
+| 类别 | 明确禁止的行为 | 官方滥用/风控性质 | 合规替代方案 |
+|---|---|---|---|
+| **Antigravity 反代（绝对禁止）** | 反代 Antigravity 私有端点（如 `v1internal:*`）、硬编码官方嵌入式 `clientSecret`、提取 `~/.gemini/antigravity*` 或系统 Keyring 中的私有 OAuth Token 对外暴露为通用 API 中转 | 官方明确认定为滥用并触发账号封禁（ToS 违规 + 非法客户端冒充） | 仅通过官方公开协议 `agy acp`（`acp:antigravity`）本地直连官方 CLI |
+| **订阅账号转 API 反代 / 号池** | 将 Claude Code 个人订阅 OAuth、ChatGPT/Antigravity 等个人订阅额度通过反代包装成第三方 API 端点、多用户共享池或商业转售通道 | 违反各厂商订阅条款与自动化滥用政策，存在封号风险 | 使用官方 API Key（如 Anthropic/OpenAI/Gemini/BigModel 官方 API）或厂商明确允许的标准授权方式 |
+| **第三方客户端本地凭证窃取** | 解析/解密 Cursor、ZCode、WorkBuddy、Claude CLI 等第三方客户端本地 SQLite、加密凭证文件或私有会话缓存用于绕过官方客户端重放请求 | 违背 ToS 的未授权凭据提取与客户端逆向重放 | 使用厂商官方开放协议（ACP / 官方 API Key） |
+| **伪造官方客户端与认证劫持** | 伪造官方桌面端/CLI 请求头与 TLS 指纹以绕过调用限制，或 MITM 篡改官方登录授权流 | 明确的反风控绕过与协议滥用行为 | 严格保持官方客户端原生通信链路 |
+
+### 6.2 Desktop UI 强制约束
+
+- 在 `qioqio-desktop` 的 **Resources → Providers & Accounts**（包含 `Add Provider` 模板栏与 `Subscription Accounts` 受限项列表）中，Antigravity 反代及其他官方明确认定为滥用的订阅反代项**保留入口可见，但强制处于 `disabled` 状态**。
+- 鼠标悬停（hover）时统一提示：**`QioQio 不支持滥用`**，且不提供任何启用、配置或绕过按钮。
+- 合法的本地官方协议通道（如 `Integrations → ACP Coding Agents` 中的 `Antigravity ACP` / `agy acp`）与上述反代红线严格区隔，保持正常可用。

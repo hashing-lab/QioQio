@@ -84,7 +84,7 @@ pub fn render_surface_picker(
                                     .gap_2p5()
                                     .child(
                                         Icon::new(icon)
-                                            .size(px(14.0))
+                                            .size(palette.icon(14.0))
                                             .text_color(palette.text_muted),
                                     )
                                     .child(
@@ -106,7 +106,7 @@ pub fn render_surface_picker(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(10.0))
+                                    .text_size(palette.fs(10.0))
                                     .text_color(palette.text_muted)
                                     .child(key),
                             )

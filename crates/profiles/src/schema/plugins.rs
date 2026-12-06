@@ -11,6 +11,10 @@ pub struct PluginsConfig {
     #[serde(default)]
     pub enabled: Vec<String>,
     pub disable_scaffolds: bool,
+    /// M6 Adaptive Harness: when true, dynamically narrows active plugins by task complexity
+    /// while always preserving safety/sandbox boundaries and cache hygiene.
+    #[serde(default)]
+    pub adaptive_routing: bool,
     pub max_stop_retries: usize,
     pub config: PluginConfigs,
 }
@@ -23,6 +27,7 @@ impl Default for PluginsConfig {
                 .map(|id| (*id).to_owned())
                 .collect(),
             disable_scaffolds: false,
+            adaptive_routing: false,
             max_stop_retries: 3,
             config: PluginConfigs::default(),
         }

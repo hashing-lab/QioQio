@@ -11,7 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use qioqio_contract::{ExternalMcpServerConfig, PluginLifecycleState, PluginRecord};
@@ -2089,6 +2091,7 @@ fn scan_codex(
     (record, skills, mcps)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -2107,6 +2110,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn tcc_protected_roots(home_dir: &Path) -> Vec<PathBuf> {
     const PROTECTED_SUBS: &[&str] = &[
         "Desktop",
@@ -2129,6 +2133,7 @@ fn tcc_protected_roots(home_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_path_in_roots(candidate: &Path, roots: &[PathBuf]) -> bool {
     let norm = normalize_lexical(candidate);
     roots
@@ -2136,6 +2141,7 @@ fn is_path_in_roots(candidate: &Path, roots: &[PathBuf]) -> bool {
         .any(|root| norm == *root || norm.starts_with(root))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn symlink_targets_tcc_dir(path: &Path, home_dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;

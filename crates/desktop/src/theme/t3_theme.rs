@@ -1,13 +1,15 @@
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, px, rgb, rgba};
+use gpui_kit::{App, Hsla, Pixels, px, rgb, rgba};
 
 use crate::domain::{SessionStatus, ThemePreference};
+use crate::infra::config::{UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
 use crate::infra::syntax::TokenScope;
 use crate::infra::terminal::TerminalColor;
 
 #[derive(Clone, Copy, Debug)]
 pub struct T3Palette {
     pub is_dark: bool,
+    pub ui_scale: f32,
     pub bg_canvas: Hsla,
     pub bg_sidebar: Hsla,
     pub bg_titlebar: Hsla,
@@ -56,12 +58,37 @@ impl T3Palette {
         }
     }
 
+    /// Applies the user's configured UI font size (`12.0..=20.0`) as the global scale factor.
+    #[must_use]
+    pub fn with_font_size(mut self, font_size_ui: f32) -> Self {
+        let clamped = if font_size_ui.is_finite() {
+            font_size_ui.clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX)
+        } else {
+            UI_FONT_SIZE_DEFAULT
+        };
+        self.ui_scale = clamped / 13.0;
+        self
+    }
+
+    /// Scales a baseline font size (`13.0px` reference) by the active UI font size setting.
+    #[must_use]
+    pub fn fs(&self, base_px: f32) -> Pixels {
+        px(((base_px * self.ui_scale) * 2.0).round() / 2.0)
+    }
+
+    /// Scales a baseline icon size with a crisp `1.12x` readability boost over the font scale.
+    #[must_use]
+    pub fn icon(&self, base_px: f32) -> Pixels {
+        px((base_px * self.ui_scale * 1.12).round())
+    }
+
     /// QioQio Midnight (Warm Native Tech default dark theme):
     /// warm ink-charcoal canvas `#15181D`, `#191C21` rail/sidebar, `#20242B` surface,
     /// `#F3ECE3` ivory primary text, `#78B4E5` cat-eye blue primary accent.
     pub fn dark() -> Self {
         Self {
             is_dark: true,
+            ui_scale: UI_FONT_SIZE_DEFAULT / 13.0,
             bg_canvas: rgb(0x15181D).into(),
             bg_sidebar: rgb(0x191C21).into(),
             bg_titlebar: rgb(0x191C21).into(),
@@ -104,6 +131,7 @@ impl T3Palette {
     pub fn light() -> Self {
         Self {
             is_dark: false,
+            ui_scale: UI_FONT_SIZE_DEFAULT / 13.0,
             bg_canvas: rgb(0xFAF7F2).into(),
             bg_sidebar: rgb(0xF1ECE5).into(),
             bg_titlebar: rgb(0xF1ECE5).into(),
@@ -216,6 +244,34 @@ fn ansi_index_color(idx: u8) -> Hsla {
         _ => 0xd4d4d8,
     };
     rgb(hex).into()
+}
+
+/// Updates `gpui-kit`'s global `Theme` font sizes to match the configured UI font size.
+pub fn apply_ui_font_size(font_size_ui: f32, cx: &mut App) {
+    let clamped = if font_size_ui.is_finite() {
+        font_size_ui.clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX)
+    } else {
+        UI_FONT_SIZE_DEFAULT
+    };
+    let mono = (clamped - 1.0).max(11.0);
+    Theme::update(cx, |theme| {
+        theme.font_size = px(clamped);
+        theme.mono_font_size = px(mono);
+    });
+}
+
+/// Computes the gentle GPUI `window.set_rem_size(...)` value for `font_size_ui` so built-in
+/// `gpui-kit` controls and `.text_xs()`/`.text_sm()` scale cleanly without bloating fixed panels.
+#[must_use]
+pub fn rem_size_for_ui_font(font_size_ui: f32) -> Pixels {
+    let clamped = if font_size_ui.is_finite() {
+        font_size_ui.clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX)
+    } else {
+        UI_FONT_SIZE_DEFAULT
+    };
+    let scale = clamped / 13.0;
+    let gentle_rem = (16.0 * (1.0 + (scale - 1.0) * 0.7)).clamp(14.5, 22.0);
+    px((gentle_rem * 2.0).round() / 2.0)
 }
 
 /// Synchronizes `gpui-kit 0.11.0`'s native global `Theme` tokens with QioQio Midnight

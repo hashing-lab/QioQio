@@ -42,12 +42,13 @@ impl NativeStreamObserver {
         (Arc::new(ObservedSession::new(session, tx)), Self(rx))
     }
 
-    pub(crate) async fn forward(
+    pub(crate) async fn forward_with_persisted(
         mut self,
         mut finished: oneshot::Receiver<()>,
         redactor: &SecretRedactor,
         safety_redactor: &Redactor,
         mut emit: impl FnMut(EventId, ModelStreamUpdate) -> Result<()>,
+        mut on_persisted: impl FnMut(EventEnvelope) -> Result<()>,
     ) -> Result<()> {
         let mut previews = StreamPreviews::default();
         loop {
@@ -68,7 +69,9 @@ impl NativeStreamObserver {
                         emit(request_id, update)?;
                     }
                 }
-                Some(SessionObservation::Persisted(_)) => {}
+                Some(SessionObservation::Persisted(env)) => {
+                    on_persisted(env)?;
+                }
                 None => return Ok(()),
             }
         }

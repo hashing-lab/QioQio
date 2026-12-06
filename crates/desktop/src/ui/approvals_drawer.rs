@@ -58,14 +58,14 @@ pub fn render_approvals_drawer(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(palette.fs(13.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .child("Approvals"),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(palette.fs(12.0))
                                 .text_color(palette.text_muted)
                                 .child(format!("{total} pending")),
                         ),
@@ -99,14 +99,14 @@ pub fn render_approvals_drawer(
                             .gap_1p5()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(palette.fs(13.0))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child("No pending approvals"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(palette.fs(12.0))
                                     .text_color(palette.text_muted)
                                     .child("Harness tool confirmations and Gateway capability asks will appear here."),
                             ),
@@ -149,7 +149,7 @@ pub fn render_approvals_drawer(
                                                 } else {
                                                     LucideIcon::SquareTerminal
                                                 })
-                                                .size(px(13.0))
+                                                .size(palette.icon(13.0))
                                                 .text_color(if is_high {
                                                     palette.danger
                                                 } else {
@@ -158,7 +158,7 @@ pub fn render_approvals_drawer(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(palette.fs(11.5))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(if is_high {
                                                         palette.danger
@@ -174,7 +174,7 @@ pub fn render_approvals_drawer(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .text_color(if is_high {
                                                 palette.danger
                                             } else {
@@ -197,13 +197,13 @@ pub fn render_approvals_drawer(
                                     .bg(palette.bg_code)
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .text_color(palette.text_muted)
                                             .child(format!("Tool: {tool_name}")),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(palette.fs(12.0))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_primary)
                                             .child(target),
@@ -211,13 +211,13 @@ pub fn render_approvals_drawer(
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(palette.fs(12.0))
                                     .text_color(palette.text_secondary)
                                     .child(cmd),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(palette.fs(11.5))
                                     .text_color(palette.text_muted)
                                     .child(reason),
                             )
@@ -273,7 +273,7 @@ pub fn render_approvals_drawer(
                                                     ))
                                                     .flex_shrink_0()
                                                     .cursor_pointer()
-                                                    .text_size(px(11.5))
+                                                    .text_size(palette.fs(11.5))
                                                     .text_color(palette.text_muted)
                                                     .hover(|s| s.text_color(palette.accent))
                                                     .on_click(move |_, _, cx| {
@@ -299,7 +299,7 @@ pub fn render_approvals_drawer(
                                                 .child(
                                                     div()
                                                         .flex_1()
-                                                        .text_size(px(11.0))
+                                                        .text_size(palette.fs(11.0))
                                                         .text_color(palette.danger)
                                                         .child("Confirm destructive action once?"),
                                                 )
@@ -402,7 +402,7 @@ pub fn render_approvals_drawer(
                                                 format!("drw-h-jump-{cid}").into(),
                                             ))
                                             .cursor_pointer()
-                                            .text_size(px(11.5))
+                                            .text_size(palette.fs(11.5))
                                             .text_color(palette.text_muted)
                                             .hover(|s| s.text_color(palette.accent))
                                             .on_click(move |_, _, cx| {
@@ -444,12 +444,12 @@ pub fn render_approvals_drawer(
                                         .gap_1p5()
                                         .child(
                                             Icon::new(LucideIcon::Shield)
-                                                .size(px(13.0))
+                                                .size(palette.icon(13.0))
                                                 .text_color(palette.brand_mocha),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
+                                                .text_size(palette.fs(11.5))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_secondary)
                                                 .child(format!(
@@ -460,21 +460,21 @@ pub fn render_approvals_drawer(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .text_color(palette.text_muted)
                                         .child("Fail-closed TTL"),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(palette.fs(13.0))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(appr.capability_name.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(palette.fs(12.0))
                                 .text_color(palette.text_muted)
                                 .child(format!(
                                     "{} · {}",
@@ -540,7 +540,7 @@ pub fn render_approvals_drawer(
                 .border_color(palette.border_subtle)
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(palette.fs(11.5))
                         .text_color(palette.text_muted)
                         .child("Full approval audit log"),
                 )
@@ -548,7 +548,7 @@ pub fn render_approvals_drawer(
                     div()
                         .id("appr-drawer-history")
                         .cursor_pointer()
-                        .text_size(px(11.5))
+                        .text_size(palette.fs(11.5))
                         .text_color(palette.accent)
                         .on_click(move |_, _, cx| {
                             st_history.update(cx, |s, cx| {

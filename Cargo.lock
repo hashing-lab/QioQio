@@ -6619,7 +6619,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qioqio-adapters"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -6640,7 +6640,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-capture"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ja4",
  "mitmproxy",
@@ -6653,7 +6653,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6697,7 +6697,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-contract"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6705,7 +6705,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6719,7 +6719,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-daemon"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6741,7 +6741,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-desktop"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -6778,7 +6778,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-evals"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6798,7 +6798,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-gateway"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6833,7 +6833,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-gateway-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "qioqio-contract",
  "qioqio-gateway-core",
@@ -6846,7 +6846,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-gateway-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6855,7 +6855,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-gateway-daemon"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6886,7 +6886,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-llm"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -6903,7 +6903,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-platform"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "fs2",
  "qioqio-contract",
@@ -6916,7 +6916,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-plugins"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6939,7 +6939,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-policy"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "qioqio-contract",
  "regex",
@@ -6951,7 +6951,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-profiles"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "qioqio-core",
@@ -6965,7 +6965,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-sandbox"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6984,7 +6984,7 @@ dependencies = [
 
 [[package]]
 name = "qioqio-tools"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -7007,7 +7007,7 @@ dependencies = [
 
 [[package]]
 name = "qioqiod"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "qioqio-core",
