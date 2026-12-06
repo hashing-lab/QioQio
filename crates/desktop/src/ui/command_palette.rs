@@ -85,7 +85,7 @@ pub fn render_command_palette(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::ArrowLeft)
-                                        .size(px(14.0))
+                                        .size(palette.icon(14.0))
                                         .text_color(palette.text_muted),
                                 ),
                         )
@@ -113,7 +113,7 @@ pub fn render_command_palette(
                                     div()
                                         .px_2p5()
                                         .py_1()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
                                         .child("Sources"),
@@ -189,7 +189,7 @@ pub fn render_command_palette(
                                     div()
                                         .px_2p5()
                                         .py_1()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
                                         .child("Actions"),
@@ -281,7 +281,7 @@ pub fn render_command_palette(
                                     div()
                                         .px_2p5()
                                         .py_1()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
                                         .child(if DesktopConfig::dev_mock_enabled() {
@@ -390,7 +390,7 @@ fn rich_row<F: Fn(&mut App) + 'static>(
         .child(
             div()
                 .mt_0p5()
-                .child(Icon::new(icon).size(px(14.0)).text_color(palette.text_muted)),
+                .child(Icon::new(icon).size(palette.icon(14.0)).text_color(palette.text_muted)),
         )
         .child(
             v_flex()
@@ -407,7 +407,7 @@ fn rich_row<F: Fn(&mut App) + 'static>(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(subtitle.to_string()),
@@ -427,14 +427,14 @@ fn kbd_hint(key: &str, label: &str, palette: &T3Palette) -> gpui_kit::Div {
                 .bg(palette.bg_surface_elevated)
                 .border_1()
                 .border_color(palette.border)
-                .text_size(px(10.0))
+                .text_size(palette.fs(10.0))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
                 .child(key.to_string()),
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(palette.fs(11.0))
                 .text_color(palette.text_muted)
                 .child(label.to_string()),
         )

@@ -143,11 +143,11 @@ pub fn render_chat_header(
                             this.child(
                                 div()
                                     .flex_shrink_0()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
                                     .rounded_md()
                                     .overflow_hidden()
-                                    .child(img(logo_path.clone()).size(px(22.0))),
+                                    .child(img(logo_path.clone()).size(px(26.0))),
                             )
                             .when(primary_mode == PrimaryMode::Workspace, |row| {
                                 row.child(
@@ -271,7 +271,7 @@ pub fn render_chat_header(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(13.0))
+                                    .text_size(palette.fs(13.0))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .truncate()
@@ -288,7 +288,7 @@ pub fn render_chat_header(
                             .child(div().text_xs().text_color(palette.text_muted).child("/"))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(palette.fs(13.0))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child(sub),
@@ -339,7 +339,7 @@ pub fn render_chat_header(
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(palette.fs(11.0))
                                                 .text_color(palette.text_muted)
                                                 .child("GW"),
                                         ),
@@ -364,7 +364,7 @@ pub fn render_chat_header(
                                         })
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(palette.fs(11.0))
                                                 .text_color(palette.text_muted)
                                                 .child("Proxy"),
                                         ),
@@ -398,7 +398,7 @@ pub fn render_chat_header(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::Bell)
-                                        .size(px(14.0))
+                                        .size(palette.icon(14.0))
                                         .text_color(if pending_approvals > 0 {
                                             palette.warning
                                         } else {
@@ -408,7 +408,7 @@ pub fn render_chat_header(
                                 .when(pending_approvals > 0, |this| {
                                     this.child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(palette.warning)
                                             .child(pending_approvals.to_string()),
@@ -449,7 +449,7 @@ pub fn render_chat_header(
                                     })
                                     .child(
                                         Icon::new(LucideIcon::Diff)
-                                            .size(px(14.0))
+                                            .size(palette.icon(14.0))
                                             .text_color(if diff_open {
                                                 palette.text_primary
                                             } else {
@@ -460,7 +460,7 @@ pub fn render_chat_header(
                                         this.child(
                                             h_flex()
                                                 .gap_1()
-                                                .text_size(px(11.0))
+                                                .text_size(palette.fs(11.0))
                                                 .child(
                                                     div()
                                                         .text_color(palette.diff_add_fg)
@@ -478,7 +478,7 @@ pub fn render_chat_header(
                                 Button::new("hdr-term")
                                     .ghost()
                                     .small()
-                                    .icon(Icon::new(LucideIcon::PanelBottom))
+                                    .icon(Icon::new(LucideIcon::PanelBottom).size(palette.icon(15.0)))
                                     .tooltip(term_tip)
                                     .when(terminal_open, |b| b.bg(palette.bg_row_active))
                                     .on_click(move |_, _, cx| {
@@ -495,7 +495,7 @@ pub fn render_chat_header(
                                 Button::new("hdr-surface")
                                     .ghost()
                                     .small()
-                                    .icon(Icon::new(LucideIcon::PanelRight))
+                                    .icon(Icon::new(LucideIcon::PanelRight).size(palette.icon(15.0)))
                                     .tooltip("Toggle Right Surface (Open a surface)")
                                     .when(right_dock_open, |b| b.bg(palette.bg_row_active))
                                     .on_click(move |_, _, cx| {
@@ -516,7 +516,7 @@ pub fn render_chat_header(
                                     Button::new("hdr-dev")
                                         .ghost()
                                         .small()
-                                        .icon(Icon::new(LucideIcon::Bug))
+                                        .icon(Icon::new(LucideIcon::Bug).size(palette.icon(15.0)))
                                         .tooltip(dev_tip)
                                         .when(dev_open, |b| {
                                             b.bg(palette.warning_soft).text_color(palette.warning)

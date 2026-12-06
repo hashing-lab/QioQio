@@ -82,7 +82,7 @@ pub fn render_git_modal(
                                 .gap_2()
                                 .child(
                                     Icon::new(LucideIcon::GitPullRequest)
-                                        .size(px(15.0))
+                                        .size(palette.icon(15.0))
                                         .text_color(palette.accent),
                                 )
                                 .child(
@@ -133,7 +133,7 @@ pub fn render_git_modal(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .text_color(palette.text_muted)
                                             .truncate()
                                             .child(wt_path),
@@ -193,7 +193,7 @@ pub fn render_git_modal(
                                             .px_2()
                                             .py_0p5()
                                             .rounded_md()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .border_1()
                                             .border_color(if is_cur {
                                                 palette.accent

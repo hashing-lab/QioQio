@@ -91,7 +91,7 @@ pub fn render_diff_panel(
                         .child(
                             h_flex()
                                 .gap_1()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .child(
                                     div()
                                         .text_color(palette.diff_add_fg)
@@ -223,7 +223,7 @@ pub fn render_diff_panel(
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(palette.fs(10.0))
                                         .font_weight(gpui_kit::FontWeight::BOLD)
                                         .text_color(badge_color)
                                         .child(file.status.badge()),
@@ -243,13 +243,13 @@ pub fn render_diff_panel(
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(palette.fs(10.0))
                                         .text_color(palette.diff_add_fg)
                                         .child(format!("+{}", file.added)),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(palette.fs(10.0))
                                         .text_color(palette.diff_del_fg)
                                         .child(format!("-{}", file.removed)),
                                 )
@@ -264,7 +264,7 @@ pub fn render_diff_panel(
                                         } else {
                                             palette.bg_surface
                                         })
-                                        .text_size(px(10.0))
+                                        .text_size(palette.fs(10.0))
                                         .text_color(if file.staged {
                                             palette.success
                                         } else {
@@ -385,7 +385,7 @@ fn render_diff_file_hunks(
                         .border_color(palette.border_subtle)
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(hunk.header.clone()),
@@ -432,7 +432,7 @@ fn render_diff_file_hunks(
                                 .py(px(1.0))
                                 .gap_2()
                                 .bg(bg)
-                                .text_size(px(11.5))
+                                .text_size(palette.fs(11.5))
                                 .child(
                                     div()
                                         .w(px(36.0))
@@ -496,7 +496,7 @@ fn render_diff_file_hunks(
 
                             h_flex()
                                 .w_full()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .child(
                                     h_flex()
                                         .flex_1()

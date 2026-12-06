@@ -143,7 +143,7 @@ pub fn render_composer(
         .flex_shrink_0()
         .px_6()
         .pb_3()
-        .pt_1()
+        .pt_3()
         .bg(palette.bg_canvas)
         .child(
             v_flex()
@@ -166,7 +166,7 @@ pub fn render_composer(
                             .border_color(palette.border)
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(palette.fs(10.0))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_muted)
                                     .child(format!("Queued ({})", queued.len())),
@@ -248,12 +248,12 @@ pub fn render_composer(
                                         .border_color(palette.border)
                                         .child(
                                             Icon::new(LucideIcon::FileText)
-                                                .size(px(11.0))
+                                                .size(palette.icon(11.0))
                                                 .text_color(palette.accent),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(palette.fs(11.0))
                                                 .text_color(palette.accent)
                                                 .child(chip.label),
                                         )
@@ -272,7 +272,7 @@ pub fn render_composer(
                                                 })
                                                 .child(
                                                     Icon::new(LucideIcon::X)
-                                                        .size(px(10.0))
+                                                        .size(palette.icon(10.0))
                                                         .text_color(palette.text_muted),
                                                 ),
                                         )
@@ -403,7 +403,7 @@ pub fn render_composer(
                                                 })
                                                 .child(
                                                     Icon::new(LucideIcon::Square)
-                                                        .size(px(10.5))
+                                                        .size(palette.icon(10.5))
                                                         .text_color(rgb(0xffffff)),
                                                 )
                                         } else {
@@ -432,7 +432,7 @@ pub fn render_composer(
                                                 })
                                                 .child(
                                                     Icon::new(LucideIcon::ArrowUp)
-                                                        .size(px(14.0))
+                                                        .size(palette.icon(14.0))
                                                         .text_color(send_fg),
                                                 )
                                         }),
@@ -463,12 +463,12 @@ pub fn render_composer(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::Folder)
-                                        .size(px(12.0))
+                                        .size(palette.icon(12.0))
                                         .text_color(palette.text_muted),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(palette.fs(11.5))
                                         .text_color(palette.text_muted)
                                         .child(if is_worktree {
                                             "Isolated worktree"
@@ -487,12 +487,12 @@ pub fn render_composer(
                                         .gap_1()
                                         .child(
                                             Icon::new(LucideIcon::GitBranch)
-                                                .size(px(11.5))
+                                                .size(palette.icon(11.5))
                                                 .text_color(palette.text_muted),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.5))
+                                                .text_size(palette.fs(11.5))
                                                 .text_color(palette.text_muted)
                                                 .child(branch_label),
                                         ),
@@ -539,7 +539,7 @@ fn build_model_popover(
                         div()
                             .px_2p5()
                             .py_1()
-                            .text_size(px(10.5))
+                            .text_size(palette.fs(10.5))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(palette.text_muted)
                             .child(format!("Live {} Models", active_backend.short_label())),
@@ -579,7 +579,7 @@ fn build_model_popover(
                                     .min_w_0()
                                     .child(div().w(px(12.0)).flex_shrink_0().child(if selected {
                                         Icon::new(LucideIcon::Check)
-                                            .size(px(12.0))
+                                            .size(palette.icon(12.0))
                                             .text_color(palette.accent)
                                             .into_any_element()
                                     } else {
@@ -598,7 +598,7 @@ fn build_model_popover(
                                 row.child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(10.5))
+                                        .text_size(palette.fs(10.5))
                                         .text_color(palette.text_muted)
                                         .child(grp),
                                 )
@@ -644,7 +644,7 @@ fn build_model_popover(
                                 .gap_2()
                                 .child(div().w(px(12.0)).child(if selected {
                                     Icon::new(LucideIcon::Check)
-                                        .size(px(12.0))
+                                        .size(palette.icon(12.0))
                                         .text_color(palette.accent)
                                         .into_any_element()
                                 } else {
@@ -659,14 +659,14 @@ fn build_model_popover(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .text_color(palette.text_muted)
                                         .child(m.provider),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(palette.fs(10.5))
                                 .text_color(palette.text_muted)
                                 .child(format!("{}k", m.context_limit / 1000)),
                         )
@@ -775,7 +775,7 @@ fn build_backend_popover(
                                 .child(
                                     div()
                                         .pl_3()
-                                        .text_size(px(10.5))
+                                        .text_size(palette.fs(10.5))
                                         .text_color(palette.text_muted)
                                         .truncate()
                                         .child(b.command_summary()),
@@ -784,7 +784,7 @@ fn build_backend_popover(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(10.5))
+                                .text_size(palette.fs(10.5))
                                 .text_color(if selected {
                                     palette.accent
                                 } else {
@@ -846,7 +846,7 @@ fn build_effort_popover(
                         })
                         .child(div().w(px(12.0)).child(if selected {
                             Icon::new(LucideIcon::Check)
-                                .size(px(12.0))
+                                .size(palette.icon(12.0))
                                 .text_color(palette.accent)
                                 .into_any_element()
                         } else {
@@ -924,7 +924,7 @@ fn build_mode_popover(
                         })
                         .child(div().mt_0p5().w(px(12.0)).child(if selected {
                             Icon::new(LucideIcon::Check)
-                                .size(px(12.0))
+                                .size(palette.icon(12.0))
                                 .text_color(palette.accent)
                                 .into_any_element()
                         } else {
@@ -942,7 +942,7 @@ fn build_mode_popover(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(palette.fs(10.5))
                                         .text_color(palette.text_muted)
                                         .child(desc),
                                 ),
@@ -1018,7 +1018,7 @@ fn build_context_ring_popover(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_muted)
                         .child(format!(
                             "{:.1}k / {}k tokens used",
@@ -1081,7 +1081,7 @@ fn render_composer_popup(
             div()
                 .px_2p5()
                 .py_1()
-                .text_size(px(10.5))
+                .text_size(palette.fs(10.5))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
                 .child(header),
@@ -1165,7 +1165,7 @@ fn render_composer_popup(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .child(desc),
                         ),
@@ -1244,7 +1244,7 @@ fn render_composer_popup(
                         .when_some(shortcut, |row, key| {
                             row.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(palette.fs(10.5))
                                     .text_color(palette.text_muted)
                                     .child(key),
                             )
@@ -1284,7 +1284,7 @@ fn render_composer_popup(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .child(title),
                         ),

@@ -116,7 +116,7 @@ pub fn render_terminal_drawer(
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded_sm()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .bg(if is_active {
                                     palette.bg_row_active
                                 } else {
@@ -201,7 +201,7 @@ pub fn render_terminal_drawer(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(palette.fs(10.5))
                                         .text_color(palette.text_muted)
                                         .child(
                                             pty_shell
@@ -410,7 +410,7 @@ pub fn render_terminal_drawer(
                         .children(lines.into_iter().map(|line| {
                             h_flex()
                                 .min_h(px(16.0))
-                                .text_size(px(12.0))
+                                .text_size(palette.fs(12.0))
                                 .children(line.spans.into_iter().map(|span| {
                                     let fg = palette.terminal_fg(span.fg);
                                     let mut el = div().text_color(fg).child(span.text);

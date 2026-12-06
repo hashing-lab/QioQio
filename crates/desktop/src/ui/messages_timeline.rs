@@ -342,7 +342,8 @@ pub fn render_messages_timeline(
                         })
                         .pl(if total_dots >= 2 { px(12.0) } else { px(24.0) })
                         .pr_8()
-                        .py_6()
+                        .pt_6()
+                        .pb_8()
                         .gap_5()
                         .children(items.into_iter().map(|item| {
                             div()
@@ -389,7 +390,7 @@ pub fn render_empty_hero_header(
         .gap_2()
         .child(
             div()
-                .text_size(px(26.0))
+                .text_size(palette.fs(26.0))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
                 .child(format!("What should we build in {project_name}?")),
@@ -426,7 +427,7 @@ pub fn render_empty_hero_header(
                         .bg(palette.bg_surface)
                         .border_1()
                         .border_color(palette.border)
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_muted)
                         .hover(|s| {
                             s.bg(palette.bg_surface_elevated)
@@ -617,19 +618,19 @@ fn render_user_message(
                             .border_color(palette.border)
                             .child(
                                 Icon::new(LucideIcon::FileText)
-                                    .size(px(11.0))
+                                    .size(palette.icon(11.0))
                                     .text_color(palette.accent),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(palette.fs(11.5))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.accent)
                                     .child(chip.label.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(palette.fs(10.0))
                                     .text_color(palette.text_muted)
                                     .child(chip.detail.clone()),
                             )
@@ -637,14 +638,14 @@ fn render_user_message(
                 })
                 .child(
                     div()
-                        .text_size(px(14.0))
+                        .text_size(palette.fs(14.0))
                         .text_color(palette.text_primary)
                         .child(text.to_string()),
                 )
                 .child(
                     h_flex().justify_end().child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(palette.fs(10.0))
                             .text_color(palette.text_muted)
                             .child(timestamp.to_string()),
                     ),
@@ -770,7 +771,7 @@ fn render_assistant_turn(
                                 } else {
                                     LucideIcon::ChevronRight
                                 })
-                                .size(px(13.0))
+                                .size(palette.icon(13.0))
                                 .text_color(palette.text_muted),
                             )
                             .child(
@@ -843,7 +844,7 @@ fn render_assistant_turn(
                                         } else {
                                             LucideIcon::ChevronDown
                                         })
-                                        .size(px(12.0))
+                                        .size(palette.icon(12.0))
                                         .text_color(palette.text_muted),
                                     )
                                     .child(
@@ -907,7 +908,7 @@ fn render_assistant_turn(
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_muted)
                         .child(model_id.to_string())
                         .child(format!("{:.1}s", duration_ms as f64 / 1000.0))
@@ -982,7 +983,7 @@ fn render_work_log_row(
                         .flex_1()
                         .overflow_hidden()
                         .child(div().size(px(6.0)).rounded_full().bg(status_color))
-                        .child(Icon::new(icon).size(px(12.0)).text_color(palette.text_muted))
+                        .child(Icon::new(icon).size(palette.icon(12.0)).text_color(palette.text_muted))
                         .child(
                             div()
                                 .text_xs()
@@ -991,7 +992,7 @@ fn render_work_log_row(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(entry.target.clone()),
@@ -1006,7 +1007,7 @@ fn render_work_log_row(
                             this.child(
                                 h_flex()
                                     .gap_1()
-                                    .text_size(px(11.0))
+                                    .text_size(palette.fs(11.0))
                                     .child(
                                         div()
                                             .text_color(palette.diff_add_fg)
@@ -1021,7 +1022,7 @@ fn render_work_log_row(
                         })
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(palette.fs(10.5))
                                 .text_color(palette.text_muted)
                                 .child(format!("{}ms", entry.duration_ms)),
                         ),
@@ -1036,13 +1037,13 @@ fn render_work_log_row(
                     .bg(palette.bg_code)
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(palette.fs(11.0))
                             .text_color(palette.text_secondary)
                             .child(entry.summary),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(palette.fs(11.0))
                             .text_color(palette.text_muted)
                             .child(entry.detail_output),
                     )
@@ -1090,7 +1091,7 @@ fn render_markdown_block(
                 .into_any_element()
         }
         MarkdownBlock::Paragraph { spans } => render_spans_line(spans, palette)
-            .text_size(px(14.0))
+            .text_size(palette.fs(14.0))
             .text_color(palette.text_primary)
             .into_any_element(),
         MarkdownBlock::BlockQuote { spans } => div()
@@ -1127,47 +1128,60 @@ fn render_markdown_block(
                     .child(
                         render_spans_line(item.spans, palette)
                             .flex_1()
-                            .text_size(px(14.0))
+                            .text_size(palette.fs(14.0))
                             .text_color(palette.text_primary),
                     )
             }))
             .into_any_element(),
-        MarkdownBlock::Table { headers, rows } => v_flex()
-            .rounded_lg()
-            .border_1()
-            .border_color(palette.border)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .bg(palette.bg_surface)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .children(headers.into_iter().map(|h| {
-                        div()
-                            .flex_1()
-                            .px_3()
-                            .py_1p5()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .child(h)
-                    })),
-            )
-            .children(rows.into_iter().map(|row| {
-                h_flex()
-                    .border_b_1()
-                    .border_color(palette.border_subtle)
-                    .children(row.into_iter().map(|cell| {
-                        div()
-                            .flex_1()
-                            .px_3()
-                            .py_1p5()
-                            .text_xs()
-                            .text_color(palette.text_secondary)
-                            .child(cell)
-                    }))
-            }))
-            .into_any_element(),
+        MarkdownBlock::Table { headers, rows } => {
+            let row_count = rows.len();
+            v_flex()
+                .w_full()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette.border)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .bg(palette.bg_surface)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .children(headers.into_iter().map(|h| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .w_0()
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(h)
+                        })),
+                )
+                .children(rows.into_iter().enumerate().map(|(ridx, row)| {
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .when(ridx + 1 < row_count, |r| {
+                            r.border_b_1().border_color(palette.border_subtle)
+                        })
+                        .children(row.into_iter().map(|cell| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .w_0()
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(palette.text_secondary)
+                                .child(cell)
+                        }))
+                }))
+                .into_any_element()
+        }
         MarkdownBlock::CodeBlock { language, code } => {
             let highlighted = highlighter.highlight(&language, &code);
             let copy_code = code.clone();
@@ -1188,7 +1202,7 @@ fn render_markdown_block(
                         .border_color(palette.border_subtle)
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .child(language),
                         )
@@ -1213,7 +1227,7 @@ fn render_markdown_block(
                         .children(highlighted.into_iter().enumerate().map(|(ln, line)| {
                             h_flex()
                                 .gap_3()
-                                .text_size(px(12.0))
+                                .text_size(palette.fs(12.0))
                                 .child(
                                     div()
                                         .w(px(22.0))
@@ -1263,7 +1277,7 @@ fn render_spans_line(spans: Vec<TextSpan>, palette: &T3Palette) -> gpui_kit::Div
             has_style = true;
         }
         if span.code {
-            style.background_color = Some(palette.bg_surface);
+            style.background_color = Some(palette.bg_row_active);
             style.color = Some(palette.text_primary);
             has_style = true;
         } else if span.link_url.is_some() {
@@ -1314,21 +1328,21 @@ fn render_checkpoint_marker(
                 .border_color(palette.border)
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
                         .child(format!("Checkpoint #{turn_index}")),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_muted)
                         .child(format!("{files_changed} files · {summary}")),
                 )
                 .child(
                     h_flex()
                         .gap_1()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .child(
                             div()
                                 .text_color(palette.diff_add_fg)
@@ -1420,7 +1434,7 @@ fn render_approval_card(
                             } else {
                                 LucideIcon::TriangleAlert
                             })
-                            .size(px(15.0))
+                            .size(palette.icon(15.0))
                             .text_color(accent),
                         )
                         .child(
@@ -1440,7 +1454,7 @@ fn render_approval_card(
                                 .py(px(1.0))
                                 .rounded_sm()
                                 .bg(soft)
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(accent)
                                 .child(tool_name.to_string()),
                         ),
@@ -1478,7 +1492,7 @@ fn render_approval_card(
         )
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(palette.fs(11.0))
                 .text_color(palette.text_muted)
                 .child(reason.to_string()),
         )
@@ -1668,7 +1682,7 @@ fn render_ask_user_card(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .child(opt.description.clone()),
                         ),
@@ -1735,7 +1749,7 @@ fn render_plan_card(
                         .py_0p5()
                         .rounded_full()
                         .bg(palette.accent_soft)
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.accent)
                         .child(status.label()),
                 ),
@@ -1761,7 +1775,7 @@ fn render_plan_card(
                             } else {
                                 LucideIcon::Clock
                             })
-                            .size(px(13.0))
+                            .size(palette.icon(13.0))
                             .text_color(if step.completed {
                                 palette.success
                             } else {
@@ -1844,7 +1858,7 @@ fn render_error_banner(
                         .gap_2()
                         .child(
                             Icon::new(LucideIcon::CircleAlert)
-                                .size(px(15.0))
+                                .size(palette.icon(15.0))
                                 .text_color(palette.danger),
                         )
                         .child(
@@ -1861,7 +1875,7 @@ fn render_error_banner(
                         .py_0p5()
                         .rounded_sm()
                         .bg(palette.bg_canvas)
-                        .text_size(px(10.0))
+                        .text_size(palette.fs(10.0))
                         .text_color(palette.danger)
                         .child(error_kind.badge()),
                 ),

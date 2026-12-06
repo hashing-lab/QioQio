@@ -24,7 +24,7 @@ pub fn project_folder_icon(open: bool, palette: &T3Palette) -> Icon {
     } else {
         LucideIcon::Folder
     })
-    .size(px(14.0))
+    .size(palette.icon(14.0))
     .text_color(palette.text_secondary)
 }
 
@@ -154,7 +154,7 @@ pub fn render_sidebar(
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(palette.fs(13.0))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
                                     .child("Workspace"),
@@ -222,7 +222,7 @@ pub fn render_sidebar(
                         .hover(|s| s.bg(palette.bg_row_hover))
                         .child(
                             Icon::new(LucideIcon::Search)
-                                .size(px(13.0))
+                                .size(palette.icon(13.0))
                                 .text_color(palette.text_muted),
                         )
                         .child(
@@ -300,7 +300,7 @@ pub fn render_sidebar(
                         })
                         .child(
                             Icon::new(LucideIcon::List)
-                                .size(px(12.0))
+                                .size(palette.icon(12.0))
                                 .text_color(if view_mode == SidebarViewMode::Workbench {
                                     palette.text_primary
                                 } else {
@@ -309,7 +309,7 @@ pub fn render_sidebar(
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(palette.fs(11.5))
                                 .font_weight(if view_mode == SidebarViewMode::Workbench {
                                     gpui_kit::FontWeight::MEDIUM
                                 } else {
@@ -357,7 +357,7 @@ pub fn render_sidebar(
                             } else {
                                 LucideIcon::Folder
                             })
-                            .size(px(12.0))
+                            .size(palette.icon(12.0))
                             .text_color(if view_mode == SidebarViewMode::Projects {
                                 palette.text_primary
                             } else {
@@ -366,7 +366,7 @@ pub fn render_sidebar(
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(palette.fs(11.5))
                                 .font_weight(if view_mode == SidebarViewMode::Projects {
                                     gpui_kit::FontWeight::MEDIUM
                                 } else {
@@ -406,14 +406,14 @@ pub fn render_sidebar(
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_muted)
                                             .child("Live sessions"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .text_color(palette.text_muted)
                                             .child(discovered_sessions.len().to_string()),
                                     ),
@@ -433,7 +433,7 @@ pub fn render_sidebar(
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.0))
+                                            .text_size(palette.fs(11.0))
                                             .text_color(if is_attached {
                                                 palette.accent
                                             } else {
@@ -505,14 +505,14 @@ pub fn render_sidebar(
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
+                                                    .text_size(palette.fs(11.0))
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(palette.text_muted)
                                                     .child("Working"),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
+                                                    .text_size(palette.fs(11.0))
                                                     .text_color(palette.text_muted)
                                                     .child(format!("{} ›", working_threads.len())),
                                             ),
@@ -554,14 +554,14 @@ pub fn render_sidebar(
                                         })
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(palette.fs(11.0))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_muted)
                                                 .child("Settled"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(palette.fs(11.0))
                                                 .text_color(palette.text_muted)
                                                 .child(format!(
                                                     "{} {}",
@@ -598,7 +598,7 @@ pub fn render_sidebar(
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(palette.fs(10.5))
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_muted)
                                             .child("Projects"),
@@ -621,7 +621,7 @@ pub fn render_sidebar(
                                             })
                                             .child(
                                                 Icon::new(LucideIcon::Plus)
-                                                    .size(px(13.0))
+                                                    .size(palette.icon(13.0))
                                                     .text_color(palette.text_muted),
                                             ),
                                     ),
@@ -699,7 +699,7 @@ pub fn render_sidebar(
                                                     })
                                                     .child(
                                                         Icon::new(LucideIcon::Plus)
-                                                            .size(px(13.0))
+                                                            .size(palette.icon(13.0))
                                                             .text_color(palette.text_muted),
                                                     ),
                                             ),
@@ -741,7 +741,7 @@ pub fn render_sidebar(
                             Button::new("sb-ic-git")
                                 .ghost()
                                 .small()
-                                .icon(Icon::new(LucideIcon::GitPullRequest))
+                                .icon(Icon::new(LucideIcon::GitPullRequest).size(palette.icon(15.0)))
                                 .tooltip("Git Commit / PR")
                                 .on_click(move |_, _, cx| {
                                     st_git.update(cx, |s, cx| {
@@ -754,7 +754,7 @@ pub fn render_sidebar(
                             Button::new("sb-ic-welcome")
                                 .ghost()
                                 .small()
-                                .icon(Icon::new(LucideIcon::Sparkles))
+                                .icon(Icon::new(LucideIcon::Sparkles).size(palette.icon(15.0)))
                                 .tooltip("Welcome & Agent Setup")
                                 .on_click(move |_, _, cx| {
                                     st_welcome.update(cx, |s, cx| {
@@ -768,7 +768,7 @@ pub fn render_sidebar(
                                 Button::new("sb-ic-dev")
                                     .ghost()
                                     .small()
-                                    .icon(Icon::new(LucideIcon::Activity))
+                                    .icon(Icon::new(LucideIcon::Activity).size(palette.icon(15.0)))
                                     .tooltip("Developer Panel (Ctrl+Shift+D)")
                                     .when(dev_open, |b| b.text_color(palette.warning))
                                     .on_click(move |_, _, cx| {
@@ -784,11 +784,14 @@ pub fn render_sidebar(
                     Button::new("sb-ic-theme")
                         .ghost()
                         .small()
-                        .icon(Icon::new(if palette.is_dark {
-                            LucideIcon::Sun
-                        } else {
-                            LucideIcon::Moon
-                        }))
+                        .icon(
+                            Icon::new(if palette.is_dark {
+                                LucideIcon::Sun
+                            } else {
+                                LucideIcon::Moon
+                            })
+                            .size(palette.icon(15.0)),
+                        )
                         .tooltip(format!(
                             "Theme: {} (click to switch)",
                             theme_mode.label()
@@ -895,7 +898,7 @@ fn render_thread_status(
             .flex_shrink_0()
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(palette.fs(10.5))
                     .text_color(palette.text_muted)
                     .child(thread.updated_at.clone()),
             )
@@ -983,12 +986,12 @@ fn render_workbench_card(
                             .overflow_hidden()
                             .child(
                                 Icon::new(LucideIcon::Folder)
-                                    .size(px(12.0))
+                                    .size(palette.icon(12.0))
                                     .text_color(palette.text_muted),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(palette.fs(11.0))
                                     .text_color(palette.text_muted)
                                     .truncate()
                                     .child(proj_name),
@@ -1065,12 +1068,12 @@ fn render_workbench_card(
                         .overflow_hidden()
                         .child(
                             Icon::new(LucideIcon::Monitor)
-                                .size(px(10.5))
+                                .size(palette.icon(10.5))
                                 .text_color(palette.text_muted),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(palette.fs(10.5))
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(thread.workspace_strategy.short_badge()),
@@ -1084,20 +1087,20 @@ fn render_workbench_card(
                         .when(thread.diff_added > 0 || thread.diff_removed > 0, |row| {
                             row.child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(palette.fs(10.0))
                                     .text_color(palette.diff_add_fg)
                                     .child(format!("+{}", thread.diff_added)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(palette.fs(10.0))
                                     .text_color(palette.diff_del_fg)
                                     .child(format!("-{}", thread.diff_removed)),
                             )
                         })
                         .child(
                             Icon::new(LucideIcon::Bot)
-                                .size(px(11.0))
+                                .size(palette.icon(11.0))
                                 .text_color(palette.text_muted),
                         ),
                 ),

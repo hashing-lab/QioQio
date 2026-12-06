@@ -60,7 +60,7 @@ pub fn render_welcome_view(
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(22.0))
+                                .text_size(palette.fs(22.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .child("Welcome to QioQio Code"),
@@ -104,7 +104,7 @@ pub fn render_welcome_view(
                                                 .gap_2()
                                                 .child(
                                                     Icon::new(LucideIcon::Sparkles)
-                                                        .size(px(14.0))
+                                                        .size(palette.icon(14.0))
                                                         .text_color(palette.warning),
                                                 )
                                                 .child(
@@ -121,7 +121,7 @@ pub fn render_welcome_view(
                                                 .gap_1()
                                                 .child(
                                                     Icon::new(LucideIcon::Check)
-                                                        .size(px(12.0))
+                                                        .size(palette.icon(12.0))
                                                         .text_color(palette.success),
                                                 )
                                                 .child(
@@ -153,7 +153,7 @@ pub fn render_welcome_view(
                                                 .gap_2()
                                                 .child(
                                                     Icon::new(LucideIcon::Plus)
-                                                        .size(px(12.0))
+                                                        .size(palette.icon(12.0))
                                                         .text_color(palette.text_muted),
                                                 )
                                                 .child(
@@ -169,7 +169,7 @@ pub fn render_welcome_view(
                                             } else {
                                                 LucideIcon::ChevronRight
                                             })
-                                            .size(px(12.0))
+                                            .size(palette.icon(12.0))
                                             .text_color(palette.text_muted),
                                         ),
                                 )
@@ -206,7 +206,7 @@ pub fn render_welcome_view(
                                                 .gap_2()
                                                 .child(
                                                     Icon::new(LucideIcon::Cpu)
-                                                        .size(px(13.0))
+                                                        .size(palette.icon(13.0))
                                                         .text_color(palette.text_muted),
                                                 )
                                                 .child(
@@ -293,7 +293,7 @@ pub fn render_welcome_view(
                                                 .when(import_checked, |box_el| {
                                                     box_el.child(
                                                         Icon::new(LucideIcon::Check)
-                                                            .size(px(11.0))
+                                                            .size(palette.icon(11.0))
                                                             .text_color(gpui_kit::rgb(0xffffff)),
                                                     )
                                                 }),
@@ -312,7 +312,7 @@ pub fn render_welcome_view(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
+                                                        .text_size(palette.fs(11.0))
                                                         .text_color(palette.text_muted)
                                                         .child("From your qioqio-harness, Claude Code, and Codex history"),
                                                 ),
@@ -354,7 +354,7 @@ pub fn render_welcome_view(
                                         .gap_2()
                                         .child(
                                             Icon::new(LucideIcon::Smartphone)
-                                                .size(px(14.0))
+                                                .size(palette.icon(14.0))
                                                 .text_color(palette.text_muted),
                                         )
                                         .child(
@@ -443,7 +443,7 @@ fn render_agent_toggle_cell(
                 .gap_2()
                 .child(
                     Icon::new(LucideIcon::Bot)
-                        .size(px(13.0))
+                        .size(palette.icon(13.0))
                         .text_color(if enabled {
                             palette.accent
                         } else {

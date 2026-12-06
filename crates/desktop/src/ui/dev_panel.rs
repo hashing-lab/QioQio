@@ -45,7 +45,7 @@ pub fn render_dev_panel(
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .font_weight(if selected {
                             gpui_kit::FontWeight::SEMIBOLD
                         } else {
@@ -98,7 +98,7 @@ pub fn render_dev_panel(
 
 fn section_title(text: &str, palette: &T3Palette) -> gpui_kit::Div {
     div()
-        .text_size(px(10.0))
+        .text_size(palette.fs(10.0))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(palette.text_muted)
         .child(text.to_string())
@@ -206,7 +206,7 @@ fn render_presets_tab(
                                 .when(active, |row| {
                                     row.child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .text_size(palette.fs(10.0))
                                             .text_color(palette.accent)
                                             .child("ACTIVE"),
                                     )
@@ -214,7 +214,7 @@ fn render_presets_tab(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
                                 .child(preset.description()),
                         )
@@ -285,7 +285,7 @@ fn render_state_tab(
                                 .child(div().size(px(6.0)).rounded_full().bg(dot))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .text_color(palette.text_primary)
                                         .child(status.label()),
                                 )
@@ -760,7 +760,7 @@ fn render_layout_tab(
                 .child(section_title("QIOQIOD GATEWAY & HARNESS TRANSPORT", palette))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(if live_gw.is_some() {
                             palette.success
                         } else {
@@ -773,7 +773,7 @@ fn render_layout_tab(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(if live_session_id.is_some() {
                             palette.success
                         } else {
@@ -878,7 +878,7 @@ fn render_layout_tab(
                             } else {
                                 palette.warning
                             })
-                            .text_size(px(11.0))
+                            .text_size(palette.fs(11.0))
                             .text_color(palette.text_secondary)
                             .child(format!(
                                 "HTTP {} ({}ms) · {}",
@@ -894,7 +894,7 @@ fn render_layout_tab(
                             .bg(palette.danger_soft)
                             .border_1()
                             .border_color(palette.danger)
-                            .text_size(px(11.0))
+                            .text_size(palette.fs(11.0))
                             .text_color(palette.danger)
                             .child(err),
                     )
@@ -991,14 +991,14 @@ fn render_inspectors_tab(
                 )
                 .children(discovered_err.map(|err| {
                     div()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.danger)
                         .child(err)
                 }))
                 .when(discovered_sessions.is_empty(), |this| {
                     this.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(palette.fs(10.5))
                             .text_color(palette.text_muted)
                             .child("No hosted sessions discovered yet (click Scan when qioqiod is running)."),
                     )
@@ -1020,7 +1020,7 @@ fn render_inspectors_tab(
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(palette.fs(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(format!(
@@ -1030,7 +1030,7 @@ fn render_inspectors_tab(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(palette.fs(10.0))
                                         .text_color(palette.text_muted)
                                         .child(format!(
                                             "clients: {} · pending HITL: {}",
@@ -1088,7 +1088,7 @@ fn render_inspectors_tab(
                 )
                 .children(live_usage_err.map(|err| {
                     div()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.danger)
                         .child(err)
                 }))
@@ -1098,7 +1098,7 @@ fn render_inspectors_tab(
                     let tout: u64 = report.buckets.iter().map(|b| b.tokens_out).sum();
                     this.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(palette.fs(10.5))
                             .text_color(palette.text_secondary)
                             .child(format!(
                                 "buckets: {} · reqs: {} · tokens: {} in / {} out",
@@ -1123,7 +1123,7 @@ fn render_inspectors_tab(
                         .map(|l| format!("{l:.0}ms"))
                         .unwrap_or_else(|| "-".to_owned());
                     div()
-                        .text_size(px(10.0))
+                        .text_size(palette.fs(10.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(format!(
@@ -1151,7 +1151,7 @@ fn render_inspectors_tab(
                                 .gap_1p5()
                                 .child(
                                     Icon::new(LucideIcon::Database)
-                                        .size(px(12.0))
+                                        .size(palette.icon(12.0))
                                         .text_color(palette.accent),
                                 )
                                 .child(section_title("SQLITE (RUSQLITE WAL)", palette)),
@@ -1187,7 +1187,7 @@ fn render_inspectors_tab(
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(palette.fs(11.0))
                         .text_color(palette.text_secondary)
                         .child(format!(
                             "projects: {} · threads: {} · items: {} · diffs: {} (mode: {})",
@@ -1200,14 +1200,14 @@ fn render_inspectors_tab(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(palette.fs(10.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(db.path_label),
                 )
                 .children(db.recent_queries.into_iter().take(4).map(|q| {
                     div()
-                        .text_size(px(10.0))
+                        .text_size(palette.fs(10.0))
                         .text_color(palette.text_muted)
                         .child(format!("[{}] {} — {}", q.timestamp, q.operation, q.detail))
                 })),
@@ -1260,7 +1260,7 @@ fn render_inspectors_tab(
                         .p_2()
                         .rounded_md()
                         .bg(palette.bg_code)
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.text_secondary)
                         .child(toml_preview),
                 ),
@@ -1280,7 +1280,7 @@ fn render_inspectors_tab(
                 ))
                 .children(http_traces.into_iter().take(5).map(|tr| {
                     div()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .text_color(palette.text_secondary)
                         .child(format!(
                             "[{}] {} {} -> {} ({}ms) {}",
@@ -1326,7 +1326,7 @@ fn render_inspectors_tab(
                     };
                     h_flex()
                         .gap_1p5()
-                        .text_size(px(10.5))
+                        .text_size(palette.fs(10.5))
                         .child(div().text_color(palette.text_muted).child(entry.timestamp))
                         .child(div().text_color(lvl_color).child(entry.level))
                         .child(

@@ -7,7 +7,9 @@ use gpui_kit::Context;
 use uuid::Uuid;
 
 use crate::domain::*;
-use crate::infra::config::{DesktopConfig, WindowCloseBehavior};
+use crate::infra::config::{
+    DesktopConfig, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowCloseBehavior,
+};
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
     WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
@@ -823,6 +825,18 @@ impl DesktopStore {
             self.active_agent_backend
         };
         self.acp_config_options.insert(backend, options);
+    }
+
+    /// Persists the interface font size (`12.0..=20.0`) and keeps code font size proportional.
+    pub fn set_ui_font_size(&mut self, size: f32) {
+        let clamped = if size.is_finite() {
+            (size.clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX) * 2.0).round() / 2.0
+        } else {
+            15.0
+        };
+        self.config.font_size_ui = clamped;
+        self.config.font_size_code = (clamped - 1.0).max(11.0);
+        let _ = self.config.save(&self.config_path);
     }
 
     /// Persists the window close behavior (`Quit` vs `HideToBackground`).
