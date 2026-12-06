@@ -2866,7 +2866,9 @@ pub fn render_integrations_view(
                                                                 .label("Use")
                                                                 .on_click(move |_, _, cx| {
                                                                     st_use.update(cx, |s, cx| {
-                                                                        s.store.request_agent_backend_switch(b);
+                                                                        if s.store.request_agent_backend_switch(b) {
+                                                                            s.probe_acp_models_for_backend(b, false, cx);
+                                                                        }
                                                                         cx.notify();
                                                                     });
                                                                 })

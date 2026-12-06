@@ -274,6 +274,12 @@ pub struct DesktopStore {
     pub local_acp_backends: Vec<AcpBackendStatus>,
     /// Dynamically discovered ACP `session/new` `configOptions` keyed by backend.
     pub acp_config_options: HashMap<AgentBackend, Vec<AcpDynamicConfigOption>>,
+    /// ACP backends currently being probed asynchronously via `initialize` + `session/new`.
+    pub acp_probe_in_flight: std::collections::HashSet<AgentBackend>,
+    /// Last ACP live model probe error per backend (cleared on next successful probe).
+    pub acp_probe_errors: HashMap<AgentBackend, String>,
+    /// Test-only guard preventing background ACP subprocess probes during headless UI tests.
+    pub disable_auto_acp_probe: bool,
     pub toasts: Vec<ToastMessage>,
 
     // Developer Panel & Simulator controls
@@ -558,6 +564,9 @@ impl DesktopStore {
             pending_agent_switch: None,
             local_acp_backends: probe_local_acp_backends(),
             acp_config_options: HashMap::new(),
+            acp_probe_in_flight: std::collections::HashSet::new(),
+            acp_probe_errors: HashMap::new(),
+            disable_auto_acp_probe: false,
             toasts: Vec::new(),
             sim_generation: 1,
             sim_paused: false,
@@ -933,6 +942,45 @@ impl DesktopStore {
             self.active_agent_backend
         };
         self.acp_config_options.insert(backend, options);
+        self.acp_probe_errors.remove(&backend);
+        self.sync_active_thread_model_for_acp(backend);
+    }
+
+    /// Synchronizes the active thread's `model_id` to an ACP backend's live advertised model
+    /// (`currentValue` or first live choice) whenever the active backend is `backend` and the
+    /// thread currently holds a stale or non-ACP model ID.
+    pub fn sync_active_thread_model_for_acp(&mut self, backend: AgentBackend) {
+        if backend == AgentBackend::Native || self.active_agent_backend != backend {
+            return;
+        }
+        let Some(opts) = self.acp_config_options.get(&backend) else {
+            return;
+        };
+        let Some(model_opt) = opts.iter().find(|o| {
+            o.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || o.id.eq_ignore_ascii_case("model")
+        }) else {
+            return;
+        };
+        if model_opt.choices.is_empty() {
+            return;
+        }
+        let current_model = self
+            .active_thread()
+            .map(|t| t.model_id.clone())
+            .unwrap_or_default();
+        if model_opt.choices.iter().any(|c| c.value == current_model) {
+            return;
+        }
+        let preferred = model_opt
+            .current_value
+            .as_deref()
+            .filter(|cv| model_opt.choices.iter().any(|c| c.value == *cv))
+            .map(str::to_owned)
+            .unwrap_or_else(|| model_opt.choices[0].value.clone());
+        self.set_active_model(&preferred);
     }
 
     /// Returns the currently resolved active UI locale (`QIOQIO_LANG` / OS locale when `System`).
@@ -1964,6 +2012,10 @@ impl DesktopStore {
             if let Some(tid) = self.active_thread_id.clone() {
                 self.thread_backends.insert(tid, target);
             }
+            if target != AgentBackend::Native {
+                self.model_picker_provider = None;
+                self.sync_active_thread_model_for_acp(target);
+            }
             self.pending_agent_switch = None;
             self.push_toast(
                 ToastLevel::Info,
@@ -1975,6 +2027,10 @@ impl DesktopStore {
 
         let Some(src_tid) = self.active_thread_id.clone() else {
             self.active_agent_backend = target;
+            if target != AgentBackend::Native {
+                self.model_picker_provider = None;
+                self.sync_active_thread_model_for_acp(target);
+            }
             return true;
         };
         let src_title = self
@@ -3651,6 +3707,68 @@ impl AppState {
     /// Confirms switching agents from an active session: creates a brand-new thread bound to the
     /// target agent in the same workspace, preserves the original thread intact, and automatically
     /// sends the compressed conversation handoff prompt into the new session.
+    /// Probes live ACP `session/new` `configOptions` (including available models & default)
+    /// for `backend` in the background so the model picker reflects ONLY real models offered by
+    /// the installed ACP adapter (never static fallbacks).
+    pub fn probe_acp_models_for_backend(
+        &mut self,
+        backend: AgentBackend,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if backend == AgentBackend::Native || self.store.disable_auto_acp_probe {
+            return;
+        }
+        if self.store.acp_probe_in_flight.contains(&backend) {
+            return;
+        }
+        if !force && self.store.acp_config_options.contains_key(&backend) {
+            self.store.sync_active_thread_model_for_acp(backend);
+            return;
+        }
+        let workdir = self
+            .store
+            .active_workdir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rt = self.store.runtime.clone();
+        self.store.acp_probe_in_flight.insert(backend);
+        self.store.acp_probe_errors.remove(&backend);
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res =
+                crate::state::live_turn::probe_acp_backend_config_options(backend, &workdir).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(res) = rx.await else {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.acp_probe_in_flight.remove(&backend);
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.store.acp_probe_in_flight.remove(&backend);
+                match res {
+                    Ok(options) => {
+                        this.store.acp_probe_errors.remove(&backend);
+                        this.store.acp_config_options.insert(backend, options);
+                        this.store.sync_active_thread_model_for_acp(backend);
+                    }
+                    Err(err) => {
+                        this.store.acp_probe_errors.insert(backend, err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn confirm_agent_switch_handoff(&mut self, cx: &mut Context<Self>) {
         let Some(req) = self.store.pending_agent_switch.take() else {
             return;
@@ -3675,10 +3793,15 @@ impl AppState {
         let new_title = format!("{base_title} · {}", req.to_backend.short_label());
 
         self.store.active_agent_backend = req.to_backend;
+        if req.to_backend != AgentBackend::Native {
+            self.store.model_picker_provider = None;
+        }
         let new_tid = self.store.create_thread(proj_id, Some(new_title));
         self.store
             .thread_backends
             .insert(new_tid.clone(), req.to_backend);
+        self.store.sync_active_thread_model_for_acp(req.to_backend);
+        self.probe_acp_models_for_backend(req.to_backend, false, cx);
         if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == new_tid) {
             t.work_mode = carried_mode;
             let _ = self.store.db.upsert_thread(t);
@@ -3720,7 +3843,9 @@ impl AppState {
                 "/agent" => {
                     let arg = trimmed.strip_prefix("/agent").unwrap_or("").trim();
                     if let Some(backend) = AgentBackend::from_alias(arg) {
-                        self.store.request_agent_backend_switch(backend);
+                        if self.store.request_agent_backend_switch(backend) {
+                            self.probe_acp_models_for_backend(backend, false, cx);
+                        }
                     } else {
                         self.store.push_toast(
                             ToastLevel::Info,

@@ -740,3 +740,74 @@ fn ui_language_switcher_toggles_between_en_zh_and_system_and_persists(cx: &mut T
         "expected persisted system in desktop.toml, got:\n{toml_sys}"
     );
 }
+
+/// Verifies ACP model picker isolation:
+/// - Switching to an ACP backend (e.g. Codex) hides the Native Gateway provider rail and NEVER
+///   leaks static built-in catalog models (like stale `gpt-5-3-codex`) into the ACP picker.
+/// - Populating live ACP `configOptions` auto-syncs the thread model to the adapter's `currentValue`
+///   and lets the user pick exclusively among the real live ACP models.
+#[gpui_kit::test]
+fn ui_acp_model_picker_shows_only_live_acp_models_never_static_catalog(cx: &mut TestAppContext) {
+    use qioqio_desktop::state::{AcpConfigChoice, AcpDynamicConfigOption};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // Switch empty thread to Codex ACP
+    ui.open_agent_picker(cx);
+    ui.click(cx, "pop-backend-AcpCodex");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::AcpCodex
+    );
+
+    // Before live ACP probe finishes: NO Native provider rail & NO static built-in catalog rows
+    ui.open_model_picker(cx);
+    ui.assert_absent(cx, "mdl-rail-openai");
+    ui.assert_absent(cx, "pop-cat-mdl-0");
+    ui.assert_visible(cx, "mdl-acp-refresh");
+    ui.assert_visible(cx, "mdl-acp-empty-retry");
+
+    // Feed live Codex ACP `session/new` models -> thread auto-syncs to `currentValue` (`gpt-6-luna`)
+    ui.store_update(cx, |s| {
+        s.record_acp_capabilities(
+            "acp:codex",
+            vec![AcpDynamicConfigOption {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: Some("model".to_owned()),
+                current_value: Some("gpt-6-luna".to_owned()),
+                choices: vec![
+                    AcpConfigChoice {
+                        value: "gpt-6.2-sol".to_owned(),
+                        label: "6.2 Sol".to_owned(),
+                        group: None,
+                        description: Some("Fast coding model".to_owned()),
+                    },
+                    AcpConfigChoice {
+                        value: "gpt-6-luna".to_owned(),
+                        label: "6 Luna".to_owned(),
+                        group: None,
+                        description: Some("Fast affordable model".to_owned()),
+                    },
+                ],
+            }],
+        );
+    });
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        "gpt-6-luna"
+    );
+
+    // Only live ACP models are rendered; static catalog remains absent
+    ui.assert_visible(cx, "pop-acp-mdl-0");
+    ui.assert_visible(cx, "pop-acp-mdl-1");
+    ui.assert_absent(cx, "pop-cat-mdl-0");
+
+    // Clicking first live ACP model selects `gpt-6.2-sol`
+    ui.click(cx, "pop-acp-mdl-0");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        "gpt-6.2-sol"
+    );
+    ui.close_model_picker(cx);
+}

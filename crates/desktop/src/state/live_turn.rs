@@ -7,13 +7,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::domain::{ToolKind, ToolStatus, WorkLogEntry};
+use crate::infra::service::{AgentBackend, find_tool_binary};
 
 /// One selectable value returned by an ACP agent's `session/new` `configOptions`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,89 +36,326 @@ pub struct AcpDynamicConfigOption {
     pub choices: Vec<AcpConfigChoice>,
 }
 
-/// Parses sanitized `sessionConfigOptionDetails` (or raw `configOptions`) from an ACP capability snapshot.
+/// Parses sanitized `sessionConfigOptionDetails` (or raw `configOptions`, with fallback to
+/// `models.availableModels`) from an ACP `session/new` capability snapshot.
 #[must_use]
 pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
-    let Some(arr) = caps
+    let mut out = Vec::new();
+    if let Some(arr) = caps
         .get("sessionConfigOptionDetails")
         .or_else(|| caps.get("configOptions"))
         .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(id)
-            .to_owned();
-        let category = item
-            .get("category")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let current_value = item
-            .get("currentValue")
+    {
+        for item in arr {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_owned();
+            let category = item
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let current_value = item
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut choices = Vec::new();
+            if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                for opt in opts {
+                    if let Some(group_opts) = opt.get("options").and_then(Value::as_array) {
+                        let group = opt
+                            .get("name")
+                            .or_else(|| opt.get("group"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        for sub in group_opts {
+                            if let Some(val) = sub.get("value").and_then(Value::as_str) {
+                                choices.push(AcpConfigChoice {
+                                    value: val.to_owned(),
+                                    label: sub
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(val)
+                                        .to_owned(),
+                                    group: group.clone(),
+                                    description: sub
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                });
+                            }
+                        }
+                    } else if let Some(val) = opt.get("value").and_then(Value::as_str) {
+                        choices.push(AcpConfigChoice {
+                            value: val.to_owned(),
+                            label: opt
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(val)
+                                .to_owned(),
+                            group: opt
+                                .get("group")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            description: opt
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        });
+                    }
+                }
+            }
+            out.push(AcpDynamicConfigOption {
+                id: id.to_owned(),
+                name,
+                category,
+                current_value,
+                choices,
+            });
+        }
+    }
+
+    // Fallback: some ACP servers expose `models.availableModels` instead of `configOptions[id=model]`
+    let has_model_opt = out.iter().any(|o| {
+        (o.category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+            || o.id.eq_ignore_ascii_case("model"))
+            && !o.choices.is_empty()
+    });
+    if !has_model_opt
+        && let Some(models_obj) = caps.get("models")
+        && let Some(avail) = models_obj
+            .get("availableModels")
+            .and_then(Value::as_array)
+    {
+        let current_value = models_obj
+            .get("currentModelId")
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut choices = Vec::new();
-        if let Some(opts) = item.get("options").and_then(Value::as_array) {
-            for opt in opts {
-                if let Some(group_opts) = opt.get("options").and_then(Value::as_array) {
-                    let group = opt
-                        .get("name")
-                        .or_else(|| opt.get("group"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    for sub in group_opts {
-                        if let Some(val) = sub.get("value").and_then(Value::as_str) {
-                            choices.push(AcpConfigChoice {
-                                value: val.to_owned(),
-                                label: sub
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(val)
-                                    .to_owned(),
-                                group: group.clone(),
-                                description: sub
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                            });
-                        }
-                    }
-                } else if let Some(val) = opt.get("value").and_then(Value::as_str) {
-                    choices.push(AcpConfigChoice {
-                        value: val.to_owned(),
-                        label: opt
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or(val)
-                            .to_owned(),
-                        group: opt
-                            .get("group")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        description: opt
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    });
-                }
+        for item in avail {
+            if let Some(val) = item
+                .get("modelId")
+                .or_else(|| item.get("id"))
+                .or_else(|| item.get("value"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let label = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(val)
+                    .to_owned();
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                choices.push(AcpConfigChoice {
+                    value: val.to_owned(),
+                    label,
+                    group: None,
+                    description,
+                });
             }
         }
-        out.push(AcpDynamicConfigOption {
-            id: id.to_owned(),
-            name,
-            category,
-            current_value,
-            choices,
-        });
+        if !choices.is_empty() {
+            out.push(AcpDynamicConfigOption {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: Some("model".to_owned()),
+                current_value,
+                choices,
+            });
+        }
     }
     out
+}
+
+/// Resolves the command + args to launch an ACP backend for a lightweight `session/new` probe.
+fn acp_probe_command(backend: AgentBackend) -> Result<(PathBuf, Vec<String>, u64), String> {
+    match backend {
+        AgentBackend::Native => Err("Native backend does not use ACP probing".to_owned()),
+        AgentBackend::AcpClaudeCode => {
+            if let Some(bin) = find_tool_binary("claude-agent-acp") {
+                Ok((bin, Vec::new(), 12))
+            } else if let Some(npx) = find_tool_binary("npx") {
+                Ok((
+                    npx,
+                    vec![
+                        "-y".to_owned(),
+                        "@agentclientprotocol/claude-agent-acp".to_owned(),
+                    ],
+                    20,
+                ))
+            } else {
+                Err("claude-agent-acp not found (install via npm or ensure npx is on PATH)".to_owned())
+            }
+        }
+        AgentBackend::AcpCodex => {
+            if let Some(bin) = find_tool_binary("codex-acp") {
+                Ok((bin, Vec::new(), 12))
+            } else if let Some(npx) = find_tool_binary("npx") {
+                Ok((
+                    npx,
+                    vec![
+                        "-y".to_owned(),
+                        "@agentclientprotocol/codex-acp".to_owned(),
+                    ],
+                    20,
+                ))
+            } else {
+                Err("codex-acp not found (install via npm or ensure npx is on PATH)".to_owned())
+            }
+        }
+        AgentBackend::AcpAntigravity => {
+            let bin = find_tool_binary("agy")
+                .ok_or_else(|| "agy CLI not found on PATH".to_owned())?;
+            Ok((bin, vec!["acp".to_owned()], 12))
+        }
+        AgentBackend::AcpZcode => {
+            let bin = find_tool_binary("zcode-acp-server")
+                .ok_or_else(|| "zcode-acp-server not found on PATH".to_owned())?;
+            Ok((bin, Vec::new(), 12))
+        }
+        AgentBackend::AcpPi => {
+            let bin = find_tool_binary("pi-acp")
+                .ok_or_else(|| "pi-acp not found on PATH".to_owned())?;
+            Ok((bin, Vec::new(), 12))
+        }
+    }
+}
+
+/// Performs a real, lightweight ACP v1 `initialize` + `session/new` handshake over stdio
+/// to discover the live models & config options currently offered by `backend`.
+/// Terminates the adapter child immediately after receiving the `session/new` response.
+pub async fn probe_acp_backend_config_options(
+    backend: AgentBackend,
+    workdir: &Path,
+) -> Result<Vec<AcpDynamicConfigOption>, String> {
+    let (bin, args, timeout_secs) = acp_probe_command(backend)?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args)
+        .current_dir(workdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning {} for ACP model probe: {e}", bin.display()))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ACP probe child missing stdin".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ACP probe child missing stdout".to_owned())?;
+    let mut reader = BufReader::new(stdout).lines();
+
+    let cwd_str = workdir.to_string_lossy().to_string();
+    let probe_fut = async move {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "qioqio-desktop", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let mut init_line = serde_json::to_string(&init_req).map_err(|e| e.to_string())?;
+        init_line.push('\n');
+        stdin
+            .write_all(init_line.as_bytes())
+            .await
+            .map_err(|e| format!("failed writing ACP initialize: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("failed flushing ACP initialize: {e}"))?;
+
+        let mut init_ok = false;
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_i64) == Some(1) {
+                if let Some(err) = msg.get("error") {
+                    return Err(format!("ACP initialize failed: {err}"));
+                }
+                init_ok = true;
+                break;
+            }
+        }
+        if !init_ok {
+            return Err("ACP adapter closed before initialize response".to_owned());
+        }
+
+        let new_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        });
+        let mut new_line = serde_json::to_string(&new_req).map_err(|e| e.to_string())?;
+        new_line.push('\n');
+        stdin
+            .write_all(new_line.as_bytes())
+            .await
+            .map_err(|e| format!("failed writing ACP session/new: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("failed flushing ACP session/new: {e}"))?;
+
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_i64) == Some(2) {
+                if let Some(err) = msg.get("error") {
+                    return Err(format!("ACP session/new failed: {err}"));
+                }
+                let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                return Ok(parse_acp_config_options(&result));
+            }
+        }
+        Err("ACP adapter closed before session/new response".to_owned())
+    };
+
+    let res = match tokio::time::timeout(Duration::from_secs(timeout_secs), probe_fut).await {
+        Ok(inner) => inner,
+        Err(_) => Err(format!(
+            "timed out after {timeout_secs}s probing {} ACP models",
+            backend.display_name()
+        )),
+    };
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+    res
 }
 
 /// Live streaming event emitted by a real `qioqio-harness` subprocess turn.
@@ -1039,5 +1278,45 @@ mod tests {
             .expect("appended note");
         assert_eq!(note.owner, "user");
         assert_eq!(note.preview, "Check macOS keychain roundtrip");
+    }
+
+    #[test]
+    fn parse_acp_config_options_supports_config_options_and_models_fallback() {
+        // 1. Standard ACP v1 configOptions (Codex ACP shape)
+        let codex_caps = json!({
+            "configOptions": [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": "gpt-6-luna",
+                "options": [
+                    {"value": "gpt-6.2-sol", "name": "6.2 Sol", "description": "Fast coding model"},
+                    {"value": "gpt-6-luna", "name": "6 Luna", "description": "Fast affordable model"}
+                ]
+            }]
+        });
+        let opts = parse_acp_config_options(&codex_caps);
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].id, "model");
+        assert_eq!(opts[0].current_value.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(opts[0].choices.len(), 2);
+        assert_eq!(opts[0].choices[0].value, "gpt-6.2-sol");
+        assert_eq!(opts[0].choices[0].label, "6.2 Sol");
+
+        // 2. Fallback models.availableModels when configOptions lacks a model entry
+        let legacy_caps = json!({
+            "models": {
+                "currentModelId": "gemini-4-neon",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"modelId": "claude-opus-5-5", "name": "Claude Opus 5.5"}
+                ]
+            }
+        });
+        let fallback = parse_acp_config_options(&legacy_caps);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].current_value.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(fallback[0].choices.len(), 2);
+        assert_eq!(fallback[0].choices[1].value, "claude-opus-5-5");
     }
 }

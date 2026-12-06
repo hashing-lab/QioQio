@@ -63,6 +63,7 @@ impl UiDriver {
         let logs = TracingRingBuffer::new();
         let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, true, logs);
         store.config.auto_start_daemon = false;
+        store.disable_auto_acp_probe = true;
         let initial_theme = store.config.theme_mode;
 
         cx.update(|cx| {
