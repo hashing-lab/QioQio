@@ -158,11 +158,15 @@ impl DesktopShell {
         let focus_handle = cx.focus_handle();
         let terminal_focus = cx.focus_handle();
 
-        let sidebar_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let initial_locale = app_state.read(cx).store.active_locale();
+        let sidebar_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::t(initial_locale, crate::i18n::UiText::SidebarSearchPlaceholder))
+        });
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 7)
-                .placeholder("Ask anything. @ files, $ skills, / commands")
+                .placeholder(crate::i18n::t(initial_locale, crate::i18n::UiText::ComposerPlaceholder))
         });
         let terminal_input = cx.new(|cx| {
             InputState::new(window, cx)

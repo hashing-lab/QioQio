@@ -17,6 +17,7 @@ use crate::domain::{
     ContextChipKind, ReasoningEffort, ToastLevel, WorkMode, catalog_models, mention_files,
     sample_prs, slash_commands,
 };
+use crate::i18n::{Locale, UiText, t};
 use crate::infra::config::DesktopConfig;
 use crate::infra::service::{AcpBackendStatus, AgentBackend};
 use crate::state::{AcpConfigChoice, AppState, ComposerPopupKind, PrimaryMode, ResourcesTab};
@@ -117,10 +118,11 @@ pub fn render_composer(
         })
         .unwrap_or_else(|| model_id.clone());
 
+    let locale = store.active_locale();
     let mode_text = match work_mode {
-        WorkMode::Act => "Supervised",
-        WorkMode::Plan => "Plan",
-        WorkMode::Auto => "Full access",
+        WorkMode::Act => t(locale, UiText::ComposerModeAsk),
+        WorkMode::Plan => t(locale, UiText::ComposerModePlan),
+        WorkMode::Auto => t(locale, UiText::ComposerModeAuto),
     };
 
     let st_ws = app_state.clone();
@@ -155,7 +157,7 @@ pub fn render_composer(
     );
     let backend_popover =
         build_backend_popover(app_state, active_backend, acp_backends, *palette);
-    let mode_popover = build_mode_popover(app_state, work_mode, mode_text, *palette, cx);
+    let mode_popover = build_mode_popover(app_state, work_mode, mode_text, *palette, locale, cx);
     let ctx_ring_popover =
         build_context_ring_popover(app_state, ctx_pct, ctx_used, ctx_limit, *palette);
 
@@ -1489,6 +1491,7 @@ fn build_mode_popover(
     current: WorkMode,
     mode_text: &str,
     palette: T3Palette,
+    locale: Locale,
     cx: &App,
 ) -> Popover {
     let app = app_state.clone();
@@ -1496,20 +1499,20 @@ fn build_mode_popover(
         (
             WorkMode::Act,
             LucideIcon::Hand,
-            "Supervised",
-            "Ask approval before editing files or running mutating tools",
+            t(locale, UiText::ComposerModeAsk),
+            t(locale, UiText::ComposerModeAskDesc),
         ),
         (
             WorkMode::Plan,
             LucideIcon::Eye,
-            "Plan",
-            "Read-only exploration and planning before making edits",
+            t(locale, UiText::ComposerModePlan),
+            t(locale, UiText::ComposerModePlanDesc),
         ),
         (
             WorkMode::Auto,
             LucideIcon::ShieldAlert,
-            "Full access",
-            "Auto-approve standard tools and shell commands (guard high-risk)",
+            t(locale, UiText::ComposerModeAuto),
+            t(locale, UiText::ComposerModeAutoDesc),
         ),
     ];
 
@@ -1602,7 +1605,11 @@ fn build_mode_popover(
                                 .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
-                                .child("How should QioQio approve actions?"),
+                                .child(if locale == Locale::ZhCn {
+                                    "选择 QioQio 操作审批模式"
+                                } else {
+                                    "How should QioQio approve actions?"
+                                }),
                         ),
                 )
                 .children(modes.into_iter().map(|(mode, icon, title, desc)| {
