@@ -1,5 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::ProgressCircle;
@@ -154,7 +154,7 @@ pub fn render_composer(
     );
     let backend_popover =
         build_backend_popover(app_state, active_backend, acp_backends, *palette);
-    let mode_popover = build_mode_popover(app_state, work_mode, mode_text, *palette);
+    let mode_popover = build_mode_popover(app_state, work_mode, mode_text, *palette, cx);
     let ctx_ring_popover =
         build_context_ring_popover(app_state, ctx_pct, ctx_used, ctx_limit, *palette);
 
@@ -1381,6 +1381,7 @@ fn build_mode_popover(
     current: WorkMode,
     mode_text: &str,
     palette: T3Palette,
+    cx: &App,
 ) -> Popover {
     let app = app_state.clone();
     let modes = [
@@ -1414,36 +1415,50 @@ fn build_mode_popover(
     } else {
         gpui_kit::rgba(0x9a4b1e14).into()
     };
+    let full_access_hover: gpui_kit::Hsla = if palette.is_dark {
+        gpui_kit::rgba(0x9a4b1e48).into()
+    } else {
+        gpui_kit::rgba(0x9a4b1e22).into()
+    };
 
-    let (trigger_icon, trigger_fg, trigger_bg) = match current {
+    let (trigger_icon, trigger_fg, btn_variant) = match current {
         WorkMode::Act => (
             LucideIcon::Hand,
             palette.text_secondary,
-            palette.bg_surface_elevated,
+            ButtonCustomVariant::new(cx)
+                .color(palette.text_muted)
+                .foreground(palette.text_secondary)
+                .hover(palette.bg_row_hover)
+                .active(palette.bg_row_active),
         ),
         WorkMode::Plan => (
             LucideIcon::Eye,
             palette.accent,
-            palette.bg_row_active,
+            ButtonCustomVariant::new(cx)
+                .color(palette.accent)
+                .foreground(palette.accent)
+                .hover(palette.bg_row_active)
+                .active(palette.bg_row_active),
         ),
         WorkMode::Auto => (
             LucideIcon::ShieldAlert,
             full_access_fg,
-            full_access_bg,
+            ButtonCustomVariant::new(cx)
+                .color(full_access_fg)
+                .foreground(full_access_fg)
+                .hover(full_access_hover)
+                .active(full_access_hover),
         ),
     };
 
     let trigger_btn = Button::new("cmp-mode-btn")
-        .ghost()
+        .custom(btn_variant)
         .small()
+        .rounded(px(999.0))
         .child(
             h_flex()
                 .items_center()
                 .gap_1p5()
-                .px_2()
-                .py(px(2.0))
-                .rounded_full()
-                .bg(trigger_bg)
                 .child(
                     Icon::new(trigger_icon)
                         .size(palette.icon(13.5))
