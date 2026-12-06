@@ -472,12 +472,12 @@ pub fn render_composer(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::Folder)
-                                        .size(palette.icon(12.0))
+                                        .size(palette.icon(13.0))
                                         .text_color(palette.text_muted),
                                 )
                                 .child(
                                     div()
-                                        .text_size(palette.fs(11.5))
+                                        .text_size(palette.fs(12.0))
                                         .text_color(palette.text_muted)
                                         .child(if is_worktree {
                                             "Isolated worktree"
@@ -496,12 +496,12 @@ pub fn render_composer(
                                         .gap_1()
                                         .child(
                                             Icon::new(LucideIcon::GitBranch)
-                                                .size(palette.icon(11.5))
+                                                .size(palette.icon(13.0))
                                                 .text_color(palette.text_muted),
                                         )
                                         .child(
                                             div()
-                                                .text_size(palette.fs(11.5))
+                                                .text_size(palette.fs(12.0))
                                                 .text_color(palette.text_muted)
                                                 .child(branch_label),
                                         ),
@@ -891,7 +891,7 @@ fn build_mode_popover(
 
     let trigger_btn = Button::new("cmp-mode-btn")
         .ghost()
-        .small()
+        .xsmall()
         .label(mode_text.to_string())
         .when(current == WorkMode::Plan, |b| b.text_color(palette.accent))
         .when(current == WorkMode::Auto, |b| b.text_color(palette.warning));

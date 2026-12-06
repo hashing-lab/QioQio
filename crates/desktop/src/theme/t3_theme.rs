@@ -58,7 +58,9 @@ impl T3Palette {
         }
     }
 
-    /// Applies the user's configured UI font size (`12.0..=20.0`) as the global scale factor.
+    /// Applies the user's configured UI font size (`12.0..=19.0`) as the global scale factor.
+    /// At default (`14.0px`), `ui_scale` is exactly `1.0` so every typography & icon token renders
+    /// at its exact designed size with zero double-scaling against `rem_size = 16.0px`.
     #[must_use]
     pub fn with_font_size(mut self, font_size_ui: f32) -> Self {
         let clamped = if font_size_ui.is_finite() {
@@ -66,20 +68,20 @@ impl T3Palette {
         } else {
             UI_FONT_SIZE_DEFAULT
         };
-        self.ui_scale = clamped / 13.0;
+        self.ui_scale = clamped / UI_FONT_SIZE_DEFAULT;
         self
     }
 
-    /// Scales a baseline font size (`13.0px` reference) by the active UI font size setting.
+    /// Scales a baseline font size (`14.0px` default reference) by the active UI font size setting.
     #[must_use]
     pub fn fs(&self, base_px: f32) -> Pixels {
         px(((base_px * self.ui_scale) * 2.0).round() / 2.0)
     }
 
-    /// Scales a baseline icon size with a crisp `1.12x` readability boost over the font scale.
+    /// Scales a baseline icon size proportionally with `ui_scale` (no extra distortion multiplier).
     #[must_use]
     pub fn icon(&self, base_px: f32) -> Pixels {
-        px((base_px * self.ui_scale * 1.12).round())
+        px((base_px * self.ui_scale).round())
     }
 
     /// QioQio Midnight (Warm Native Tech default dark theme):
@@ -88,7 +90,7 @@ impl T3Palette {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            ui_scale: UI_FONT_SIZE_DEFAULT / 13.0,
+            ui_scale: 1.0,
             bg_canvas: rgb(0x15181D).into(),
             bg_sidebar: rgb(0x191C21).into(),
             bg_titlebar: rgb(0x191C21).into(),
@@ -131,7 +133,7 @@ impl T3Palette {
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            ui_scale: UI_FONT_SIZE_DEFAULT / 13.0,
+            ui_scale: 1.0,
             bg_canvas: rgb(0xFAF7F2).into(),
             bg_sidebar: rgb(0xF1ECE5).into(),
             bg_titlebar: rgb(0xF1ECE5).into(),
@@ -260,8 +262,9 @@ pub fn apply_ui_font_size(font_size_ui: f32, cx: &mut App) {
     });
 }
 
-/// Computes the gentle GPUI `window.set_rem_size(...)` value for `font_size_ui` so built-in
-/// `gpui-kit` controls and `.text_xs()`/`.text_sm()` scale cleanly without bloating fixed panels.
+/// Computes the GPUI `window.set_rem_size(...)` value for `font_size_ui`:
+/// anchored at standard `16.0px` at default `14.0px` so Tailwind spacing and fixed chrome stay
+/// balanced across macOS Retina and Linux, scaling gently when the user adjusts font size.
 #[must_use]
 pub fn rem_size_for_ui_font(font_size_ui: f32) -> Pixels {
     let clamped = if font_size_ui.is_finite() {
@@ -269,8 +272,8 @@ pub fn rem_size_for_ui_font(font_size_ui: f32) -> Pixels {
     } else {
         UI_FONT_SIZE_DEFAULT
     };
-    let scale = clamped / 13.0;
-    let gentle_rem = (16.0 * (1.0 + (scale - 1.0) * 0.7)).clamp(14.5, 22.0);
+    let scale = clamped / UI_FONT_SIZE_DEFAULT;
+    let gentle_rem = (16.0 * (1.0 + (scale - 1.0) * 0.65)).clamp(14.5, 20.0);
     px((gentle_rem * 2.0).round() / 2.0)
 }
 

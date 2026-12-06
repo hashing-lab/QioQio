@@ -2844,10 +2844,10 @@ pub fn render_settings_view(
                                         .child({
                                             let current_font = cfg.clamped_ui_font_size();
                                             let presets: &[(&str, f32)] = &[
-                                                ("Small", 13.0),
-                                                ("Default", 15.0),
-                                                ("Large", 16.5),
-                                                ("XL", 18.0),
+                                                ("Small", 12.5),
+                                                ("Default", 14.0),
+                                                ("Large", 15.5),
+                                                ("XL", 17.5),
                                             ];
                                             let st_dec = app_state.clone();
                                             let st_inc = app_state.clone();

@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -143,65 +144,96 @@ pub fn render_chat_header(
                             this.child(
                                 div()
                                     .flex_shrink_0()
-                                    .w(px(26.0))
-                                    .h(px(26.0))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
                                     .rounded_md()
                                     .overflow_hidden()
-                                    .child(img(logo_path.clone()).size(px(26.0))),
+                                    .child(img(logo_path.clone()).size(px(24.0))),
                             )
                             .when(primary_mode == PrimaryMode::Workspace, |row| {
                                 row.child(
-                                    Button::new("hdr-toggle-sb")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(if sidebar_open {
-                                            LucideIcon::PanelLeftClose
-                                        } else {
-                                            LucideIcon::PanelLeftOpen
-                                        }))
-                                        .tooltip(sb_toggle_tip.clone())
+                                    h_flex()
+                                        .id("hdr-toggle-sb")
+                                        .cursor_pointer()
+                                        .size(px(28.0))
+                                        .rounded_md()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
+                                        })
                                         .on_click(move |_, _, cx| {
                                             st_sb.update(cx, |s, cx| {
                                                 s.store.sidebar_open = !s.store.sidebar_open;
                                                 cx.notify();
                                             });
-                                        }),
+                                        })
+                                        .child(
+                                            Icon::new(if sidebar_open {
+                                                LucideIcon::PanelLeftClose
+                                            } else {
+                                                LucideIcon::PanelLeftOpen
+                                            })
+                                            .size(palette.icon(15.5))
+                                            .text_color(palette.text_secondary),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("hdr-nav-back")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(LucideIcon::ArrowLeft))
-                                        .tooltip("Previous thread")
-                                        .text_color(if can_back {
-                                            palette.text_secondary
-                                        } else {
-                                            palette.border_focus
+                                    h_flex()
+                                        .id("hdr-nav-back")
+                                        .cursor_pointer()
+                                        .size(px(26.0))
+                                        .rounded_md()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(can_back, |s| s.hover(|h| h.bg(palette.bg_row_hover)))
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
                                         })
                                         .on_click(move |_, _, cx| {
                                             st_back.update(cx, |s, cx| {
                                                 s.store.navigate_back();
                                                 cx.notify();
                                             });
-                                        }),
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::ArrowLeft)
+                                                .size(palette.icon(15.0))
+                                                .text_color(if can_back {
+                                                    palette.text_secondary
+                                                } else {
+                                                    palette.text_muted.opacity(0.4)
+                                                }),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("hdr-nav-fwd")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(LucideIcon::ArrowRight))
-                                        .tooltip("Next thread")
-                                        .text_color(if can_fwd {
-                                            palette.text_secondary
-                                        } else {
-                                            palette.border_focus
+                                    h_flex()
+                                        .id("hdr-nav-fwd")
+                                        .cursor_pointer()
+                                        .size(px(26.0))
+                                        .rounded_md()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(can_fwd, |s| s.hover(|h| h.bg(palette.bg_row_hover)))
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
                                         })
                                         .on_click(move |_, _, cx| {
                                             st_fwd.update(cx, |s, cx| {
                                                 s.store.navigate_forward();
                                                 cx.notify();
                                             });
-                                        }),
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::ArrowRight)
+                                                .size(palette.icon(15.0))
+                                                .text_color(if can_fwd {
+                                                    palette.text_secondary
+                                                } else {
+                                                    palette.text_muted.opacity(0.4)
+                                                }),
+                                        ),
                                 )
                             })
                             .child(
@@ -255,7 +287,7 @@ pub fn render_chat_header(
                                     .child(project_folder_icon(false, palette))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(palette.fs(13.0))
                                             .text_color(palette.text_muted)
                                             .child(project_name.clone()),
                                     ),
@@ -263,7 +295,7 @@ pub fn render_chat_header(
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .text_size(palette.fs(13.0))
                                     .text_color(palette.text_muted)
                                     .child("/"),
                             )
@@ -281,11 +313,16 @@ pub fn render_chat_header(
                         .when_some(sub_title, |this, sub| {
                             this.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(palette.fs(13.0))
                                     .text_color(palette.text_muted)
                                     .child(primary_mode.label()),
                             )
-                            .child(div().text_xs().text_color(palette.text_muted).child("/"))
+                            .child(
+                                div()
+                                    .text_size(palette.fs(13.0))
+                                    .text_color(palette.text_muted)
+                                    .child("/"),
+                            )
                             .child(
                                 div()
                                     .text_size(palette.fs(13.0))
@@ -339,7 +376,7 @@ pub fn render_chat_header(
                                         )
                                         .child(
                                             div()
-                                                .text_size(palette.fs(11.0))
+                                                .text_size(palette.fs(12.0))
                                                 .text_color(palette.text_muted)
                                                 .child("GW"),
                                         ),
@@ -364,7 +401,7 @@ pub fn render_chat_header(
                                         })
                                         .child(
                                             div()
-                                                .text_size(palette.fs(11.0))
+                                                .text_size(palette.fs(12.0))
                                                 .text_color(palette.text_muted)
                                                 .child("Proxy"),
                                         ),
@@ -398,7 +435,7 @@ pub fn render_chat_header(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::Bell)
-                                        .size(palette.icon(14.0))
+                                        .size(palette.icon(15.5))
                                         .text_color(if pending_approvals > 0 {
                                             palette.warning
                                         } else {
@@ -449,7 +486,7 @@ pub fn render_chat_header(
                                     })
                                     .child(
                                         Icon::new(LucideIcon::Diff)
-                                            .size(palette.icon(14.0))
+                                            .size(palette.icon(15.5))
                                             .text_color(if diff_open {
                                                 palette.text_primary
                                             } else {
@@ -475,12 +512,25 @@ pub fn render_chat_header(
                                     }),
                             )
                             .child(
-                                Button::new("hdr-term")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::PanelBottom).size(palette.icon(15.0)))
-                                    .tooltip(term_tip)
-                                    .when(terminal_open, |b| b.bg(palette.bg_row_active))
+                                h_flex()
+                                    .id("hdr-term")
+                                    .cursor_pointer()
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if terminal_open {
+                                        palette.bg_row_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(term_tip.clone()).build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
                                     .on_click(move |_, _, cx| {
                                         st_term.update(cx, |s, cx| {
                                             s.store.terminal_open = !s.store.terminal_open;
@@ -489,15 +539,34 @@ pub fn render_chat_header(
                                             }
                                             cx.notify();
                                         });
-                                    }),
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::PanelBottom)
+                                            .size(palette.icon(15.5))
+                                            .text_color(if terminal_open {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_muted
+                                            }),
+                                    ),
                             )
                             .child(
-                                Button::new("hdr-surface")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::PanelRight).size(palette.icon(15.0)))
-                                    .tooltip("Toggle Right Surface (Open a surface)")
-                                    .when(right_dock_open, |b| b.bg(palette.bg_row_active))
+                                h_flex()
+                                    .id("hdr-surface")
+                                    .cursor_pointer()
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if right_dock_open {
+                                        palette.bg_row_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
                                     .on_click(move |_, _, cx| {
                                         st_right.update(cx, |s, cx| {
                                             if s.store.right_dock_open {
@@ -509,24 +578,53 @@ pub fn render_chat_header(
                                             }
                                             cx.notify();
                                         });
-                                    }),
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::PanelRight)
+                                            .size(palette.icon(15.5))
+                                            .text_color(if right_dock_open {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_muted
+                                            }),
+                                    ),
                             )
                             .when(show_dev_tools, |row| {
                                 row.child(
-                                    Button::new("hdr-dev")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(LucideIcon::Bug).size(palette.icon(15.0)))
-                                        .tooltip(dev_tip)
-                                        .when(dev_open, |b| {
-                                            b.bg(palette.warning_soft).text_color(palette.warning)
+                                    h_flex()
+                                        .id("hdr-dev")
+                                        .cursor_pointer()
+                                        .size(px(28.0))
+                                        .rounded_md()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(if dev_open {
+                                            palette.warning_soft
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(dev_tip.clone()).build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
                                         })
                                         .on_click(move |_, _, cx| {
                                             st_dev.update(cx, |s, cx| {
                                                 s.store.toggle_right_dock(RightDockTab::DevPanel);
                                                 cx.notify();
                                             });
-                                        }),
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::Bug)
+                                                .size(palette.icon(15.5))
+                                                .text_color(if dev_open {
+                                                    palette.warning
+                                                } else {
+                                                    palette.text_muted
+                                                }),
+                                        ),
                                 )
                             })
                         }),
