@@ -33,6 +33,17 @@ impl WindowCloseBehavior {
     }
 }
 
+/// Saved remote daemon WebSocket / SSH-tunnel target.
+/// Security invariant: NEVER persists plaintext bearer tokens into `desktop.toml`
+/// (only an optional environment variable name such as `QIOQIO_REMOTE_TOKEN`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDaemonProfile {
+    pub name: String,
+    pub ws_url: String,
+    #[serde(default)]
+    pub token_env_var: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -70,6 +81,9 @@ pub struct DesktopConfig {
     pub harness_ipc_target: Option<String>,
     /// Optional path to the `qioqiod` hosted-session discovery snapshot (`qioqiod-sessions.json`).
     pub session_registry_path: Option<String>,
+    /// Saved remote `qioqio-daemon --ws` / SSH-tunneled targets (never stores plaintext tokens).
+    #[serde(default)]
+    pub remote_daemons: Vec<RemoteDaemonProfile>,
 }
 
 impl Default for DesktopConfig {
@@ -102,6 +116,7 @@ impl Default for DesktopConfig {
             gateway_token_path: None,
             harness_ipc_target: None,
             session_registry_path: None,
+            remote_daemons: Vec::new(),
         }
     }
 }
@@ -269,6 +284,30 @@ mod tests {
         let pretty = loaded.to_toml_string().expect("pretty toml");
         assert!(pretty.contains("theme_mode = \"light\""));
         assert!(pretty.contains("mock_stream_delay_ms = 90"));
+    }
+
+    #[test]
+    fn remote_daemon_profiles_roundtrip_without_plaintext_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote.toml");
+
+        let mut cfg = DesktopConfig::default();
+        cfg.remote_daemons.push(RemoteDaemonProfile {
+            name: "build-box".to_string(),
+            ws_url: "wss://build.internal:9090/ws".to_string(),
+            token_env_var: Some("QIOQIO_REMOTE_TOKEN".to_string()),
+        });
+        cfg.save(&path).expect("save");
+        let loaded = DesktopConfig::load_or_default(&path).expect("load");
+        assert_eq!(loaded.remote_daemons.len(), 1);
+        assert_eq!(loaded.remote_daemons[0].name, "build-box");
+        assert_eq!(
+            loaded.remote_daemons[0].ws_url,
+            "wss://build.internal:9090/ws"
+        );
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(!raw.contains("secret"));
+        assert!(!raw.contains("bearer"));
     }
 
     #[test]

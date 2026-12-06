@@ -345,6 +345,7 @@ impl Thread {
 #[serde(rename_all = "snake_case")]
 pub enum ContextChipKind {
     File,
+    Skill,
     PullRequest,
     Paste,
     Agent,
@@ -715,6 +716,7 @@ pub enum RightDockTab {
     SurfacePicker,
     #[default]
     Diff,
+    SessionTree,
     DevPanel,
 }
 

@@ -784,6 +784,83 @@ pub fn init_local_ca_blocking() -> DaemonRestartResult {
     }
 }
 
+/// Metadata for one local `SKILL.md` discovered from the workspace or `$QIOQIO_HOME/skills`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalSkillInfo {
+    pub name: String,
+    pub description: String,
+    pub source_label: String,
+    pub path: PathBuf,
+}
+
+/// Scans `<workspace>/skills/*/SKILL.md`, `<workspace>/.qioqio/skills/*/SKILL.md`, and
+/// `$QIOQIO_HOME/skills/*/SKILL.md` for read-only skill definitions.
+#[must_use]
+pub fn discover_local_skills(workspace_root: Option<&Path>) -> Vec<LocalSkillInfo> {
+    let mut roots: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(ws) = workspace_root {
+        roots.push((ws.join("skills"), "workspace"));
+        roots.push((ws.join(".qioqio").join("skills"), ".qioqio"));
+    }
+    roots.push((qioqio_home_dir().join("skills"), "user"));
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (dir, source_label) in roots {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let skill_md = entry.path().join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let fallback_name = entry.file_name().to_string_lossy().into_owned();
+            let raw = std::fs::read_to_string(&skill_md).unwrap_or_default();
+            let (name, description) = parse_skill_frontmatter(&raw, &fallback_name);
+            if seen.insert(name.clone()) {
+                out.push(LocalSkillInfo {
+                    name,
+                    description,
+                    source_label: source_label.to_owned(),
+                    path: skill_md,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut lines = raw.lines();
+    if lines.next().is_some_and(|l| l.trim() == "---") {
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            if let Some(val) = trimmed.strip_prefix("name:") {
+                let clean = val.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() {
+                    name = Some(clean.to_owned());
+                }
+            } else if let Some(val) = trimmed.strip_prefix("description:") {
+                let clean = val.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() {
+                    description = Some(clean.to_owned());
+                }
+            }
+        }
+    }
+    (
+        name.unwrap_or_else(|| fallback_name.to_owned()),
+        description.unwrap_or_default(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,5 +913,36 @@ mod tests {
         assert_eq!(AgentBackend::AcpAntigravity.command_summary(), "agy acp");
         assert_eq!(AgentBackend::AcpZcode.primary_binary(), "zcode-acp-server");
         assert_eq!(probe_local_acp_backends().len(), 6);
+    }
+
+    #[test]
+    fn discover_local_skills_parses_frontmatter_and_deduplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sk1 = dir.path().join("skills").join("smart-audit");
+        std::fs::create_dir_all(&sk1).expect("mkdir");
+        std::fs::write(
+            sk1.join("SKILL.md"),
+            "---\nname: smart-contract-audit\ndescription: \"Audit Solidity contracts\"\n---\n# Body\n",
+        )
+        .expect("write skill 1");
+
+        let sk2 = dir.path().join(".qioqio").join("skills").join("my-custom");
+        std::fs::create_dir_all(&sk2).expect("mkdir");
+        std::fs::write(sk2.join("SKILL.md"), "# No frontmatter fallback").expect("write skill 2");
+
+        let found = discover_local_skills(Some(dir.path()));
+        let first = found
+            .iter()
+            .find(|s| s.name == "smart-contract-audit")
+            .expect("frontmatter skill");
+        assert_eq!(first.description, "Audit Solidity contracts");
+        assert_eq!(first.source_label, "workspace");
+
+        let second = found
+            .iter()
+            .find(|s| s.name == "my-custom")
+            .expect("fallback dir name skill");
+        assert!(second.description.is_empty());
+        assert_eq!(second.source_label, ".qioqio");
     }
 }

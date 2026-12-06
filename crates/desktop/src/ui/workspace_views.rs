@@ -12,10 +12,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
 
-use crate::domain::{ThemePreference, ToastLevel, UiDensity};
+use crate::domain::{ContextChipKind, ThemePreference, ToastLevel, UiDensity};
 use crate::infra::config::WindowCloseBehavior;
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
-use crate::state::{AppState, IntegrationsTab, ResourcesTab, SettingsTab};
+use crate::state::{AppState, IntegrationsTab, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
 
 /// Interactive GPUI `InputState` handles owned by `DesktopShell` and passed into M4.2 views.
@@ -24,6 +24,8 @@ pub struct WorkspaceViewInputs<'a> {
     pub provider_url: &'a Entity<InputState>,
     pub provider_key: &'a Entity<InputState>,
     pub dry_run_model: &'a Entity<InputState>,
+    pub remote_ws_url: &'a Entity<InputState>,
+    pub remote_ws_token: &'a Entity<InputState>,
 }
 
 /// Mandatory hover tooltip for all vendor-prohibited / abuse-blocked proxy entries.
@@ -2051,8 +2053,10 @@ pub fn render_integrations_view(
                                     .into_any_element()
                             }
                             IntegrationsTab::Capabilities => {
+                                let local_skills = store.local_skills.clone();
                                 let skills = caps.as_ref().map(|c| c.skills.clone()).unwrap_or_default();
                                 let mcps = caps.as_ref().map(|c| c.mcp_servers.clone()).unwrap_or_default();
+                                let st_rescan_local = app_state.clone();
                                 v_flex()
                                     .gap_5()
                                     .child(
@@ -2061,19 +2065,41 @@ pub fn render_integrations_view(
                                             .items_center()
                                             .child(flat_section_heading(
                                                 "Skills & MCP",
-                                                Some("Read-only workspace skills and MCP servers governed by qioqiod."),
+                                                Some("Local SKILL.md skills ($skill in Composer) and MCP servers governed by qioqiod."),
                                                 palette,
                                             ))
                                             .child(
-                                                Button::new("int-caps-scan")
-                                                    .outline()
-                                                    .small()
-                                                    .label("Scan Capabilities")
-                                                    .on_click(move |_, _, cx| {
-                                                        st_scan.update(cx, |s, cx| {
-                                                            s.scan_gateway_capabilities(cx);
-                                                        });
-                                                    }),
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("int-local-skills-rescan")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Re-scan Local")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_rescan_local.update(cx, |s, cx| {
+                                                                    s.store.refresh_local_skills();
+                                                                    let n = s.store.local_skills.len();
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Info,
+                                                                        format!("Found {n} local skill(s)"),
+                                                                        None,
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("int-caps-scan")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Scan Gateway")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_scan.update(cx, |s, cx| {
+                                                                    s.scan_gateway_capabilities(cx);
+                                                                });
+                                                            }),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -2085,7 +2111,110 @@ pub fn render_integrations_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(format!("Discovered Skills ({})", skills.len())),
+                                                    .child(format!(
+                                                        "Local Workspace Skills ({})",
+                                                        local_skills.len()
+                                                    )),
+                                            )
+                                            .when(local_skills.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .py_3()
+                                                        .text_size(palette.fs(12.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child("No local SKILL.md files detected under workspace `skills/`, `.qioqio/skills/`, or `$QIOQIO_HOME/skills/`."),
+                                                )
+                                            })
+                                            .children(local_skills.into_iter().take(20).map(|sk| {
+                                                let sk_name = sk.name.clone();
+                                                let sk_path = sk.path.display().to_string();
+                                                let sk_path_display = sk_path.clone();
+                                                let st_attach = app_state.clone();
+                                                h_flex()
+                                                    .py_2p5()
+                                                    .gap_3()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fs(13.0))
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(palette.text_primary)
+                                                                            .child(format!("${}", sk.name)),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fs(11.0))
+                                                                            .text_color(palette.text_muted)
+                                                                            .child(sk.source_label),
+                                                                    ),
+                                                            )
+                                                            .when(!sk.description.is_empty(), |c| {
+                                                                c.child(
+                                                                    div()
+                                                                        .text_size(palette.fs(12.0))
+                                                                        .text_color(palette.text_secondary)
+                                                                        .truncate()
+                                                                        .child(sk.description),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fs(11.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .truncate()
+                                                                    .child(sk_path_display),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new(ElementId::Name(
+                                                            format!("int-attach-sk-{}", sk.name).into(),
+                                                        ))
+                                                        .outline()
+                                                        .small()
+                                                        .label("Attach $skill")
+                                                        .on_click(move |_, _, cx| {
+                                                            let name = sk_name.clone();
+                                                            let path = sk_path.clone();
+                                                            st_attach.update(cx, |s, cx| {
+                                                                s.store.add_composer_chip(
+                                                                    ContextChipKind::Skill,
+                                                                    &format!("${name}"),
+                                                                    &path,
+                                                                );
+                                                                s.store.primary_mode = PrimaryMode::Workspace;
+                                                                s.store.push_toast(
+                                                                    ToastLevel::Success,
+                                                                    format!("Attached ${name}"),
+                                                                    Some(path),
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                    )
+                                            })),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(palette.fs(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(format!("Gateway Discovered Skills ({})", skills.len())),
                                             )
                                             .when(skills.is_empty(), |col| {
                                                 col.child(
@@ -2093,7 +2222,7 @@ pub fn render_integrations_view(
                                                         .py_3()
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("No skills scanned yet. Click Scan Capabilities to index local SKILL.md files."),
+                                                        .child("No Gateway-indexed skills yet. Click Scan Gateway when qioqiod is running."),
                                                 )
                                             })
                                             .children(skills.into_iter().take(20).map(|sk| {
@@ -2563,10 +2692,13 @@ pub fn render_integrations_view(
 /// General & Appearance auto-save immediately; side-effectful Network & Diagnostics stay explicit.
 pub fn render_settings_view(
     app_state: &Entity<AppState>,
+    inputs: WorkspaceViewInputs<'_>,
     palette: &T3Palette,
     system_is_dark: bool,
     cx: &App,
 ) -> impl IntoElement {
+    let remote_url_in = inputs.remote_ws_url.clone();
+    let remote_tok_in = inputs.remote_ws_token.clone();
     let store = &app_state.read(cx).store;
     let active_tab = match store.settings_tab {
         SettingsTab::Appearance => SettingsTab::General,
@@ -3167,6 +3299,186 @@ pub fn render_settings_view(
                                                             }),
                                                     ),
                                             )
+                                    })
+                                    .child({
+                                        let url_in_conn = remote_url_in.clone();
+                                        let tok_in_conn = remote_tok_in.clone();
+                                        let url_in_save = remote_url_in.clone();
+                                        let st_ws_conn = app_state.clone();
+                                        let st_ws_save = app_state.clone();
+                                        let saved_remotes = cfg.remote_daemons.clone();
+                                        v_flex()
+                                            .py_3p5()
+                                            .gap_3()
+                                            .border_b_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(13.5))
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_primary)
+                                                            .child("Remote Daemon Pairing (WebSocket / SSH Tunnel)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(12.0))
+                                                            .text_color(palette.text_muted)
+                                                            .child("Attach to a remote `qioqio-harness daemon --ws` endpoint. Saved targets store URLs only; session tokens stay in memory."),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(220.0))
+                                                            .child(Input::new(&remote_url_in).small()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(270.0))
+                                                            .child(Input::new(&remote_tok_in).small()),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("set-net-ws-connect")
+                                                            .primary()
+                                                            .small()
+                                                            .label("Connect")
+                                                            .on_click(move |_, window, cx| {
+                                                                let ws_url = url_in_conn.read(cx).value().to_string();
+                                                                let tok_raw = tok_in_conn.read(cx).value().to_string();
+                                                                tok_in_conn.update(cx, |i, cx| {
+                                                                    i.set_value("", window, cx);
+                                                                });
+                                                                let tok = if tok_raw.trim().is_empty() {
+                                                                    None
+                                                                } else {
+                                                                    Some(tok_raw.trim().to_owned())
+                                                                };
+                                                                st_ws_conn.update(cx, |s, cx| {
+                                                                    s.attach_remote_ws_session(ws_url, tok, cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("set-net-ws-save")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Save Target")
+                                                            .on_click(move |_, _, cx| {
+                                                                let ws_url = url_in_save.read(cx).value().to_string();
+                                                                let host_label = ws_url
+                                                                    .trim()
+                                                                    .trim_start_matches("wss://")
+                                                                    .trim_start_matches("ws://")
+                                                                    .split('/')
+                                                                    .next()
+                                                                    .unwrap_or("remote-daemon")
+                                                                    .to_owned();
+                                                                st_ws_save.update(cx, |s, cx| {
+                                                                    if s.store.add_remote_daemon_profile(host_label, ws_url) {
+                                                                        s.store.push_toast(
+                                                                            ToastLevel::Success,
+                                                                            "Saved remote daemon target",
+                                                                            Some("URL saved without plaintext token".into()),
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .when(!saved_remotes.is_empty(), |col| {
+                                                col.child(
+                                                    v_flex()
+                                                        .pt_1()
+                                                        .gap_1()
+                                                        .children(saved_remotes.into_iter().enumerate().map(|(idx, prof)| {
+                                                            let ws_for_conn = prof.ws_url.clone();
+                                                            let tok_in_saved = remote_tok_in.clone();
+                                                            let st_c = app_state.clone();
+                                                            let st_rm = app_state.clone();
+                                                            h_flex()
+                                                                .py_2()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .border_t_1()
+                                                                .border_color(palette.border_subtle)
+                                                                .child(
+                                                                    v_flex()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .gap_0p5()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(palette.fs(12.5))
+                                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                .text_color(palette.text_primary)
+                                                                                .truncate()
+                                                                                .child(prof.name),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(palette.fs(11.5))
+                                                                                .text_color(palette.text_muted)
+                                                                                .truncate()
+                                                                                .child(prof.ws_url),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_1p5()
+                                                                        .child(
+                                                                            Button::new(ElementId::Name(
+                                                                                format!("set-net-ws-saved-conn-{idx}").into(),
+                                                                            ))
+                                                                            .outline()
+                                                                            .xsmall()
+                                                                            .label("Connect")
+                                                                            .on_click(move |_, window, cx| {
+                                                                                let url = ws_for_conn.clone();
+                                                                                let tok_raw = tok_in_saved.read(cx).value().to_string();
+                                                                                tok_in_saved.update(cx, |i, cx| {
+                                                                                    i.set_value("", window, cx);
+                                                                                });
+                                                                                let tok = if tok_raw.trim().is_empty() {
+                                                                                    None
+                                                                                } else {
+                                                                                    Some(tok_raw.trim().to_owned())
+                                                                                };
+                                                                                st_c.update(cx, |s, cx| {
+                                                                                    s.attach_remote_ws_session(url, tok, cx);
+                                                                                });
+                                                                            }),
+                                                                        )
+                                                                        .child(
+                                                                            Button::new(ElementId::Name(
+                                                                                format!("set-net-ws-saved-rm-{idx}").into(),
+                                                                            ))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .label("Remove")
+                                                                            .on_click(move |_, _, cx| {
+                                                                                st_rm.update(cx, |s, cx| {
+                                                                                    s.store.remove_remote_daemon_profile(idx);
+                                                                                    cx.notify();
+                                                                                });
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                        })),
+                                                )
+                                            })
                                     })
                                     .into_any_element()
                             }

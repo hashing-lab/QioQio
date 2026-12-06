@@ -585,6 +585,83 @@ pub fn rollback_thread_session_to(
         .map_err(|e| format!("rollback failed: {e}"))
 }
 
+/// Compact summary of one entry read from a local `BlackboardStore` (`blackboard.jsonl`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlackboardEntrySummary {
+    pub key: String,
+    pub owner: String,
+    pub status: String,
+    pub preview: String,
+}
+
+/// Reads real blackboard entries from `<session_dir>/blackboard.jsonl` or `<workdir>/.qioqio/blackboard.jsonl`.
+#[must_use]
+pub fn load_workspace_blackboard_entries(
+    workdir: Option<&Path>,
+    session_dir: Option<&Path>,
+) -> Vec<BlackboardEntrySummary> {
+    let mut candidates = Vec::new();
+    if let Some(sd) = session_dir {
+        candidates.push(sd.join("blackboard.jsonl"));
+    }
+    if let Some(wd) = workdir {
+        candidates.push(wd.join(".qioqio").join("blackboard.jsonl"));
+        candidates.push(wd.join(".qioqio").join("blackboard").join("entries.jsonl"));
+    }
+    let Some(raw) = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+    else {
+        return Vec::new();
+    };
+    let mut by_key: std::collections::BTreeMap<String, BlackboardEntrySummary> =
+        std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(key) = val.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let owner = val
+            .get("owner")
+            .or_else(|| val.get("author"))
+            .or_else(|| val.get("claimed_by"))
+            .and_then(Value::as_str)
+            .unwrap_or("shared")
+            .to_owned();
+        let status = val
+            .get("status")
+            .or_else(|| val.get("layer"))
+            .and_then(Value::as_str)
+            .unwrap_or("active")
+            .to_owned();
+        let content_raw = val
+            .get("value")
+            .or_else(|| val.get("content"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        by_key.insert(
+            key.to_owned(),
+            BlackboardEntrySummary {
+                key: key.to_owned(),
+                owner,
+                status,
+                preview: truncate_preview(&content_raw, 80),
+            },
+        );
+    }
+    by_key.into_values().collect()
+}
+
 /// Snapshot parsed from `qioqio-harness doctor --json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessDoctorSnapshot {
@@ -757,5 +834,34 @@ mod tests {
                 ..
             } if txt == "ALL DONE"
         ));
+    }
+
+    #[test]
+    fn loads_blackboard_jsonl_entries_with_latest_key_winning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bb_path = dir.path().join("blackboard.jsonl");
+        std::fs::write(
+            &bb_path,
+            concat!(
+                r#"{"key":"plan/step1","owner":"agent-a","status":"claimed","value":"draft"}"#,
+                "\n",
+                r#"{"key":"plan/step1","owner":"agent-a","status":"done","value":"verified"}"#,
+                "\n",
+                r#"{"key":"finding/bug1","author":"auditor","layer":"semantic","content":"reentrancy guard missing"}"#,
+                "\n"
+            ),
+        )
+        .expect("write blackboard");
+
+        let entries = load_workspace_blackboard_entries(None, Some(dir.path()));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "finding/bug1");
+        assert_eq!(entries[0].owner, "auditor");
+        assert_eq!(entries[0].status, "semantic");
+        assert_eq!(entries[0].preview, "reentrancy guard missing");
+
+        assert_eq!(entries[1].key, "plan/step1");
+        assert_eq!(entries[1].status, "done");
+        assert_eq!(entries[1].preview, "verified");
     }
 }
