@@ -902,7 +902,7 @@ impl Render for DesktopShell {
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(palette.fonts.xs)
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(palette.text_primary)
                                                 .truncate()

@@ -67,7 +67,7 @@ pub fn render_welcome_view(
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
                                 .child("Setting up your local multi-agent desktop workbench."),
                         ),
@@ -85,7 +85,7 @@ pub fn render_welcome_view(
                             div()
                                 .w(px(110.0))
                                 .flex_shrink_0()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
                                 .child("Agents"),
                         )
@@ -109,7 +109,7 @@ pub fn render_welcome_view(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(palette.fonts.xs)
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(palette.text_primary)
                                                         .child("Claude"),
@@ -126,7 +126,7 @@ pub fn render_welcome_view(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(palette.fonts.xs)
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(palette.success)
                                                         .child("Ready"),
@@ -158,7 +158,7 @@ pub fn render_welcome_view(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(palette.fonts.xs)
                                                         .text_color(palette.text_muted)
                                                         .child("Add more agents"),
                                                 ),
@@ -211,7 +211,7 @@ pub fn render_welcome_view(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(palette.fonts.xs)
                                                         .text_color(palette.text_muted)
                                                         .child("More agents in the ACP Registry"),
                                                 ),
@@ -249,7 +249,7 @@ pub fn render_welcome_view(
                             div()
                                 .w(px(110.0))
                                 .flex_shrink_0()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
                                 .child("Projects"),
                         )
@@ -303,7 +303,7 @@ pub fn render_welcome_view(
                                                 .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(palette.fonts.xs)
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(palette.text_primary)
                                                         .child(format!(
@@ -320,7 +320,7 @@ pub fn render_welcome_view(
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .text_color(palette.text_muted)
                                         .child(format!("Review all {thread_count} ⌄")),
                                 ),
@@ -339,7 +339,7 @@ pub fn render_welcome_view(
                             div()
                                 .w(px(110.0))
                                 .flex_shrink_0()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
                                 .child("Remote"),
                         )
@@ -359,7 +359,7 @@ pub fn render_welcome_view(
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(palette.fonts.xs)
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_primary)
                                                 .child("Connect local `qioqiod` background service"),
@@ -452,7 +452,7 @@ fn render_agent_toggle_cell(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_primary)
                         .child(name),
                 ),

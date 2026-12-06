@@ -509,7 +509,7 @@ pub fn render_empty_hero_header(
             div()
                 .id("hero-start-without-project")
                 .cursor_pointer()
-                .text_xs()
+                .text_size(palette.fonts.xs)
                 .text_color(palette.text_muted)
                 .hover(|s| s.text_color(palette.text_secondary))
                 .on_click(move |_, _, cx| {
@@ -819,7 +819,7 @@ fn render_assistant_turn(
                     .when(tb.is_active, |col| {
                         col.child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
                                 .child(format!(
                                     "Working for {:.0}s",
@@ -854,7 +854,7 @@ fn render_assistant_turn(
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(palette.fonts.xs)
                                     .text_color(if tb.is_active {
                                         palette.text_primary
                                     } else {
@@ -876,7 +876,7 @@ fn render_assistant_turn(
                                 .pl_4()
                                 .border_l_2()
                                 .border_color(palette.border)
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
                                 .child(tb.text),
                         )
@@ -927,7 +927,7 @@ fn render_assistant_turn(
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(palette.fonts.xs)
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_secondary)
                                             .child(if running > 0 {
@@ -970,7 +970,7 @@ fn render_assistant_turn(
                             .child(div().w(px(6.0)).h(px(14.0)).rounded_xs().bg(palette.accent))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(palette.fonts.xs)
                                     .text_color(palette.text_muted)
                                     .child("Streaming..."),
                             ),
@@ -1064,7 +1064,7 @@ fn render_work_log_row(
                         .child(Icon::new(icon).size(palette.icon(12.0)).text_color(palette.text_muted))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_primary)
                                 .child(entry.title.clone()),
                         )
@@ -1178,7 +1178,7 @@ fn render_markdown_block(
             .border_l_2()
             .border_color(palette.border_focus)
             .text_color(palette.text_secondary)
-            .child(render_spans_line(spans, palette).text_xs())
+            .child(render_spans_line(spans, palette).text_size(palette.fonts.xs))
             .into_any_element(),
         MarkdownBlock::List { ordered, items } => v_flex()
             .gap_1()
@@ -1195,7 +1195,7 @@ fn render_markdown_block(
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(palette.fonts.xs)
                             .text_color(if item.checked == Some(true) {
                                 palette.success
                             } else {
@@ -1233,7 +1233,7 @@ fn render_markdown_block(
                                 .w_0()
                                 .px_3()
                                 .py_2()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(h)
@@ -1253,7 +1253,7 @@ fn render_markdown_block(
                                 .w_0()
                                 .px_3()
                                 .py_2()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
                                 .child(cell)
                         }))
@@ -1516,7 +1516,7 @@ fn render_approval_card(
                         )
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(palette.fonts.sm)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(accent)
                                 .child(if is_high {
@@ -1543,7 +1543,7 @@ fn render_approval_card(
                             .py_0p5()
                             .rounded_full()
                             .bg(palette.bg_surface_elevated)
-                            .text_xs()
+                            .text_size(palette.fonts.xs)
                             .text_color(palette.text_secondary)
                             .child(dec.label()),
                     )
@@ -1557,13 +1557,13 @@ fn render_approval_card(
                 .bg(palette.bg_code)
                 .border_1()
                 .border_color(palette.border)
-                .text_xs()
+                .text_size(palette.fonts.xs)
                 .text_color(palette.text_primary)
                 .child(target.to_string()),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(palette.fonts.xs)
                 .text_color(palette.text_secondary)
                 .child(preview.to_string()),
         )
@@ -1674,7 +1674,7 @@ fn render_ask_user_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(palette.fonts.sm)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child("Clarifying Question"),
@@ -1686,7 +1686,7 @@ fn render_ask_user_card(
                             .py_0p5()
                             .rounded_full()
                             .bg(palette.success_soft)
-                            .text_xs()
+                            .text_size(palette.fonts.xs)
                             .text_color(palette.success)
                             .child("Answered"),
                     )
@@ -1694,7 +1694,7 @@ fn render_ask_user_card(
         )
         .child(
             div()
-                .text_sm()
+                .text_size(palette.fonts.sm)
                 .text_color(palette.text_secondary)
                 .child(question.to_string()),
         )
@@ -1752,7 +1752,7 @@ fn render_ask_user_card(
                         .gap_0p5()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(opt.label.clone()),
@@ -1815,7 +1815,7 @@ fn render_plan_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(palette.fonts.sm)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(title.to_string()),
@@ -1861,7 +1861,7 @@ fn render_plan_card(
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_primary)
                                 .child(step.title.clone()),
                         )
@@ -1940,7 +1940,7 @@ fn render_error_banner(
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.danger)
                                 .child(title.to_string()),
@@ -1959,7 +1959,7 @@ fn render_error_banner(
         )
         .child(
             div()
-                .text_xs()
+                .text_size(palette.fonts.xs)
                 .text_color(palette.text_primary)
                 .child(detail.to_string()),
         )

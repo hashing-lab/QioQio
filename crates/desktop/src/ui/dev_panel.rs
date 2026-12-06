@@ -127,7 +127,7 @@ fn render_presets_tab(
                         .bg(palette.bg_surface)
                         .border_1()
                         .border_color(palette.border)
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .child("Launch with QIOQIO_DEV_MOCK=1 to unlock one-click Mock Showcase injection and scenario presets for UI inspection."),
                 )
@@ -198,7 +198,7 @@ fn render_presets_tab(
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .child(preset.title()),

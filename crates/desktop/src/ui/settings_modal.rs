@@ -69,7 +69,7 @@ pub fn render_settings_modal(
                                 )
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(palette.fonts.sm)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .child("Settings · QioQio Desktop"),
@@ -131,7 +131,7 @@ pub fn render_settings_modal(
                                         .px_2p5()
                                         .py_1p5()
                                         .rounded_md()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .bg(if sel {
                                             palette.bg_row_active
                                         } else {
@@ -186,7 +186,7 @@ fn render_settings_tab_body(
                 .gap_3()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(palette.fonts.sm)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child("General Workspace Preferences"),
@@ -219,7 +219,7 @@ fn render_settings_tab_body(
                     v_flex()
                         .pt_2()
                         .gap_1()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .child("Keyboard Shortcuts:")
                         .child("Ctrl+B Sidebar · Ctrl+D Diff · Ctrl+J Terminal · Ctrl+K Palette")
@@ -234,7 +234,7 @@ fn render_settings_tab_body(
                 .gap_3()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(palette.fonts.sm)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child("Appearance & Theme"),
@@ -279,7 +279,7 @@ fn render_settings_tab_body(
                         .justify_between()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
                                 .child(format!("Interface Font Size ({current_font:.1}px)")),
                         )
@@ -335,7 +335,7 @@ fn render_settings_tab_body(
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(palette.fonts.sm)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .child("Gateway Providers (qioqiod Control API)"),
@@ -409,7 +409,7 @@ fn render_settings_tab_body(
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(palette.fonts.xs)
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_primary)
                                                 .child(format!(
@@ -460,7 +460,7 @@ fn render_settings_tab_body(
                         .border_color(palette.border)
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .child(format!(
@@ -489,7 +489,7 @@ fn render_settings_tab_body(
                 }))
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(palette.fonts.sm)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child("Default Agent Model"),
@@ -525,7 +525,7 @@ fn render_settings_tab_body(
                         })
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(format!("{} ({})", m.display_name, m.provider)),
@@ -555,7 +555,7 @@ fn render_settings_tab_body(
                         .items_center()
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(palette.fonts.sm)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .child("Gateway Runtime, Rules & Shared Approvals"),
@@ -588,7 +588,7 @@ fn render_settings_tab_body(
                         .border_color(palette.border)
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(format!(
@@ -612,7 +612,7 @@ fn render_settings_tab_body(
                 }))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(format!("Routing & Policy Rules ({})", live_rules.len())),
@@ -635,7 +635,7 @@ fn render_settings_tab_body(
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(format!("{} ({})", rule.name, rule.id)),
@@ -674,7 +674,7 @@ fn render_settings_tab_body(
                 }))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(format!(
@@ -700,7 +700,7 @@ fn render_settings_tab_body(
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(format!(
@@ -756,7 +756,7 @@ fn render_settings_tab_body(
                 .gap_3()
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(palette.fonts.sm)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child("Git Worktrees & Checkpoints"),
@@ -775,7 +775,7 @@ fn render_settings_tab_body(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_secondary)
                         .child(format!("Worktree branch prefix: `{}`", cfg.worktree_prefix)),
                 )
@@ -792,7 +792,7 @@ fn render_settings_tab_body(
                         .items_center()
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(palette.fonts.sm)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .child("TOML Configuration & SQLite Path"),

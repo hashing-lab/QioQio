@@ -87,7 +87,7 @@ pub fn render_git_modal(
                                 )
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(palette.fonts.sm)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .child(format!("Git Actions · {branch}")),
@@ -126,7 +126,7 @@ pub fn render_git_modal(
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(palette.fonts.xs)
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_primary)
                                             .child(format!("Isolated Worktree · {wt_branch}")),
@@ -175,7 +175,7 @@ pub fn render_git_modal(
                             .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(palette.fonts.xs)
                                     .text_color(palette.text_muted)
                                     .child(format!("Local branches ({})", branches.len())),
                             )
@@ -229,7 +229,7 @@ pub fn render_git_modal(
                         .gap_1()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
                                 .child(format!(
                                     "Changed files ({staged_count}/{} staged)",
@@ -248,7 +248,7 @@ pub fn render_git_modal(
                                 .rounded_md()
                                 .bg(palette.bg_surface)
                                 .hover(|s| s.bg(palette.bg_row_hover))
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .on_click(move |_, _, cx| {
                                     let id = fid.clone();
                                     st_tog.update(cx, |s, cx| {
@@ -272,7 +272,7 @@ pub fn render_git_modal(
                         .gap_1()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
                                 .child("Commit / PR Title"),
                         )

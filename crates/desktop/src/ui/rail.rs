@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Icon, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -110,7 +110,6 @@ pub fn render_primary_rail(
         .w(px(48.0))
         .h_full()
         .flex_shrink_0()
-        .pb_2p5()
         .items_center()
         .bg(palette.bg_sidebar)
         .when(!unified_top, |this| this.rounded_tl(radii.top_left))
@@ -152,10 +151,20 @@ pub fn render_primary_rail(
                 ),
         )
         .child(div().flex_1())
-        // Settings pinned at the bottom of the Rail
-        .child(rail_item(
-            PrimaryMode::Settings,
-            LucideIcon::Settings,
-            "Settings",
-        ))
+        // Settings pinned at the bottom of the Rail inside a 44px footer matching Sidebar's
+        // 44px footer bar so Settings, GitPR, Sparkles, and Theme icons align horizontally.
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(44.0))
+                .items_center()
+                .justify_center()
+                .border_t_1()
+                .border_color(palette.border_subtle)
+                .child(rail_item(
+                    PrimaryMode::Settings,
+                    LucideIcon::Settings,
+                    "Settings",
+                )),
+        )
 }
