@@ -328,6 +328,7 @@ pub fn render_composer(
                                             Button::new("cmp-attach-btn")
                                                 .ghost()
                                                 .small()
+                                                .rounded(px(999.0))
                                                 .icon(Icon::new(LucideIcon::Plus))
                                                 .tooltip("Attach files from file browser")
                                                 .on_click(move |_, _, cx| {
@@ -392,6 +393,7 @@ pub fn render_composer(
                                                 Button::new("cmp-history-prev")
                                                     .ghost()
                                                     .small()
+                                                    .rounded(px(999.0))
                                                     .icon(Icon::new(LucideIcon::RotateCcw))
                                                     .tooltip("Recall previous prompt")
                                                     .on_click(move |_, window, cx| {
@@ -578,6 +580,7 @@ fn build_model_popover(
     let trigger_btn = Button::new("cmp-model-btn")
         .ghost()
         .small()
+        .rounded(px(999.0))
         .child(
             h_flex()
                 .items_center()
@@ -607,6 +610,7 @@ fn build_model_popover(
         .anchor(Anchor::BottomRight)
         .offset(px(6.0))
         .p_0()
+        .overflow_hidden()
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
@@ -810,7 +814,6 @@ fn build_model_popover(
                 .h(px(348.0))
                 .items_stretch()
                 .overflow_hidden()
-                .rounded_xl()
                 // Column 1: Compact Provider Brand Rail
                 .child(
                     v_flex()
@@ -1621,6 +1624,7 @@ fn build_context_ring_popover(
             Button::new("cmp-ctx-ring-btn")
                 .ghost()
                 .small()
+                .rounded(px(999.0))
                 .tooltip(format!(
                     "Context: {:.1}k / {}k tokens ({ctx_pct}%)",
                     ctx_used as f64 / 1000.0,

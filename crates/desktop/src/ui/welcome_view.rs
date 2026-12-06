@@ -10,6 +10,7 @@ use gpui_kit::{
 use crate::domain::ToastLevel;
 use crate::state::AppState;
 use crate::theme::T3Palette;
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 
 /// T3 Code-inspired Welcome & Setup view (Image 1): clean left-label / right-content
 /// onboarding flow for Agents (incl. ACP Registry), Project Import, and Remote Daemon/Phone.
@@ -441,15 +442,11 @@ fn render_agent_toggle_cell(
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    Icon::new(LucideIcon::Bot)
-                        .size(palette.icon(13.0))
-                        .text_color(if enabled {
-                            palette.accent
-                        } else {
-                            palette.text_muted
-                        }),
-                )
+                .child(render_brand_icon(
+                    BrandIcon::for_provider_or_model(name),
+                    palette.icon(14.0),
+                    palette,
+                ))
                 .child(
                     div()
                         .text_size(palette.fonts.xs)
@@ -457,19 +454,15 @@ fn render_agent_toggle_cell(
                         .child(name),
                 ),
         )
-        .child(
-            Button::new(ElementId::Name(format!("welcome-ag-{name}").into()))
-                .outline()
-                .xsmall()
-                .label(if enabled { "Enabled" } else { "Turn on" })
-                .when(enabled, |b| {
-                    b.bg(palette.success_soft).text_color(palette.success)
-                })
+        .child({
+            let btn = Button::new(ElementId::Name(format!("welcome-ag-{name}").into())).xsmall();
+            let btn = if enabled { btn.success() } else { btn.outline() };
+            btn.label(if enabled { "Enabled" } else { "Turn on" })
                 .on_click(move |_, _, cx| {
                     st.update(cx, |s, cx| {
                         s.store.toggle_onboarding_agent(name);
                         cx.notify();
                     });
-                }),
-        )
+                })
+        })
 }

@@ -425,10 +425,8 @@ impl Render for DesktopShell {
                                     .small()
                                     .icon(Icon::new(LucideIcon::Plus))
                                     .tooltip("Open a surface")
-                                    .bg(if right_dock_tab == RightDockTab::SurfacePicker {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
+                                    .when(right_dock_tab == RightDockTab::SurfacePicker, |b| {
+                                        b.bg(palette.bg_row_active)
                                     })
                                     .on_click(move |_, _, cx| {
                                         st_dock_surf.update(cx, |s, cx| {
@@ -443,10 +441,8 @@ impl Render for DesktopShell {
                                     .small()
                                     .icon(Icon::new(LucideIcon::Diff))
                                     .label("Diff")
-                                    .bg(if right_dock_tab == RightDockTab::Diff {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
+                                    .when(right_dock_tab == RightDockTab::Diff, |b| {
+                                        b.bg(palette.bg_row_active)
                                     })
                                     .on_click(move |_, _, cx| {
                                         st_dock_diff.update(cx, |s, cx| {
@@ -462,10 +458,8 @@ impl Render for DesktopShell {
                                     .small()
                                     .icon(Icon::new(LucideIcon::GitBranch))
                                     .label("Tree / BB")
-                                    .bg(if right_dock_tab == RightDockTab::SessionTree {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
+                                    .when(right_dock_tab == RightDockTab::SessionTree, |b| {
+                                        b.bg(palette.bg_row_active)
                                     })
                                     .on_click(move |_, _, cx| {
                                         st_dock_tree.update(cx, |s, cx| {
@@ -481,10 +475,8 @@ impl Render for DesktopShell {
                                         .small()
                                         .icon(Icon::new(LucideIcon::Bug))
                                         .label("Dev Panel")
-                                        .bg(if right_dock_tab == RightDockTab::DevPanel {
-                                            palette.warning_soft
-                                        } else {
-                                            gpui_kit::transparent_black()
+                                        .when(right_dock_tab == RightDockTab::DevPanel, |b| {
+                                            b.bg(palette.warning_soft)
                                         })
                                         .on_click(move |_, _, cx| {
                                             st_dock_dev.update(cx, |s, cx| {

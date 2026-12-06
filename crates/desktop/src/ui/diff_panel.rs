@@ -3,6 +3,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -113,11 +114,7 @@ pub fn render_diff_panel(
                                 .ghost()
                                 .xsmall()
                                 .label("Unified")
-                                .bg(if mode == DiffViewMode::Unified {
-                                    palette.accent_soft
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
+                                .when(mode == DiffViewMode::Unified, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st_unified.update(cx, |s, cx| {
                                         s.store.diff_view_mode = DiffViewMode::Unified;
@@ -131,11 +128,7 @@ pub fn render_diff_panel(
                                 .xsmall()
                                 .icon(Icon::new(LucideIcon::Columns2))
                                 .label("Split")
-                                .bg(if mode == DiffViewMode::Split {
-                                    palette.accent_soft
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
+                                .when(mode == DiffViewMode::Split, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st_split.update(cx, |s, cx| {
                                         s.store.diff_view_mode = DiffViewMode::Split;
