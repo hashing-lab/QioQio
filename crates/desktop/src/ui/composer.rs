@@ -617,6 +617,33 @@ fn build_model_popover(
             let store_snap = &app.read(cx).store;
             let query = store_snap.model_picker_query.trim().to_ascii_lowercase();
             let selected_provider = store_snap.model_picker_provider.clone();
+            let cur_model_id = store_snap
+                .active_thread()
+                .map(|t| t.model_id.clone())
+                .unwrap_or_else(|| active_id.clone());
+            let cur_model_short = dynamic_acp_models
+                .iter()
+                .find(|c| c.value == cur_model_id)
+                .map(|c| c.label.clone())
+                .or_else(|| {
+                    live_catalog
+                        .iter()
+                        .find(|m| m.id == cur_model_id)
+                        .map(|m| {
+                            if m.label.trim().is_empty() {
+                                m.id.clone()
+                            } else {
+                                m.label.clone()
+                            }
+                        })
+                })
+                .or_else(|| {
+                    catalog_models()
+                        .into_iter()
+                        .find(|m| m.id == cur_model_id)
+                        .map(|m| m.short_badge)
+                })
+                .unwrap_or_else(|| cur_model_id.clone());
             let cur_effort = store_snap
                 .active_thread()
                 .map(|t| t.reasoning_effort)
@@ -739,15 +766,15 @@ fn build_model_popover(
             let search_clear = search_in.clone();
             let st_settings = app.clone();
             let pop_settings = pop.clone();
+            let pop_done = pop.clone();
             let st_std = app.clone();
             let st_adapt = app.clone();
 
             let render_model_row =
                 |idx: usize, prefix: &'static str, row: PickerModelRow| {
-                    let selected = row.id == active_id;
+                    let selected = row.id == cur_model_id;
                     let mid = row.id.clone();
                     let st = app.clone();
-                    let pop_close = pop.clone();
                     h_flex()
                         .id(ElementId::Name(format!("{prefix}-{idx}").into()))
                         .cursor_pointer()
@@ -763,13 +790,12 @@ fn build_model_popover(
                             gpui_kit::transparent_black()
                         })
                         .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |_, _, cx| {
                             let id = mid.clone();
                             st.update(cx, |s, cx| {
                                 s.store.set_active_model(&id);
                                 cx.notify();
                             });
-                            pop_close.update(cx, |p, cx| p.dismiss(window, cx));
                         })
                         .child(
                             h_flex()
@@ -810,8 +836,8 @@ fn build_model_popover(
                 };
 
             h_flex()
-                .w(px(576.0))
-                .h(px(348.0))
+                .w(px(612.0))
+                .h(px(364.0))
                 .items_stretch()
                 .overflow_hidden()
                 // Column 1: Compact Provider Brand Rail
@@ -1059,26 +1085,38 @@ fn build_model_popover(
                                 ),
                         ),
                 )
-                // Column 3: Reasoning Effort & M6 Adaptive Routing
+                // Column 3: Reasoning Effort, M6 Routing & Done footer
                 .child(
                     v_flex()
-                        .w(px(164.0))
+                        .w(px(196.0))
                         .flex_shrink_0()
                         .h_full()
                         .child(
                             h_flex()
                                 .px_3()
                                 .py_2()
+                                .gap_2()
                                 .items_center()
                                 .justify_between()
                                 .border_b_1()
                                 .border_color(palette.border_subtle)
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_muted)
                                         .child("Reasoning"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_right()
+                                        .text_size(palette.fs(11.0))
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(cur_model_short),
                                 ),
                         )
                         .child(
@@ -1140,13 +1178,13 @@ fn build_model_popover(
                         .child(
                             v_flex()
                                 .mt_auto()
-                                .p_2()
+                                .p_2p5()
                                 .gap_1p5()
                                 .border_t_1()
                                 .border_color(palette.border_subtle)
                                 .child(
                                     div()
-                                        .px_1()
+                                        .px_0p5()
                                         .text_size(palette.fs(10.5))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
@@ -1154,25 +1192,33 @@ fn build_model_popover(
                                 )
                                 .child(
                                     h_flex()
-                                        .p(px(2.0))
+                                        .p(px(2.5))
                                         .rounded_lg()
                                         .bg(palette.bg_surface_elevated)
                                         .border_1()
                                         .border_color(palette.border_subtle)
-                                        .gap(px(2.0))
+                                        .gap(px(2.5))
                                         .child(
                                             h_flex()
                                                 .id("mdl-route-standard")
                                                 .flex_1()
                                                 .cursor_pointer()
+                                                .px_2()
                                                 .py_1()
                                                 .rounded_md()
                                                 .items_center()
                                                 .justify_center()
                                                 .bg(if !cur_adaptive {
-                                                    palette.bg_surface
+                                                    palette.bg_row_active
                                                 } else {
                                                     gpui_kit::transparent_black()
+                                                })
+                                                .hover(|s| {
+                                                    if !cur_adaptive {
+                                                        s
+                                                    } else {
+                                                        s.bg(palette.bg_row_hover)
+                                                    }
                                                 })
                                                 .on_click(move |_, _, cx| {
                                                     st_std.update(cx, |s, cx| {
@@ -1182,7 +1228,7 @@ fn build_model_popover(
                                                 })
                                                 .child(
                                                     div()
-                                                        .text_size(palette.fs(11.0))
+                                                        .text_size(palette.fs(11.5))
                                                         .font_weight(if !cur_adaptive {
                                                             gpui_kit::FontWeight::MEDIUM
                                                         } else {
@@ -1201,15 +1247,23 @@ fn build_model_popover(
                                                 .id("mdl-route-adaptive")
                                                 .flex_1()
                                                 .cursor_pointer()
+                                                .px_2()
                                                 .py_1()
-                                                .gap(px(3.0))
+                                                .gap_1()
                                                 .rounded_md()
                                                 .items_center()
                                                 .justify_center()
                                                 .bg(if cur_adaptive {
-                                                    palette.bg_surface
+                                                    palette.bg_row_active
                                                 } else {
                                                     gpui_kit::transparent_black()
+                                                })
+                                                .hover(|s| {
+                                                    if cur_adaptive {
+                                                        s
+                                                    } else {
+                                                        s.bg(palette.bg_row_hover)
+                                                    }
                                                 })
                                                 .on_click(move |_, _, cx| {
                                                     st_adapt.update(cx, |s, cx| {
@@ -1219,7 +1273,7 @@ fn build_model_popover(
                                                 })
                                                 .child(
                                                     Icon::new(LucideIcon::Zap)
-                                                        .size(palette.icon(10.5))
+                                                        .size(palette.icon(11.0))
                                                         .text_color(if cur_adaptive {
                                                             palette.accent
                                                         } else {
@@ -1228,7 +1282,7 @@ fn build_model_popover(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(palette.fs(11.0))
+                                                        .text_size(palette.fs(11.5))
                                                         .font_weight(if cur_adaptive {
                                                             gpui_kit::FontWeight::MEDIUM
                                                         } else {
@@ -1242,6 +1296,25 @@ fn build_model_popover(
                                                         .child("Adaptive"),
                                                 ),
                                         ),
+                                ),
+                        )
+                        // Footer strip aligned with center column: explicit Done button
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_1p5()
+                                .items_center()
+                                .justify_end()
+                                .border_t_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    Button::new("mdl-picker-done")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Done")
+                                        .on_click(move |_, window, cx| {
+                                            pop_done.update(cx, |p, cx| p.dismiss(window, cx));
+                                        }),
                                 ),
                         ),
                 )
@@ -1283,6 +1356,7 @@ fn build_backend_popover(
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
+            let has_messages = app.read(cx).store.active_thread_has_messages();
             let list = if statuses.is_empty() {
                 AgentBackend::ALL
                     .into_iter()
@@ -1297,7 +1371,7 @@ fn build_backend_popover(
                 statuses.clone()
             };
             v_flex()
-                .w(px(210.0))
+                .w(px(224.0))
                 .gap_0p5()
                 .children(list.into_iter().map(|st_item| {
                     let b = st_item.backend;
@@ -1329,12 +1403,7 @@ fn build_backend_popover(
                         .hover(|s| s.bg(palette.bg_row_hover))
                         .on_click(move |_, window, cx| {
                             st.update(cx, |s, cx| {
-                                s.store.active_agent_backend = b;
-                                s.store.push_toast(
-                                    ToastLevel::Info,
-                                    format!("Agent -> {}", b.display_name()),
-                                    None,
-                                );
+                                s.store.request_agent_backend_switch(b);
                                 cx.notify();
                             });
                             pop_close.update(cx, |p, cx| p.dismiss(window, cx));
@@ -1374,6 +1443,30 @@ fn build_backend_popover(
                                 }),
                         )
                 }))
+                .when(has_messages, |col| {
+                    col.child(
+                        h_flex()
+                            .mt_1()
+                            .pt_1p5()
+                            .px_2()
+                            .pb_0p5()
+                            .gap_1p5()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                Icon::new(LucideIcon::Lock)
+                                    .size(palette.icon(11.0))
+                                    .text_color(palette.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(palette.fs(10.5))
+                                    .text_color(palette.text_muted)
+                                    .child("Switch starts a new compacted session"),
+                            ),
+                    )
+                })
         })
 }
 

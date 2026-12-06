@@ -1963,12 +1963,7 @@ pub fn render_integrations_view(
                                                                 .label("Use")
                                                                 .on_click(move |_, _, cx| {
                                                                     st_use.update(cx, |s, cx| {
-                                                                        s.store.active_agent_backend = b;
-                                                                        s.store.push_toast(
-                                                                            ToastLevel::Success,
-                                                                            format!("Execution backend -> {}", b.display_name()),
-                                                                            Some(b.command_summary().to_string()),
-                                                                        );
+                                                                        s.store.request_agent_backend_switch(b);
                                                                         cx.notify();
                                                                     });
                                                                 })

@@ -12,9 +12,10 @@ use gpui_kit::{
 };
 
 use crate::domain::{RightDockTab, ToastLevel};
-use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
+use crate::state::{AppState, ComposerPopupKind, PendingAgentSwitch, PrimaryMode};
 use crate::theme::{T3Palette, apply_t3_theme_resolved, apply_ui_font_size, rem_size_for_ui_font};
 use crate::ui::approvals_drawer::render_approvals_drawer;
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 use crate::ui::chat_header::render_chat_header;
 use crate::ui::command_palette::render_command_palette;
 use crate::ui::composer::render_composer;
@@ -386,6 +387,7 @@ impl Render for DesktopShell {
         let settings_open = store.settings_open;
         let git_modal_open = store.git_modal_open;
         let onboarding_open = store.onboarding_open;
+        let pending_agent_switch = store.pending_agent_switch.clone();
         let is_empty_thread = store.active_timeline().is_empty();
         let toasts = store.toasts.clone();
 
@@ -839,6 +841,7 @@ impl Render for DesktopShell {
                     s.store.git_modal_open = false;
                     s.store.onboarding_open = false;
                     s.store.model_picker_open = false;
+                    s.store.pending_agent_switch = None;
                     s.store.composer_popup = None;
                     cx.notify();
                 });
@@ -868,6 +871,13 @@ impl Render for DesktopShell {
             })
             .when(settings_open, |this| {
                 this.child(render_settings_modal(&self.app_state, &palette, window, cx))
+            })
+            .when_some(pending_agent_switch, |this, pending| {
+                this.child(render_agent_switch_modal(
+                    &self.app_state,
+                    &pending,
+                    &palette,
+                ))
             })
             .when(git_modal_open, |this| {
                 this.child(render_git_modal(
@@ -1289,6 +1299,270 @@ fn render_session_tree_panel(
                             )
                         })
                 })),
+        )
+}
+
+fn render_agent_switch_modal(
+    app_state: &Entity<AppState>,
+    pending: &PendingAgentSwitch,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let st_backdrop = app_state.clone();
+    let st_cancel = app_state.clone();
+    let st_close_x = app_state.clone();
+    let st_confirm = app_state.clone();
+
+    let from_brand = BrandIcon::for_agent_backend(pending.from_backend);
+    let to_brand = BrandIcon::for_agent_backend(pending.to_backend);
+    let from_name = pending.from_backend.display_name();
+    let to_name = pending.to_backend.display_name();
+
+    let preview_lines: String = pending
+        .preview_summary
+        .lines()
+        .take(7)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let info_row = |icon: LucideIcon, lead: &'static str, body: String| {
+        h_flex()
+            .items_start()
+            .gap_2p5()
+            .child(
+                div().pt(px(2.0)).flex_shrink_0().child(
+                    Icon::new(icon)
+                        .size(palette.icon(14.5))
+                        .text_color(palette.accent),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .text_size(palette.fonts.sm)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child(lead),
+                    )
+                    .child(
+                        div()
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_muted)
+                            .child(body),
+                    ),
+            )
+    };
+
+    div()
+        .id("agent-switch-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui_kit::rgba(0x00000058))
+        .on_click(move |_, _, cx| {
+            st_backdrop.update(cx, |s, cx| {
+                s.store.cancel_agent_backend_switch();
+                cx.notify();
+            });
+        })
+        .child(
+            v_flex()
+                .id("agent-switch-dialog")
+                .w(px(508.0))
+                .max_w(px(540.0))
+                .rounded_2xl()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .shadow_lg()
+                .overflow_hidden()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                // Header with visual Agent A -> Agent B badge
+                .child(
+                    h_flex()
+                        .px_5()
+                        .pt_4()
+                        .pb_3()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(palette.bg_surface_elevated)
+                                                .border_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(render_brand_icon(
+                                                    from_brand,
+                                                    palette.icon(13.5),
+                                                    palette,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fonts.xs)
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(palette.text_secondary)
+                                                        .child(from_name),
+                                                ),
+                                        )
+                                        .child(
+                                            Icon::new(LucideIcon::ArrowRight)
+                                                .size(palette.icon(13.0))
+                                                .text_color(palette.text_muted),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(palette.bg_row_active)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .child(render_brand_icon(
+                                                    to_brand,
+                                                    palette.icon(13.5),
+                                                    palette,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fonts.xs)
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_primary)
+                                                        .child(to_name),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.lg)
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(format!("Start a new {to_name} session?")),
+                                ),
+                        )
+                        .child(
+                            Button::new("agent-switch-close-x")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(LucideIcon::X))
+                                .on_click(move |_, _, cx| {
+                                    st_close_x.update(cx, |s, cx| {
+                                        s.store.cancel_agent_backend_switch();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                // Body: honest explanation + compressed handoff preview
+                .child(
+                    v_flex()
+                        .px_5()
+                        .py_4()
+                        .gap_3()
+                        .child(info_row(
+                            LucideIcon::Lock,
+                            "Single-agent session boundary",
+                            format!(
+                                "An active session cannot switch from {from_name} to {to_name} mid-thread because each agent maintains its own runtime state and tool context."
+                            ),
+                        ))
+                        .child(info_row(
+                            LucideIcon::Sparkles,
+                            "Auto-compress & hand off to new session",
+                            format!(
+                                "Confirming creates a brand-new {to_name} session in this workspace, automatically compresses the current conversation ({} messages / {} turns) into a structured summary, and sends it to the new session immediately.",
+                                pending.message_count, pending.turn_count
+                            ),
+                        ))
+                        .child(info_row(
+                            LucideIcon::GitBranch,
+                            "Original session preserved",
+                            format!(
+                                "Your existing {from_name} thread (“{}”) remains untouched in the sidebar so you can revisit it anytime.",
+                                pending.source_title
+                            ),
+                        ))
+                        .child(
+                            v_flex()
+                                .mt_1()
+                                .p_2p5()
+                                .gap_1()
+                                .rounded_xl()
+                                .bg(palette.bg_surface_elevated)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(10.5))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_muted)
+                                        .child("COMPRESSED HANDOFF PREVIEW"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(11.5))
+                                        .text_color(palette.text_secondary)
+                                        .max_h(px(110.0))
+                                        .overflow_hidden()
+                                        .child(preview_lines),
+                                ),
+                        ),
+                )
+                // Footer actions
+                .child(
+                    h_flex()
+                        .px_5()
+                        .py_3()
+                        .gap_2()
+                        .items_center()
+                        .justify_end()
+                        .bg(palette.bg_surface_elevated)
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            Button::new("agent-switch-cancel")
+                                .ghost()
+                                .small()
+                                .label("Cancel")
+                                .on_click(move |_, _, cx| {
+                                    st_cancel.update(cx, |s, cx| {
+                                        s.store.cancel_agent_backend_switch();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("agent-switch-confirm")
+                                .primary()
+                                .small()
+                                .icon(Icon::new(LucideIcon::Sparkles))
+                                .label(format!("Compress & Start {to_name} Session"))
+                                .on_click(move |_, _, cx| {
+                                    st_confirm.update(cx, |s, cx| {
+                                        s.confirm_agent_switch_handoff(cx);
+                                    });
+                                }),
+                        ),
+                ),
         )
 }
 
