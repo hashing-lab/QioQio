@@ -50,8 +50,8 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 - Keep security/policy guards (`m10_safety_guard/`, `policy/`, `acp.rs`) practical and aligned with stated requirements.
 - Do NOT iterate on exotic adversarial lexing, URI-chaining, or micro-edge-case bypasses (e.g. multi-round Challenger loops) once core functional & safety tests pass; lock the current boundary and advance to remaining milestones.
 
-## Compliance & Anti-Abuse Redlines (Hard Rule)
-- **NEVER reverse-proxy Antigravity** (or any vendor/subscription channel explicitly classified as abuse / ToS violation by the official provider).
-- Forbidden: extracting/reusing local IDE/CLI OAuth tokens, Keyring/SQLite/encrypted credential files (`antigravity`, `claude` subscription OAuth relay, `cursor`, `zcode`, `workbuddy`, etc.), embedding hardcoded third-party `clientSecret`, spoofing official client headers, or relaying personal subscriptions into third-party API pools.
-- Allowed channels only: official API keys, ToS-compliant public OAuth/Device Auth, or official local protocol adapters (e.g. `agy acp`).
-- **UI Rule**: Abuse-blocked proxy/subscription entries (e.g. Antigravity reverse proxy) may be shown in Desktop UI **strictly in `disabled` state** with hover tooltip `"QioQio 不支持滥用"` and zero enable/bypass controls.
+## Compliance & Anti-Abuse Redlines (Hard Rule — Antigravity Only)
+- **NEVER reverse-proxy Antigravity**. This redline applies specifically to **Antigravity** (`antigravity` / `agy`).
+- Forbidden for Antigravity: extracting/reusing local Antigravity IDE/CLI OAuth tokens, Keyring/SQLite/encrypted credential files, embedding hardcoded Antigravity `clientSecret`, spoofing official Antigravity client headers, or relaying Antigravity subscriptions into third-party API pools.
+- Allowed Antigravity channel: official local ACP protocol adapter (`agy acp`) only.
+- **UI Rule**: The Antigravity reverse-proxy entry may be shown in Desktop UI **strictly in `disabled` state** with hover tooltip `"QioQio 不支持滥用"` and zero enable/bypass controls.
