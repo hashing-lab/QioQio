@@ -292,6 +292,7 @@ impl DesktopShell {
 
         app_state.update(cx, |s, cx| {
             s.refresh_live_git_diff(cx);
+            s.refresh_env_self_check(cx);
             if s.store.terminal_open {
                 s.ensure_active_terminal_pty(cx);
             }

@@ -750,6 +750,46 @@ fn render_settings_tab_body(
                 }))
                 .into_any_element()
         }
+        SettingsTab::Environment => {
+            let st_open = app_state.clone();
+            let blocking = store
+                .env_check_report
+                .as_ref()
+                .map_or(0, crate::infra::env_check::EnvCheckReport::blocking_count);
+            v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child("Environment & Self-Check"),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.text_secondary)
+                        .child(format!(
+                            "Blocking issues: {blocking}. Open the full Environment & Check view for one-click install/repair."
+                        )),
+                )
+                .child(
+                    Button::new("set-modal-open-env")
+                        .primary()
+                        .small()
+                        .label("Open Environment & Self-Check")
+                        .on_click(move |_, _, cx| {
+                            st_open.update(cx, |s, cx| {
+                                s.store.settings_open = false;
+                                s.store.primary_mode = crate::state::PrimaryMode::Settings;
+                                s.store.settings_tab = SettingsTab::Environment;
+                                s.refresh_env_self_check(cx);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .into_any_element()
+        }
         SettingsTab::GitWorktrees => {
             let st_cp = app_state.clone();
             v_flex()
