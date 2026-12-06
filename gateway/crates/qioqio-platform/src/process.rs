@@ -68,7 +68,7 @@ pub trait ProcessControl: Send + Sync {
 pub struct PsProcessInfo;
 
 impl PsProcessInfo {
-    fn run_ps(&self, pid: u32, field: &str) -> Option<String> {
+    fn run_ps(self, pid: u32, field: &str) -> Option<String> {
         let output = Command::new("/bin/ps")
             .arg("-p")
             .arg(pid.to_string())

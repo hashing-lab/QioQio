@@ -742,6 +742,99 @@ pub fn git_push_and_smart_pr(dir: &Path, title: &str) -> Result<SmartPrOutcome, 
     })
 }
 
+/// Creates (or reuses) a real Git worktree for `branch` at `worktree_path`.
+pub fn git_worktree_add(
+    repo_dir: &Path,
+    branch: &str,
+    worktree_path: &Path,
+) -> Result<PathBuf, String> {
+    if worktree_path.join(".git").exists() {
+        return Ok(worktree_path.to_path_buf());
+    }
+    if let Some(parent) = worktree_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating worktree parent {}: {e}", parent.display()))?;
+    }
+    let existing_branches = git_list_branches(repo_dir);
+    let out = if existing_branches.iter().any(|b| b == branch) {
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["worktree", "add"])
+            .arg(worktree_path)
+            .arg(branch)
+            .output()
+    } else {
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["worktree", "add", "-b", branch])
+            .arg(worktree_path)
+            .output()
+    }
+    .map_err(|e| format!("failed running git worktree add: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git worktree add failed for branch {branch}")
+        } else {
+            stderr
+        });
+    }
+    Ok(worktree_path.to_path_buf())
+}
+
+/// Removes a Git worktree cleanly (`git worktree remove --force`).
+pub fn git_worktree_remove(repo_dir: &Path, worktree_path: &Path) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["worktree", "remove", "--force"])
+        .arg(worktree_path)
+        .output()
+        .map_err(|e| format!("failed running git worktree remove: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git worktree remove failed for {}", worktree_path.display())
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+/// Merges a worktree branch into `repo_dir`'s active base branch (aborting cleanly on conflict).
+pub fn git_worktree_merge_into_base(repo_dir: &Path, branch: &str) -> Result<String, String> {
+    let base = detect_git_branch(repo_dir).ok_or_else(|| "Not a Git repository".to_string())?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args([
+            "merge",
+            "--no-ff",
+            branch,
+            "-m",
+            &format!("Merge worktree branch {branch} into {base}"),
+        ])
+        .output()
+        .map_err(|e| format!("failed running git merge: {e}"))?;
+    if !out.status.success() {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["merge", "--abort"])
+            .output();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("Merge conflict merging {branch} into {base} (aborted cleanly)")
+        } else {
+            format!("{stderr} (merge aborted cleanly)")
+        });
+    }
+    Ok(format!("Merged {branch} into {base}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,5 +988,45 @@ mod tests {
             compare,
             "https://github.com/hashing-lab/QioQio/compare/feat/v08?expand=1&title=Release+v0.8"
         );
+    }
+
+    #[test]
+    fn creates_merges_and_removes_real_git_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&repo, &["init", "-b", "main"]);
+        run(&repo, &["config", "user.email", "test@qioqio.local"]);
+        run(&repo, &["config", "user.name", "QioQio Test"]);
+        std::fs::write(repo.join("README.md"), "# Base\n").unwrap();
+        run(&repo, &["add", "README.md"]);
+        run(&repo, &["commit", "-m", "initial"]);
+
+        let wt_path = dir.path().join("wt-feature");
+        let created = git_worktree_add(&repo, "qioqio/wt-test", &wt_path).expect("worktree add");
+        assert_eq!(created, wt_path);
+        assert_eq!(detect_git_branch(&wt_path).as_deref(), Some("qioqio/wt-test"));
+
+        // Make a commit inside the isolated worktree
+        std::fs::write(wt_path.join("worktree.txt"), "isolated change\n").unwrap();
+        run(&wt_path, &["add", "worktree.txt"]);
+        run(&wt_path, &["commit", "-m", "feat: worktree commit"]);
+
+        // Merge back into main and remove worktree
+        let merged = git_worktree_merge_into_base(&repo, "qioqio/wt-test").expect("merge");
+        assert!(merged.contains("qioqio/wt-test"));
+        assert!(repo.join("worktree.txt").is_file());
+
+        git_worktree_remove(&repo, &wt_path).expect("worktree remove");
+        assert!(!wt_path.exists());
     }
 }

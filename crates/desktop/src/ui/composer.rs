@@ -458,8 +458,7 @@ pub fn render_composer(
                                 .hover(|s| s.bg(palette.bg_row_hover))
                                 .on_click(move |_, _, cx| {
                                     st_ws.update(cx, |s, cx| {
-                                        s.store.toggle_workspace_strategy();
-                                        cx.notify();
+                                        s.toggle_workspace_strategy_live(cx);
                                     });
                                 })
                                 .child(

@@ -915,7 +915,7 @@ mod tests {
         // 不留 tmp 残留。
         let leftovers: Vec<String> = fs::read_dir(path.parent().unwrap())
             .unwrap()
-            .filter_map(|entry| entry.ok())
+            .filter_map(std::result::Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .filter(|name| name.contains(".tmp-"))
             .collect();

@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use regex::RegexBuilder;
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -35,6 +36,7 @@ const MAX_SEARCH_FILE_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_WALK_VISITS: usize = 20_000;
 const MAX_SHELL_STREAM_BYTES: usize = 32 * 1024;
 const MAX_GIT_DIFF_BYTES: usize = 56 * 1024;
+#[cfg(target_os = "macos")]
 const MAX_CLIPBOARD_WRITE_BYTES: usize = 256 * 1024;
 const MAX_LOCAL_HTTP_BODY_BYTES: usize = 48 * 1024;
 const MAX_APPROVAL_PREVIEW_CHARS: usize = 1_350;

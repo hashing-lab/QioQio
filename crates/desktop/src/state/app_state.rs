@@ -12,7 +12,8 @@ use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
     WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
     git_commit_staged, git_list_branches, git_push_and_smart_pr, git_stage_file, git_stage_hunk,
-    inspect_workspace_git, list_workspace_files, resolve_existing_dir,
+    git_worktree_add, git_worktree_merge_into_base, git_worktree_remove, inspect_workspace_git,
+    list_workspace_files, resolve_existing_dir,
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
@@ -25,8 +26,9 @@ use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
-    AcpConfigChoice, AcpDynamicConfigOption, LiveTurnEvent, LiveTurnHandle, LiveTurnRequest,
-    find_qioqio_harness_bin, spawn_live_harness_turn,
+    AcpConfigChoice, AcpDynamicConfigOption, HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle,
+    LiveTurnRequest, SessionEventSummary, find_qioqio_harness_bin, load_thread_session_events,
+    rollback_thread_session_to, run_harness_doctor_blocking, spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
@@ -247,6 +249,8 @@ pub struct DesktopStore {
     pub live_diagnostics_checks: Vec<qioqio_contract::api::DiagnosticsCheckResult>,
     pub live_diagnostics_running: bool,
     pub live_diagnostics_error: Option<String>,
+    pub live_harness_doctor: Option<HarnessDoctorSnapshot>,
+    pub live_harness_doctor_error: Option<String>,
     pub high_risk_confirm_id: Option<String>,
 }
 
@@ -504,6 +508,8 @@ impl DesktopStore {
             live_diagnostics_checks: Vec::new(),
             live_diagnostics_running: false,
             live_diagnostics_error: None,
+            live_harness_doctor: None,
+            live_harness_doctor_error: None,
             high_risk_confirm_id: None,
         };
         store.deduplicate_empty_draft_threads();
@@ -831,6 +837,60 @@ impl DesktopStore {
         let _ = self.config.save(&self.config_path);
     }
 
+    /// Returns the persistent per-thread Harness session directory (`<desktop_home>/sessions/<tid>`).
+    #[must_use]
+    pub fn active_thread_session_dir(&self) -> Option<PathBuf> {
+        let tid = self.active_thread_id.as_deref()?;
+        let safe_tid: String = tid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        Some(
+            DesktopConfig::desktop_home_dir()
+                .join("sessions")
+                .join(if safe_tid.is_empty() {
+                    "default"
+                } else {
+                    &safe_tid
+                }),
+        )
+    }
+
+    /// Reads real event-tree history from the active thread's `events.jsonl`, if present.
+    #[must_use]
+    pub fn active_thread_session_events(&self) -> Vec<SessionEventSummary> {
+        self.active_thread_session_dir()
+            .map(|dir| load_thread_session_events(&dir))
+            .unwrap_or_default()
+    }
+
+    /// Rewinds the active thread's persistent `JsonlTreeEventLog` head to `event_id`.
+    pub fn rewind_active_thread_to_event(&mut self, event_id: &str) -> bool {
+        let Some(dir) = self.active_thread_session_dir() else {
+            return false;
+        };
+        match rollback_thread_session_to(&self.runtime, &dir, event_id) {
+            Ok(()) => {
+                self.push_toast(
+                    ToastLevel::Success,
+                    "Session Tree Rewound",
+                    Some(format!("Head moved to event {event_id}")),
+                );
+                true
+            }
+            Err(err) => {
+                self.push_toast(ToastLevel::Error, "Session Rewind Failed", Some(err));
+                false
+            }
+        }
+    }
+
     /// Returns dynamically discovered ACP model choices for the currently active backend, if any.
     #[must_use]
     pub fn dynamic_acp_models_for_active_backend(&self) -> Vec<AcpConfigChoice> {
@@ -869,13 +929,38 @@ impl DesktopStore {
         }
     }
 
-    fn sync_terminal_cwd_to_active_project(&mut self) {
-        if let Some(proj_root) = self.active_project().map(|p| p.root_path.clone())
-            && resolve_existing_dir(&proj_root).is_some()
-            && let Some(term) = self.terminals.get_mut(self.active_terminal_idx)
-            && term.cwd != proj_root
+    /// Returns the effective on-disk working directory for the active thread:
+    /// prefers an existing isolated Git Worktree directory when Worktree mode is active,
+    /// falling back to the active project's root directory.
+    #[must_use]
+    pub fn active_workdir(&self) -> Option<PathBuf> {
+        let project_root = self
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path));
+        if let Some(WorkspaceStrategy::Worktree { path, .. }) =
+            self.active_thread().map(|t| &t.workspace_strategy)
         {
-            term.set_cwd(proj_root);
+            if let Some(abs) = resolve_existing_dir(path) {
+                return Some(abs);
+            }
+            if let Some(ref root) = project_root {
+                let joined = root.join(path);
+                if joined.is_dir() {
+                    return Some(joined);
+                }
+            }
+        }
+        project_root
+    }
+
+    fn sync_terminal_cwd_to_active_project(&mut self) {
+        if let Some(dir) = self.active_workdir()
+            && let Some(term) = self.terminals.get_mut(self.active_terminal_idx)
+        {
+            let dir_str = dir.display().to_string();
+            if term.cwd != dir_str {
+                term.set_cwd(dir_str);
+            }
         }
     }
 
@@ -2655,10 +2740,7 @@ impl AppState {
             }
 
             // Priority 2: Real local `qioqio-harness` subprocess against an existing local workspace
-            let live_dir = self
-                .store
-                .active_project()
-                .and_then(|p| resolve_existing_dir(&p.root_path));
+            let live_dir = self.store.active_workdir();
             let allow_live = !self.store.config.use_in_memory_db
                 || std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_ok();
             if allow_live
@@ -2770,11 +2852,7 @@ impl AppState {
         let Some(tid) = self.store.active_thread_id.clone() else {
             return;
         };
-        let Some(dir) = self
-            .store
-            .active_project()
-            .and_then(|p| resolve_existing_dir(&p.root_path))
-        else {
+        let Some(dir) = self.store.active_workdir() else {
             return;
         };
         let rt = self.store.runtime.clone();
@@ -2870,13 +2948,197 @@ impl AppState {
         .detach();
     }
 
+    /// Toggles the active thread between `Current checkout` and a real isolated Git Worktree.
+    pub fn toggle_workspace_strategy_live(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let is_currently_worktree = self
+            .store
+            .active_thread()
+            .is_some_and(|t| t.workspace_strategy.is_worktree());
+        if is_currently_worktree {
+            self.store.toggle_workspace_strategy();
+            self.store.sync_terminal_cwd_to_active_project();
+            self.refresh_live_git_diff(cx);
+            cx.notify();
+            return;
+        }
+        let Some((repo_dir, proj_name)) = self.store.active_project().and_then(|p| {
+            let d = resolve_existing_dir(&p.root_path)?;
+            detect_git_branch(&d)?;
+            Some((d, p.name.clone()))
+        }) else {
+            self.store.toggle_workspace_strategy();
+            cx.notify();
+            return;
+        };
+
+        let slug: String = tid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(10)
+            .collect();
+        let proj_slug: String = proj_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let branch = format!("{}{}", self.store.config.worktree_prefix, slug);
+        let safe_branch: String = branch
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+            .collect();
+        let wt_path = DesktopConfig::desktop_home_dir()
+            .join("worktrees")
+            .join(proj_slug)
+            .join(safe_branch);
+        let rt = self.store.runtime.clone();
+        let branch_clone = branch.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_worktree_add(&repo_dir, &branch_clone, &wt_path);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(created_path) => {
+                            let path_str = created_path.display().to_string();
+                            if let Some(t) = this.store.threads.iter_mut().find(|t| t.id == tid) {
+                                t.workspace_strategy = WorkspaceStrategy::Worktree {
+                                    branch: branch.clone(),
+                                    path: path_str.clone(),
+                                };
+                                let _ = this.store.db.upsert_thread(t);
+                            }
+                            this.store.sync_terminal_cwd_to_active_project();
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Worktree ready ({branch})"),
+                                Some(path_str),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Git Worktree Failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Merges the active thread's Git Worktree branch cleanly into the project's base checkout.
+    pub fn merge_active_worktree_live(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_dir) = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+        else {
+            return;
+        };
+        let Some(WorkspaceStrategy::Worktree { branch, .. }) =
+            self.store.active_thread().map(|t| t.workspace_strategy.clone())
+        else {
+            return;
+        };
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_worktree_merge_into_base(&repo_dir, &branch);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(msg) => {
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(ToastLevel::Success, "Worktree Merged", Some(msg));
+                        }
+                        Err(err) => {
+                            this.store.push_toast(ToastLevel::Error, "Worktree Merge Failed", Some(err));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Removes the active thread's isolated Git Worktree from disk and switches the thread back to Local.
+    pub fn remove_active_worktree_live(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let Some(repo_dir) = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+        else {
+            return;
+        };
+        let Some(WorkspaceStrategy::Worktree { path, branch }) =
+            self.store.active_thread().map(|t| t.workspace_strategy.clone())
+        else {
+            return;
+        };
+        let wt_path = resolve_existing_dir(&path).unwrap_or_else(|| repo_dir.join(&path));
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_worktree_remove(&repo_dir, &wt_path);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            if let Some(t) = this.store.threads.iter_mut().find(|t| t.id == tid) {
+                                t.workspace_strategy = WorkspaceStrategy::Local;
+                                let _ = this.store.db.upsert_thread(t);
+                            }
+                            this.store.sync_terminal_cwd_to_active_project();
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(
+                                ToastLevel::Info,
+                                format!("Removed worktree ({branch})"),
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Remove Worktree Failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Pushes the active project's current branch and creates a PR via non-blocking `gh`
     /// (falling back to copying/reporting the GitHub/GitLab compare PR URL when `gh` is unavailable).
     pub fn push_and_create_pr_live(&mut self, title: String, cx: &mut Context<Self>) {
         let Some(dir) = self
             .store
-            .active_project()
-            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .active_workdir()
             .filter(|d| detect_git_branch(d).is_some())
         else {
             self.store.push_toast(
@@ -2978,8 +3240,7 @@ impl AppState {
     pub fn checkout_branch_live(&mut self, branch: String, cx: &mut Context<Self>) {
         let Some(dir) = self
             .store
-            .active_project()
-            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .active_workdir()
             .filter(|d| detect_git_branch(d).is_some())
         else {
             return;
@@ -3765,6 +4026,55 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Runs live `qioqio-harness doctor --json` and updates Desktop's unified diagnostics state.
+    pub fn run_harness_doctor(&mut self, cx: &mut Context<Self>) {
+        self.store.live_harness_doctor_error = None;
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(run_harness_doctor_blocking());
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(snap) => {
+                            this.store.live_harness_doctor = Some(snap);
+                        }
+                        Err(err) => {
+                            this.store.live_harness_doctor_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Attaches GPUI Desktop to a remote `qioqio-daemon --ws` / `qioqiod` WebSocket endpoint.
+    pub fn attach_remote_ws_session(
+        &mut self,
+        ws_url: String,
+        token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = ws_url.trim().to_owned();
+        if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "Invalid WebSocket URL",
+                Some("Expected ws://... or wss://... remote daemon endpoint".into()),
+            );
+            cx.notify();
+            return;
+        }
+        let target = qioqio_daemon::AttachTarget::WebSocket { url: trimmed };
+        let clean_token = token.filter(|t| !t.trim().is_empty());
+        self.connect_harness_session(target, clean_token, cx);
     }
 
     /// Runs live `qioqiod` self-diagnostics (`POST /api/diagnostics/checks`).

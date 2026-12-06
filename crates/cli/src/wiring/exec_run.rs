@@ -145,6 +145,21 @@ pub(super) async fn exec_run_inner(
         args.no_sandbox,
     );
 
+    let env_adaptive = std::env::var("QIOQIO_ADAPTIVE_PLUGINS")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        .unwrap_or(false);
+    if profile.plugins.adaptive_routing || env_adaptive {
+        let plan = qioqio_profiles::plan_adaptive_plugins(&args.prompt, &profile.plugins);
+        tracing::info!(
+            tier = ?plan.tier,
+            active_count = plan.active_plugins.len(),
+            deferred = ?plan.deferred_plugins,
+            rationale = %plan.rationale,
+            "M6 adaptive plugin routing applied"
+        );
+        profile.plugins.enabled = plan.active_plugins;
+    }
+
     let workspace_root = std::fs::canonicalize(&args.workdir).unwrap_or_else(|_| args.workdir.clone());
     ensure_qioqio_git_excluded(&workspace_root);
 

@@ -499,9 +499,220 @@ pub fn is_live_project_dir(dir: &Path) -> bool {
     dir.is_dir()
 }
 
+/// Compact summary of one event in a thread's persistent `JsonlTreeEventLog` (`events.jsonl`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEventSummary {
+    pub event_id: String,
+    pub parent_id: Option<String>,
+    pub kind: String,
+    pub preview: String,
+}
+
+/// Reads a thread's real `events.jsonl` event log into compact UI-ready summaries
+/// (single source of truth per Contract D12).
+#[must_use]
+pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary> {
+    let log_path = session_dir.join("events.jsonl");
+    let Ok(raw) = std::fs::read_to_string(&log_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(env) = serde_json::from_str::<qioqio_core::EventEnvelope>(trimmed) else {
+            continue;
+        };
+        let (kind, preview) = match &env.payload {
+            qioqio_core::EventPayload::UserInput { content, .. } => {
+                ("user", truncate_preview(content, 72))
+            }
+            qioqio_core::EventPayload::ModelResponse { content, .. } => {
+                ("assistant", truncate_preview(content, 72))
+            }
+            qioqio_core::EventPayload::ToolCall { tool_name, .. } => {
+                ("tool_call", tool_name.clone())
+            }
+            qioqio_core::EventPayload::ToolResult { tool_name, .. } => {
+                ("tool_result", tool_name.clone())
+            }
+            qioqio_core::EventPayload::ExternalAgentOutput {
+                stream,
+                content,
+                is_final: true,
+                ..
+            } if stream == "stdout" => ("acp_reply", truncate_preview(content, 72)),
+            _ => continue,
+        };
+        out.push(SessionEventSummary {
+            event_id: env.id.as_str().to_owned(),
+            parent_id: env.parent_id.map(|p| p.as_str().to_owned()),
+            kind: kind.to_owned(),
+            preview,
+        });
+    }
+    out
+}
+
+fn truncate_preview(raw: &str, max_chars: usize) -> String {
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Rolls back a thread's `JsonlTreeEventLog` head pointer to `target_event_id` so subsequent
+/// `--resume` turns branch cleanly from that checkpoint.
+pub fn rollback_thread_session_to(
+    rt: &tokio::runtime::Runtime,
+    session_dir: &Path,
+    target_event_id: &str,
+) -> Result<(), String> {
+    let log_path = session_dir.join("events.jsonl");
+    if !log_path.is_file() {
+        return Err(format!("No events.jsonl at {}", log_path.display()));
+    }
+    let log = qioqio_core::JsonlTreeEventLog::open(&log_path)
+        .map_err(|e| format!("open event log failed: {e}"))?;
+    let target = qioqio_core::EventId::from_string(target_event_id.to_owned());
+    rt.block_on(async { qioqio_core::EventLog::set_head(&log, Some(target)).await })
+        .map_err(|e| format!("rollback failed: {e}"))
+}
+
+/// Snapshot parsed from `qioqio-harness doctor --json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarnessDoctorSnapshot {
+    pub auth_authority: String,
+    pub registered_providers: u64,
+    pub daemon_status: String,
+    pub hosted_session_count: u64,
+    pub acp_ready_count: usize,
+    pub acp_total_count: usize,
+    pub acp_summary: String,
+}
+
+/// Runs `qioqio-harness doctor --json` and parses its structured diagnostic snapshot.
+pub fn run_harness_doctor_blocking() -> Result<HarnessDoctorSnapshot, String> {
+    let bin = find_qioqio_harness_bin()
+        .ok_or_else(|| "qioqio-harness binary not found on PATH or next to desktop".to_owned())?;
+    let out = std::process::Command::new(&bin)
+        .args(["doctor", "--json"])
+        .output()
+        .map_err(|e| format!("failed launching {}: {e}", bin.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "qioqio-harness doctor exited with failure".to_owned()
+        } else {
+            stderr
+        });
+    }
+    let val: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid doctor JSON output: {e}"))?;
+    let auth_authority = val
+        .pointer("/auth/authority")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let registered_providers = val
+        .pointer("/auth/registered_providers")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let daemon_status = val
+        .pointer("/daemon/status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let hosted_session_count = val
+        .pointer("/daemon/hosted_session_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let adapters = val
+        .pointer("/acp/adapters")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let acp_total_count = adapters.len();
+    let mut ready_names = Vec::new();
+    for item in &adapters {
+        if item.get("on_path").and_then(Value::as_bool) == Some(true)
+            && let Some(b) = item.get("binary").and_then(Value::as_str)
+        {
+            ready_names.push(b.to_owned());
+        }
+    }
+    let acp_ready_count = ready_names.len();
+    let acp_summary = if ready_names.is_empty() {
+        "No ACP binaries on PATH".to_owned()
+    } else {
+        ready_names.join(", ")
+    };
+    Ok(HarnessDoctorSnapshot {
+        auth_authority,
+        registered_providers,
+        daemon_status,
+        hosted_session_count,
+        acp_ready_count,
+        acp_total_count,
+        acp_summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_and_rolls_back_real_jsonl_tree_event_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let log_path = dir.path().join("events.jsonl");
+        let log = qioqio_core::JsonlTreeEventLog::open(&log_path).expect("open");
+        let e1 = qioqio_core::EventEnvelope::new(
+            None,
+            qioqio_core::AgentId::new(),
+            qioqio_core::ExecutorKind::Native,
+            qioqio_core::EventPayload::UserInput {
+                content: "First question".to_owned(),
+                metadata: std::collections::BTreeMap::new(),
+            },
+        );
+        let e1_id = e1.id.clone();
+        let e2 = qioqio_core::EventEnvelope::new(
+            Some(e1_id.clone()),
+            qioqio_core::AgentId::new(),
+            qioqio_core::ExecutorKind::Native,
+            qioqio_core::EventPayload::ModelResponse {
+                content: "First answer".to_owned(),
+                tool_calls: Vec::new(),
+                usage: qioqio_core::TokenUsage::default(),
+                model: "test".to_owned(),
+                finish_reason: qioqio_core::FinishReason::Stop,
+            },
+        );
+        rt.block_on(async {
+            qioqio_core::EventLog::append(&log, e1).await.unwrap();
+            qioqio_core::EventLog::append(&log, e2).await.unwrap();
+        });
+
+        let events = load_thread_session_events(dir.path());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "user");
+        assert_eq!(events[1].kind, "assistant");
+
+        rollback_thread_session_to(&rt, dir.path(), e1_id.as_str()).expect("rollback");
+        let reopened = qioqio_core::JsonlTreeEventLog::open(&log_path).expect("reopen");
+        let head = rt
+            .block_on(async { qioqio_core::EventLog::head(&reopened).await })
+            .expect("head");
+        assert_eq!(head, Some(e1_id));
+    }
 
     #[test]
     fn parses_stream_json_reasoning_text_tool_and_final_result() {

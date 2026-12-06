@@ -8,7 +8,6 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
 
-use crate::infra::git::resolve_existing_dir;
 use crate::state::AppState;
 use crate::theme::T3Palette;
 
@@ -20,10 +19,13 @@ pub fn render_git_modal(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
-    let is_real_repo = store
-        .active_project()
-        .and_then(|p| resolve_existing_dir(&p.root_path))
-        .is_some();
+    let is_real_repo = store.active_workdir().is_some();
+    let active_worktree = store.active_thread().and_then(|t| match &t.workspace_strategy {
+        crate::domain::WorkspaceStrategy::Worktree { branch, path } => {
+            Some((branch.clone(), path.clone()))
+        }
+        crate::domain::WorkspaceStrategy::Local => None,
+    });
     let branch = store
         .active_project()
         .map(|p| p.default_branch.clone())
@@ -104,6 +106,68 @@ pub fn render_git_modal(
                                 }),
                         ),
                 )
+                .when_some(active_worktree, |card, (wt_branch, wt_path)| {
+                    let st_merge = app_state.clone();
+                    let st_rm = app_state.clone();
+                    card.child(
+                        h_flex()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .child(format!("Isolated Worktree · {wt_branch}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(wt_path),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("git-wt-merge")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Merge to Base")
+                                            .on_click(move |_, _, cx| {
+                                                st_merge.update(cx, |s, cx| {
+                                                    s.merge_active_worktree_live(cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("git-wt-remove")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Remove")
+                                            .on_click(move |_, _, cx| {
+                                                st_rm.update(cx, |s, cx| {
+                                                    s.remove_active_worktree_live(cx);
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
                 .when(is_real_repo && !branches.is_empty(), |card| {
                     let cur_branch = branch.clone();
                     card.child(

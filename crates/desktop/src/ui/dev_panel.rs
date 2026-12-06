@@ -953,21 +953,40 @@ fn render_inspectors_tab(
                             palette,
                         ))
                         .child(
-                            Button::new("insp-sessions-scan")
-                                .outline()
-                                .xsmall()
-                                .label("Scan")
-                                .on_click(move |_, _, cx| {
-                                    st_scan_sessions.update(cx, |s, cx| {
-                                        let count = s.store.refresh_discovered_sessions();
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            format!("Found {count} hosted qioqiod sessions"),
-                                            None,
-                                        );
-                                        cx.notify();
-                                    });
-                                }),
+                            h_flex()
+                                .gap_1()
+                                .child({
+                                    let st_ws_remote = app_state.clone();
+                                    Button::new("insp-remote-ws-attach")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Attach WS")
+                                        .on_click(move |_, _, cx| {
+                                            let url = std::env::var("QIOQIO_REMOTE_WS_URL")
+                                                .unwrap_or_else(|_| "ws://127.0.0.1:8787".to_owned());
+                                            let token = std::env::var("QIOQIO_REMOTE_WS_TOKEN").ok();
+                                            st_ws_remote.update(cx, |s, cx| {
+                                                s.attach_remote_ws_session(url, token, cx);
+                                            });
+                                        })
+                                })
+                                .child(
+                                    Button::new("insp-sessions-scan")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Scan")
+                                        .on_click(move |_, _, cx| {
+                                            st_scan_sessions.update(cx, |s, cx| {
+                                                let count = s.store.refresh_discovered_sessions();
+                                                s.store.push_toast(
+                                                    ToastLevel::Info,
+                                                    format!("Found {count} hosted qioqiod sessions"),
+                                                    None,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
                         ),
                 )
                 .children(discovered_err.map(|err| {

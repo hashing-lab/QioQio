@@ -724,7 +724,7 @@ fn probe_linux_proc_net_snapshot(self_pid: u32) -> SocketSnapshot {
 fn probe_netstat_snapshot(self_pid: u32) -> SocketSnapshot {
     #[cfg(target_os = "linux")]
     {
-        return probe_linux_proc_net_snapshot(self_pid);
+        probe_linux_proc_net_snapshot(self_pid)
     }
 
     #[cfg(not(target_os = "linux"))]

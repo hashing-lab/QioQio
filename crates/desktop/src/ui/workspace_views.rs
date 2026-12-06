@@ -77,6 +77,42 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         abuse_blocked: false,
     },
     ProviderTemplate {
+        label: "BigModel",
+        id: "bigmodel-glm",
+        name: "BigModel (GLM Official)",
+        base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "OpenRouter",
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Moonshot",
+        id: "moonshot",
+        name: "Moonshot (Kimi)",
+        base_url: "https://api.moonshot.cn/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "MiniMax",
+        id: "minimax",
+        name: "MiniMax",
+        base_url: "https://api.minimax.chat/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
         label: "Ollama",
         id: "local-ollama",
         name: "Local Ollama",
@@ -3073,21 +3109,132 @@ pub fn render_settings_view(
                                             palette,
                                         ))
                                         .child(
-                                            Button::new("set-diag-run")
-                                                .outline()
-                                                .small()
-                                                .label(if diag_running {
-                                                    "Running…"
-                                                } else {
-                                                    "Run Diagnostics"
+                                            h_flex()
+                                                .gap_2()
+                                                .child({
+                                                    let st_doc = app_state.clone();
+                                                    Button::new("set-diag-doctor")
+                                                        .outline()
+                                                        .small()
+                                                        .label("Run Harness Doctor")
+                                                        .on_click(move |_, _, cx| {
+                                                            st_doc.update(cx, |s, cx| {
+                                                                s.run_harness_doctor(cx);
+                                                            });
+                                                        })
                                                 })
-                                                .on_click(move |_, _, cx| {
-                                                    st_diag.update(cx, |s, cx| {
-                                                        s.run_gateway_diagnostics(cx);
-                                                    });
-                                                }),
+                                                .child(
+                                                    Button::new("set-diag-run")
+                                                        .outline()
+                                                        .small()
+                                                        .label(if diag_running {
+                                                            "Running…"
+                                                        } else {
+                                                            "Run Gateway Checks"
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            st_diag.update(cx, |s, cx| {
+                                                                s.run_gateway_diagnostics(cx);
+                                                            });
+                                                        }),
+                                                ),
                                         ),
                                 )
+                                .when_some(store.live_harness_doctor_error.clone(), |col, err| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(palette.danger)
+                                            .child(err),
+                                    )
+                                })
+                                .when_some(store.live_harness_doctor.clone(), |col, doc| {
+                                    col.child(
+                                        v_flex()
+                                            .border_t_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(flat_info_row(
+                                                "Auth Authority",
+                                                &format!(
+                                                    "{} ({} gateway providers)",
+                                                    doc.auth_authority, doc.registered_providers
+                                                ),
+                                                palette,
+                                            ))
+                                            .child(flat_info_row(
+                                                "qioqiod Daemon",
+                                                &format!(
+                                                    "{} · {} hosted sessions",
+                                                    doc.daemon_status, doc.hosted_session_count
+                                                ),
+                                                palette,
+                                            ))
+                                            .child(flat_info_row(
+                                                "ACP Adapters",
+                                                &format!(
+                                                    "{}/{} on PATH ({})",
+                                                    doc.acp_ready_count,
+                                                    doc.acp_total_count,
+                                                    doc.acp_summary
+                                                ),
+                                                palette,
+                                            )),
+                                    )
+                                })
+                                .child({
+                                    let events = store.active_thread_session_events();
+                                    v_flex()
+                                        .when(!events.is_empty(), |col| {
+                                            col.gap_1()
+                                                .pt_2()
+                                                .border_t_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(palette.text_primary)
+                                                        .child(format!(
+                                                            "Active Thread Event Tree ({} events)",
+                                                            events.len()
+                                                        )),
+                                                )
+                                                .children(events.into_iter().rev().take(6).map(|ev| {
+                                                    let eid = ev.event_id.clone();
+                                                    let st_rw = app_state.clone();
+                                                    h_flex()
+                                                        .py_1()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(palette.text_secondary)
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "[{}] {}",
+                                                                    ev.kind, ev.preview
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new(ElementId::Name(
+                                                                format!("ev-rewind-{}", ev.event_id).into(),
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Rewind here")
+                                                            .on_click(move |_, _, cx| {
+                                                                let target = eid.clone();
+                                                                st_rw.update(cx, |s, cx| {
+                                                                    s.store.rewind_active_thread_to_event(&target);
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                        )
+                                                }))
+                                        })
+                                })
                                 .children(diag_err.map(|err| {
                                     div()
                                         .text_size(px(12.0))
