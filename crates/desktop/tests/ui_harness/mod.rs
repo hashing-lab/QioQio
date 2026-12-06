@@ -10,7 +10,9 @@
 
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
@@ -46,11 +48,14 @@ impl UiDriver {
 
     /// Launches a fresh isolated `DesktopShell` window with a custom viewport size.
     pub fn launch_with_size(cx: &mut TestAppContext, viewport: Size<Pixels>) -> Self {
+        // DesktopStore drives async I/O (qioqio-harness / HTTP / PTY) on a real Tokio runtime.
+        cx.background_executor.allow_parking();
         let tmp = TempDir::new().expect("temp dir for headless UI test");
         let cfg_path = tmp.path().join("desktop.toml");
         let db_path = tmp.path().join("desktop.sqlite");
         let rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .expect("tokio runtime for UI test"),
@@ -114,6 +119,84 @@ impl UiDriver {
         });
         driver.render(cx);
         driver
+    }
+
+    /// Launches a `DesktopShell` bound to a real workspace directory on disk (e.g. a temp Git
+    /// repo) on a brand-new empty thread, ready for real `qioqio-harness` live LLM UI E2E turns.
+    pub fn launch_live_workdir(cx: &mut TestAppContext, workdir: &Path) -> Self {
+        let driver = Self::launch(cx);
+        driver.store_update(cx, |s| {
+            s.primary_mode = PrimaryMode::Workspace;
+            s.add_project_from_path(workdir);
+            s.create_thread(None, Some("Live UI E2E Thread".to_owned()));
+        });
+        driver.render(cx);
+        driver
+    }
+
+    /// Sets text inside the real workspace composer `TextareaState` and renders a frame.
+    pub fn set_composer_text(&self, cx: &mut TestAppContext, text: impl Into<String>) {
+        let text = text.into();
+        let shell = self.shell.clone();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            let inp = shell.read(cx).composer_input();
+            inp.update(cx, |i, cx| {
+                i.set_value(text, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("set composer text");
+    }
+
+    /// Pumps GPUI's foreground executor while real Tokio background tasks (like `qioqio-harness`
+    /// streaming from a live LLM) run until `predicate` returns true or `timeout` elapses.
+    pub fn wait_until(
+        &self,
+        cx: &mut TestAppContext,
+        timeout: Duration,
+        mut predicate: impl FnMut(&DesktopStore) -> bool,
+    ) -> bool {
+        let start = Instant::now();
+        loop {
+            cx.run_until_parked();
+            self.render(cx);
+            if self.store_read(cx, &mut predicate) {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+
+    /// Loads the OpenRouter live-test API key from `QIOQIO_TEST_OPENROUTER_API_KEY`,
+    /// `OPENROUTER_API_KEY`, or `$HOME/.qioqio/test-openrouter.env` (never hardcoded in git).
+    pub fn load_test_openrouter_api_key() -> Option<String> {
+        for var in ["QIOQIO_TEST_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"] {
+            if let Ok(val) = std::env::var(var) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        let home = std::env::var("HOME").ok()?;
+        let env_file = std::path::PathBuf::from(home).join(".qioqio/test-openrouter.env");
+        let raw = std::fs::read_to_string(env_file).ok()?;
+        for line in raw.lines() {
+            let line = line.trim();
+            if let Some(rest) = line
+                .strip_prefix("QIOQIO_TEST_OPENROUTER_API_KEY=")
+                .or_else(|| line.strip_prefix("OPENROUTER_API_KEY="))
+            {
+                let cleaned = rest.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_owned());
+                }
+            }
+        }
+        None
     }
 
     /// Forces a full layout + paint frame on the headless window.

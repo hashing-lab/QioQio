@@ -231,12 +231,12 @@ pub fn find_qioqio_harness_bin() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("qioqio-harness");
-        if sibling.is_file() {
-            return Some(sibling);
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(5) {
+            let candidate = dir.join("qioqio-harness");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     for dir in std::env::split_paths(&enriched_gui_path()) {
@@ -382,6 +382,7 @@ pub struct LiveTurnRequest {
     pub session_dir: Option<PathBuf>,
     pub mock_script: Option<PathBuf>,
     pub adaptive_plugins: bool,
+    pub extra_env: Vec<(String, String)>,
 }
 
 /// Spawns a real `qioqio-harness chat --print --output-format stream-json` turn in `workdir`.
@@ -401,6 +402,7 @@ pub fn spawn_live_harness_turn(
         session_dir,
         mock_script,
         adaptive_plugins,
+        extra_env,
     } = req;
     let (tx, rx) = mpsc::unbounded_channel();
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -449,6 +451,9 @@ pub fn spawn_live_harness_turn(
         }
         if adaptive_plugins {
             cmd.env("QIOQIO_ADAPTIVE_PLUGINS", "1");
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
 
         let mut child = match cmd.spawn() {

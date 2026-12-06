@@ -251,6 +251,9 @@ pub struct DesktopStore {
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
     pub active_live_turn: Option<LiveTurnHandle>,
+    /// Optional per-store environment overrides forwarded to spawned `qioqio-harness` turns
+    /// (e.g. safe zero-unsafe test credential injection without mutating process globals).
+    pub live_turn_env_overrides: Vec<(String, String)>,
     pub live_providers: Vec<GatewayProviderSummary>,
     pub live_providers_error: Option<String>,
     pub selected_provider_id: Option<String>,
@@ -520,6 +523,7 @@ impl DesktopStore {
             last_db_stats,
             active_harness_bridge: None,
             active_live_turn: None,
+            live_turn_env_overrides: Vec::new(),
             live_providers: Vec::new(),
             live_providers_error: None,
             selected_provider_id: initial_selected_provider,
@@ -3583,6 +3587,7 @@ impl AppState {
                         }
                     }
                     let adaptive_plugins = self.store.config.adaptive_plugin_routing;
+                    let extra_env = self.store.live_turn_env_overrides.clone();
                     let (handle, mut rx) = spawn_live_harness_turn(
                         &rt,
                         LiveTurnRequest {
@@ -3597,6 +3602,7 @@ impl AppState {
                             session_dir: Some(session_dir),
                             mock_script: None,
                             adaptive_plugins,
+                            extra_env,
                         },
                     );
                     self.store.active_live_turn = Some(handle);
@@ -3921,6 +3927,7 @@ impl AppState {
                     session_dir: Some(session_dir),
                     mock_script: None,
                     adaptive_plugins,
+                    extra_env: self.store.live_turn_env_overrides.clone(),
                 },
             );
             let weak = cx.entity().downgrade();

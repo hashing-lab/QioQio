@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Headless GPUI Desktop UI Automation Runner (Linux & macOS, zero display required)
 # Usage:
-#   ./crates/desktop/scripts/run-ui-tests.sh          # Fast headless UI suite + font audit (~1-2s)
-#   ./crates/desktop/scripts/run-ui-tests.sh --all    # Full desktop clippy + unit + integration + UI tests
+#   ./crates/desktop/scripts/run-ui-tests.sh          # Fast offline headless UI suite + font audit (~1.5s)
+#   ./crates/desktop/scripts/run-ui-tests.sh --live   # Offline UI suite + REAL OpenRouter (`openrouter/free`) UI E2E
+#   ./crates/desktop/scripts/run-ui-tests.sh --all    # Full desktop clippy + unit + integration + offline UI tests
 
 ROOT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT_DIR"
@@ -19,10 +20,16 @@ if rg -n "\.text_(2?xs|sm|base|lg|xl|2xl|3xl)\(\)|\.text_size\(px\(" crates/desk
 fi
 echo "OK: 0 hardcoded font sizes"
 
-if [[ "${1:-}" == "--all" ]]; then
+if [[ "${1:-}" == "--live" || "${2:-}" == "--live" ]]; then
+    echo "==> [Live] Building qioqio-harness + running REAL OpenRouter (openrouter/free) UI E2E"
+    cargo build -p qioqio-cli --bin qioqio-harness
+    cargo test -p qioqio-desktop --test ui_live_openrouter -- --nocapture
+fi
+
+if [[ "${1:-}" == "--all" || "${2:-}" == "--all" ]]; then
     echo "==> [Extra] Clippy (-D warnings) + full qioqio-desktop test suite"
     cargo clippy --no-deps -p qioqio-desktop --all-targets -- -D warnings
-    cargo test -p qioqio-desktop
+    cargo test -p qioqio-desktop --lib --test live_workspace_e2e --test qioqiod_wiring --test ui_interactions
 fi
 
 echo "PASS: QioQio Desktop UI automation checks succeeded."

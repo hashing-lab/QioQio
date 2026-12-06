@@ -142,6 +142,12 @@ impl DesktopShell {
         self.composer_input.read(cx).value().to_string()
     }
 
+    /// Returns a handle to the workspace composer `TextareaState` (useful for headless UI tests).
+    #[must_use]
+    pub fn composer_input(&self) -> Entity<TextareaState> {
+        self.composer_input.clone()
+    }
+
     pub fn new(
         app_state: Entity<AppState>,
         window: &mut Window,
