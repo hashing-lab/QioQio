@@ -328,10 +328,14 @@ pub fn render_terminal_drawer(
                     }
                 })
                 .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    // read_from_primary 仅存在于 Linux/FreeBSD（X11 主选择区），macOS 直接读剪贴板
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     let clip = cx
                         .read_from_primary()
                         .or_else(|| cx.read_from_clipboard())
                         .and_then(|c| c.text());
+                    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                    let clip = cx.read_from_clipboard().and_then(|c| c.text());
                     if let Some(txt) = clip {
                         if is_live_pty {
                             st_paste_mid.update(cx, |s, cx| {
@@ -371,10 +375,14 @@ pub fn render_terminal_drawer(
                         PopupMenuItem::new("Paste into prompt")
                             .icon(Icon::new(LucideIcon::ClipboardPaste))
                             .on_click(move |_, window, cx| {
+                                // read_from_primary 仅存在于 Linux/FreeBSD（X11 主选择区），macOS 直接读剪贴板
+                                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                                 let clip = cx
                                     .read_from_clipboard()
                                     .or_else(|| cx.read_from_primary())
                                     .and_then(|c| c.text());
+                                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                                let clip = cx.read_from_clipboard().and_then(|c| c.text());
                                 if let Some(txt) = clip {
                                     let single_line = txt.replace(['\r', '\n'], " ");
                                     inp_p.update(cx, |i, cx| {

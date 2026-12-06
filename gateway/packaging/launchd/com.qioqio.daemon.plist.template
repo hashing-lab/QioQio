@@ -45,8 +45,9 @@
     <array>
         <string>@DAEMON_BIN@</string>
         <string>serve</string>
-        <string>--log-level</string>
-        <string>info</string>
+        <!-- v0.8 统一架构（qioqiod serve）已无 --log-level 参数：
+             默认即 unified 模式 + services-only 语义（无 --takeover），
+             日志经 launchd 落盘 StandardOut/StandardErrorPath。 -->
     </array>
 
     <key>WorkingDirectory</key>

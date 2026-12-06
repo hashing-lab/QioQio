@@ -36,6 +36,9 @@ PLIST_OUT="$LAUNCH_AGENTS/$LABEL.plist"
 MANAGED_MARKER="installed-by=packaging/install-daemon.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# v0.8 合并布局：gateway/ 不再是独立工作区，cargo 向上解析到仓库根工作区；
+# daemon 可执行文件统一为 qioqiod（crates/daemon 仅是 lib）
+WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
 TEMPLATE="$REPO_ROOT/packaging/launchd/com.qioqio.daemon.plist.template"
 SCPROXY_SRC="$REPO_ROOT/crates/qioqio-platform/resources/scproxy.swift"
 APP_DIR="${QIOQIO_HOME:-$HOME/Library/Application Support/QioQio}"
@@ -66,22 +69,22 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 [[ -f "$TEMPLATE" ]] || die "template not found: $TEMPLATE"
 
 if [[ "$BUILD" -eq 1 ]]; then
-  echo "== building release qioqio-daemon =="
-  (cd "$REPO_ROOT" && RUSTC_WRAPPER= cargo build --release -p qioqio-daemon --offline)
-  BINARY_SRC="$REPO_ROOT/target/release/qioqio-daemon"
+  echo "== building release qioqiod (daemon binary) =="
+  (cd "$WORKSPACE_ROOT" && RUSTC_WRAPPER= cargo build --release -p qioqiod --offline)
+  BINARY_SRC="$WORKSPACE_ROOT/target/release/qioqiod"
 fi
 
 # --- 定位待安装的 Rust binary ---
 # 搜索顺序：--binary / QIOQIO_DAEMON_BIN → workspace release → workspace debug。
 if [[ -z "$BINARY_SRC" ]]; then
-  for candidate in "$REPO_ROOT/target/release/qioqio-daemon" \
-                   "$REPO_ROOT/target/debug/qioqio-daemon"; do
+  for candidate in "$WORKSPACE_ROOT/target/release/qioqiod" \
+                   "$WORKSPACE_ROOT/target/debug/qioqiod"; do
     if [[ -x "$candidate" ]]; then BINARY_SRC="$candidate"; break; fi
   done
 fi
-[[ -n "$BINARY_SRC" ]] || die "no qioqio-daemon binary found; build first:
-  cargo build --release -p qioqio-daemon
-or pass --binary /path/to/qioqio-daemon"
+[[ -n "$BINARY_SRC" ]] || die "no qioqiod (daemon) binary found; build first:
+  cargo build --release -p qioqiod
+or pass --binary /path/to/qioqiod"
 [[ -x "$BINARY_SRC" ]] || die "--binary is not executable: $BINARY_SRC"
 # 拒绝把 Python 归档目录里的东西当 daemon（红线：release 不含 Python）
 case "$(file -b "$BINARY_SRC" 2>/dev/null || echo '?')" in
@@ -267,7 +270,9 @@ launchctl bootstrap "gui/$UID_" "$PLIST_OUT"
 launchctl kickstart -k "gui/$UID_/$LABEL"
 echo "bootstrapped and kickstarted: gui/$UID_/$LABEL"
 
-EXPECTED_BUILD_ID="$(printf '%s' "$SRC_VER" | sed -n 's/^qioqio-daemon \([^ ]*\) .*/\1/p')"
+# 兼容两种版本输出：旧 "qioqio-daemon 0.1.0+sha.release (...)" 与新 "qioqiod 0.8.0"；
+# buildId 形如 "<version>+<sha>.<profile>"，故按前缀匹配（不闭合引号）
+EXPECTED_BUILD_ID="$(printf '%s' "$SRC_VER" | awk 'NR==1{print $2}')"
 EXPECTED_REV="$(printf '%s' "$SRC_VER" | sed -n 's/.*(api-rev \([0-9][0-9]*\)).*/\1/p')"
 HEALTH_URL="http://127.0.0.1:${CONTROL_PORT}/api/health"
 HEALTH_BODY=""
@@ -278,8 +283,8 @@ for _ in $(seq 1 30); do
   sleep 0.5
 done
 [[ -n "$HEALTH_BODY" ]] || die "launchd job started but $HEALTH_URL did not become reachable; check $LOG_DIR/daemon.launchd.err.log"
-if [[ -n "$EXPECTED_BUILD_ID" ]] && ! printf '%s' "$HEALTH_BODY" | grep -q "\"buildId\":\"$EXPECTED_BUILD_ID\""; then
-  if ! printf '%s' "$HEALTH_BODY" | grep -q "\"buildId\"[[:space:]]*:[[:space:]]*\"$EXPECTED_BUILD_ID\""; then
+if [[ -n "$EXPECTED_BUILD_ID" ]] && ! printf '%s' "$HEALTH_BODY" | grep -q "\"buildId\":\"$EXPECTED_BUILD_ID"; then
+  if ! printf '%s' "$HEALTH_BODY" | grep -q "\"buildId\"[[:space:]]*:[[:space:]]*\"$EXPECTED_BUILD_ID"; then
     die "running daemon buildId does not match installed $EXPECTED_BUILD_ID: $HEALTH_BODY"
   fi
 fi
