@@ -5589,6 +5589,8 @@ impl AppState {
     }
 
     /// Creates a provider on live `qioqiod` Gateway Control API and refreshes the provider list.
+    /// If `qioqiod` is not yet connected, automatically discovers or starts the local `qioqiod`
+    /// daemon before creating the provider so first-click setup works seamlessly.
     pub fn create_gateway_provider(
         &self,
         req: CreateGatewayProviderRequest,
@@ -5598,6 +5600,24 @@ impl AppState {
         let provider_id = req.id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
+            if client.gateway_config().is_none() {
+                let discovered = tokio::task::spawn_blocking(|| {
+                    crate::infra::service::discover_local_gateway_endpoint().or_else(|| {
+                        let res = crate::infra::service::start_local_qioqiod_blocking();
+                        if res.ok {
+                            crate::infra::service::discover_local_gateway_endpoint()
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(ep) = discovered {
+                    client.configure_gateway(Some(ep));
+                }
+            }
             let res = client.create_provider(&req).await;
             let _ = tx.send(res);
         });
@@ -5613,6 +5633,7 @@ impl AppState {
                                 None,
                             );
                             this.refresh_gateway_providers(cx);
+                            this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
                             this.store.push_toast(

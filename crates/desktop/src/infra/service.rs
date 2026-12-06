@@ -77,25 +77,45 @@ pub fn qioqio_home_dir() -> PathBuf {
 }
 
 /// Candidate `router/state` directories where `qioqiod` writes `runtime-ports.json` and `control-api-token`.
+/// Mirrors `gateway/crates/qioqio-daemon/src/paths.rs::Paths::resolve` across all platforms
+/// (`$QIOQIO_HOME` > `$QIOQIO_APP_SUPPORT` > `$HOME/Library/Application Support/QioQio` > `$HOME/.qioqio`).
 #[must_use]
 pub fn runtime_state_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
     if let Ok(base) = std::env::var("QIOQIO_HOME")
         && !base.trim().is_empty()
     {
-        dirs.push(PathBuf::from(base.trim()).join("runtime/router/state"));
+        push_unique(PathBuf::from(base.trim()).join("runtime/router/state"));
     }
     if let Ok(base) = std::env::var("AGENT_ROUTER_RUNTIME")
         && !base.trim().is_empty()
     {
-        dirs.push(PathBuf::from(base.trim()).join("router/state"));
+        push_unique(PathBuf::from(base.trim()).join("router/state"));
     }
     if let Ok(base) = std::env::var("QIOQIO_APP_SUPPORT")
         && !base.trim().is_empty()
     {
-        dirs.push(PathBuf::from(base.trim()).join("runtime/router/state"));
+        push_unique(PathBuf::from(base.trim()).join("runtime/router/state"));
     }
-    dirs.push(qioqio_home_dir().join("runtime/router/state"));
+    // `qioqiod` uses `$HOME/Library/Application Support/QioQio` by default on EVERY platform
+    // (including Linux) when neither `QIOQIO_HOME` nor `QIOQIO_APP_SUPPORT` is set.
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        push_unique(
+            PathBuf::from(home.trim())
+                .join("Library")
+                .join("Application Support")
+                .join("QioQio")
+                .join("runtime/router/state"),
+        );
+    }
+    push_unique(qioqio_home_dir().join("runtime/router/state"));
     dirs
 }
 
@@ -436,20 +456,18 @@ pub fn find_qioqiod_bin() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("qioqiod");
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(5) {
             let candidate = dir.join("qioqiod");
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+    for dir in std::env::split_paths(&crate::state::live_turn::enriched_gui_path()) {
+        let candidate = dir.join("qioqiod");
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None
@@ -859,6 +877,19 @@ fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_state_dirs_includes_qioqiod_default_layout_on_all_platforms() {
+        let dirs = runtime_state_dirs();
+        assert!(
+            dirs.iter().any(|d| {
+                let s = d.to_string_lossy();
+                s.contains("Library/Application Support/QioQio/runtime/router/state")
+                    || s.contains("Library\\Application Support\\QioQio\\runtime\\router\\state")
+            }),
+            "expected default qioqiod runtime state path in candidates, got: {dirs:?}"
+        );
+    }
 
     #[test]
     fn control_port_parsers_reject_invalid_values() {
