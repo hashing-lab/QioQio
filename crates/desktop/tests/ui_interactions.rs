@@ -678,3 +678,65 @@ fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
         let _ = daemon.shutdown().await;
     });
 }
+
+/// Verifies live bilingual language switching (`Follow System` / `English` / `简体中文`)
+/// in `Settings -> General`: live store update, TOML persistence, and zero button overflow.
+#[gpui_kit::test]
+fn ui_language_switcher_toggles_between_en_zh_and_system_and_persists(cx: &mut TestAppContext) {
+    use qioqio_desktop::i18n::{LanguagePreference, Locale};
+
+    let ui = UiDriver::launch(cx);
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.store_update(cx, |s| s.settings_tab = SettingsTab::General);
+
+    ui.assert_visible(cx, "set-language-row");
+    ui.assert_visible(cx, "set-lang-system");
+    ui.assert_visible(cx, "set-lang-en");
+    ui.assert_visible(cx, "set-lang-zh");
+
+    let row_bounds = ui.find(cx, "set-language-row").bounds();
+    for btn_id in ["set-lang-system", "set-lang-en", "set-lang-zh"] {
+        let b = ui.find(cx, btn_id).bounds();
+        assert!(
+            b.left() >= row_bounds.left() && b.right() <= row_bounds.right(),
+            "language button '{btn_id}' ({b:?}) overflowed language row ({row_bounds:?})"
+        );
+    }
+
+    // Switch to Simplified Chinese
+    ui.click(cx, "set-lang-zh");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.config.language, s.active_locale())),
+        (LanguagePreference::ZhCn, Locale::ZhCn)
+    );
+    let cfg_path = ui.store_read(cx, |s| s.config_path.clone());
+    let toml_zh = std::fs::read_to_string(&cfg_path).expect("read persisted desktop.toml");
+    assert!(
+        toml_zh.contains("language = \"zh-CN\""),
+        "expected persisted zh-CN in desktop.toml, got:\n{toml_zh}"
+    );
+
+    // Switch to English
+    ui.click(cx, "set-lang-en");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.config.language, s.active_locale())),
+        (LanguagePreference::EnUs, Locale::EnUs)
+    );
+    let toml_en = std::fs::read_to_string(&cfg_path).expect("read persisted desktop.toml");
+    assert!(
+        toml_en.contains("language = \"en\""),
+        "expected persisted en in desktop.toml, got:\n{toml_en}"
+    );
+
+    // Switch back to Follow System
+    ui.click(cx, "set-lang-system");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.language),
+        LanguagePreference::System
+    );
+    let toml_sys = std::fs::read_to_string(&cfg_path).expect("read persisted desktop.toml");
+    assert!(
+        toml_sys.contains("language = \"system\""),
+        "expected persisted system in desktop.toml, got:\n{toml_sys}"
+    );
+}

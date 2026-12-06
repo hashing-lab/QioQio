@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{ContextChipKind, ThemePreference, ToastLevel, UiDensity};
+use crate::i18n::{LanguagePreference, UiText, t};
 use crate::infra::config::WindowCloseBehavior;
 use crate::infra::env_check::{DetectedCredentialKind, EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
@@ -308,6 +309,7 @@ pub fn render_resources_view(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let active_tab = store.resources_tab;
     let live_gw = store.http_client.gateway_config();
     let live_providers = store.live_providers.clone();
@@ -367,7 +369,7 @@ pub fn render_resources_view(
 
     let subnav_items: Vec<(ResourcesTab, &'static str)> = ResourcesTab::ALL
         .into_iter()
-        .map(|t| (t, t.label()))
+        .map(|tab| (tab, tab.label_for(locale)))
         .collect();
 
     h_flex()
@@ -378,7 +380,7 @@ pub fn render_resources_view(
         .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
-            "Resources",
+            t(locale, UiText::ModeResources),
             &subnav_items,
             active_tab,
             palette,
@@ -412,14 +414,8 @@ pub fn render_resources_view(
                         .child(match active_tab {
                             ResourcesTab::Providers => {
                                 let conn_sub = match &live_gw {
-                                    Some(_) => {
-                                        "Connected to qioqiod · Credentials stored in OS Keychain"
-                                            .to_owned()
-                                    }
-                                    None => {
-                                        "qioqiod is not connected. Start the local service to manage live providers."
-                                            .to_owned()
-                                    }
+                                    Some(_) => t(locale, UiText::ProvidersConnectedSub).to_owned(),
+                                    None => t(locale, UiText::ProvidersDisconnectedSub).to_owned(),
                                 };
                                 let st_start_gw = app_state.clone();
                                 let st_scan_creds = app_state.clone();
@@ -466,7 +462,7 @@ pub fn render_resources_view(
                                                     .flex_1()
                                                     .min_w_0()
                                                     .child(flat_section_heading(
-                                                        "Providers & Accounts",
+                                                        t(locale, UiText::ProvidersTitle),
                                                         Some(&conn_sub),
                                                         palette,
                                                     )),
@@ -481,7 +477,7 @@ pub fn render_resources_view(
                                                             Button::new("res-prov-start-daemon")
                                                                 .primary()
                                                                 .small()
-                                                                .label("Start qioqiod")
+                                                                .label(t(locale, UiText::ProvidersStartDaemon))
                                                                 .on_click(move |_, _, cx| {
                                                                     st_start_gw.update(cx, |s, cx| {
                                                                         s.start_or_connect_qioqiod(cx);
@@ -495,9 +491,9 @@ pub fn render_resources_view(
                                                             .small()
                                                             .disabled(scanning_creds)
                                                             .label(if scanning_creds {
-                                                                "Scanning…"
+                                                                t(locale, UiText::ProvidersScanning)
                                                             } else {
-                                                                "Scan Credentials"
+                                                                t(locale, UiText::ProvidersScanCredentials)
                                                             })
                                                             .on_click(move |_, _, cx| {
                                                                 st_scan_creds.update(cx, |s, cx| {
@@ -509,7 +505,7 @@ pub fn render_resources_view(
                                                         Button::new("res-prov-refresh")
                                                             .outline()
                                                             .small()
-                                                            .label("Refresh")
+                                                            .label(t(locale, UiText::ProvidersRefresh))
                                                             .on_click(move |_, _, cx| {
                                                                 st_refresh.update(cx, |s, cx| {
                                                                     if s.store.http_client.gateway_config().is_none()
@@ -527,7 +523,7 @@ pub fn render_resources_view(
                                                             Button::new("res-prov-add-toggle")
                                                                 .primary()
                                                                 .small()
-                                                                .label("Add Provider")
+                                                                .label(t(locale, UiText::ProvidersAddProvider))
                                                                 .on_click(move |_, window, cx| {
                                                                     let tpl = &PROVIDER_TEMPLATES[0];
                                                                     tpl_name_in.update(cx, |i, cx| {
@@ -584,7 +580,8 @@ pub fn render_resources_view(
                                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                                         .text_color(palette.text_primary)
                                                                         .child(format!(
-                                                                            "Detected Local Credentials ({})",
+                                                                            "{} ({})",
+                                                                            t(locale, UiText::ProvidersDetectedTitle),
                                                                             detected_creds.len()
                                                                         )),
                                                                 )
@@ -592,7 +589,7 @@ pub fn render_resources_view(
                                                                     div()
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
-                                                                        .child("Claude Code (~/.claude), Codex (~/.codex), ZCode (~/.zcode/v2), env vars & local servers."),
+                                                                        .child(t(locale, UiText::ProvidersDetectedSub)),
                                                                 ),
                                                         )
                                                         .when(unimported_count > 1, |hdr| {
@@ -604,7 +601,8 @@ pub fn render_resources_view(
                                                                             .outline()
                                                                             .xsmall()
                                                                             .label(format!(
-                                                                                "Import All ({unimported_count})"
+                                                                                "{} ({unimported_count})",
+                                                                                t(locale, UiText::ProvidersImportAll)
                                                                             ))
                                                                             .on_click(move |_, _, cx| {
                                                                                 st_import_all.update(cx, |s, cx| {
@@ -721,7 +719,7 @@ pub fn render_resources_view(
                                                                     div()
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.success)
-                                                                        .child("Imported"),
+                                                                        .child(t(locale, UiText::ProvidersImported)),
                                                                 )
                                                                 .into_any_element()
                                                         } else {
@@ -736,13 +734,13 @@ pub fn render_resources_view(
                                                             .xsmall()
                                                             .disabled(is_busy)
                                                             .label(if is_busy {
-                                                                "Importing…"
+                                                                t(locale, UiText::ProvidersImporting)
                                                             } else if cred.kind == DetectedCredentialKind::OAuthSubscription {
-                                                                "Import OAuth"
+                                                                t(locale, UiText::ProvidersImportOAuth)
                                                             } else if cred.local {
-                                                                "Connect Local"
+                                                                t(locale, UiText::ProvidersConnectLocal)
                                                             } else {
-                                                                "Import to Keychain"
+                                                                t(locale, UiText::ProvidersImportKeychain)
                                                             })
                                                             .on_click(move |_, _, cx| {
                                                                 let c = cred_clone.clone();
@@ -902,7 +900,7 @@ pub fn render_resources_view(
                                                                     div()
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
-                                                                        .child("Display Name"),
+                                                                        .child(t(locale, UiText::ProvidersDisplayName)),
                                                                 )
                                                                 .child(Input::new(&name_in).small()),
                                                         )
@@ -915,7 +913,7 @@ pub fn render_resources_view(
                                                                     div()
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
-                                                                        .child("API Base URL"),
+                                                                        .child(t(locale, UiText::ProvidersBaseUrl)),
                                                                 )
                                                                 .child(Input::new(&url_in).small()),
                                                         ),
@@ -932,7 +930,7 @@ pub fn render_resources_view(
                                                                     div()
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
-                                                                        .child("Protocol"),
+                                                                        .child(t(locale, UiText::ProvidersProtocol)),
                                                                 )
                                                                 .child(
                                                                     h_flex()
@@ -977,9 +975,9 @@ pub fn render_resources_view(
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
                                                                         .child(if is_local {
-                                                                            "API Key (Optional · Local)"
+                                                                            t(locale, UiText::ProvidersApiKeyOptional)
                                                                         } else {
-                                                                            "API Key (Stored in OS Keychain)"
+                                                                            t(locale, UiText::ProvidersApiKeyKeychain)
                                                                         }),
                                                                 )
                                                                 .child(Input::new(&add_key_in).small()),
@@ -1274,13 +1272,13 @@ pub fn render_resources_view(
                                                                     .text_size(palette.fs(13.0))
                                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                                     .text_color(palette.text_primary)
-                                                                    .child("Subscription Accounts (OAuth)"),
+                                                                    .child(t(locale, UiText::ProvidersSubscriptionsTitle)),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .text_size(palette.fs(11.5))
                                                                     .text_color(palette.text_muted)
-                                                                    .child("Sign in with Codex/ChatGPT or Claude OAuth, or import from ~/.codex / ~/.claude — automatically exposed on local /v1 proxy."),
+                                                                    .child(t(locale, UiText::ProvidersSubscriptionsSub)),
                                                             ),
                                                     )
                                                     .child(
@@ -1291,7 +1289,7 @@ pub fn render_resources_view(
                                                                 Button::new("res-oauth-codex-device")
                                                                     .outline()
                                                                     .xsmall()
-                                                                    .label("+ Codex OAuth (Device)")
+                                                                    .label(t(locale, UiText::ProvidersOAuthCodexDevice))
                                                                     .on_click(move |_, _, cx| {
                                                                         st_codex_dev.update(cx, |s, cx| {
                                                                             s.start_oauth_login(
@@ -1307,7 +1305,7 @@ pub fn render_resources_view(
                                                                 Button::new("res-oauth-codex-pkce")
                                                                     .outline()
                                                                     .xsmall()
-                                                                    .label("+ Codex OAuth (Browser)")
+                                                                    .label(t(locale, UiText::ProvidersOAuthCodexBrowser))
                                                                     .on_click(move |_, _, cx| {
                                                                         st_codex_pkce.update(cx, |s, cx| {
                                                                             s.start_oauth_login(
@@ -1323,7 +1321,7 @@ pub fn render_resources_view(
                                                                 Button::new("res-oauth-claude-pkce")
                                                                     .outline()
                                                                     .xsmall()
-                                                                    .label("+ Claude OAuth")
+                                                                    .label(t(locale, UiText::ProvidersOAuthClaude))
                                                                     .on_click(move |_, _, cx| {
                                                                         st_claude_pkce.update(cx, |s, cx| {
                                                                             s.start_oauth_login(
@@ -1644,13 +1642,13 @@ pub fn render_resources_view(
                                                             .text_size(palette.fs(13.0))
                                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                             .text_color(palette.text_primary)
-                                                            .child("Local API Proxy (CLIProxyAPI-Compatible)"),
+                                                            .child(t(locale, UiText::ProvidersLocalProxyTitle)),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(palette.fs(11.5))
                                                             .text_color(palette.text_muted)
-                                                            .child("Exposes connected OAuth subscriptions (Codex / Claude) and Keychain providers as standard local OpenAI & Anthropic APIs for any external agent."),
+                                                            .child(t(locale, UiText::ProvidersLocalProxySub)),
                                                     ),
                                             )
                                             .child(
@@ -1681,7 +1679,7 @@ pub fn render_resources_view(
                                                         Button::new("res-proxy-copy-openai")
                                                             .outline()
                                                             .xsmall()
-                                                            .label("Copy OpenAI Env")
+                                                            .label(t(locale, UiText::ProvidersProxyCopyOpenAi))
                                                             .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(openai_env.clone()),
@@ -1700,7 +1698,7 @@ pub fn render_resources_view(
                                                         Button::new("res-proxy-copy-anthropic")
                                                             .outline()
                                                             .xsmall()
-                                                            .label("Copy Anthropic Env")
+                                                            .label(t(locale, UiText::ProvidersProxyCopyAnthropic))
                                                             .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(anthropic_env.clone()),
@@ -1719,7 +1717,7 @@ pub fn render_resources_view(
                                                         Button::new("res-proxy-copy-curl")
                                                             .ghost()
                                                             .xsmall()
-                                                            .label("Copy curl /v1/models")
+                                                            .label(t(locale, UiText::ProvidersProxyCopyCurl))
                                                             .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(curl_cmd.clone()),
@@ -1748,7 +1746,7 @@ pub fn render_resources_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child("Unsupported Proxy Channels"),
+                                                    .child(t(locale, UiText::ProvidersUnsupportedTitle)),
                                             )
                                             .children(BLOCKED_ABUSE_CHANNELS.iter().map(|ch| {
                                                 h_flex()
@@ -2680,9 +2678,10 @@ pub fn render_integrations_view(
     let st_refresh = app_state.clone();
     let st_scan = app_state.clone();
 
+    let int_locale = store.active_locale();
     let subnav_items: Vec<(IntegrationsTab, &'static str)> = IntegrationsTab::ALL
         .into_iter()
-        .map(|t| (t, t.label()))
+        .map(|tab| (tab, tab.label_for(int_locale)))
         .collect();
 
     h_flex()
@@ -2693,7 +2692,7 @@ pub fn render_integrations_view(
         .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
-            "Integrations",
+            t(int_locale, UiText::ModeIntegrations),
             &subnav_items,
             active_tab,
             palette,
@@ -3655,9 +3654,10 @@ pub fn render_settings_view(
     let st_restart_svc = app_state.clone();
     let st_diag = app_state.clone();
 
+    let locale = store.active_locale();
     let subnav_items: Vec<(SettingsTab, &'static str)> = SettingsTab::ALL
         .into_iter()
-        .map(|t| (t, t.label()))
+        .map(|tab| (tab, tab.label_for(locale)))
         .collect();
 
     h_flex()
@@ -3668,7 +3668,7 @@ pub fn render_settings_view(
         .overflow_hidden()
         .items_stretch()
         .child(render_subnav_column(
-            "Settings",
+            t(locale, UiText::ModeSettings),
             &subnav_items,
             active_tab,
             palette,
@@ -3706,8 +3706,8 @@ pub fn render_settings_view(
                             SettingsTab::General | SettingsTab::Appearance => v_flex()
                                 .gap_6()
                                 .child(flat_section_heading(
-                                    "General & Appearance",
-                                    Some("Preferences apply immediately and save automatically."),
+                                    t(locale, UiText::SettingsGeneralTitle),
+                                    Some(t(locale, UiText::SettingsGeneralSub)),
                                     palette,
                                 ))
                                 // Theme picker: System / QioQio Cream / QioQio Midnight
@@ -3718,8 +3718,8 @@ pub fn render_settings_view(
                                         .items_stretch()
                                         .gap_3()
                                         .child(theme_option(
-                                            "Follow System",
-                                            "Matches OS theme automatically",
+                                            t(locale, UiText::SettingsThemeSystem),
+                                            t(locale, UiText::SettingsThemeSystemDesc),
                                             if system_is_dark {
                                                 rgb(0x15181D).into()
                                             } else {
@@ -3737,8 +3737,8 @@ pub fn render_settings_view(
                                             },
                                         ))
                                         .child(theme_option(
-                                            "QioQio Cream",
-                                            "Warm paper · ink · blue",
+                                            t(locale, UiText::SettingsThemeCream),
+                                            t(locale, UiText::SettingsThemeCreamDesc),
                                             rgb(0xFAF7F2).into(),
                                             rgb(0x326DA0).into(),
                                             cfg.theme_mode == ThemePreference::Light,
@@ -3752,8 +3752,8 @@ pub fn render_settings_view(
                                             },
                                         ))
                                         .child(theme_option(
-                                            "QioQio Midnight",
-                                            "Warm charcoal · ivory · blue",
+                                            t(locale, UiText::SettingsThemeMidnight),
+                                            t(locale, UiText::SettingsThemeMidnightDesc),
                                             rgb(0x15181D).into(),
                                             rgb(0x78B4E5).into(),
                                             cfg.theme_mode == ThemePreference::Dark,
@@ -3771,6 +3771,74 @@ pub fn render_settings_view(
                                     v_flex()
                                         .border_t_1()
                                         .border_color(palette.border_subtle)
+                                        // Language switcher row (System / English / 简体中文 — extensible)
+                                        .child({
+                                            let current_lang = cfg.language;
+                                            let sys_resolved = LanguagePreference::System.resolve();
+                                            h_flex()
+                                                .id("set-language-row")
+                                                .w_full()
+                                                .min_w_0()
+                                                .py_3p5()
+                                                .gap_4()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(13.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(t(locale, UiText::SettingsLanguageLabel)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(t(locale, UiText::SettingsLanguageDesc)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_wrap()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .flex_shrink_0()
+                                                        .children(LanguagePreference::ALL.iter().map(|&pref| {
+                                                            let active = current_lang == pref;
+                                                            let st_l = app_state.clone();
+                                                            let lbl = match pref {
+                                                                LanguagePreference::System => format!(
+                                                                    "{} ({})",
+                                                                    t(locale, UiText::SettingsLanguageSystem),
+                                                                    sys_resolved.native_name()
+                                                                ),
+                                                                LanguagePreference::EnUs => "English".to_owned(),
+                                                                LanguagePreference::ZhCn => "简体中文".to_owned(),
+                                                            };
+                                                            Button::new(ElementId::Name(
+                                                                format!("set-lang-{}", pref.id_slug()).into(),
+                                                            ))
+                                                            .small()
+                                                            .outline()
+                                                            .when(active, |b| b.bg(palette.bg_row_active))
+                                                            .label(lbl)
+                                                            .on_click(move |_, _, cx| {
+                                                                st_l.update(cx, |s, cx| {
+                                                                    s.store.set_language(pref);
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                        })),
+                                                )
+                                                .test_support()
+                                        })
                                         .child({
                                             let current_font = cfg.clamped_ui_font_size();
                                             let presets =
@@ -3786,19 +3854,21 @@ pub fn render_settings_view(
                                                 .border_color(palette.border_subtle)
                                                 .child(
                                                     v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .gap_0p5()
                                                         .child(
                                                             div()
                                                                 .text_size(palette.fs(13.5))
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                 .text_color(palette.text_primary)
-                                                                .child("Interface font size"),
+                                                                .child(t(locale, UiText::SettingsFontSizeLabel)),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_size(palette.fs(12.0))
                                                                 .text_color(palette.text_muted)
-                                                                .child("Scales workspace text, code blocks, and icons in real time."),
+                                                                .child(t(locale, UiText::SettingsFontSizeDesc)),
                                                         ),
                                                 )
                                                 .child(
@@ -3888,8 +3958,8 @@ pub fn render_settings_view(
                                             },
                                         ))
                                         .child(setting_toggle_row(
-                                            "Hide window on close",
-                                            "Keep UI process alive in background when closing the window (closing UI never stops qioqiod).",
+                                            t(locale, UiText::SettingsCloseBehaviorLabel),
+                                            t(locale, UiText::SettingsCloseBehaviorDesc),
                                             "set-view-close-behavior",
                                             cfg.close_behavior == WindowCloseBehavior::HideToBackground,
                                             palette,
@@ -3908,8 +3978,8 @@ pub fn render_settings_view(
                                             },
                                         ))
                                         .child(setting_toggle_row(
-                                            "Auto-start local qioqiod on launch",
-                                            "Automatically connect or launch the local unified daemon for multi-turn sessions and Gateway.",
+                                            t(locale, UiText::SettingsAutoStartLabel),
+                                            t(locale, UiText::SettingsAutoStartDesc),
                                             "set-view-auto-daemon",
                                             cfg.auto_start_daemon,
                                             palette,
