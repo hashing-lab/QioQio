@@ -348,6 +348,32 @@ fn resolve_proxy_target(
         });
     }
 
+    let m_low = effective_model.to_ascii_lowercase();
+    for (needle, provider_hints) in [
+        ("deepseek", &["deepseek"][..]),
+        ("glm", &["zhipu", "bigmodel", "glm", "claude-code-settings"][..]),
+        ("minimax", &["minimax"][..]),
+        ("kimi", &["moonshot", "kimi"][..]),
+        ("moonshot", &["moonshot", "kimi"][..]),
+        ("qwen", &["qwen", "dashscope", "ollama"][..]),
+    ] {
+        if m_low.contains(needle)
+            && let Some(meta) = providers.iter().find(|p| {
+                let id_l = p.id.to_ascii_lowercase();
+                let name_l = p.name.to_ascii_lowercase();
+                let url_l = p.base_url.to_ascii_lowercase();
+                provider_hints
+                    .iter()
+                    .any(|h| id_l.contains(h) || name_l.contains(h) || url_l.contains(h))
+            })
+        {
+            return Ok(ProxyTarget::Provider {
+                meta: Box::new(meta.clone()),
+                effective_model,
+            });
+        }
+    }
+
     if effective_model.contains('/')
         && let Some(meta) = providers.iter().find(|p| p.id.contains("openrouter"))
     {

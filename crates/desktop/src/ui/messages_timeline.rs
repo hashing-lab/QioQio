@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 
 use crate::domain::*;
+use crate::i18n::{Locale, UiText, t};
 use crate::infra::config::DesktopConfig;
 use crate::infra::markdown::{MarkdownBlock, TextSpan, parse_markdown};
 use crate::infra::syntax::SyntaxHighlighter;
@@ -218,6 +219,7 @@ pub fn render_messages_timeline(
     let rail_dots = dots.clone();
     let rail_handle = scroll_handle.clone();
     let st_rail_wheel = app_state.clone();
+    let locale = app_state.read(cx).store.active_locale();
 
     h_flex()
         .flex_1()
@@ -363,6 +365,7 @@ pub fn render_messages_timeline(
                                     item,
                                     &highlighter,
                                     palette,
+                                    locale,
                                 ))
                         })),
                 )
@@ -569,6 +572,7 @@ fn render_timeline_item(
     item: TimelineItem,
     highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
+    locale: Locale,
 ) -> AnyElement {
     match item {
         TimelineItem::UserMessage {
@@ -615,6 +619,7 @@ fn render_timeline_item(
             cost_usd,
             highlighter,
             palette,
+            locale,
         )
         .into_any_element(),
         TimelineItem::CheckpointMarker {
@@ -702,6 +707,7 @@ fn render_timeline_item(
                     &detail,
                     recoverable,
                     palette,
+                    locale,
                 )
                 .into_any_element()
             }
@@ -889,6 +895,7 @@ fn render_assistant_turn(
     cost_usd: f64,
     _highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
+    locale: Locale,
 ) -> impl IntoElement {
     let turn_id_thinking = id.to_string();
     let turn_id_wl = id.to_string();
@@ -986,7 +993,13 @@ fn render_assistant_turn(
                                         palette.text_muted
                                     })
                                     .child(if tb.is_active {
-                                        "Thinking".to_string()
+                                        if locale == Locale::ZhCn {
+                                            "思考中".to_string()
+                                        } else {
+                                            "Thinking".to_string()
+                                        }
+                                    } else if locale == Locale::ZhCn {
+                                        format!("已思考 {:.1}s", tb.duration_ms as f64 / 1000.0)
                                     } else {
                                         format!(
                                             "Thought for {:.1}s",
@@ -1111,7 +1124,11 @@ fn render_assistant_turn(
                                 div()
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_muted)
-                                    .child("Streaming..."),
+                                    .child(if locale == Locale::ZhCn {
+                                        "输出中…"
+                                    } else {
+                                        "Streaming..."
+                                    }),
                             ),
                     )
                 }),
@@ -1124,7 +1141,13 @@ fn render_assistant_turn(
             let elapsed_label = if duration_ms >= 1000 {
                 format!("{:.1}s", duration_ms as f64 / 1000.0)
             } else if is_streaming {
-                "streaming".to_owned()
+                if locale == Locale::ZhCn {
+                    "输出中".to_owned()
+                } else {
+                    "streaming".to_owned()
+                }
+            } else if locale == Locale::ZhCn {
+                "刚刚".to_owned()
             } else {
                 "just now".to_owned()
             };
@@ -2118,6 +2141,7 @@ fn render_plan_card(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_error_banner(
     app_state: &Entity<AppState>,
     id: &str,
@@ -2126,6 +2150,7 @@ fn render_error_banner(
     detail: &str,
     recoverable: bool,
     palette: &T3Palette,
+    locale: Locale,
 ) -> impl IntoElement {
     let id_dismiss = id.to_string();
     let id_retry_dismiss = id.to_string();
@@ -2191,7 +2216,7 @@ fn render_error_banner(
                             .primary()
                             .xsmall()
                             .icon(Icon::new(LucideIcon::RefreshCw))
-                            .label("Retry")
+                            .label(t(locale, UiText::ActionRetry))
                             .on_click(move |_, _, cx| {
                                 let bid = id_retry_dismiss.clone();
                                 st_retry.update(cx, |s, cx| {
@@ -2216,7 +2241,7 @@ fn render_error_banner(
                                 .outline()
                                 .xsmall()
                                 .icon(Icon::new(LucideIcon::KeyRound))
-                                .label("Add API Key")
+                                .label(t(locale, UiText::ActionAddApiKey))
                                 .on_click(move |_, _, cx| {
                                     st_providers.update(cx, |s, cx| {
                                         s.store.primary_mode = PrimaryMode::Resources;
@@ -2232,7 +2257,7 @@ fn render_error_banner(
                             .outline()
                             .xsmall()
                             .icon(Icon::new(LucideIcon::ShieldAlert))
-                            .label("Self-Check")
+                            .label(t(locale, UiText::ActionSelfCheck))
                             .on_click(move |_, _, cx| {
                                 st_selfcheck.update(cx, |s, cx| {
                                     s.store.primary_mode = PrimaryMode::Settings;
@@ -2246,7 +2271,7 @@ fn render_error_banner(
                         Button::new(ElementId::Name(format!("err-dismiss-{id}").into()))
                             .ghost()
                             .xsmall()
-                            .label("Dismiss")
+                            .label(t(locale, UiText::ActionDismiss))
                             .on_click(move |_, _, cx| {
                                 let bid = id_dismiss.clone();
                                 st_dismiss.update(cx, |s, cx| {
