@@ -1288,6 +1288,11 @@ fn render_composer_popup(
                 None,
             ));
             cmds.push((
+                "/distill",
+                "Save active thread as a reusable local `$skill` (`/distill <name>`)",
+                None,
+            ));
+            cmds.push((
                 "/tree",
                 "Toggle Event Tree & Blackboard inspector in right dock",
                 None,

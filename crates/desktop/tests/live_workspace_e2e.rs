@@ -161,6 +161,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
             executor: None,
             session_dir: None,
             mock_script: Some(mock_script_path),
+            adaptive_plugins: false,
         },
     );
 

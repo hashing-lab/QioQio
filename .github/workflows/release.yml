@@ -1,0 +1,100 @@
+name: QioQio Release Build (macOS DMG + Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_label:
+        description: "Artifact version label (defaults to git ref name)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos-arm64:
+    name: Build macOS Apple Silicon (QioQio.app + DMG)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build self-contained QioQio.app + verify bundle redlines
+        run: ./gateway/packaging/build-release.sh
+      - name: Package macOS DMG and zip
+        run: |
+          LABEL="${{ inputs.tag_label || github.ref_name }}"
+          LABEL="${LABEL#refs/tags/}"
+          APP_PATH="$(find target/pack -maxdepth 3 -name 'QioQio.app' | sort | tail -1)"
+          mkdir -p dist/dmg-stage
+          cp -R "$APP_PATH" dist/dmg-stage/QioQio.app
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create -volname "QioQio" -srcfolder dist/dmg-stage -ov -format UDZO \
+            "dist/QioQio-${LABEL}-macos-arm64.dmg"
+          (cd "$(dirname "$APP_PATH")" && zip -qry "$GITHUB_WORKSPACE/dist/QioQio-${LABEL}-macos-arm64.app.zip" QioQio.app)
+          shasum -a 256 dist/QioQio-* > dist/SHA256SUMS-macos-arm64.txt
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qioqio-macos-arm64
+          path: |
+            dist/QioQio-*
+            dist/SHA256SUMS-*.txt
+
+  build-linux-x86_64:
+    name: Build Linux x86_64 (qioqio-desktop + qioqiod + qioqio-harness)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux desktop build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libasound2-dev libfontconfig1-dev libssl-dev pkg-config
+      - name: Install pinned toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p qioqio-desktop -p qioqiod -p qioqio-cli
+      - name: Archive Linux release tarball
+        run: |
+          LABEL="${{ inputs.tag_label || github.ref_name }}"
+          LABEL="${LABEL#refs/tags/}"
+          STAGE="dist/qioqio-${LABEL}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp -p target/release/qioqio-desktop target/release/qioqiod target/release/qioqio-harness "$STAGE/"
+          tar -C dist -czf "dist/QioQio-${LABEL}-linux-x86_64.tar.gz" "qioqio-${LABEL}-linux-x86_64"
+          sha256sum "dist/QioQio-${LABEL}-linux-x86_64.tar.gz" > dist/SHA256SUMS-linux-x86_64.txt
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qioqio-linux-x86_64
+          path: |
+            dist/QioQio-*.tar.gz
+            dist/SHA256SUMS-*.txt
+
+  publish-release:
+    name: Attach Artifacts to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos-arm64, build-linux-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

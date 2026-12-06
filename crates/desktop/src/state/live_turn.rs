@@ -330,6 +330,7 @@ pub struct LiveTurnRequest {
     pub executor: Option<String>,
     pub session_dir: Option<PathBuf>,
     pub mock_script: Option<PathBuf>,
+    pub adaptive_plugins: bool,
 }
 
 /// Spawns a real `qioqio-harness chat --print --output-format stream-json` turn in `workdir`.
@@ -347,6 +348,7 @@ pub fn spawn_live_harness_turn(
         executor,
         session_dir,
         mock_script,
+        adaptive_plugins,
     } = req;
     let (tx, rx) = mpsc::unbounded_channel();
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -388,6 +390,9 @@ pub fn spawn_live_harness_turn(
         });
         if let Some(script_path) = resolved_mock {
             cmd.arg("--mock-script").arg(script_path);
+        }
+        if adaptive_plugins {
+            cmd.env("QIOQIO_ADAPTIVE_PLUGINS", "1");
         }
 
         let mut child = match cmd.spawn() {
@@ -506,16 +511,31 @@ pub struct SessionEventSummary {
     pub parent_id: Option<String>,
     pub kind: String,
     pub preview: String,
+    pub is_head: bool,
+    pub depth: usize,
 }
 
 /// Reads a thread's real `events.jsonl` event log into compact UI-ready summaries
-/// (single source of truth per Contract D12).
+/// (single source of truth per Contract D12), annotated with active `HEAD` and branch depth.
 #[must_use]
 pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary> {
     let log_path = session_dir.join("events.jsonl");
     let Ok(raw) = std::fs::read_to_string(&log_path) else {
         return Vec::new();
     };
+    let sidecar_head: Option<String> = {
+        let mut os = log_path.as_os_str().to_os_string();
+        os.push(".head");
+        std::fs::read_to_string(PathBuf::from(os))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("head").and_then(Value::as_str).map(str::to_owned))
+    };
+    let mut parent_of: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut children_count: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut last_event_id: Option<String> = None;
     let mut out = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -525,6 +545,13 @@ pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary
         let Ok(env) = serde_json::from_str::<qioqio_core::EventEnvelope>(trimmed) else {
             continue;
         };
+        let eid = env.id.as_str().to_owned();
+        let pid = env.parent_id.map(|p| p.as_str().to_owned());
+        if let Some(ref p) = pid {
+            *children_count.entry(p.clone()).or_insert(0) += 1;
+        }
+        parent_of.insert(eid.clone(), pid.clone());
+        last_event_id = Some(eid.clone());
         let (kind, preview) = match &env.payload {
             qioqio_core::EventPayload::UserInput { content, .. } => {
                 ("user", truncate_preview(content, 72))
@@ -546,12 +573,36 @@ pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary
             } if stream == "stdout" => ("acp_reply", truncate_preview(content, 72)),
             _ => continue,
         };
+        // Compute branch fork depth (increments only when an ancestor has >1 children)
+        let mut branch_depth = 0usize;
+        let mut cur = pid.clone();
+        let mut hops = 0usize;
+        while let Some(p) = cur {
+            if children_count.get(&p).copied().unwrap_or(0) > 1 {
+                branch_depth += 1;
+            }
+            cur = parent_of.get(&p).cloned().flatten();
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+        }
         out.push(SessionEventSummary {
-            event_id: env.id.as_str().to_owned(),
-            parent_id: env.parent_id.map(|p| p.as_str().to_owned()),
+            event_id: eid,
+            parent_id: pid,
             kind: kind.to_owned(),
             preview,
+            is_head: false,
+            depth: branch_depth,
         });
+    }
+    let resolved_head = sidecar_head.or(last_event_id);
+    if let Some(ref head_id) = resolved_head {
+        for item in &mut out {
+            if item.event_id == *head_id {
+                item.is_head = true;
+            }
+        }
     }
     out
 }
@@ -781,9 +832,14 @@ mod tests {
         let events = load_thread_session_events(dir.path());
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, "user");
+        assert!(!events[0].is_head);
         assert_eq!(events[1].kind, "assistant");
+        assert!(events[1].is_head);
 
         rollback_thread_session_to(&rt, dir.path(), e1_id.as_str()).expect("rollback");
+        let after = load_thread_session_events(dir.path());
+        assert!(after[0].is_head);
+        assert!(!after[1].is_head);
         let reopened = qioqio_core::JsonlTreeEventLog::open(&log_path).expect("reopen");
         let head = rt
             .block_on(async { qioqio_core::EventLog::head(&reopened).await })

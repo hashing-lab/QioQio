@@ -835,6 +835,104 @@ pub fn git_worktree_merge_into_base(repo_dir: &Path, branch: &str) -> Result<Str
     Ok(format!("Merged {branch} into {base}"))
 }
 
+/// Snapshot metadata produced by [`git_create_checkpoint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitCheckpointSnapshot {
+    pub git_ref: String,
+    pub files_changed: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Creates a non-destructive Git checkpoint SHA for `repo_dir` without moving `HEAD` or
+/// polluting `git stash list`.
+///
+/// When the working tree has tracked modifications, `git stash create` captures the exact
+/// working tree + index state into a dangling commit SHA. When clean, returns short `HEAD`.
+pub fn git_create_checkpoint(repo_dir: &Path) -> Result<GitCheckpointSnapshot, String> {
+    if detect_git_branch(repo_dir).is_none() {
+        return Err("Not a Git repository".to_owned());
+    }
+    let snap = inspect_workspace_git(repo_dir);
+    let stash_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["stash", "create", "qioqio-checkpoint"])
+        .output()
+        .map_err(|e| format!("failed running git stash create: {e}"))?;
+    let stash_sha = String::from_utf8_lossy(&stash_out.stdout).trim().to_owned();
+    let git_ref = if stash_out.status.success() && !stash_sha.is_empty() {
+        stash_sha.chars().take(12).collect()
+    } else {
+        let head_out = Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["rev-parse", "--short=12", "HEAD"])
+            .output()
+            .map_err(|e| format!("failed reading HEAD: {e}"))?;
+        if !head_out.status.success() {
+            return Err("Repository has no commits yet".to_owned());
+        }
+        String::from_utf8_lossy(&head_out.stdout).trim().to_owned()
+    };
+    Ok(GitCheckpointSnapshot {
+        git_ref,
+        files_changed: snap.files.len(),
+        added: snap.total_added,
+        removed: snap.total_removed,
+    })
+}
+
+/// Restores tracked files in `repo_dir` to `git_ref` without moving the active branch pointer.
+///
+/// Captures a safety backup SHA via `git stash create` first when local edits exist, returning
+/// `Ok(Some(backup_sha))` so nothing is silently lost.
+pub fn git_restore_checkpoint(repo_dir: &Path, git_ref: &str) -> Result<Option<String>, String> {
+    let clean_ref = git_ref.trim();
+    if clean_ref.is_empty() {
+        return Err("Empty checkpoint ref".to_owned());
+    }
+    let verify = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--verify", &format!("{clean_ref}^{{commit}}")])
+        .output()
+        .map_err(|e| format!("failed verifying checkpoint ref: {e}"))?;
+    if !verify.status.success() {
+        return Err(format!(
+            "Checkpoint ref `{clean_ref}` not found in repository"
+        ));
+    }
+
+    let backup_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["stash", "create", "qioqio-pre-restore-backup"])
+        .output()
+        .ok();
+    let backup_sha = backup_out
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(12).collect::<String>());
+
+    let restore = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["checkout", clean_ref, "--", "."])
+        .output()
+        .map_err(|e| format!("failed restoring checkpoint: {e}"))?;
+    if !restore.status.success() {
+        let stderr = String::from_utf8_lossy(&restore.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("git checkout {clean_ref} -- . failed")
+        } else {
+            stderr
+        });
+    }
+    Ok(backup_sha)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,5 +1126,39 @@ mod tests {
 
         git_worktree_remove(&repo, &wt_path).expect("worktree remove");
         assert!(!wt_path.exists());
+    }
+
+    #[test]
+    fn creates_and_restores_non_destructive_git_checkpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "test@qioqio.local"]);
+        run(&["config", "user.name", "QioQio Test"]);
+        std::fs::write(repo.join("notes.txt"), "v1\n").unwrap();
+        run(&["add", "notes.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        std::fs::write(repo.join("notes.txt"), "v2-checkpoint\n").unwrap();
+        let cp = git_create_checkpoint(repo).expect("create checkpoint");
+        assert_eq!(cp.files_changed, 1);
+        assert!(!cp.git_ref.is_empty());
+
+        std::fs::write(repo.join("notes.txt"), "v3-later\n").unwrap();
+        let backup = git_restore_checkpoint(repo, &cp.git_ref).expect("restore checkpoint");
+        assert!(backup.is_some());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
+            "v2-checkpoint\n"
+        );
     }
 }
