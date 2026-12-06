@@ -43,6 +43,17 @@ use crate::state::live_turn::{
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAgentSwitch {
+    pub from_backend: AgentBackend,
+    pub to_backend: AgentBackend,
+    pub source_thread_id: ThreadId,
+    pub source_title: String,
+    pub message_count: usize,
+    pub turn_count: usize,
+    pub preview_summary: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerPopupKind {
     MentionFile,
@@ -218,6 +229,10 @@ pub struct DesktopStore {
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
     pub active_agent_backend: AgentBackend,
+    /// Per-thread bound execution agent (a live session cannot switch agents mid-thread).
+    pub thread_backends: HashMap<ThreadId, AgentBackend>,
+    /// Secondary confirmation state when the user requests switching agents inside a non-empty session.
+    pub pending_agent_switch: Option<PendingAgentSwitch>,
     pub local_acp_backends: Vec<AcpBackendStatus>,
     /// Dynamically discovered ACP `session/new` `configOptions` keyed by backend.
     pub acp_config_options: HashMap<AgentBackend, Vec<AcpDynamicConfigOption>>,
@@ -491,6 +506,8 @@ impl DesktopStore {
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
             active_agent_backend: AgentBackend::Native,
+            thread_backends: HashMap::new(),
+            pending_agent_switch: None,
             local_acp_backends: probe_local_acp_backends(),
             acp_config_options: HashMap::new(),
             toasts: Vec::new(),
@@ -1171,6 +1188,9 @@ impl DesktopStore {
                 t.unread = false;
                 let _ = self.db.upsert_thread(t);
             }
+            if let Some(&bound) = self.thread_backends.get(thread_id) {
+                self.active_agent_backend = bound;
+            }
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
             self.sync_terminal_cwd_to_active_project();
@@ -1463,6 +1483,8 @@ impl DesktopStore {
         self.threads.insert(0, thread);
         self.timelines.insert(id.clone(), Vec::new());
         self.diffs.insert(id.clone(), Vec::new());
+        self.thread_backends
+            .insert(id.clone(), self.active_agent_backend);
         self.select_thread(&id);
         tracing::info!(thread_id = %id, "created new thread");
         id
@@ -1816,9 +1838,15 @@ impl DesktopStore {
         forked.unread = false;
         forked.updated_at = Utc::now().format("%H:%M").to_string();
 
+        let parent_backend = self
+            .thread_backends
+            .get(&src_tid)
+            .copied()
+            .unwrap_or(self.active_agent_backend);
         let _ = self.db.upsert_thread(&forked);
         self.threads.insert(0, forked);
         self.timelines.insert(new_tid.clone(), forked_items);
+        self.thread_backends.insert(new_tid.clone(), parent_backend);
         self.select_thread(&new_tid);
         self.push_toast(
             ToastLevel::Success,
@@ -1826,6 +1854,209 @@ impl DesktopStore {
             Some("Branched conversation from selected reply".to_owned()),
         );
         Some(new_tid)
+    }
+
+    /// Returns true if the currently active thread already contains conversation messages.
+    #[must_use]
+    pub fn active_thread_has_messages(&self) -> bool {
+        self.active_timeline().iter().any(|item| {
+            matches!(
+                item,
+                TimelineItem::UserMessage { .. } | TimelineItem::AssistantTurn { .. }
+            )
+        })
+    }
+
+    /// Requests switching execution agent to `target`.
+    /// - If the active thread is empty (no messages yet), switches immediately and returns `true`.
+    /// - If the active thread already has conversation messages, does NOT mutate the active session's
+    ///   agent; instead populates `pending_agent_switch` so the UI opens the secondary confirmation
+    ///   dialog explaining that switching starts a new session with auto-compressed context.
+    pub fn request_agent_backend_switch(&mut self, target: AgentBackend) -> bool {
+        if target == self.active_agent_backend {
+            self.pending_agent_switch = None;
+            return true;
+        }
+        if !self.active_thread_has_messages() {
+            self.active_agent_backend = target;
+            if let Some(tid) = self.active_thread_id.clone() {
+                self.thread_backends.insert(tid, target);
+            }
+            self.pending_agent_switch = None;
+            self.push_toast(
+                ToastLevel::Info,
+                format!("Agent -> {}", target.display_name()),
+                None,
+            );
+            return true;
+        }
+
+        let Some(src_tid) = self.active_thread_id.clone() else {
+            self.active_agent_backend = target;
+            return true;
+        };
+        let src_title = self
+            .active_thread()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Current session".to_owned());
+        let timeline = self.active_timeline();
+        let mut message_count = 0usize;
+        let mut turn_count = 0usize;
+        for item in timeline {
+            match item {
+                TimelineItem::UserMessage { .. } => {
+                    message_count += 1;
+                    turn_count += 1;
+                }
+                TimelineItem::AssistantTurn { .. } => {
+                    message_count += 1;
+                }
+                _ => {}
+            }
+        }
+        let preview_summary =
+            self.build_session_handoff_prompt(&src_tid, self.active_agent_backend, target);
+        self.pending_agent_switch = Some(PendingAgentSwitch {
+            from_backend: self.active_agent_backend,
+            to_backend: target,
+            source_thread_id: src_tid,
+            source_title: src_title,
+            message_count,
+            turn_count,
+            preview_summary,
+        });
+        false
+    }
+
+    pub fn cancel_agent_backend_switch(&mut self) {
+        self.pending_agent_switch = None;
+    }
+
+    /// Compresses a thread's conversation history and active file changes into a structured
+    /// handoff prompt suitable for starting a fresh session with a different agent backend.
+    #[must_use]
+    pub fn build_session_handoff_prompt(
+        &self,
+        source_thread_id: &str,
+        from: AgentBackend,
+        to: AgentBackend,
+    ) -> String {
+        fn compact_text(raw: &str, max_chars: usize) -> String {
+            let single_line: String = raw
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if single_line.chars().count() <= max_chars {
+                single_line
+            } else {
+                let mut s: String = single_line
+                    .chars()
+                    .take(max_chars.saturating_sub(1))
+                    .collect();
+                s.push('…');
+                s
+            }
+        }
+
+        let title = self
+            .threads
+            .iter()
+            .find(|t| t.id == source_thread_id)
+            .map(|t| t.title.as_str())
+            .unwrap_or("Previous session");
+        let project_name = self
+            .threads
+            .iter()
+            .find(|t| t.id == source_thread_id)
+            .and_then(|t| self.projects.iter().find(|p| p.id == t.project_id))
+            .map(|p| p.name.as_str())
+            .unwrap_or("workspace");
+
+        let items = self
+            .timelines
+            .get(source_thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut entries: Vec<String> = Vec::new();
+        for item in items {
+            match item {
+                TimelineItem::UserMessage { text, .. } => {
+                    let trimmed = compact_text(text, 260);
+                    if !trimmed.is_empty() {
+                        entries.push(format!("- **User**: {trimmed}"));
+                    }
+                }
+                TimelineItem::AssistantTurn {
+                    markdown, work_log, ..
+                } => {
+                    let trimmed = compact_text(markdown, 360);
+                    let tool_note = if work_log.is_empty() {
+                        String::new()
+                    } else {
+                        let names: Vec<&str> = work_log
+                            .iter()
+                            .take(4)
+                            .map(|w| w.summary.as_str())
+                            .collect();
+                        format!(" _(tools: {})_", names.join(", "))
+                    };
+                    if !trimmed.is_empty() || !tool_note.is_empty() {
+                        entries.push(format!("- **Assistant**: {trimmed}{tool_note}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let condensed_lines = if entries.len() > 10 {
+            let omitted = entries.len() - 10;
+            let mut out = Vec::with_capacity(11);
+            out.extend_from_slice(&entries[..2]);
+            out.push(format!("- _(... {omitted} earlier messages compressed ...)_"));
+            out.extend_from_slice(&entries[entries.len() - 8..]);
+            out
+        } else {
+            entries
+        };
+
+        let diffs = self
+            .diffs
+            .get(source_thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut out = format!(
+            "[Session Handoff · Compressed Context: {} → {}]\n\
+             Previous Thread: {}\n\
+             Workspace: {}\n\n\
+             ### Condensed Conversation Summary\n",
+            from.display_name(),
+            to.display_name(),
+            title,
+            project_name,
+        );
+        if condensed_lines.is_empty() {
+            out.push_str("- (No text messages captured)\n");
+        } else {
+            for line in condensed_lines {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+
+        if !diffs.is_empty() {
+            out.push_str("\n### Modified Files in Previous Session\n");
+            for f in diffs.iter().take(10) {
+                out.push_str(&format!("- `{}` (+{} -{})\n", f.path, f.added, f.removed));
+            }
+        }
+
+        out.push_str(&format!(
+            "\n---\nContinue seamlessly as {} from this compressed session handoff. Briefly acknowledge the context and proceed with the latest goal.",
+            to.display_name()
+        ));
+        out
     }
 
     /// Reverts the active thread to just before the user message `msg_id`, returning its original
@@ -2112,6 +2343,9 @@ impl DesktopStore {
             .map(|t| t.model_id.clone())
             .unwrap_or_else(|| self.config.default_model_id.clone());
 
+        self.thread_backends
+            .entry(thread_id.clone())
+            .or_insert(self.active_agent_backend);
         let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
         let timeline = self.timelines.entry(thread_id.clone()).or_default();
         timeline.push(TimelineItem::UserMessage {
@@ -2968,6 +3202,50 @@ impl AppState {
         Self { store }
     }
 
+    /// Confirms switching agents from an active session: creates a brand-new thread bound to the
+    /// target agent in the same workspace, preserves the original thread intact, and automatically
+    /// sends the compressed conversation handoff prompt into the new session.
+    pub fn confirm_agent_switch_handoff(&mut self, cx: &mut Context<Self>) {
+        let Some(req) = self.store.pending_agent_switch.take() else {
+            return;
+        };
+        let handoff_prompt = self.store.build_session_handoff_prompt(
+            &req.source_thread_id,
+            req.from_backend,
+            req.to_backend,
+        );
+        let src_thread = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == req.source_thread_id)
+            .cloned();
+        let proj_id = src_thread.as_ref().map(|t| t.project_id.clone());
+        let carried_mode = src_thread
+            .as_ref()
+            .map(|t| t.work_mode)
+            .unwrap_or(self.store.config.default_work_mode);
+        let base_title: String = req.source_title.chars().take(40).collect();
+        let new_title = format!("{base_title} · {}", req.to_backend.short_label());
+
+        self.store.active_agent_backend = req.to_backend;
+        let new_tid = self.store.create_thread(proj_id, Some(new_title));
+        self.store
+            .thread_backends
+            .insert(new_tid.clone(), req.to_backend);
+        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == new_tid) {
+            t.work_mode = carried_mode;
+            let _ = self.store.db.upsert_thread(t);
+        }
+        self.store.primary_mode = PrimaryMode::Workspace;
+        self.store.push_toast(
+            ToastLevel::Success,
+            format!("Switched to {} in new session", req.to_backend.display_name()),
+            Some("Previous session compressed and sent as handoff context".to_owned()),
+        );
+        self.submit_prompt_and_stream(handoff_prompt, cx);
+    }
+
     pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
         let trimmed = raw_text.trim();
         if let Some(cmd) = trimmed.split_whitespace().next() {
@@ -2996,17 +3274,12 @@ impl AppState {
                 "/agent" => {
                     let arg = trimmed.strip_prefix("/agent").unwrap_or("").trim();
                     if let Some(backend) = AgentBackend::from_alias(arg) {
-                        self.store.active_agent_backend = backend;
-                        self.store.push_toast(
-                            ToastLevel::Success,
-                            format!("Execution backend -> {}", backend.display_name()),
-                            Some(backend.command_summary().to_string()),
-                        );
+                        self.store.request_agent_backend_switch(backend);
                     } else {
                         self.store.push_toast(
                             ToastLevel::Info,
                             format!(
-                                "Current backend: {}",
+                                "Current agent: {}",
                                 self.store.active_agent_backend.display_name()
                             ),
                             Some(
@@ -5869,5 +6142,40 @@ mod tests {
             .expect("reverted text");
         assert_eq!(restored, "Second prompt");
         assert_eq!(store.active_timeline().len(), 2);
+    }
+
+    #[test]
+    fn agent_switch_requires_confirmation_and_compresses_session_handoff() {
+        let mut store = test_store();
+        let tid = store.create_thread(None, Some("Agent Lock Test".into()));
+        assert!(!store.active_thread_has_messages());
+
+        // Empty thread switches directly with zero modal
+        assert!(store.request_agent_backend_switch(AgentBackend::AcpClaudeCode));
+        assert_eq!(store.active_agent_backend, AgentBackend::AcpClaudeCode);
+        assert!(store.pending_agent_switch.is_none());
+
+        // Once a message is sent, the session is bound to Claude Code
+        assert!(store.submit_composer_text("Audit the auth handler").is_some());
+        store.stop_active_stream();
+        assert!(store.active_thread_has_messages());
+
+        // Requesting Codex must NOT mutate the current session; opens secondary confirmation
+        assert!(!store.request_agent_backend_switch(AgentBackend::AcpCodex));
+        assert_eq!(store.active_agent_backend, AgentBackend::AcpClaudeCode);
+        let pending = store
+            .pending_agent_switch
+            .clone()
+            .expect("pending agent switch confirmation");
+        assert_eq!(pending.from_backend, AgentBackend::AcpClaudeCode);
+        assert_eq!(pending.to_backend, AgentBackend::AcpCodex);
+        assert_eq!(pending.source_thread_id, tid);
+        assert!(pending.preview_summary.contains("Audit the auth handler"));
+        assert!(pending.preview_summary.contains("Claude Code → Codex"));
+
+        // Cancel preserves current agent & clears modal
+        store.cancel_agent_backend_switch();
+        assert!(store.pending_agent_switch.is_none());
+        assert_eq!(store.active_agent_backend, AgentBackend::AcpClaudeCode);
     }
 }
