@@ -59,7 +59,7 @@ pub fn render_command_palette(
             v_flex()
                 .id("cmd-palette-card")
                 .w(px(560.0))
-                .max_h(px(520.0))
+                .max_h(px(560.0))
                 .rounded_2xl()
                 .bg(palette.bg_surface_elevated)
                 .border_1()
@@ -416,23 +416,23 @@ fn rich_row<F: Fn(&mut App) + 'static>(
         .px_2p5()
         .py_2()
         .rounded_lg()
-        .items_start()
-        .gap_2p5()
+        .items_center()
+        .gap_3()
         .hover(|s| s.bg(palette.bg_row_hover))
         .on_click(move |_, _, cx| on_select(cx))
         .child(
             div()
-                .mt_0p5()
-                .child(Icon::new(icon).size(palette.icon(14.0)).text_color(palette.text_muted)),
+                .flex_shrink_0()
+                .child(Icon::new(icon).size(palette.icon(16.0)).text_color(palette.text_muted)),
         )
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
+                .gap(px(2.0))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(palette.fs(13.0))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .truncate()
@@ -440,7 +440,7 @@ fn rich_row<F: Fn(&mut App) + 'static>(
                 )
                 .child(
                     div()
-                        .text_size(palette.fs(11.0))
+                        .text_size(palette.fs(11.5))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(subtitle.to_string()),

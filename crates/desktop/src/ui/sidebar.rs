@@ -4,6 +4,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -275,7 +276,7 @@ pub fn render_sidebar(
                         .id("sb-tab-threads")
                         .cursor_pointer()
                         .flex_1()
-                        .h(px(24.0))
+                        .h(px(28.0))
                         .rounded_md()
                         .items_center()
                         .justify_center()
@@ -300,7 +301,7 @@ pub fn render_sidebar(
                         })
                         .child(
                             Icon::new(LucideIcon::List)
-                                .size(palette.icon(12.0))
+                                .size(palette.icon(13.5))
                                 .text_color(if view_mode == SidebarViewMode::Workbench {
                                     palette.text_primary
                                 } else {
@@ -309,7 +310,7 @@ pub fn render_sidebar(
                         )
                         .child(
                             div()
-                                .text_size(palette.fs(11.5))
+                                .text_size(palette.fs(12.5))
                                 .font_weight(if view_mode == SidebarViewMode::Workbench {
                                     gpui_kit::FontWeight::MEDIUM
                                 } else {
@@ -328,7 +329,7 @@ pub fn render_sidebar(
                         .id("sb-tab-projects")
                         .cursor_pointer()
                         .flex_1()
-                        .h(px(24.0))
+                        .h(px(28.0))
                         .rounded_md()
                         .items_center()
                         .justify_center()
@@ -357,7 +358,7 @@ pub fn render_sidebar(
                             } else {
                                 LucideIcon::Folder
                             })
-                            .size(palette.icon(12.0))
+                            .size(palette.icon(13.5))
                             .text_color(if view_mode == SidebarViewMode::Projects {
                                 palette.text_primary
                             } else {
@@ -366,7 +367,7 @@ pub fn render_sidebar(
                         )
                         .child(
                             div()
-                                .text_size(palette.fs(11.5))
+                                .text_size(palette.fs(12.5))
                                 .font_weight(if view_mode == SidebarViewMode::Projects {
                                     gpui_kit::FontWeight::MEDIUM
                                 } else {
@@ -738,64 +739,91 @@ pub fn render_sidebar(
                         .items_center()
                         .gap_1()
                         .child(
-                            Button::new("sb-ic-git")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::GitPullRequest).size(palette.icon(15.0)))
-                                .tooltip("Git Commit / PR")
+                            h_flex()
+                                .id("sb-ic-git")
+                                .cursor_pointer()
+                                .size(px(28.0))
+                                .rounded_md()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette.bg_row_hover))
                                 .on_click(move |_, _, cx| {
                                     st_git.update(cx, |s, cx| {
                                         s.store.git_modal_open = true;
                                         cx.notify();
                                     });
-                                }),
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::GitPullRequest)
+                                        .size(palette.icon(15.5))
+                                        .text_color(palette.text_muted),
+                                ),
                         )
                         .child(
-                            Button::new("sb-ic-welcome")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::Sparkles).size(palette.icon(15.0)))
-                                .tooltip("Welcome & Agent Setup")
+                            h_flex()
+                                .id("sb-ic-welcome")
+                                .cursor_pointer()
+                                .size(px(28.0))
+                                .rounded_md()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette.bg_row_hover))
                                 .on_click(move |_, _, cx| {
                                     st_welcome.update(cx, |s, cx| {
                                         s.store.onboarding_open = true;
                                         cx.notify();
                                     });
-                                }),
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Sparkles)
+                                        .size(palette.icon(15.5))
+                                        .text_color(palette.text_muted),
+                                ),
                         )
                         .when(show_dev_tools, |row| {
                             row.child(
-                                Button::new("sb-ic-dev")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::Activity).size(palette.icon(15.0)))
-                                    .tooltip("Developer Panel (Ctrl+Shift+D)")
-                                    .when(dev_open, |b| b.text_color(palette.warning))
+                                h_flex()
+                                    .id("sb-ic-dev")
+                                    .cursor_pointer()
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(palette.bg_row_hover))
                                     .on_click(move |_, _, cx| {
                                         st_dev.update(cx, |s, cx| {
                                             s.store.toggle_right_dock(RightDockTab::DevPanel);
                                             cx.notify();
                                         });
-                                    }),
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::Activity)
+                                            .size(palette.icon(15.5))
+                                            .text_color(if dev_open {
+                                                palette.warning
+                                            } else {
+                                                palette.text_muted
+                                            }),
+                                    ),
                             )
                         }),
                 )
                 .child(
-                    Button::new("sb-ic-theme")
-                        .ghost()
-                        .small()
-                        .icon(
-                            Icon::new(if palette.is_dark {
-                                LucideIcon::Sun
-                            } else {
-                                LucideIcon::Moon
-                            })
-                            .size(palette.icon(15.0)),
-                        )
-                        .tooltip(format!(
-                            "Theme: {} (click to switch)",
-                            theme_mode.label()
-                        ))
+                    h_flex()
+                        .id("sb-ic-theme")
+                        .cursor_pointer()
+                        .size(px(28.0))
+                        .rounded_md()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(format!(
+                                "Theme: {} (click to switch)",
+                                theme_mode.label()
+                            ))
+                            .build(window, cx)
+                        })
                         .on_click(move |_, _, cx| {
                             let next = st_theme.update(cx, |s, cx| {
                                 s.store.toggle_theme();
@@ -804,7 +832,16 @@ pub fn render_sidebar(
                                 m
                             });
                             apply_t3_theme(next, cx);
-                        }),
+                        })
+                        .child(
+                            Icon::new(if palette.is_dark {
+                                LucideIcon::Sun
+                            } else {
+                                LucideIcon::Moon
+                            })
+                            .size(palette.icon(15.5))
+                            .text_color(palette.text_muted),
+                        ),
                 ),
         )
 }
