@@ -291,6 +291,8 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
             .disabled(),
         Some(true)
     );
+    // When qioqiod is not connected, Providers header offers one-click Start qioqiod button
+    ui.assert_visible(cx, "res-prov-start-daemon");
 }
 
 /// Verifies visual layout & typography invariants:

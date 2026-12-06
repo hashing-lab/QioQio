@@ -421,6 +421,8 @@ pub fn render_resources_view(
                                             .to_owned()
                                     }
                                 };
+                                let st_start_gw = app_state.clone();
+                                let gw_disconnected = live_gw.is_none();
                                 let tpl_name_in = name_in.clone();
                                 let tpl_url_in = url_in.clone();
                                 let create_name_in = name_in.clone();
@@ -440,6 +442,19 @@ pub fn render_resources_view(
                                             .child(
                                                 h_flex()
                                                     .gap_2()
+                                                    .when(gw_disconnected, |row| {
+                                                        row.child(
+                                                            Button::new("res-prov-start-daemon")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Start qioqiod")
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_start_gw.update(cx, |s, cx| {
+                                                                        s.start_or_connect_qioqiod(cx);
+                                                                    });
+                                                                }),
+                                                        )
+                                                    })
                                                     .child(
                                                         Button::new("res-prov-refresh")
                                                             .outline()
@@ -447,6 +462,11 @@ pub fn render_resources_view(
                                                             .label("Refresh")
                                                             .on_click(move |_, _, cx| {
                                                                 st_refresh.update(cx, |s, cx| {
+                                                                    if s.store.http_client.gateway_config().is_none()
+                                                                        && let Some(ep) = crate::infra::service::discover_local_gateway_endpoint()
+                                                                    {
+                                                                        s.store.http_client.configure_gateway(Some(ep));
+                                                                    }
                                                                     s.refresh_gateway_providers(cx);
                                                                 });
                                                             }),
