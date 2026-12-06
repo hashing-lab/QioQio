@@ -10,7 +10,7 @@ mod ui_harness;
 use gpui_kit::{ElementId, TestAppContext};
 
 use qioqio_desktop::domain::{PresetId, ReasoningEffort, SidebarViewMode, TimelineItem, WorkMode};
-use qioqio_desktop::infra::env_check::DetectedLocalCredential;
+use qioqio_desktop::infra::env_check::{DetectedCredentialKind, DetectedLocalCredential};
 use qioqio_desktop::infra::service::AgentBackend;
 use qioqio_desktop::state::{LiveTurnEvent, PrimaryMode, ResourcesTab, SettingsTab};
 
@@ -286,12 +286,14 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
         before_tpl, after_tpl,
         "clicking abuse-blocked Antigravity reverse proxy entry must not select or enable it"
     );
-    // Dedicated Unsupported Proxy Channels section also keeps the button strictly disabled
+    // Dedicated Unsupported Proxy Channels section keeps ONLY Antigravity strictly disabled
     assert_eq!(
         ui.find(cx, "res-blocked-btn-antigravity-reverse-proxy")
             .disabled(),
         Some(true)
     );
+    ui.assert_absent(cx, "res-blocked-btn-claude-subscription-proxy");
+    ui.assert_absent(cx, "res-blocked-btn-local-client-credential-proxy");
     // When qioqiod is not connected, Providers header offers one-click Start qioqiod button
     ui.assert_visible(cx, "res-prov-start-daemon");
 }
@@ -371,16 +373,39 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
         s.resources_tab = ResourcesTab::Providers;
         s.detected_local_credentials = vec![
             DetectedLocalCredential {
-                provider_id: "openrouter".to_owned(),
-                display_name: "OpenRouter".to_owned(),
-                base_url: "https://openrouter.ai/api/v1".to_owned(),
+                kind: DetectedCredentialKind::OAuthSubscription,
+                provider_id: "codex-chatgpt-oauth".to_owned(),
+                display_name: "Codex / ChatGPT OAuth (pro)".to_owned(),
+                base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
                 protocol: "openai-compat".to_owned(),
                 local: false,
-                source_label: "Env · OPENROUTER_API_KEY".to_owned(),
-                masked_key: "sk-or-…4cc1".to_owned(),
-                api_key: Some("sk-or-test-key".to_owned()),
+                source_label: "Codex CLI · ~/.codex/auth.json".to_owned(),
+                masked_key: "user@example.com".to_owned(),
+                api_key: Some("oauth-access-token".to_owned()),
+                refresh_token: Some("oauth-refresh-token".to_owned()),
+                adapter_id: Some("openai_chatgpt".to_owned()),
+                account_identity: Some("user@example.com".to_owned()),
+                plan_type: Some("pro".to_owned()),
+                models: vec!["gpt-5.3-codex".to_owned()],
             },
             DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "zcode-deepseek".to_owned(),
+                display_name: "DeepSeek (ZCode)".to_owned(),
+                base_url: "https://api.deepseek.com/v1".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                local: false,
+                source_label: "ZCode · ~/.zcode/v2/provider_config.json".to_owned(),
+                masked_key: "sk-ds-…1234".to_owned(),
+                api_key: Some("sk-ds-test-key".to_owned()),
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["deepseek-chat".to_owned()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::LocalServer,
                 provider_id: "local-ollama".to_owned(),
                 display_name: "Local Ollama".to_owned(),
                 base_url: "http://127.0.0.1:11434/v1".to_owned(),
@@ -389,16 +414,31 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
                 source_label: "Local · 127.0.0.1:11434".to_owned(),
                 masked_key: "No key required".to_owned(),
                 api_key: None,
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: Vec::new(),
             },
         ];
     });
 
-    // 1. Detected Local Credentials strip + Import buttons visible
+    // 1. Detected Local Credentials strip + OAuth/API-Key/Local import buttons visible
     ui.assert_visible(cx, "res-detected-creds-section");
     ui.assert_visible(cx, "res-import-all-creds");
-    ui.assert_visible(cx, "res-import-cred-openrouter");
+    ui.assert_visible(cx, "res-import-cred-codex-chatgpt-oauth");
+    ui.assert_visible(cx, "res-import-cred-zcode-deepseek");
     ui.assert_visible(cx, "res-import-cred-local-ollama");
     ui.assert_visible(cx, "res-prov-scan-creds");
+
+    // 1b. Subscription Accounts OAuth buttons & CLIProxyAPI Local Proxy card visible
+    ui.assert_visible(cx, "res-subscriptions-section");
+    ui.assert_visible(cx, "res-oauth-codex-device");
+    ui.assert_visible(cx, "res-oauth-codex-pkce");
+    ui.assert_visible(cx, "res-oauth-claude-pkce");
+    ui.assert_visible(cx, "res-local-proxy-panel");
+    ui.assert_visible(cx, "res-proxy-copy-openai");
+    ui.assert_visible(cx, "res-proxy-copy-anthropic");
 
     // 2. Open Add Provider form -> header Add button hides (single primary CTA inside form)
     ui.click(cx, "res-prov-add-toggle");

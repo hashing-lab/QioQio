@@ -15,7 +15,7 @@ use gpui_kit::{
 
 use crate::domain::{ContextChipKind, ThemePreference, ToastLevel, UiDensity};
 use crate::infra::config::WindowCloseBehavior;
-use crate::infra::env_check::{EnvCheckCategory, EnvCheckSeverity};
+use crate::infra::env_check::{DetectedCredentialKind, EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
 use crate::state::{AppState, IntegrationsTab, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
@@ -27,6 +27,7 @@ pub struct WorkspaceViewInputs<'a> {
     pub provider_url: &'a Entity<InputState>,
     pub add_provider_key: &'a Entity<InputState>,
     pub provider_key: &'a Entity<InputState>,
+    pub oauth_code: &'a Entity<InputState>,
     pub dry_run_model: &'a Entity<InputState>,
     pub remote_ws_url: &'a Entity<InputState>,
     pub remote_ws_token: &'a Entity<InputState>,
@@ -153,23 +154,12 @@ struct BlockedAbuseChannel {
     official_reason: &'static str,
 }
 
-const BLOCKED_ABUSE_CHANNELS: &[BlockedAbuseChannel] = &[
-    BlockedAbuseChannel {
-        id: "antigravity-reverse-proxy",
-        title: "Antigravity (Reverse Proxy)",
-        official_reason: "官方明确禁止反代私有端点或复用本地 OAuth Token；合规接入请使用 Integrations → Antigravity ACP",
-    },
-    BlockedAbuseChannel {
-        id: "claude-subscription-proxy",
-        title: "Claude Subscription (OAuth Relay)",
-        official_reason: "官方明确禁止将个人订阅 OAuth 凭证反代为第三方 API 或号池；请使用 Anthropic 官方 API Key",
-    },
-    BlockedAbuseChannel {
-        id: "local-client-credential-proxy",
-        title: "Third-Party Client Credential Proxy (Cursor / ZCode / WorkBuddy)",
-        official_reason: "禁止提取第三方客户端本地加密凭证/SQLite 或伪装官方客户端头进行 API 反代",
-    },
-];
+/// Hard anti-abuse redline (AGENTS.md): applies strictly to Antigravity only.
+const BLOCKED_ABUSE_CHANNELS: &[BlockedAbuseChannel] = &[BlockedAbuseChannel {
+    id: "antigravity-reverse-proxy",
+    title: "Antigravity (Reverse Proxy)",
+    official_reason: "官方明确禁止反代 Antigravity 私有端点或复用本地 OAuth Token；合规接入请使用 Integrations → Antigravity ACP",
+}];
 
 fn slugify_provider_id(name: &str, fallback: &str) -> String {
     let slug: String = name
@@ -342,6 +332,7 @@ pub fn render_resources_view(
     let confirm_remove_pid = store.provider_confirm_remove_id.clone();
     let test_results = store.provider_test_results.clone();
     let live_subs = store.live_subscriptions.clone();
+    let pending_oauth = store.pending_oauth_flow.clone();
     let live_catalog = store.live_model_catalog.clone();
     let live_rules = store.live_rules.clone();
     let dry_run_res = store.live_dry_run_result.clone();
@@ -371,6 +362,7 @@ pub fn render_resources_view(
     let url_in = inputs.provider_url.clone();
     let add_key_in = inputs.add_provider_key.clone();
     let key_in = inputs.provider_key.clone();
+    let oauth_code_in = inputs.oauth_code.clone();
     let dry_in = inputs.dry_run_model.clone();
 
     let subnav_items: Vec<(ResourcesTab, &'static str)> = ResourcesTab::ALL
@@ -447,6 +439,12 @@ pub fn render_resources_view(
                                         .iter()
                                         .filter(|p| p.key_stored || p.is_local())
                                         .map(|p| p.id.clone())
+                                        .chain(
+                                            live_subs
+                                                .iter()
+                                                .filter(|s| s.token_stored && s.enabled)
+                                                .map(|s| s.id.clone()),
+                                        )
                                         .collect();
                                 let unimported_count = detected_creds
                                     .iter()
@@ -576,7 +574,7 @@ pub fn render_resources_view(
                                                                     div()
                                                                         .text_size(palette.fs(11.5))
                                                                         .text_color(palette.text_muted)
-                                                                        .child("Compliant env API keys, ~/.qioqio/credentials.toml, and local model servers — 1-click import to OS Keychain."),
+                                                                        .child("Scanned from Claude Code (~/.claude), Codex (~/.codex), ZCode (~/.zcode/v2), env vars, ~/.qioqio/credentials.toml & local servers."),
                                                                 ),
                                                         )
                                                         .when(unimported_count > 1, |hdr| {
@@ -643,6 +641,24 @@ pub fn render_resources_view(
                                                                                 )
                                                                                 .child(
                                                                                     div()
+                                                                                        .px_1p5()
+                                                                                        .py(px(1.0))
+                                                                                        .rounded_md()
+                                                                                        .bg(if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                                                                                            palette.accent_soft
+                                                                                        } else {
+                                                                                            palette.bg_row_hover
+                                                                                        })
+                                                                                        .text_size(palette.fs(10.5))
+                                                                                        .text_color(if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                                                                                            palette.accent
+                                                                                        } else {
+                                                                                            palette.text_secondary
+                                                                                        })
+                                                                                        .child(cred.kind.badge_label()),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
                                                                                         .text_size(palette.fs(11.0))
                                                                                         .text_color(palette.text_muted)
                                                                                         .child(cred.masked_key.clone()),
@@ -690,6 +706,8 @@ pub fn render_resources_view(
                                                             .disabled(is_busy)
                                                             .label(if is_busy {
                                                                 "Importing…"
+                                                            } else if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                                                                "Import OAuth"
                                                             } else if cred.local {
                                                                 "Connect Local"
                                                             } else {
@@ -1190,29 +1208,265 @@ pub fn render_resources_view(
                                                     )
                                             })),
                                     )
-                                    // Subscription Accounts (only real data from GET /api/subscriptions)
-                                    .child(
+                                    // Subscription Accounts (OAuth Login + real data from GET /api/subscriptions)
+                                    .child({
+                                        let st_codex_dev = app_state.clone();
+                                        let st_codex_pkce = app_state.clone();
+                                        let st_claude_pkce = app_state.clone();
+                                        let st_oauth_complete = app_state.clone();
+                                        let st_oauth_cancel = app_state.clone();
+                                        let st_oauth_copy = app_state.clone();
+                                        let oauth_in_submit = oauth_code_in.clone();
+                                        let oauth_in_render = oauth_code_in.clone();
+
                                         v_flex()
+                                            .id("res-subscriptions-section")
                                             .pt_2()
-                                            .gap_2()
+                                            .gap_2p5()
                                             .child(
-                                                div()
-                                                    .text_size(palette.fs(13.0))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text_primary)
-                                                    .child("Subscription Accounts"),
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .child(
+                                                        v_flex()
+                                                            .gap(px(1.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fs(13.0))
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(palette.text_primary)
+                                                                    .child("Subscription Accounts (OAuth)"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fs(11.5))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child("Sign in with Codex/ChatGPT or Claude OAuth, or import from ~/.codex / ~/.claude — automatically exposed on local /v1 proxy."),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .flex_wrap()
+                                                            .child(
+                                                                Button::new("res-oauth-codex-device")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label("+ Codex OAuth (Device)")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        st_codex_dev.update(cx, |s, cx| {
+                                                                            s.start_oauth_login(
+                                                                                "openai_chatgpt",
+                                                                                "Codex / ChatGPT OAuth",
+                                                                                "device_auth",
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                Button::new("res-oauth-codex-pkce")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label("+ Codex OAuth (Browser)")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        st_codex_pkce.update(cx, |s, cx| {
+                                                                            s.start_oauth_login(
+                                                                                "openai_chatgpt",
+                                                                                "Codex / ChatGPT OAuth",
+                                                                                "oauth_pkce",
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                Button::new("res-oauth-claude-pkce")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label("+ Claude OAuth")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        st_claude_pkce.update(cx, |s, cx| {
+                                                                            s.start_oauth_login(
+                                                                                "claude_oauth",
+                                                                                "Claude Code OAuth",
+                                                                                "oauth_pkce",
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            ),
+                                                    ),
                                             )
+                                            .when_some(pending_oauth.clone(), |col, flow| {
+                                                let is_device = flow.auth_method == "device_auth";
+                                                let link_url = flow
+                                                    .authorize_url
+                                                    .clone()
+                                                    .or_else(|| flow.verification_uri.clone());
+                                                let copy_url_val = link_url.clone().unwrap_or_default();
+                                                col.child(
+                                                    v_flex()
+                                                        .id("res-oauth-flow-panel")
+                                                        .p_3p5()
+                                                        .gap_2p5()
+                                                        .rounded_xl()
+                                                        .bg(palette.bg_surface)
+                                                        .border_1()
+                                                        .border_color(palette.border)
+                                                        .child(
+                                                            h_flex()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fonts.sm)
+                                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                        .text_color(palette.text_primary)
+                                                                        .child(format!(
+                                                                            "Connecting {} ({})",
+                                                                            flow.label, flow.auth_method
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new("res-oauth-cancel")
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label("Cancel")
+                                                                        .on_click(move |_, _, cx| {
+                                                                            st_oauth_cancel.update(cx, |s, cx| {
+                                                                                s.store.pending_oauth_flow = None;
+                                                                                cx.notify();
+                                                                            });
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .when_some(flow.user_code.clone(), |p, code| {
+                                                            p.child(
+                                                                h_flex()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fs(12.0))
+                                                                            .text_color(palette.text_secondary)
+                                                                            .child("Device Code:"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .px_2p5()
+                                                                            .py_1()
+                                                                            .rounded_md()
+                                                                            .bg(palette.accent_soft)
+                                                                            .text_size(palette.fonts.sm)
+                                                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                                                            .text_color(palette.accent)
+                                                                            .child(code),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when_some(link_url, |p, url| {
+                                                            p.child(
+                                                                h_flex()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .text_size(palette.fs(11.5))
+                                                                            .text_color(palette.text_muted)
+                                                                            .child(url),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new("res-oauth-copy-url")
+                                                                            .outline()
+                                                                            .xsmall()
+                                                                            .label("Copy URL")
+                                                                            .on_click(move |_, _, cx| {
+                                                                                cx.write_to_clipboard(
+                                                                                    ClipboardItem::new_string(copy_url_val.clone()),
+                                                                                );
+                                                                                st_oauth_copy.update(cx, |s, cx| {
+                                                                                    s.store.push_toast(
+                                                                                        ToastLevel::Info,
+                                                                                        "Copied OAuth URL to clipboard",
+                                                                                        None,
+                                                                                    );
+                                                                                    cx.notify();
+                                                                                });
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(!is_device, |p| {
+                                                            p.child(Input::new(&oauth_in_render).small())
+                                                        })
+                                                        .when_some(flow.error.clone(), |p, err| {
+                                                            p.child(
+                                                                div()
+                                                                    .text_size(palette.fs(11.5))
+                                                                    .text_color(palette.danger)
+                                                                    .child(err),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .justify_end()
+                                                                .child(
+                                                                    Button::new("res-oauth-complete")
+                                                                        .primary()
+                                                                        .small()
+                                                                        .disabled(flow.busy)
+                                                                        .label(if flow.busy {
+                                                                            "Completing…"
+                                                                        } else if is_device {
+                                                                            "Poll Device Status"
+                                                                        } else {
+                                                                            "Complete OAuth Login"
+                                                                        })
+                                                                        .on_click(move |_, _, cx| {
+                                                                            let raw = oauth_in_submit
+                                                                                .read(cx)
+                                                                                .value()
+                                                                                .to_string();
+                                                                            st_oauth_complete.update(cx, |s, cx| {
+                                                                                s.complete_oauth_login(raw, cx);
+                                                                            });
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .test_support(),
+                                                )
+                                            })
                                             .when(live_subs.is_empty(), |col| {
                                                 col.child(
                                                     div()
                                                         .text_size(palette.fs(12.0))
                                                         .text_color(palette.text_muted)
-                                                        .child("No OAuth or subscription accounts connected."),
+                                                        .child("No OAuth or subscription accounts connected yet. Use the buttons above or import detected ~/.codex / ~/.claude credentials."),
                                                 )
                                             })
                                             .children(live_subs.into_iter().map(|sub| {
+                                                let sub_id_ref = sub.id.clone();
+                                                let sub_id_mod = sub.id.clone();
+                                                let sub_id_del = sub.id.clone();
+                                                let st_sub_ref = app_state.clone();
+                                                let st_sub_mod = app_state.clone();
+                                                let st_sub_del = app_state.clone();
+                                                let subtitle = match (&sub.account_identity, &sub.plan_type) {
+                                                    (Some(id), Some(plan)) => format!("{id} · {plan} · {}", sub.adapter_id),
+                                                    (Some(id), None) => format!("{id} · {}", sub.adapter_id),
+                                                    (None, Some(plan)) => format!("{plan} · {}", sub.adapter_id),
+                                                    (None, None) => format!("{} · {}", sub.id, sub.adapter_id),
+                                                };
+                                                let model_cnt = sub.available_models.len();
                                                 h_flex()
                                                     .py_2p5()
+                                                    .gap_3()
                                                     .justify_between()
                                                     .items_center()
                                                     .border_t_1()
@@ -1220,31 +1474,230 @@ pub fn render_resources_view(
                                                     .child(
                                                         v_flex()
                                                             .gap_0p5()
+                                                            .min_w_0()
+                                                            .flex_1()
                                                             .child(
-                                                                div()
-                                                                    .text_size(palette.fs(13.0))
-                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                    .text_color(palette.text_primary)
-                                                                    .child(sub.label),
+                                                                h_flex()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fs(13.0))
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(palette.text_primary)
+                                                                            .child(sub.label),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fs(11.0))
+                                                                            .text_color(palette.success)
+                                                                            .child(format!("{:?}", sub.auth_status)),
+                                                                    )
+                                                                    .when(model_cnt > 0, |r| {
+                                                                        r.child(
+                                                                            div()
+                                                                                .text_size(palette.fs(11.0))
+                                                                                .text_color(palette.text_muted)
+                                                                                .child(format!("{model_cnt} models")),
+                                                                        )
+                                                                    }),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(palette.fs(12.0))
+                                                                    .text_size(palette.fs(11.5))
                                                                     .text_color(palette.text_muted)
-                                                                    .child(
-                                                                        sub.account_identity
-                                                                            .unwrap_or_else(|| sub.id.clone()),
-                                                                    ),
+                                                                    .truncate()
+                                                                    .child(subtitle),
                                                             ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                Button::new(ElementId::Name(
+                                                                    format!("res-sub-models-{}", sub_id_mod).into(),
+                                                                ))
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label("Models")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let id = sub_id_mod.clone();
+                                                                    st_sub_mod.update(cx, |s, cx| {
+                                                                        s.discover_subscription_models_action(id, cx);
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                Button::new(ElementId::Name(
+                                                                    format!("res-sub-refresh-{}", sub_id_ref).into(),
+                                                                ))
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label("Refresh")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let id = sub_id_ref.clone();
+                                                                    st_sub_ref.update(cx, |s, cx| {
+                                                                        s.refresh_subscription_account(id, cx);
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                Button::new(ElementId::Name(
+                                                                    format!("res-sub-del-{}", sub_id_del).into(),
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Remove")
+                                                                .on_click(move |_, _, cx| {
+                                                                    let id = sub_id_del.clone();
+                                                                    st_sub_del.update(cx, |s, cx| {
+                                                                        s.delete_subscription_account(id, cx);
+                                                                    });
+                                                                }),
+                                                            ),
+                                                    )
+                                            }))
+                                            .test_support()
+                                    })
+                                    // CLIProxyAPI-style Local API Proxy card for external agents
+                                    .child({
+                                        let proxy_base = live_gw
+                                            .as_ref()
+                                            .map(|ep| ep.base_url.trim_end_matches('/').to_owned())
+                                            .unwrap_or_else(|| {
+                                                format!(
+                                                    "http://127.0.0.1:{}",
+                                                    crate::infra::service::resolve_control_port()
+                                                )
+                                            });
+                                        let proxy_token = live_gw
+                                            .as_ref()
+                                            .and_then(|ep| ep.bearer_token.clone())
+                                            .or_else(crate::infra::service::read_control_token)
+                                            .unwrap_or_else(|| "<qioqiod-token>".to_owned());
+                                        let openai_env = format!(
+                                            "export OPENAI_BASE_URL=\"{proxy_base}/v1\"\nexport OPENAI_API_KEY=\"{proxy_token}\""
+                                        );
+                                        let anthropic_env = format!(
+                                            "export ANTHROPIC_BASE_URL=\"{proxy_base}\"\nexport ANTHROPIC_API_KEY=\"{proxy_token}\""
+                                        );
+                                        let curl_cmd = format!(
+                                            "curl -s {proxy_base}/v1/models -H \"Authorization: Bearer {proxy_token}\""
+                                        );
+                                        let st_copy_oai = app_state.clone();
+                                        let st_copy_ant = app_state.clone();
+                                        let st_copy_curl = app_state.clone();
+
+                                        v_flex()
+                                            .id("res-local-proxy-panel")
+                                            .p_3p5()
+                                            .gap_2p5()
+                                            .rounded_xl()
+                                            .bg(palette.bg_surface)
+                                            .border_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(13.0))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text_primary)
+                                                            .child("Local API Proxy (CLIProxyAPI-Compatible)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(11.5))
+                                                            .text_color(palette.text_muted)
+                                                            .child("Exposes connected OAuth subscriptions (Codex / Claude) and Keychain providers as standard local OpenAI & Anthropic APIs for any external agent."),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(12.0))
+                                                            .text_color(palette.text_secondary)
+                                                            .child(format!(
+                                                                "OpenAI API:     {proxy_base}/v1   (/chat/completions, /responses, /models)"
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_secondary)
-                                                            .child(format!("{:?}", sub.auth_status)),
+                                                            .child(format!(
+                                                                "Anthropic API:  {proxy_base}      (/v1/messages)"
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        Button::new("res-proxy-copy-openai")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Copy OpenAI Env")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(openai_env.clone()),
+                                                                );
+                                                                st_copy_oai.update(cx, |s, cx| {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Success,
+                                                                        "Copied OpenAI proxy env vars",
+                                                                        None,
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
                                                     )
-                                            })),
-                                    )
+                                                    .child(
+                                                        Button::new("res-proxy-copy-anthropic")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Copy Anthropic Env")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(anthropic_env.clone()),
+                                                                );
+                                                                st_copy_ant.update(cx, |s, cx| {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Success,
+                                                                        "Copied Anthropic proxy env vars",
+                                                                        None,
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("res-proxy-copy-curl")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Copy curl /v1/models")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(curl_cmd.clone()),
+                                                                );
+                                                                st_copy_curl.update(cx, |s, cx| {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Info,
+                                                                        "Copied curl test command",
+                                                                        None,
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .test_support()
+                                    })
                                     // Vendor-prohibited reverse-proxy / credential-relay channels (permanently disabled)
                                     .child(
                                         v_flex()

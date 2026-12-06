@@ -537,3 +537,204 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
         drop(store);
     });
 }
+
+#[test]
+fn oauth_subscriptions_and_cliproxyapi_v1_gateway_end_to_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let rt_clone = Arc::clone(&rt);
+    rt.block_on(async move {
+        // 1. Spawn a local mock upstream simulating BOTH Codex /responses SSE and Anthropic /v1/messages JSON
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = mock_listener.local_addr().expect("mock addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = mock_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = if req_str.starts_with("POST /responses ") {
+                    let body = concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"LIVE_CODEX_OAUTH_OK\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":4}}}\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req_str.starts_with("POST /v1/messages ") {
+                    let body = r#"{"id":"msg_e2e","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"LIVE_CLAUDE_OAUTH_OK"}],"stop_reason":"end_turn","usage":{"input_tokens":6,"output_tokens":3}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 2. Boot real ephemeral unified qioqiod
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gw_home = tmp.path().join("gw-home");
+        std::fs::create_dir_all(&gw_home).expect("mkdir gw-home");
+        let daemon = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
+            mode: SubsystemMode::Unified,
+            gateway: ServeOptions {
+                ephemeral_ports: true,
+                test_keychain: true,
+                home_override: Some(gw_home.clone()),
+                ..ServeOptions::default()
+            },
+            session_registry_path: None,
+        })
+        .await
+        .expect("start unified qioqiod");
+
+        let ports = daemon.gateway_ports().expect("gateway ports");
+        let token_path = daemon
+            .gateway_runtime()
+            .expect("gw runtime")
+            .paths
+            .control_token_file();
+        let token = std::fs::read_to_string(&token_path)
+            .expect("read token")
+            .trim()
+            .to_owned();
+        let base_url = format!("http://127.0.0.1:{}", ports.control);
+
+        // 3. Import both Codex OAuth and Claude OAuth subscriptions via Desktop's AgentHttpClient
+        let client = qioqio_desktop::infra::http_client::AgentHttpClient::new(0);
+        client.configure_gateway(Some(
+            qioqio_desktop::infra::http_client::GatewayEndpointConfig::loopback(
+                ports.control,
+                Some(token.clone()),
+            ),
+        ));
+
+        client
+            .create_subscription(json!({
+                "id": "codex-e2e",
+                "providerId": "openai",
+                "adapterId": "openai_chatgpt",
+                "label": "Codex E2E OAuth",
+                "enabled": true,
+                "authMethod": "oauth_pkce",
+                "adapterConfig": {
+                    "backendBaseUrl": format!("http://127.0.0.1:{mock_port}")
+                },
+                "availableModels": ["gpt-5.3-codex"]
+            }))
+            .await
+            .expect("create codex sub");
+        client
+            .import_subscription_tokens(
+                "codex-e2e",
+                json!({
+                    "directAccessToken": "codex-live-oauth-token",
+                    "directRefreshToken": "codex-live-refresh",
+                    "accountIdentity": "tester@example.com",
+                    "planType": "pro"
+                }),
+            )
+            .await
+            .expect("import codex sub tokens");
+
+        client
+            .create_subscription(json!({
+                "id": "claude-e2e",
+                "providerId": "anthropic",
+                "adapterId": "claude_oauth",
+                "label": "Claude E2E OAuth",
+                "enabled": true,
+                "authMethod": "oauth_pkce",
+                "adapterConfig": {
+                    "apiBaseUrl": format!("http://127.0.0.1:{mock_port}")
+                },
+                "availableModels": ["claude-sonnet-4-6"]
+            }))
+            .await
+            .expect("create claude sub");
+        client
+            .import_subscription_tokens(
+                "claude-e2e",
+                json!({
+                    "directAccessToken": "claude-live-oauth-token",
+                    "directRefreshToken": "claude-live-refresh",
+                    "planType": "max"
+                }),
+            )
+            .await
+            .expect("import claude sub tokens");
+
+        // 4. Call CLIProxyAPI-style /v1/models, /v1/chat/completions, and /v1/messages as an external agent
+        let http = reqwest::Client::new();
+        let models_resp: serde_json::Value = http
+            .get(format!("{base_url}/v1/models"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("GET /v1/models")
+            .json()
+            .await
+            .expect("decode /v1/models");
+        let model_ids: Vec<&str> = models_resp["data"]
+            .as_array()
+            .expect("models data array")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(model_ids.contains(&"gpt-5.3-codex"), "missing codex model: {model_ids:?}");
+        assert!(model_ids.contains(&"claude-sonnet-4-6"), "missing claude model: {model_ids:?}");
+
+        // OpenAI /v1/chat/completions routed to Codex OAuth subscription
+        let chat_resp: serde_json::Value = http
+            .post(format!("{base_url}/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "model": "gpt-5.3-codex",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .expect("POST /v1/chat/completions")
+            .json()
+            .await
+            .expect("decode chat completion");
+        assert_eq!(
+            chat_resp["choices"][0]["message"]["content"],
+            "LIVE_CODEX_OAUTH_OK"
+        );
+
+        // Anthropic /v1/messages using standard x-api-key header routed to Claude OAuth subscription
+        let msg_resp: serde_json::Value = http
+            .post(format!("{base_url}/v1/messages"))
+            .header("x-api-key", &token)
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .expect("POST /v1/messages")
+            .json()
+            .await
+            .expect("decode anthropic message");
+        assert_eq!(msg_resp["content"][0]["text"], "LIVE_CLAUDE_OAUTH_OK");
+
+        assert_eq!(daemon.shutdown().await.expect("clean shutdown"), 0);
+        drop(rt_clone);
+    });
+}

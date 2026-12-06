@@ -168,12 +168,25 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
             cors_of(origin_allowed, origin.as_deref()),
         );
     }
+    let is_v1_proxy_route = path == "/v1/models"
+        || path == "/v1/chat/completions"
+        || path == "/v1/responses"
+        || path == "/v1/messages";
     let anonymous = (path == "/api/health" && method == Method::GET) || is_ext_pair_anon_route;
     if !anonymous {
         let provided = headers
             .get(http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(bearer_token);
+            .and_then(bearer_token)
+            .or_else(|| {
+                is_v1_proxy_route.then(|| {
+                    headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })?
+            });
         let ok = provided.is_some_and(|token| constant_time_eq(token, &rt.token));
         if !ok {
             rt.logger.warn(
@@ -193,6 +206,12 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
             &ApiError::new("rate_limited").with_detail("too many requests"),
             cors_of(origin_allowed, origin.as_deref()),
         );
+    }
+
+    if is_v1_proxy_route {
+        let cors = cors_of(origin_allowed, origin.as_deref());
+        return crate::api_proxy::handle_v1_proxy_request(rt, method, path, headers, req, cors)
+            .await;
     }
 
     // 4. mutation body 限制（chunked 拒绝；≤ 1 MiB；JSON content-type）。
@@ -827,6 +846,9 @@ async fn route(
         }
         (&Method::POST, ["subscriptions", id, "auth", "complete"]) => {
             complete_subscription_auth_handler(rt, id, body, cors).await
+        }
+        (&Method::POST, ["subscriptions", id, "import-tokens"]) => {
+            import_subscription_tokens_handler(rt, id, body, cors).await
         }
         (&Method::POST, ["subscriptions", id, "refresh"]) => {
             refresh_subscription_handler(rt, id, cors).await
@@ -5277,6 +5299,56 @@ async fn start_subscription_auth_handler(
             serde_json::to_value(resp).unwrap_or_default(),
             cors,
         ),
+        Err(detail) if detail.contains("not found") => {
+            error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
+        }
+        Err(detail) => bad_request(&detail, cors),
+    }
+}
+
+async fn import_subscription_tokens_handler(
+    rt: &Arc<DaemonRuntime>,
+    raw_id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let id = percent_decode(raw_id);
+    if id.to_ascii_lowercase().contains("antigravity") {
+        return bad_request(
+            "Antigravity reverse-proxy / token import is forbidden (AGENTS.md redline)",
+            cors,
+        );
+    }
+    let Some(val) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let input: crate::subscriptions::CompleteAuthInput = match serde_json::from_value(val) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad_request(&format!("invalid import-tokens payload: {err}"), cors),
+    };
+    if input
+        .direct_access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return bad_request("directAccessToken is required", cors);
+    }
+    match rt.subscriptions.complete_auth(&id, input, unix_seconds()).await {
+        Ok(acc) => {
+            rt.bus.publish(
+                "subscription.updated",
+                qioqio_contract::RuntimeEventSource::Control,
+                qioqio_contract::RuntimeEventScope::System,
+                json!({ "subscriptionId": id, "action": "tokens_imported", "status": acc.auth_status }),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({ "status": "completed", "subscription": acc }),
+                cors,
+            )
+        }
         Err(detail) if detail.contains("not found") => {
             error_response(StatusCode::NOT_FOUND, &ApiError::not_found(detail), cors)
         }

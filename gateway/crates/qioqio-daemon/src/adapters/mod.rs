@@ -8,6 +8,7 @@
 //! - **参考溯源**：部分协议流程与测试场景参考自 Magpie（MIT License, Copyright (c) 2026 yetone），
 //!   并按 QioQio 原生 Rust 异步架构与安全隔离模型独立重写。
 
+pub mod claude_oauth;
 pub mod copilot;
 pub mod openai_chatgpt;
 pub mod openai_siwc;
@@ -334,6 +335,7 @@ impl AdapterRegistry {
             adapters: BTreeMap::new(),
         };
         reg.register(Arc::new(GenericOAuthAdapter));
+        reg.register(Arc::new(claude_oauth::ClaudeOAuthAdapter));
         reg.register(Arc::new(copilot::GitHubCopilotAdapter));
         reg.register(Arc::new(openai_chatgpt::OpenAiChatGptAdapter));
         reg.register(Arc::new(openai_siwc::OpenAiSiwcAdapter));

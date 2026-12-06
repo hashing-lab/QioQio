@@ -1948,7 +1948,7 @@ impl ToolHandler for HttpLocalRequestHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     fn dummy_ctx() -> ToolContext {
