@@ -1,0 +1,1668 @@
+use std::collections::HashSet;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+};
+
+use crate::domain::ToastLevel;
+use crate::i18n::{Locale, UiText, t};
+use crate::infra::env_check::{DetectedCredentialKind, DetectedLocalCredential};
+use crate::infra::http_client::{CreateGatewayProviderRequest, UpdateGatewayProviderRequest};
+use crate::state::{AppState, DeleteConfirmTarget, ProviderModalTab};
+use crate::theme::T3Palette;
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
+use crate::ui::motion;
+
+/// Mandatory hover tooltip for all vendor-prohibited / abuse-blocked proxy entries.
+pub const ANTI_ABUSE_TOOLTIP: &str = "QioQio 不支持滥用";
+
+pub struct ProviderTemplate {
+    pub label: &'static str,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub protocol: &'static str,
+    pub local: bool,
+    pub abuse_blocked: bool,
+}
+
+pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
+    ProviderTemplate {
+        label: "Anthropic",
+        id: "anthropic",
+        name: "Anthropic",
+        base_url: "https://api.anthropic.com",
+        protocol: "anthropic",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "OpenAI",
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "DeepSeek",
+        id: "deepseek",
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Gemini",
+        id: "google-gemini",
+        name: "Google Gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "BigModel",
+        id: "bigmodel-glm",
+        name: "BigModel (GLM Official)",
+        base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "OpenRouter",
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Moonshot",
+        id: "moonshot",
+        name: "Moonshot (Kimi)",
+        base_url: "https://api.moonshot.cn/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "MiniMax",
+        id: "minimax",
+        name: "MiniMax",
+        base_url: "https://api.minimax.chat/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Ollama",
+        id: "local-ollama",
+        name: "Local Ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        protocol: "openai-compat",
+        local: true,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Custom",
+        id: "custom-provider",
+        name: "Custom Provider",
+        base_url: "https://api.example.com/v1",
+        protocol: "openai-compat",
+        local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Antigravity (Proxy)",
+        id: "antigravity-reverse-proxy",
+        name: "Antigravity Reverse Proxy",
+        base_url: "",
+        protocol: "blocked",
+        local: false,
+        abuse_blocked: true,
+    },
+];
+
+pub struct BlockedAbuseChannel {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub official_reason: &'static str,
+}
+
+/// Hard anti-abuse redline (AGENTS.md): applies strictly to Antigravity only.
+pub const BLOCKED_ABUSE_CHANNELS: &[BlockedAbuseChannel] = &[BlockedAbuseChannel {
+    id: "antigravity-reverse-proxy",
+    title: "Antigravity (Reverse Proxy)",
+    official_reason: "官方明确禁止反代 Antigravity 私有端点或复用本地 OAuth Token；合规接入请使用 Integrations → Antigravity ACP",
+}];
+
+pub fn slugify_provider_id(name: &str, fallback: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let cleaned = slug.trim_matches('-').to_owned();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Centered Add / Edit Provider + OAuth Wizard Modal (`w(px(560.0))`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_provider_modal(
+    app_state: &Entity<AppState>,
+    provider_name: &Entity<InputState>,
+    provider_url: &Entity<InputState>,
+    add_provider_key: &Entity<InputState>,
+    oauth_code: &Entity<InputState>,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
+    let active_tab = store.provider_modal_tab;
+    let editing_id = store.editing_provider_id.clone();
+    let is_editing = editing_id.is_some();
+    let tpl_idx = store
+        .add_provider_template
+        .min(PROVIDER_TEMPLATES.len().saturating_sub(1));
+    let add_protocol = store.add_provider_protocol.clone();
+    let add_error = store.add_provider_error.clone();
+    let submitting = store.add_provider_submitting;
+    let testing = store.provider_modal_testing;
+    let test_result = store.provider_modal_test_result.clone();
+    let pending_oauth = store.pending_oauth_flow.clone();
+    let existing_provider_ids: HashSet<String> =
+        store.live_providers.iter().map(|p| p.id.clone()).collect();
+
+    let st_bg = app_state.clone();
+    let st_close_x = app_state.clone();
+    let st_cancel = app_state.clone();
+    let st_submit = app_state.clone();
+    let st_test = app_state.clone();
+
+    let modal_title = if is_editing {
+        t(locale, UiText::ModalEditProvider)
+    } else if active_tab == ProviderModalTab::OAuth {
+        t(locale, UiText::ModalOAuthWizardTitle)
+    } else {
+        t(locale, UiText::ProvidersAddProvider)
+    };
+
+    let tab_btn = |tab: ProviderModalTab, label: &'static str, id: &'static str| {
+        let selected = active_tab == tab;
+        let st = app_state.clone();
+        let n_in = provider_name.clone();
+        let u_in = provider_url.clone();
+        h_flex()
+            .id(id)
+            .flex_1()
+            .cursor_pointer()
+            .h(px(28.0))
+            .rounded_md()
+            .items_center()
+            .justify_center()
+            .bg(if selected {
+                palette.bg_surface_elevated
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(|s| {
+                if selected {
+                    s
+                } else {
+                    s.bg(palette.bg_row_hover)
+                }
+            })
+            .on_click(move |_, window, cx| {
+                if tab == ProviderModalTab::LocalServer {
+                    n_in.update(cx, |i, cx| i.set_value("Local Ollama", window, cx));
+                    u_in.update(cx, |i, cx| {
+                        i.set_value("http://127.0.0.1:11434/v1", window, cx);
+                    });
+                }
+                st.update(cx, |s, cx| {
+                    s.store.provider_modal_tab = tab;
+                    s.store.add_provider_error = None;
+                    s.store.provider_modal_test_result = None;
+                    if tab == ProviderModalTab::LocalServer {
+                        s.store.add_provider_protocol = "openai-compat".to_owned();
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .text_size(palette.fonts.xs)
+                    .font_weight(if selected {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(label),
+            )
+            .test_support()
+    };
+
+    let tpl = &PROVIDER_TEMPLATES[tpl_idx];
+    let is_local_tab = active_tab == ProviderModalTab::LocalServer || tpl.local;
+    let fallback_id = tpl.id.to_owned();
+    let fallback_name = if active_tab == ProviderModalTab::LocalServer {
+        "Local Ollama".to_owned()
+    } else {
+        tpl.name.to_owned()
+    };
+    let fallback_url = if active_tab == ProviderModalTab::LocalServer {
+        "http://127.0.0.1:11434/v1".to_owned()
+    } else {
+        tpl.base_url.to_owned()
+    };
+    let current_proto = if add_protocol.trim().is_empty() {
+        tpl.protocol.to_owned()
+    } else {
+        add_protocol
+    };
+
+    let url_for_test = provider_url.clone();
+    let edit_id_for_test = editing_id.clone();
+
+    let name_for_sub = provider_name.clone();
+    let url_for_sub = provider_url.clone();
+    let key_for_sub = add_provider_key.clone();
+    let edit_id_for_sub = editing_id;
+    let submit_proto = current_proto.clone();
+
+    motion::animate_modal_backdrop(
+        div()
+            .id("add-prov-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000072))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| {
+                st_bg.update(cx, |s, cx| {
+                    s.store.add_provider_open = false;
+                    s.store.editing_provider_id = None;
+                    s.store.add_provider_error = None;
+                    s.store.provider_modal_test_result = None;
+                    cx.notify();
+                });
+            })
+            .child(motion::animate_modal_card(
+                v_flex()
+                    .id("add-prov-panel")
+                    .w(px(560.0))
+                    .max_h(px(680.0))
+                    .rounded_2xl()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Modal Header
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_3p5()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(LucideIcon::Cpu)
+                                            .size(palette.icon(15.0))
+                                            .text_color(palette.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.lg)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(modal_title),
+                                    ),
+                            )
+                            .child(
+                                Button::new("add-prov-close-x")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::X))
+                                    .on_click(move |_, _, cx| {
+                                        st_close_x.update(cx, |s, cx| {
+                                            s.store.add_provider_open = false;
+                                            s.store.editing_provider_id = None;
+                                            s.store.add_provider_error = None;
+                                            s.store.provider_modal_test_result = None;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                    // Segmented Tab Switcher (API Key | Local Server | OAuth Login)
+                    .when(!is_editing, |card| {
+                        card.child(
+                            h_flex()
+                                .mx_5()
+                                .mt_3()
+                                .p_0p5()
+                                .gap_1()
+                                .rounded_lg()
+                                .bg(palette.bg_canvas)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .child(tab_btn(
+                                    ProviderModalTab::ApiKey,
+                                    t(locale, UiText::ModalTabApiKey),
+                                    "add-prov-tab-apikey",
+                                ))
+                                .child(tab_btn(
+                                    ProviderModalTab::LocalServer,
+                                    t(locale, UiText::ModalTabLocalServer),
+                                    "add-prov-tab-local",
+                                ))
+                                .child(tab_btn(
+                                    ProviderModalTab::OAuth,
+                                    t(locale, UiText::ModalTabOAuth),
+                                    "add-prov-tab-oauth",
+                                )),
+                        )
+                    })
+                    // Scrollable Body
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .px_5()
+                            .py_4()
+                            .gap_3p5()
+                            .overflow_y_scrollbar()
+                            .id("add-prov-modal-scroll")
+                            // Tab 1 & Edit Mode: Brand Template Grid + Name + URL + Protocol + API Key
+                            .when(active_tab == ProviderModalTab::ApiKey || is_editing, |body| {
+                                let protocols: &[(&str, &str)] = &[
+                                    ("openai-compat", "OpenAI Compat"),
+                                    ("anthropic", "Anthropic"),
+                                    ("gemini", "Gemini"),
+                                ];
+                                body.when(!is_editing, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(PROVIDER_TEMPLATES.iter().enumerate().map(
+                                                |(idx, tpl_item)| {
+                                                    let tpl_brand = BrandIcon::for_provider_or_model(
+                                                        &format!(
+                                                            "{} {}",
+                                                            tpl_item.id, tpl_item.label
+                                                        ),
+                                                    );
+                                                    if tpl_item.abuse_blocked {
+                                                        return h_flex()
+                                                            .id(ElementId::Name(
+                                                                format!(
+                                                                    "add-prov-tpl-{}",
+                                                                    tpl_item.id
+                                                                )
+                                                                .into(),
+                                                            ))
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .cursor_not_allowed()
+                                                            .opacity(0.45)
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .rounded_md()
+                                                            .border_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .text_size(palette.fonts.xs)
+                                                            .text_color(palette.text_muted)
+                                                            .tooltip(|window, cx| {
+                                                                Tooltip::new(ANTI_ABUSE_TOOLTIP)
+                                                                    .build(window, cx)
+                                                            })
+                                                            .child(render_brand_icon(
+                                                                tpl_brand,
+                                                                palette.icon(13.0),
+                                                                palette,
+                                                            ))
+                                                            .child(tpl_item.label)
+                                                            .test_support()
+                                                            .into_any_element();
+                                                    }
+                                                    let active = idx == tpl_idx;
+                                                    let already_cfg =
+                                                        existing_provider_ids.contains(tpl_item.id);
+                                                    let st_t = app_state.clone();
+                                                    let n_in = provider_name.clone();
+                                                    let u_in = provider_url.clone();
+                                                    let t_name = tpl_item.name;
+                                                    let t_url = tpl_item.base_url;
+                                                    let t_proto = tpl_item.protocol;
+                                                    h_flex()
+                                                        .id(ElementId::Name(
+                                                            format!("add-prov-tpl-{}", tpl_item.id)
+                                                                .into(),
+                                                        ))
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .cursor_pointer()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            palette.border_focus
+                                                        } else {
+                                                            palette.border_subtle
+                                                        })
+                                                        .bg(if active {
+                                                            palette.bg_row_active
+                                                        } else {
+                                                            gpui_kit::transparent_black()
+                                                        })
+                                                        .text_size(palette.fonts.xs)
+                                                        .text_color(if active {
+                                                            palette.text_primary
+                                                        } else {
+                                                            palette.text_secondary
+                                                        })
+                                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                                        .on_click(move |_, window, cx| {
+                                                            n_in.update(cx, |i, cx| {
+                                                                i.set_value(t_name, window, cx);
+                                                            });
+                                                            u_in.update(cx, |i, cx| {
+                                                                i.set_value(t_url, window, cx);
+                                                            });
+                                                            st_t.update(cx, |s, cx| {
+                                                                s.store.add_provider_template = idx;
+                                                                s.store.add_provider_protocol =
+                                                                    t_proto.to_owned();
+                                                                s.store.add_provider_error = None;
+                                                                s.store.provider_modal_test_result =
+                                                                    None;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(render_brand_icon(
+                                                            tpl_brand,
+                                                            palette.icon(13.0),
+                                                            palette,
+                                                        ))
+                                                        .child(tpl_item.label)
+                                                        .when(already_cfg, |chip| {
+                                                            chip.child(
+                                                                div()
+                                                                    .size(px(5.0))
+                                                                    .rounded_full()
+                                                                    .bg(palette.success),
+                                                            )
+                                                        })
+                                                        .test_support()
+                                                        .into_any_element()
+                                                },
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(t(locale, UiText::ProvidersDisplayName)),
+                                        )
+                                        .child(Input::new(provider_name).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(t(locale, UiText::ProvidersBaseUrl)),
+                                        )
+                                        .child(Input::new(provider_url).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(t(locale, UiText::ProvidersProtocol)),
+                                        )
+                                        .child(h_flex().gap_1p5().children(protocols.iter().map(
+                                            |(proto_val, proto_lbl)| {
+                                                let is_sel = current_proto == *proto_val;
+                                                let st_p = app_state.clone();
+                                                let pv = (*proto_val).to_owned();
+                                                Button::new(ElementId::Name(
+                                                    format!("add-prov-proto-{proto_val}").into(),
+                                                ))
+                                                .outline()
+                                                .xsmall()
+                                                .when(is_sel, |b| b.bg(palette.bg_row_active))
+                                                .label(*proto_lbl)
+                                                .on_click(move |_, _, cx| {
+                                                    let next = pv.clone();
+                                                    st_p.update(cx, |s, cx| {
+                                                        s.store.add_provider_protocol = next;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                            },
+                                        ))),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(if is_local_tab {
+                                                    t(locale, UiText::ProvidersApiKeyOptional)
+                                                } else {
+                                                    t(locale, UiText::ProvidersApiKeyKeychain)
+                                                }),
+                                        )
+                                        .child(Input::new(add_provider_key).small().mask_toggle())
+                                        .when(is_editing, |hint| {
+                                            hint.child(
+                                                div()
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(palette.text_muted)
+                                                    .child(t(locale, UiText::ModalKeyKeepHint)),
+                                            )
+                                        }),
+                                )
+                            })
+                            // Tab 2: Local Server Presets (Ollama / LM Studio / vLLM)
+                            .when(!is_editing && active_tab == ProviderModalTab::LocalServer, |body| {
+                                let local_presets = [
+                                    ("local-ollama", "Ollama", "http://127.0.0.1:11434/v1"),
+                                    ("local-lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
+                                    ("local-vllm", "vLLM Local", "http://127.0.0.1:8000/v1"),
+                                ];
+                                body.child(
+                                    h_flex().gap_2().flex_wrap().children(
+                                        local_presets.into_iter().map(|(pid, label, url)| {
+                                            let n_in = provider_name.clone();
+                                            let u_in = provider_url.clone();
+                                            let st_l = app_state.clone();
+                                            Button::new(ElementId::Name(format!("add-prov-local-{pid}").into()))
+                                                .outline()
+                                                .xsmall()
+                                                .label(format!("{label} · {url}"))
+                                                .on_click(move |_, window, cx| {
+                                                    n_in.update(cx, |i, cx| i.set_value(label, window, cx));
+                                                    u_in.update(cx, |i, cx| i.set_value(url, window, cx));
+                                                    st_l.update(cx, |s, cx| {
+                                                        s.store.add_provider_protocol =
+                                                            "openai-compat".to_owned();
+                                                        s.store.provider_modal_test_result = None;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(t(locale, UiText::ProvidersDisplayName)),
+                                        )
+                                        .child(Input::new(provider_name).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(t(locale, UiText::ProvidersBaseUrl)),
+                                        )
+                                        .child(Input::new(provider_url).small()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(t(locale, UiText::ModalLocalHint)),
+                                )
+                            })
+                            // Tab 3: OAuth 3-Step Login Wizard
+                            .when(!is_editing && active_tab == ProviderModalTab::OAuth, |body| {
+                                let st_codex_dev = app_state.clone();
+                                let st_codex_pkce = app_state.clone();
+                                let st_claude_pkce = app_state.clone();
+                                let st_oauth_copy = app_state.clone();
+                                let st_oauth_complete = app_state.clone();
+                                let st_oauth_cancel = app_state.clone();
+                                let oauth_in_sub = oauth_code.clone();
+
+                                body.child(
+                                    v_flex()
+                                        .gap_2()
+                                        .when(pending_oauth.is_none(), |launch| {
+                                            launch
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fonts.xs)
+                                                        .text_color(palette.text_muted)
+                                                        .child(t(locale, UiText::ProvidersSubscriptionsSub)),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .gap_2()
+                                                        .child(
+                                                            Button::new("modal-oauth-codex-device")
+                                                                .outline()
+                                                                .small()
+                                                                .label(t(locale, UiText::ProvidersOAuthCodexDevice))
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_codex_dev.update(cx, |s, cx| {
+                                                                        s.start_oauth_login(
+                                                                            "openai_chatgpt",
+                                                                            "Codex / ChatGPT OAuth",
+                                                                            "device_auth",
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("modal-oauth-codex-pkce")
+                                                                .outline()
+                                                                .small()
+                                                                .label(t(locale, UiText::ProvidersOAuthCodexBrowser))
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_codex_pkce.update(cx, |s, cx| {
+                                                                        s.start_oauth_login(
+                                                                            "openai_chatgpt",
+                                                                            "Codex / ChatGPT OAuth",
+                                                                            "oauth_pkce",
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("modal-oauth-claude-pkce")
+                                                                .outline()
+                                                                .small()
+                                                                .label(t(locale, UiText::ProvidersOAuthClaude))
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_claude_pkce.update(cx, |s, cx| {
+                                                                        s.start_oauth_login(
+                                                                            "claude_oauth",
+                                                                            "Claude Code OAuth",
+                                                                            "oauth_pkce",
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
+                                        })
+                                        .when_some(pending_oauth.clone(), |wizard, flow| {
+                                            let is_device = flow.auth_method == "device_auth";
+                                            let link_url = flow
+                                                .authorize_url
+                                                .clone()
+                                                .or_else(|| flow.verification_uri.clone());
+                                            let copy_url_val = link_url.clone().unwrap_or_default();
+                                            wizard.child(
+                                                v_flex()
+                                                    .id("res-oauth-flow-panel")
+                                                    .p_3()
+                                                    .gap_2p5()
+                                                    .rounded_xl()
+                                                    .bg(palette.bg_canvas)
+                                                    .border_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(motion::animate_pulse(
+                                                                        div()
+                                                                            .size(px(7.0))
+                                                                            .rounded_full()
+                                                                            .bg(palette.accent),
+                                                                        "anim-oauth-wizard-dot",
+                                                                        0.35,
+                                                                        1100,
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fonts.sm)
+                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                            .text_color(palette.text_primary)
+                                                                            .child(format!(
+                                                                                "{} ({})",
+                                                                                flow.label, flow.auth_method
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                Button::new("res-oauth-cancel")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label(t(locale, UiText::ProvidersCancel))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        st_oauth_cancel.update(cx, |s, cx| {
+                                                                            s.store.pending_oauth_flow = None;
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .when_some(flow.user_code.clone(), |p, code| {
+                                                        p.child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fonts.xs)
+                                                                        .text_color(palette.text_secondary)
+                                                                        .child("Step 1 · Device Code:"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px_2p5()
+                                                                        .py_1()
+                                                                        .rounded_md()
+                                                                        .bg(palette.accent_soft)
+                                                                        .text_size(palette.fonts.sm)
+                                                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                                                        .text_color(palette.accent)
+                                                                        .child(code),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when_some(link_url, |p, url| {
+                                                        p.child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(palette.fonts.micro)
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(url),
+                                                                )
+                                                                .child(
+                                                                    Button::new("res-oauth-copy-url")
+                                                                        .outline()
+                                                                        .xsmall()
+                                                                        .label(t(locale, UiText::ProvidersOAuthCopyUrl))
+                                                                        .on_click(move |_, _, cx| {
+                                                                            cx.write_to_clipboard(
+                                                                                ClipboardItem::new_string(
+                                                                                    copy_url_val.clone(),
+                                                                                ),
+                                                                            );
+                                                                            st_oauth_copy.update(cx, |s, cx| {
+                                                                                s.store.push_toast(
+                                                                                    ToastLevel::Info,
+                                                                                    "Copied OAuth URL to clipboard",
+                                                                                    None,
+                                                                                );
+                                                                                cx.notify();
+                                                                            });
+                                                                        }),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(!is_device, |p| {
+                                                        p.child(Input::new(oauth_code).small())
+                                                    })
+                                                    .when_some(flow.error.clone(), |p, err| {
+                                                        p.child(
+                                                            div()
+                                                                .text_size(palette.fonts.xs)
+                                                                .text_color(palette.danger)
+                                                                .child(err),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        h_flex().justify_end().child(
+                                                            Button::new("res-oauth-complete")
+                                                                .primary()
+                                                                .small()
+                                                                .disabled(flow.busy)
+                                                                .label(if flow.busy {
+                                                                    t(locale, UiText::ProvidersOAuthCompleting)
+                                                                } else if is_device {
+                                                                    t(locale, UiText::ProvidersOAuthPollDevice)
+                                                                } else {
+                                                                    t(locale, UiText::ProvidersOAuthComplete)
+                                                                })
+                                                                .on_click(move |_, _, cx| {
+                                                                    let raw = oauth_in_sub
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                    st_oauth_complete.update(cx, |s, cx| {
+                                                                        s.complete_oauth_login(raw, cx);
+                                                                    });
+                                                                }),
+                                                        ),
+                                                    )
+                                                    .test_support(),
+                                            )
+                                        }),
+                                )
+                            })
+                            // Test Connection / Local Probe Result feedback
+                            .when_some(test_result, |body, res| {
+                                let (is_ok, msg) = match res {
+                                    Ok(ok_msg) => (true, ok_msg),
+                                    Err(err_msg) => (false, err_msg),
+                                };
+                                body.child(
+                                    h_flex()
+                                        .id("add-prov-test-feedback")
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded_lg()
+                                        .bg(if is_ok {
+                                            palette.success_soft
+                                        } else {
+                                            palette.danger_soft
+                                        })
+                                        .child(
+                                            Icon::new(if is_ok {
+                                                LucideIcon::Check
+                                            } else {
+                                                LucideIcon::CircleAlert
+                                            })
+                                            .size(palette.icon(13.5))
+                                            .text_color(if is_ok {
+                                                palette.success
+                                            } else {
+                                                palette.danger
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(if is_ok {
+                                                    palette.success
+                                                } else {
+                                                    palette.danger
+                                                })
+                                                .child(msg),
+                                        ),
+                                )
+                            })
+                            // Inline Validation / Server Error Banner
+                            .when_some(add_error, |body, err_msg| {
+                                body.child(
+                                    h_flex()
+                                        .id("add-prov-error")
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded_lg()
+                                        .bg(palette.danger_soft)
+                                        .child(
+                                            Icon::new(LucideIcon::CircleAlert)
+                                                .size(palette.icon(13.5))
+                                                .text_color(palette.danger),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.danger)
+                                                .child(err_msg),
+                                        )
+                                        .test_support(),
+                                )
+                            }),
+                    )
+                    // Fixed Modal Footer (Left: Test Connection / Probe, Right: Cancel + Primary Save)
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .bg(palette.bg_surface_elevated)
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                div().when(
+                                    is_editing
+                                        || active_tab == ProviderModalTab::LocalServer,
+                                    |slot| {
+                                        slot.child(
+                                            Button::new("add-prov-test")
+                                                .outline()
+                                                .small()
+                                                .disabled(testing)
+                                                .label(if testing {
+                                                    t(locale, UiText::ModalTesting)
+                                                } else if active_tab
+                                                    == ProviderModalTab::LocalServer
+                                                {
+                                                    t(locale, UiText::ModalProbeLocal)
+                                                } else {
+                                                    t(locale, UiText::ModalTestConnection)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let url_val =
+                                                        url_for_test.read(cx).value().to_string();
+                                                    let eid = edit_id_for_test.clone();
+                                                    st_test.update(cx, |s, cx| {
+                                                        s.probe_provider_modal_connection(
+                                                            eid, url_val, cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                    },
+                                ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("add-prov-cancel")
+                                            .ghost()
+                                            .small()
+                                            .disabled(submitting)
+                                            .label(t(locale, UiText::ProvidersCancel))
+                                            .on_click(move |_, _, cx| {
+                                                st_cancel.update(cx, |s, cx| {
+                                                    s.store.add_provider_open = false;
+                                                    s.store.editing_provider_id = None;
+                                                    s.store.add_provider_error = None;
+                                                    s.store.provider_modal_test_result = None;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .when(
+                                        is_editing || active_tab != ProviderModalTab::OAuth,
+                                        |right| {
+                                            right.child(
+                                                Button::new("add-prov-submit")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(submitting)
+                                                    .label(if submitting {
+                                                        t(locale, UiText::ProvidersSaving)
+                                                    } else {
+                                                        t(locale, UiText::ProvidersCreateAndSave)
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        let raw_name = name_for_sub
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        let raw_url = url_for_sub
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        let raw_key = key_for_sub
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+
+                                                        let effective_url =
+                                                            if raw_url.trim().is_empty() {
+                                                                fallback_url.clone()
+                                                            } else {
+                                                                raw_url.trim().to_owned()
+                                                            };
+                                                        if effective_url.is_empty()
+                                                            || (!effective_url
+                                                                .starts_with("http://")
+                                                                && !effective_url
+                                                                    .starts_with("https://"))
+                                                        {
+                                                            st_submit.update(cx, |s, cx| {
+                                                                s.store.add_provider_error = Some(
+                                                                    "Please enter a valid API Base URL starting with http:// or https://"
+                                                                        .to_owned(),
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                            return;
+                                                        }
+
+                                                        let clean_name =
+                                                            if raw_name.trim().is_empty() {
+                                                                fallback_name.clone()
+                                                            } else {
+                                                                raw_name.trim().to_owned()
+                                                            };
+                                                        let key_opt = (!raw_key.trim().is_empty())
+                                                            .then(|| raw_key.trim().to_owned());
+                                                        if key_opt.is_some() {
+                                                            key_for_sub.update(cx, |i, cx| {
+                                                                i.set_value("", window, cx);
+                                                            });
+                                                        }
+                                                        if let Some(eid) = edit_id_for_sub.clone() {
+                                                            let patch = UpdateGatewayProviderRequest {
+                                                                name: clean_name,
+                                                                base_url: effective_url,
+                                                                protocol: submit_proto.clone(),
+                                                                local: is_local_tab,
+                                                            };
+                                                            st_submit.update(cx, |s, cx| {
+                                                                s.update_gateway_provider_and_key(
+                                                                    eid,
+                                                                    patch,
+                                                                    key_opt,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        } else {
+                                                            let id = slugify_provider_id(
+                                                                &clean_name,
+                                                                &fallback_id,
+                                                            );
+                                                            let req = CreateGatewayProviderRequest {
+                                                                id,
+                                                                name: clean_name,
+                                                                base_url: effective_url,
+                                                                protocol: submit_proto.clone(),
+                                                                local: is_local_tab,
+                                                            };
+                                                            st_submit.update(cx, |s, cx| {
+                                                                s.create_gateway_provider_with_key(
+                                                                    req,
+                                                                    key_opt,
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    )
+                    .test_support(),
+                "anim-add-prov-modal",
+            )),
+        "anim-add-prov-backdrop",
+    )
+}
+
+/// Centered Detected Local Credentials Scan & Import Modal (`w(px(620.0))`, zero horizontal overflow).
+pub fn render_credential_scan_modal(
+    app_state: &Entity<AppState>,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
+    let scanning = store.scanning_local_credentials;
+    let detected = store.detected_local_credentials.clone();
+    let importing_cred_id = store.importing_credential_id.clone();
+
+    let existing_ready_ids: HashSet<String> = store
+        .live_providers
+        .iter()
+        .filter(|p| p.key_stored || p.is_local())
+        .map(|p| p.id.clone())
+        .chain(
+            store
+                .live_subscriptions
+                .iter()
+                .filter(|s| s.token_stored && s.enabled)
+                .map(|s| s.id.clone()),
+        )
+        .collect();
+    let unimported_count = detected
+        .iter()
+        .filter(|c| !existing_ready_ids.contains(&c.provider_id))
+        .count();
+
+    let st_bg = app_state.clone();
+    let st_close_x = app_state.clone();
+    let st_close_btn = app_state.clone();
+    let st_rescan = app_state.clone();
+    let st_import_all = app_state.clone();
+
+    motion::animate_modal_backdrop(
+        div()
+            .id("cred-scan-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000072))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| {
+                st_bg.update(cx, |s, cx| {
+                    s.store.credential_scan_modal_open = false;
+                    cx.notify();
+                });
+            })
+            .child(motion::animate_modal_card(
+                v_flex()
+                    .id("cred-scan-modal")
+                    .w(px(620.0))
+                    .max_h(px(680.0))
+                    .rounded_2xl()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_3p5()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                v_flex()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.lg)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(format!(
+                                                "{} ({})",
+                                                t(locale, UiText::ModalScanTitle),
+                                                detected.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .child(t(locale, UiText::ProvidersDetectedSub)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("cred-modal-rescan")
+                                            .outline()
+                                            .xsmall()
+                                            .disabled(scanning)
+                                            .icon(Icon::new(LucideIcon::RefreshCw))
+                                            .label(if scanning {
+                                                t(locale, UiText::ProvidersScanning)
+                                            } else {
+                                                t(locale, UiText::ProvidersRefresh)
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                st_rescan.update(cx, |s, cx| {
+                                                    s.scan_local_credentials(cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("cred-modal-close-x")
+                                            .ghost()
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::X))
+                                            .on_click(move |_, _, cx| {
+                                                st_close_x.update(cx, |s, cx| {
+                                                    s.store.credential_scan_modal_open = false;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // Body (`res-detected-creds-section`)
+                    .child(
+                        div()
+                            .id("res-detected-creds-section")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .id("res-detected-creds-scroll")
+                                    .size_full()
+                                    .px_5()
+                                    .py_3()
+                                    .overflow_y_scrollbar()
+                                    .when(detected.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .py_8()
+                                                .text_center()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_muted)
+                                                .child(if scanning {
+                                                    t(locale, UiText::ProvidersScanning)
+                                                } else {
+                                                    t(locale, UiText::ProvidersEmptyHint)
+                                                }),
+                                        )
+                                    })
+                                    .children(detected.iter().map(|cred| {
+                                        render_detected_credential_row(
+                                            app_state,
+                                            cred,
+                                            existing_ready_ids.contains(&cred.provider_id),
+                                            importing_cred_id.as_deref()
+                                                == Some(cred.provider_id.as_str()),
+                                            palette,
+                                            locale,
+                                        )
+                                    })),
+                            )
+                            .test_support(),
+                    )
+                    // Fixed Footer
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .bg(palette.bg_surface_elevated)
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(format!("{unimported_count} pending import")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("cred-modal-close")
+                                            .ghost()
+                                            .small()
+                                            .label(t(locale, UiText::ModalClose))
+                                            .on_click(move |_, _, cx| {
+                                                st_close_btn.update(cx, |s, cx| {
+                                                    s.store.credential_scan_modal_open = false;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .when(unimported_count > 1, |row| {
+                                        row.child(
+                                            Button::new("res-import-all-creds")
+                                                .primary()
+                                                .small()
+                                                .label(format!(
+                                                    "{} ({unimported_count})",
+                                                    t(locale, UiText::ProvidersImportAll)
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    st_import_all.update(cx, |s, cx| {
+                                                        s.import_all_detected_credentials(cx);
+                                                    });
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .test_support(),
+                "anim-cred-scan-modal",
+            )),
+        "anim-cred-scan-backdrop",
+    )
+}
+
+fn render_detected_credential_row(
+    app_state: &Entity<AppState>,
+    cred: &DetectedLocalCredential,
+    already_imported: bool,
+    is_busy: bool,
+    palette: &T3Palette,
+    locale: Locale,
+) -> impl IntoElement {
+    let cred_clone = cred.clone();
+    let st_imp = app_state.clone();
+    let brand =
+        BrandIcon::for_provider_or_model(&format!("{} {}", cred.provider_id, cred.display_name));
+
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .py_2p5()
+        .gap_3()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2p5()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .child(div().flex_shrink_0().child(render_brand_icon(
+                    brand,
+                    palette.icon(16.0),
+                    palette,
+                )))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap(px(1.0))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.sm)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(cred.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_md()
+                                        .bg(if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.bg_row_hover
+                                        })
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(
+                                            if cred.kind
+                                                == DetectedCredentialKind::OAuthSubscription
+                                            {
+                                                palette.accent
+                                            } else {
+                                                palette.text_secondary
+                                            },
+                                        )
+                                        .child(cred.kind.badge_label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(cred.masked_key.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(format!("{} · {}", cred.source_label, cred.base_url)),
+                        ),
+                ),
+        )
+        .child(div().flex_shrink_0().child(if already_imported {
+            h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .child(
+                    Icon::new(LucideIcon::Check)
+                        .size(palette.icon(12.5))
+                        .text_color(palette.success),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.success)
+                        .child(t(locale, UiText::ProvidersImported)),
+                )
+                .into_any_element()
+        } else {
+            Button::new(ElementId::Name(
+                format!("res-import-cred-{}", cred.provider_id).into(),
+            ))
+            .outline()
+            .xsmall()
+            .disabled(is_busy)
+            .label(if is_busy {
+                t(locale, UiText::ProvidersImporting)
+            } else if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                t(locale, UiText::ProvidersImportOAuth)
+            } else if cred.local {
+                t(locale, UiText::ProvidersConnectLocal)
+            } else {
+                t(locale, UiText::ProvidersImportKeychain)
+            })
+            .on_click(move |_, _, cx| {
+                let c = cred_clone.clone();
+                st_imp.update(cx, |s, cx| {
+                    s.import_detected_credential(c, cx);
+                });
+            })
+            .into_any_element()
+        }))
+}
+
+/// Centered destructive confirmation dialog (`w(px(420.0))`).
+pub fn render_delete_confirm_modal(
+    app_state: &Entity<AppState>,
+    target: &DeleteConfirmTarget,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let locale = app_state.read(cx).store.active_locale();
+    let (subject, detail) = match target {
+        DeleteConfirmTarget::Provider { id, name } => (
+            name.clone(),
+            format!("Delete provider '{id}' and remove its stored Keychain API key?"),
+        ),
+        DeleteConfirmTarget::Subscription { id, label } => (
+            label.clone(),
+            format!("Remove OAuth subscription account '{id}' from qioqiod?"),
+        ),
+        DeleteConfirmTarget::ResetConfig => (
+            "Desktop Config".to_owned(),
+            "Reset Desktop UI preferences back to defaults?".to_owned(),
+        ),
+        DeleteConfirmTarget::RestoreProxy => (
+            "System Proxy".to_owned(),
+            "Run emergency system proxy restore now?".to_owned(),
+        ),
+    };
+    let target_ok = target.clone();
+    let st_bg = app_state.clone();
+    let st_cancel = app_state.clone();
+    let st_ok = app_state.clone();
+
+    motion::animate_modal_backdrop(
+        div()
+            .id("delete-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000072))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| {
+                st_bg.update(cx, |s, cx| {
+                    s.store.delete_confirm_modal = None;
+                    cx.notify();
+                });
+            })
+            .child(motion::animate_modal_card(
+                v_flex()
+                    .id("delete-confirm-modal")
+                    .w(px(420.0))
+                    .rounded_2xl()
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        v_flex()
+                            .p_5()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(LucideIcon::TriangleAlert)
+                                            .size(palette.icon(16.0))
+                                            .text_color(palette.danger),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.lg)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(format!(
+                                                "{} · {subject}",
+                                                t(locale, UiText::ModalDeleteTitle)
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(palette.text_muted)
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_3()
+                            .gap_2()
+                            .justify_end()
+                            .bg(palette.bg_surface_elevated)
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                Button::new("delete-confirm-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label(t(locale, UiText::ProvidersCancel))
+                                    .on_click(move |_, _, cx| {
+                                        st_cancel.update(cx, |s, cx| {
+                                            s.store.delete_confirm_modal = None;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("delete-confirm-ok")
+                                    .danger()
+                                    .small()
+                                    .label(t(locale, UiText::ModalDeleteConfirm))
+                                    .on_click(move |_, _, cx| {
+                                        let tgt = target_ok.clone();
+                                        st_ok.update(cx, |s, cx| {
+                                            s.store.delete_confirm_modal = None;
+                                            match tgt {
+                                                DeleteConfirmTarget::Provider { id, .. } => {
+                                                    s.delete_gateway_provider(id, cx);
+                                                }
+                                                DeleteConfirmTarget::Subscription { id, .. } => {
+                                                    s.delete_subscription_account(id, cx);
+                                                }
+                                                DeleteConfirmTarget::ResetConfig => {
+                                                    s.store.config = Default::default();
+                                                    s.store.save_config();
+                                                    s.store.push_toast(
+                                                        ToastLevel::Info,
+                                                        "Desktop preferences reset",
+                                                        None,
+                                                    );
+                                                }
+                                                DeleteConfirmTarget::RestoreProxy => {
+                                                    s.emergency_restore_proxy_offline(cx);
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                    .test_support(),
+                "anim-delete-confirm-modal",
+            )),
+        "anim-delete-confirm-backdrop",
+    )
+}

@@ -470,16 +470,19 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
         ];
     });
 
-    // 1. Detected Local Credentials strip + OAuth/API-Key/Local import buttons visible
+    // 1. Compact detected-credentials notice bar -> clicking Review & Import opens CredentialScanModal
+    ui.assert_visible(cx, "res-prov-scan-creds");
+    ui.assert_visible(cx, "res-open-scan-modal");
+    ui.click(cx, "res-open-scan-modal-btn");
+    ui.assert_visible(cx, "cred-scan-modal");
     ui.assert_visible(cx, "res-detected-creds-section");
     ui.assert_visible(cx, "res-import-all-creds");
     ui.assert_visible(cx, "res-import-cred-codex-chatgpt-oauth");
     ui.assert_visible(cx, "res-import-cred-zcode-deepseek");
     ui.assert_visible(cx, "res-import-cred-local-ollama");
-    ui.assert_visible(cx, "res-prov-scan-creds");
 
-    // 1a. Strict layout containment guard: Import All and every row button must stay strictly inside card bounds
-    let card_bounds = ui.find(cx, "res-detected-creds-section").bounds();
+    // 1a. Strict layout containment guard: Import All and every row button must stay strictly inside modal bounds
+    let modal_bounds = ui.find(cx, "cred-scan-modal").bounds();
     for btn_id in [
         "res-import-all-creds",
         "res-import-cred-codex-chatgpt-oauth",
@@ -488,10 +491,12 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
     ] {
         let b = ui.find(cx, btn_id).bounds();
         assert!(
-            b.left() >= card_bounds.left() && b.right() <= card_bounds.right(),
-            "button '{btn_id}' ({b:?}) overflowed Detected Local Credentials card bounds ({card_bounds:?})"
+            b.left() >= modal_bounds.left() && b.right() <= modal_bounds.right(),
+            "button '{btn_id}' ({b:?}) overflowed Credential Scan modal bounds ({modal_bounds:?})"
         );
     }
+    ui.click(cx, "cred-modal-close");
+    ui.assert_absent(cx, "cred-scan-modal");
 
     // 1b. Subscription Accounts OAuth buttons & CLIProxyAPI Local Proxy card visible
     ui.assert_visible(cx, "res-subscriptions-section");
@@ -510,12 +515,18 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
         );
     }
 
-    // 2. Open Add Provider form -> header Add button hides (single primary CTA inside form)
+    // 2. Open Add Provider centered modal -> header Add button remains visible, 3 tabs switch cleanly
     ui.click(cx, "res-prov-add-toggle");
     ui.assert_visible(cx, "add-prov-panel");
-    ui.assert_absent(cx, "res-prov-add-toggle");
+    ui.assert_visible(cx, "res-prov-add-toggle");
     ui.assert_visible(cx, "add-prov-submit");
     ui.assert_visible(cx, "add-prov-cancel");
+
+    ui.click(cx, "add-prov-tab-local");
+    ui.assert_visible(cx, "add-prov-local-local-ollama");
+    ui.click(cx, "add-prov-tab-oauth");
+    ui.assert_visible(cx, "modal-oauth-codex-device");
+    ui.click(cx, "add-prov-tab-apikey");
 
     // 3. Clicking OpenRouter template updates protocol to openai-compat; manual Gemini toggle overrides it
     ui.click(cx, "add-prov-tpl-openrouter");
@@ -529,7 +540,7 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
         "gemini"
     );
 
-    // 4. Cancel closes form cleanly and restores header Add Provider button
+    // 4. Cancel closes modal cleanly
     ui.click(cx, "add-prov-cancel");
     ui.assert_absent(cx, "add-prov-panel");
     ui.assert_visible(cx, "res-prov-add-toggle");
@@ -646,7 +657,9 @@ fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
         ];
     });
 
-    // 1. Click single-row `Import OAuth` button -> must import into live qioqiod SubscriptionStore
+    // 1. Open Credential Scan Modal from the detected notice bar, then click single-row `Import OAuth`
+    ui.click(cx, "res-open-scan-modal-btn");
+    ui.assert_visible(cx, "cred-scan-modal");
     ui.click(cx, "res-import-cred-codex-chatgpt-oauth");
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -720,6 +733,33 @@ fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
     ui.assert_absent(cx, "res-import-all-creds");
     ui.assert_absent(cx, "res-import-cred-claude-code-settings");
     ui.assert_absent(cx, "res-import-cred-zcode-deepseek");
+
+    // 3. Close scan modal, create a new provider via AddProviderModal, verify live persistence & delete confirm modal
+    ui.click(cx, "cred-modal-close");
+    ui.assert_absent(cx, "cred-scan-modal");
+
+    ui.click(cx, "res-prov-add-toggle");
+    ui.assert_visible(cx, "add-prov-panel");
+    ui.click(cx, "add-prov-tpl-deepseek");
+    ui.click(cx, "add-prov-submit");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        let created = ui.store_read(cx, |s| {
+            !s.add_provider_open && s.live_providers.iter().any(|p| p.id == "deepseek")
+        });
+        if created {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ui.assert_absent(cx, "add-prov-panel");
+    ui.assert_visible(cx, "res-prov-edit-deepseek");
+    ui.assert_visible(cx, "res-prov-del-deepseek");
+    ui.click(cx, "res-prov-del-deepseek");
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-cancel");
+    ui.assert_absent(cx, "delete-confirm-modal");
 
     rt.block_on(async {
         let _ = daemon.shutdown().await;

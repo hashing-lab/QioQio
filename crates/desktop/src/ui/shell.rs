@@ -25,6 +25,9 @@ use crate::ui::diff_panel::render_diff_panel;
 use crate::ui::git_modal::render_git_modal;
 use crate::ui::messages_timeline::{render_empty_hero_header, render_messages_timeline};
 use crate::ui::motion;
+use crate::ui::provider_modal::{
+    render_credential_scan_modal, render_delete_confirm_modal, render_provider_modal,
+};
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::status_bar::render_status_bar;
@@ -418,6 +421,9 @@ impl Render for DesktopShell {
         let settings_open = store.settings_open;
         let git_modal_open = store.git_modal_open;
         let onboarding_open = store.onboarding_open;
+        let add_provider_open = store.add_provider_open;
+        let credential_scan_modal_open = store.credential_scan_modal_open;
+        let delete_confirm_modal = store.delete_confirm_modal.clone();
         let pending_agent_switch = store.pending_agent_switch.clone();
         let is_empty_thread = store.active_timeline().is_empty();
         let toasts = store.toasts.clone();
@@ -889,6 +895,10 @@ impl Render for DesktopShell {
                     s.store.git_modal_open = false;
                     s.store.onboarding_open = false;
                     s.store.model_picker_open = false;
+                    s.store.add_provider_open = false;
+                    s.store.editing_provider_id = None;
+                    s.store.credential_scan_modal_open = false;
+                    s.store.delete_confirm_modal = None;
                     s.store.pending_agent_switch = None;
                     s.store.composer_popup = None;
                     cx.notify();
@@ -939,6 +949,34 @@ impl Render for DesktopShell {
             })
             .when(onboarding_open, |this| {
                 this.child(render_welcome_view(&self.app_state, &palette, window, cx))
+            })
+            .when(add_provider_open, |this| {
+                this.child(render_provider_modal(
+                    &self.app_state,
+                    &self.provider_name_input,
+                    &self.provider_url_input,
+                    &self.add_provider_key_input,
+                    &self.oauth_code_input,
+                    &palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(credential_scan_modal_open, |this| {
+                this.child(render_credential_scan_modal(
+                    &self.app_state,
+                    &palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when_some(delete_confirm_modal, |this, target| {
+                this.child(render_delete_confirm_modal(
+                    &self.app_state,
+                    &target,
+                    &palette,
+                    cx,
+                ))
             })
             // Floating Bottom-Right Toast Stack (above 28px StatusBar)
             .when(!toasts.is_empty(), |this| {

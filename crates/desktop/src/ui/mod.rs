@@ -8,6 +8,7 @@ pub mod diff_panel;
 pub mod git_modal;
 pub mod messages_timeline;
 pub mod motion;
+pub mod provider_modal;
 pub mod rail;
 pub mod settings_modal;
 pub mod shell;

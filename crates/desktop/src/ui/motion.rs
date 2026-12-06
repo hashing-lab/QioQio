@@ -18,7 +18,6 @@ pub const DURATION_DRAWER_MS: u64 = 220;
 pub const DURATION_PULSE_MS: u64 = 1500;
 
 /// Smooth dim backdrop fade-in for centered modals (`160ms` quintic ease-out).
-#[allow(dead_code)]
 pub fn animate_modal_backdrop(
     el: impl IntoElement,
     anim_id: impl Into<ElementId>,
