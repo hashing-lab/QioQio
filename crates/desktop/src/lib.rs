@@ -140,7 +140,28 @@ fn open_or_activate_main_window(cx: &mut App) {
     };
 
     let options = build_main_window_options(cx);
+    let st_close = app_state.clone();
     if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
+        window.on_window_should_close(cx, move |_window, cx| {
+            let behavior = st_close.read(cx).store.config.close_behavior;
+            match behavior {
+                crate::infra::config::WindowCloseBehavior::HideToBackground => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        cx.hide();
+                        false
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        true
+                    }
+                }
+                crate::infra::config::WindowCloseBehavior::Quit => {
+                    cx.quit();
+                    true
+                }
+            }
+        });
         cx.new(|cx| DesktopShell::new(app_state, window, cx))
     }) {
         tracing::error!(%err, "failed reopening qioqio-desktop window");
@@ -282,11 +303,20 @@ pub fn run_desktop_app() {
         let app_state = cx.new(|_| AppState::new(store));
         cx.set_global(MainAppStateGlobal(app_state.clone()));
 
+        let auto_daemon_allowed = app_state.read(cx).store.config.auto_start_daemon
+            && !std::env::var("QIOQIO_DESKTOP_NO_AUTO_DAEMON")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+                .unwrap_or(false);
         if app_state.read(cx).store.http_client.gateway_config().is_some() {
             app_state.update(cx, |s, cx| {
                 s.refresh_gateway_providers(cx);
                 s.refresh_gateway_control(cx);
                 s.refresh_gateway_integrations(cx);
+                s.store.refresh_discovered_sessions();
+            });
+        } else if auto_daemon_allowed {
+            app_state.update(cx, |s, cx| {
+                s.start_or_connect_qioqiod_silent(cx);
             });
         }
 

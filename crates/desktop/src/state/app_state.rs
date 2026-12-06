@@ -7,12 +7,12 @@ use gpui_kit::Context;
 use uuid::Uuid;
 
 use crate::domain::*;
-use crate::infra::config::DesktopConfig;
+use crate::infra::config::{DesktopConfig, WindowCloseBehavior};
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
-    WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_commit_staged,
-    git_list_branches, git_stage_file, git_stage_hunk, inspect_workspace_git, list_workspace_files,
-    resolve_existing_dir,
+    WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
+    git_commit_staged, git_list_branches, git_push_and_smart_pr, git_stage_file, git_stage_hunk,
+    inspect_workspace_git, list_workspace_files, resolve_existing_dir,
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
@@ -25,8 +25,8 @@ use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
-    LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, find_qioqio_harness_bin,
-    spawn_live_harness_turn,
+    AcpConfigChoice, AcpDynamicConfigOption, LiveTurnEvent, LiveTurnHandle, LiveTurnRequest,
+    find_qioqio_harness_bin, spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
@@ -198,6 +198,8 @@ pub struct DesktopStore {
     pub prompt_history_cursor: Option<usize>,
     pub active_agent_backend: AgentBackend,
     pub local_acp_backends: Vec<AcpBackendStatus>,
+    /// Dynamically discovered ACP `session/new` `configOptions` keyed by backend.
+    pub acp_config_options: HashMap<AgentBackend, Vec<AcpDynamicConfigOption>>,
     pub toasts: Vec<ToastMessage>,
 
     // Developer Panel & Simulator controls
@@ -346,12 +348,28 @@ impl DesktopStore {
                 .expect("sqlite db")
         };
 
+        let explicit_preset_env = std::env::var("QIOQIO_DESKTOP_PRESET")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let snapshot = match db.load_workspace() {
             Ok(Some(loaded)) => loaded,
             _ => {
-                let snap = build_preset_snapshot(config.default_preset);
-                let _ = db.seed_snapshot(&snap);
-                snap
+                if in_memory_db || config.use_in_memory_db || explicit_preset_env.is_some() {
+                    let snap = build_preset_snapshot(config.default_preset);
+                    let _ = db.seed_snapshot(&snap);
+                    snap
+                } else {
+                    WorkspaceSnapshot {
+                        projects: Vec::new(),
+                        threads: Vec::new(),
+                        active_thread_id: None,
+                        timelines: HashMap::new(),
+                        diffs: HashMap::new(),
+                        queued_messages: HashMap::new(),
+                        open_diff_panel: false,
+                        open_terminal: false,
+                    }
+                }
             }
         };
         let last_db_stats = db.stats().unwrap_or_default();
@@ -443,6 +461,7 @@ impl DesktopStore {
             prompt_history_cursor: None,
             active_agent_backend: AgentBackend::Native,
             local_acp_backends: probe_local_acp_backends(),
+            acp_config_options: HashMap::new(),
             toasts: Vec::new(),
             sim_generation: 1,
             sim_paused: false,
@@ -734,6 +753,99 @@ impl DesktopStore {
             format!("Preset: {}", preset.title()),
             Some(preset.description().to_string()),
         );
+    }
+
+    /// Loads developer showcase mock data into the workbench (gated behind `QIOQIO_DEV_MOCK=1` in UI).
+    pub fn load_mock_showcase(&mut self) {
+        self.apply_preset(PresetId::IdleWorkspace);
+    }
+
+    /// Resets the workspace back to a clean empty real-user state (zero mock projects/threads/diffs).
+    pub fn reset_to_clean_workspace(&mut self) {
+        self.sim_generation += 1;
+        self.sim_paused = false;
+        let empty = WorkspaceSnapshot {
+            projects: Vec::new(),
+            threads: Vec::new(),
+            active_thread_id: None,
+            timelines: HashMap::new(),
+            diffs: HashMap::new(),
+            queued_messages: HashMap::new(),
+            open_diff_panel: false,
+            open_terminal: false,
+        };
+        let _ = self.db.seed_snapshot(&empty);
+        self.projects.clear();
+        self.threads.clear();
+        self.active_thread_id = None;
+        self.timelines.clear();
+        self.diffs.clear();
+        self.queued_messages.clear();
+        self.selected_diff_file_id = None;
+        self.focused_timeline_item_id = None;
+        self.nav_history.clear();
+        self.nav_index = 0;
+        self.refresh_db_stats();
+        self.push_toast(
+            ToastLevel::Info,
+            "Workspace Reset",
+            Some("Cleared mock data; ready for real local projects.".into()),
+        );
+    }
+
+    /// Records dynamically discovered ACP `configOptions` for the given executor id (or active backend).
+    pub fn record_acp_capabilities(
+        &mut self,
+        executor_id: &str,
+        options: Vec<AcpDynamicConfigOption>,
+    ) {
+        if options.is_empty() {
+            return;
+        }
+        let lower = executor_id.to_ascii_lowercase();
+        let backend = if lower.contains("zcode") {
+            AgentBackend::AcpZcode
+        } else if lower.contains("antigravity") || lower.contains("agy") {
+            AgentBackend::AcpAntigravity
+        } else if lower.contains("claude") {
+            AgentBackend::AcpClaudeCode
+        } else if lower.contains("codex") {
+            AgentBackend::AcpCodex
+        } else if lower.contains("pi") {
+            AgentBackend::AcpPi
+        } else {
+            self.active_agent_backend
+        };
+        self.acp_config_options.insert(backend, options);
+    }
+
+    /// Persists the window close behavior (`Quit` vs `HideToBackground`).
+    pub fn set_close_behavior(&mut self, behavior: WindowCloseBehavior) {
+        self.config.close_behavior = behavior;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Persists whether local `qioqiod` should be auto-started on desktop launch.
+    pub fn set_auto_start_daemon(&mut self, enabled: bool) {
+        self.config.auto_start_daemon = enabled;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Returns dynamically discovered ACP model choices for the currently active backend, if any.
+    #[must_use]
+    pub fn dynamic_acp_models_for_active_backend(&self) -> Vec<AcpConfigChoice> {
+        let Some(opts) = self.acp_config_options.get(&self.active_agent_backend) else {
+            return Vec::new();
+        };
+        opts.iter()
+            .find(|o| {
+                o.category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                    || o.id.eq_ignore_ascii_case("model")
+            })
+            .map(|o| o.choices.clone())
+            .unwrap_or_default()
     }
 
     pub fn select_thread(&mut self, thread_id: &str) {
@@ -1851,6 +1963,12 @@ impl DesktopStore {
                 };
                 self.push_toast(level, kind, Some(message));
             }
+            HarnessUiDelta::AcpCapabilities {
+                executor_id,
+                options,
+            } => {
+                self.record_acp_capabilities(&executor_id, options);
+            }
             HarnessUiDelta::TurnComplete { thread_id, turn_id } => {
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
@@ -1956,6 +2074,13 @@ impl DesktopStore {
                         }
                     }
                 }
+            }
+            LiveTurnEvent::AcpCapabilities {
+                executor_id,
+                options,
+                ..
+            } => {
+                self.record_acp_capabilities(&executor_id, options);
             }
             LiveTurnEvent::TurnComplete {
                 thread_id,
@@ -2557,6 +2682,23 @@ impl AppState {
                     .active_agent_backend
                     .executor_flag()
                     .map(str::to_string);
+                let safe_tid: String = thread_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let session_dir = DesktopConfig::desktop_home_dir()
+                    .join("sessions")
+                    .join(if safe_tid.is_empty() {
+                        "default"
+                    } else {
+                        &safe_tid
+                    });
                 let (handle, mut rx) = spawn_live_harness_turn(
                     &rt,
                     LiveTurnRequest {
@@ -2567,6 +2709,7 @@ impl AppState {
                         prompt: effective_prompt,
                         model_id,
                         executor,
+                        session_dir: Some(session_dir),
                         mock_script: None,
                     },
                 );
@@ -2716,6 +2859,110 @@ impl AppState {
                             this.store.push_toast(
                                 ToastLevel::Error,
                                 "Hunk stage operation failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Pushes the active project's current branch and creates a PR via non-blocking `gh`
+    /// (falling back to copying/reporting the GitHub/GitLab compare PR URL when `gh` is unavailable).
+    pub fn push_and_create_pr_live(&mut self, title: String, cx: &mut Context<Self>) {
+        let Some(dir) = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .filter(|d| detect_git_branch(d).is_some())
+        else {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "No local Git repository",
+                Some("Open a local Git project before pushing or creating a PR.".into()),
+            );
+            return;
+        };
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_push_and_smart_pr(&dir, &title);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(outcome) => {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                outcome.url.clone(),
+                            ));
+                            let heading = if outcome.created_via_gh {
+                                format!("Pull Request Created ({})", outcome.branch)
+                            } else {
+                                format!("Branch Pushed · PR URL Copied ({})", outcome.branch)
+                            };
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                heading,
+                                Some(outcome.url),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Push / PR Failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Clones a remote Git URL (or `owner/repo`) into `~/qioqio-workspaces/<repo>` and adds it as a Project.
+    pub fn clone_git_repo_live(&self, raw_url: String, cx: &mut Context<Self>) {
+        let dest_parent = std::env::var("QIOQIO_WORKSPACES_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir())
+                    .join("qioqio-workspaces")
+            });
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_clone_repo(&raw_url, &dest_parent);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(cloned_dir) => {
+                            this.store.add_project_from_path(&cloned_dir);
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                "Repository Cloned",
+                                Some(cloned_dir.display().to_string()),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Git Clone Failed",
                                 Some(err),
                             );
                         }
@@ -3656,6 +3903,16 @@ impl AppState {
     /// Starts (or connects to) a local unified `qioqiod` daemon, discovers its Gateway endpoint
     /// and hosted Harness sessions, and refreshes Desktop live state.
     pub fn start_or_connect_qioqiod(&self, cx: &mut Context<Self>) {
+        self.start_or_connect_qioqiod_inner(false, cx);
+    }
+
+    /// Quiet startup variant: auto-detects or launches `qioqiod` on desktop boot without noisy
+    /// warning toasts if `qioqiod` is unavailable (falls back cleanly to `--resume` local harness).
+    pub fn start_or_connect_qioqiod_silent(&self, cx: &mut Context<Self>) {
+        self.start_or_connect_qioqiod_inner(true, cx);
+    }
+
+    fn start_or_connect_qioqiod_inner(&self, silent: bool, cx: &mut Context<Self>) {
         let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
@@ -3674,6 +3931,43 @@ impl AppState {
                         this.refresh_gateway_integrations(cx);
                     }
                     this.store.refresh_discovered_sessions();
+                    if !silent {
+                        this.store.push_toast(
+                            if res.ok {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warning
+                            },
+                            if res.ok {
+                                "Local qioqiod connected"
+                            } else {
+                                "Could not start qioqiod"
+                            },
+                            Some(res.detail),
+                        );
+                    } else if res.ok {
+                        tracing::info!(detail = %res.detail, "auto-connected local qioqiod");
+                    } else {
+                        tracing::warn!(detail = %res.detail, "auto-start qioqiod skipped; using local --resume harness fallback");
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Initializes the local Gateway Root CA certificate via `qioqio-cli ca init`.
+    pub fn init_local_ca(&self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(crate::infra::service::init_local_ca_blocking());
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
                     this.store.push_toast(
                         if res.ok {
                             ToastLevel::Success
@@ -3681,9 +3975,9 @@ impl AppState {
                             ToastLevel::Warning
                         },
                         if res.ok {
-                            "Local qioqiod connected"
+                            "Local Root CA Initialized"
                         } else {
-                            "Could not start qioqiod"
+                            "Root CA Initialization Failed"
                         },
                         Some(res.detail),
                     );

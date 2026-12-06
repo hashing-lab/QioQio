@@ -13,6 +13,7 @@ use qioqio_daemon::{
 use tokio::sync::mpsc;
 
 use crate::domain::{ApprovalTier, ToolKind, ToolStatus, WorkLogEntry};
+use crate::state::live_turn::{AcpDynamicConfigOption, parse_acp_config_options};
 
 /// Structured live event emitted by [`HarnessSessionBridge`] toward `DesktopStore`.
 #[derive(Clone, Debug)]
@@ -43,6 +44,10 @@ pub enum HarnessUiDelta {
     Notice {
         kind: String,
         message: String,
+    },
+    AcpCapabilities {
+        executor_id: String,
+        options: Vec<AcpDynamicConfigOption>,
     },
     TurnComplete {
         thread_id: String,
@@ -233,6 +238,7 @@ pub fn translate_server_frame(
                 out
             }
             EventPayload::ExternalAgentOutput {
+                executor_id,
                 stream,
                 content,
                 is_final,
@@ -246,6 +252,16 @@ pub fn translate_server_frame(
                         chunk: content,
                         tokens_out: 0,
                     });
+                } else if stream == "capability"
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
+                {
+                    let options = parse_acp_config_options(&val);
+                    if !options.is_empty() {
+                        out.push(HarnessUiDelta::AcpCapabilities {
+                            executor_id,
+                            options,
+                        });
+                    }
                 }
                 if stream == "stdout" && is_final {
                     out.push(HarnessUiDelta::TurnComplete {

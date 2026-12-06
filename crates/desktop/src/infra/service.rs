@@ -536,7 +536,7 @@ pub fn start_local_qioqiod_blocking() -> DaemonRestartResult {
 }
 
 /// Execution backend selectable from Desktop Composer and `Integrations -> Agents`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AgentBackend {
     #[default]
     Native,
@@ -719,6 +719,69 @@ pub fn probe_local_acp_backends() -> Vec<AcpBackendStatus> {
             }
         })
         .collect()
+}
+
+/// Snapshot of the local Gateway Root CA certificate store under `$QIOQIO_HOME/runtime/router/state`.
+#[derive(Clone, Debug)]
+pub struct LocalCaStatus {
+    pub cert_path: PathBuf,
+    pub initialized: bool,
+}
+
+/// Inspects whether the local Gateway Root CA certificate has been initialized on disk.
+#[must_use]
+pub fn inspect_local_ca_status() -> LocalCaStatus {
+    let store = qioqio_platform::CaStorePaths::under(qioqio_home_dir().join("runtime/router/state"));
+    let cert_path = store.cert_path();
+    let initialized = cert_path.is_file() && store.key_path().is_file();
+    LocalCaStatus {
+        cert_path,
+        initialized,
+    }
+}
+
+/// Initializes the local Gateway Root CA certificate via `qioqio-cli ca init` without silently
+/// mutating OS trust stores.
+pub fn init_local_ca_blocking() -> DaemonRestartResult {
+    let Some(cli_bin) = find_tool_binary("qioqio-cli").or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("qioqio-cli")))
+            .filter(|p| p.is_file())
+    }) else {
+        return DaemonRestartResult {
+            ok: false,
+            method: "ca_init_missing_cli".to_string(),
+            detail: "qioqio-cli binary not found (run `cargo build -p qioqio-gateway-cli`)".to_string(),
+        };
+    };
+    match std::process::Command::new(&cli_bin)
+        .args(["ca", "init"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let status = inspect_local_ca_status();
+            DaemonRestartResult {
+                ok: true,
+                method: "ca_init".to_string(),
+                detail: format!("Root CA ready at {}", status.cert_path.display()),
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            DaemonRestartResult {
+                ok: false,
+                method: "ca_init".to_string(),
+                detail: if !stderr.is_empty() { stderr } else { stdout },
+            }
+        }
+        Err(err) => DaemonRestartResult {
+            ok: false,
+            method: "ca_init".to_string(),
+            detail: format!("Failed launching {}: {err}", cli_bin.display()),
+        },
+    }
 }
 
 #[cfg(test)]

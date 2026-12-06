@@ -8,5 +8,8 @@ pub use app_state::{
     SettingsTab,
 };
 pub use harness_bridge::{HarnessSessionBridge, HarnessUiDelta, translate_server_frame};
-pub use live_turn::{LiveTurnEvent, LiveTurnHandle};
+pub use live_turn::{
+    AcpConfigChoice, AcpDynamicConfigOption, LiveTurnEvent, LiveTurnHandle,
+    parse_acp_config_options,
+};
 pub use mock_engine::MockStreamDelta;

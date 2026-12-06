@@ -173,12 +173,58 @@ pub(crate) fn capability_snapshot(
     let config_option_ids: Vec<String> = config_options
         .map(|opts| opts.iter().map(|o| o.id.0.to_string()).collect())
         .unwrap_or_default();
+    let config_option_details: Vec<serde_json::Value> = config_options
+        .map(|opts| opts.iter().map(sanitize_config_option).collect())
+        .unwrap_or_default();
     json!({
         "protocolVersion": raw.get("protocolVersion").cloned().unwrap_or(serde_json::Value::Null),
         "agentInfo": raw.get("agentInfo").cloned().unwrap_or(serde_json::Value::Null),
         "agentCapabilities": raw.get("agentCapabilities").cloned().unwrap_or(serde_json::Value::Null),
         "authMethods": auth_methods,
         "sessionConfigOptions": config_option_ids,
+        "sessionConfigOptionDetails": config_option_details,
+    })
+}
+
+/// Sanitizes one ACP `SessionConfigOption` (supporting both flat and grouped select options)
+/// so UIs can render live model / thought-level / mode selectors without ever leaking secrets.
+fn sanitize_config_option(opt: &SessionConfigOption) -> serde_json::Value {
+    let raw = serde_json::to_value(opt).unwrap_or_else(|_| json!({}));
+    let mut flat_choices: Vec<serde_json::Value> = Vec::new();
+    if let Some(options) = raw.get("options").and_then(serde_json::Value::as_array) {
+        for item in options {
+            if let Some(group_items) = item.get("options").and_then(serde_json::Value::as_array) {
+                let group_name = item
+                    .get("name")
+                    .or_else(|| item.get("group"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                for choice in group_items {
+                    if let Some(val) = choice.get("value").and_then(serde_json::Value::as_str) {
+                        flat_choices.push(json!({
+                            "value": val,
+                            "name": choice.get("name").and_then(serde_json::Value::as_str).unwrap_or(val),
+                            "description": choice.get("description").and_then(serde_json::Value::as_str),
+                            "group": group_name,
+                        }));
+                    }
+                }
+            } else if let Some(val) = item.get("value").and_then(serde_json::Value::as_str) {
+                flat_choices.push(json!({
+                    "value": val,
+                    "name": item.get("name").and_then(serde_json::Value::as_str).unwrap_or(val),
+                    "description": item.get("description").and_then(serde_json::Value::as_str),
+                    "group": serde_json::Value::Null,
+                }));
+            }
+        }
+    }
+    json!({
+        "id": raw.get("id").cloned().unwrap_or(serde_json::Value::Null),
+        "name": raw.get("name").cloned().unwrap_or(serde_json::Value::Null),
+        "category": raw.get("category").cloned().unwrap_or(serde_json::Value::Null),
+        "currentValue": raw.get("currentValue").cloned().unwrap_or(serde_json::Value::Null),
+        "options": flat_choices,
     })
 }
 

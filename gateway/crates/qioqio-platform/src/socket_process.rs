@@ -21,7 +21,7 @@ const CACHE_CAPACITY: usize = 512;
 const PID_CACHE_CAPACITY: usize = 512;
 const CACHE_TTL: Duration = Duration::from_secs(5);
 const PID_CACHE_TTL: Duration = Duration::from_secs(30);
-const SOCKET_SNAPSHOT_TTL: Duration = Duration::from_millis(50);
+const SOCKET_SNAPSHOT_TTL: Duration = Duration::from_millis(250);
 
 /// `MacosSocketProcessResolver` 运行期观测计数快照（测试与基准度量用）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -614,6 +614,7 @@ impl SocketProcessResolver for MacosSocketProcessResolver {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn netstat_binary() -> &'static str {
     if Path::new("/usr/sbin/netstat").exists() {
         "/usr/sbin/netstat"
@@ -630,24 +631,122 @@ fn lsof_binary() -> &'static str {
     }
 }
 
-fn probe_netstat_snapshot(self_pid: u32) -> SocketSnapshot {
+#[cfg(target_os = "linux")]
+fn probe_linux_proc_net_snapshot(self_pid: u32) -> SocketSnapshot {
+    use std::collections::HashMap;
+    use std::fs;
+
     let mut snapshot = SocketSnapshot::default();
-    let Ok(output) = Command::new(netstat_binary())
-        .args(["-anv", "-p", "tcp"])
-        .output()
-    else {
+    let mut inode_to_endpoints: HashMap<u64, Vec<(u16, u16)>> = HashMap::new();
+
+    for proc_file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(content) = fs::read_to_string(proc_file) else {
+            continue;
+        };
+        for line in content.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 || cols[3] != "01" {
+                continue;
+            }
+            let Some((_, local_hex)) = cols[1].rsplit_once(':') else {
+                continue;
+            };
+            let Some((_, rem_hex)) = cols[2].rsplit_once(':') else {
+                continue;
+            };
+            let (Ok(local_port), Ok(remote_port), Ok(inode)) = (
+                u16::from_str_radix(local_hex, 16),
+                u16::from_str_radix(rem_hex, 16),
+                cols[9].parse::<u64>(),
+            ) else {
+                continue;
+            };
+            if inode == 0 || local_port == 0 || remote_port == 0 {
+                continue;
+            }
+            inode_to_endpoints
+                .entry(inode)
+                .or_default()
+                .push((remote_port, local_port));
+        }
+    }
+
+    if inode_to_endpoints.is_empty() {
+        return snapshot;
+    }
+
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
         return snapshot;
     };
-    if !output.status.success() {
-        return snapshot;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for ((remote_port, local_port), (pid, comm_hint, active)) in
-        parse_netstat_anv_tcp_entries(&stdout, self_pid)
-    {
-        snapshot.insert_owner(remote_port, local_port, pid, comm_hint, active);
+    for entry in proc_entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == 0 || (self_pid != 0 && pid == self_pid) {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        let mut comm_cache: Option<String> = None;
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(target_str) = target.to_str() else {
+                continue;
+            };
+            let Some(inode) = target_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let Some(endpoints) = inode_to_endpoints.get(&inode) else {
+                continue;
+            };
+            let comm = comm_cache.get_or_insert_with(|| {
+                fs::read_to_string(entry.path().join("comm"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            });
+            for &(remote_port, local_port) in endpoints {
+                snapshot.insert_owner(remote_port, local_port, pid, comm.clone(), true);
+            }
+        }
     }
     snapshot
+}
+
+fn probe_netstat_snapshot(self_pid: u32) -> SocketSnapshot {
+    #[cfg(target_os = "linux")]
+    {
+        return probe_linux_proc_net_snapshot(self_pid);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut snapshot = SocketSnapshot::default();
+        let Ok(output) = Command::new(netstat_binary())
+            .args(["-anv", "-p", "tcp"])
+            .output()
+        else {
+            return snapshot;
+        };
+        if !output.status.success() {
+            return snapshot;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for ((remote_port, local_port), (pid, comm_hint, active)) in
+            parse_netstat_anv_tcp_entries(&stdout, self_pid)
+        {
+            snapshot.insert_owner(remote_port, local_port, pid, comm_hint, active);
+        }
+        snapshot
+    }
 }
 
 fn probe_lsof_snapshot_into(

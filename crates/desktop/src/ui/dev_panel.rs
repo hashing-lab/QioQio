@@ -10,6 +10,7 @@ use gpui_kit::{
 };
 
 use crate::domain::*;
+use crate::infra::config::DesktopConfig;
 use crate::infra::http_client::MockHttpMode;
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
@@ -109,68 +110,116 @@ fn render_presets_tab(
     cx: &App,
 ) -> impl IntoElement {
     let current = app_state.read(cx).store.current_preset;
+    let dev_mock = DesktopConfig::dev_mock_enabled();
+    let st_showcase = app_state.clone();
+    let st_clean = app_state.clone();
 
     v_flex()
         .w_full()
         .min_w_0()
         .gap_2()
-        .child(section_title("ONE-CLICK SCENARIO PRESETS (10)", palette))
-        .children(PresetId::ALL.into_iter().map(|preset| {
-            let active = preset == current;
-            let st = app_state.clone();
-            v_flex()
-                .id(ElementId::Name(format!("dev-preset-{preset:?}").into()))
-                .w_full()
-                .min_w_0()
-                .cursor_pointer()
-                .p_2p5()
-                .gap_0p5()
-                .rounded_lg()
-                .bg(if active {
-                    palette.accent_soft
-                } else {
-                    palette.bg_surface
-                })
-                .border_1()
-                .border_color(if active {
-                    palette.accent
-                } else {
-                    palette.border
-                })
-                .hover(|s| s.bg(palette.bg_row_hover))
-                .on_click(move |_, _, cx| {
-                    st.update(cx, |s, cx| {
-                        s.store.apply_preset(preset);
-                        cx.notify();
-                    });
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(preset.title()),
-                        )
-                        .when(active, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(palette.accent)
-                                    .child("ACTIVE"),
-                            )
-                        }),
-                )
+        .when(!dev_mock, |col| {
+            col.child(section_title("DEVELOPER MOCK DATA (LOCKED)", palette))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_xs()
                         .text_color(palette.text_muted)
-                        .child(preset.description()),
+                        .child("Launch with QIOQIO_DEV_MOCK=1 to unlock one-click Mock Showcase injection and scenario presets for UI inspection."),
                 )
-        }))
+        })
+        .when(dev_mock, |col| {
+            col.child(section_title("DEVELOPER MOCK SHOWCASE (QIOQIO_DEV_MOCK=1)", palette))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("dev-load-mock-showcase")
+                                .primary()
+                                .small()
+                                .label("Load Mock Showcase")
+                                .on_click(move |_, _, cx| {
+                                    st_showcase.update(cx, |s, cx| {
+                                        s.store.load_mock_showcase();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("dev-reset-clean")
+                                .outline()
+                                .small()
+                                .label("Reset to Clean")
+                                .on_click(move |_, _, cx| {
+                                    st_clean.update(cx, |s, cx| {
+                                        s.store.reset_to_clean_workspace();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .child(section_title("ONE-CLICK SCENARIO PRESETS (10)", palette))
+                .children(PresetId::ALL.into_iter().map(|preset| {
+                    let active = preset == current;
+                    let st = app_state.clone();
+                    v_flex()
+                        .id(ElementId::Name(format!("dev-preset-{preset:?}").into()))
+                        .w_full()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .p_2p5()
+                        .gap_0p5()
+                        .rounded_lg()
+                        .bg(if active {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_surface
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, _, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.apply_preset(preset);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(preset.title()),
+                                )
+                                .when(active, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(palette.accent)
+                                            .child("ACTIVE"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(preset.description()),
+                        )
+                }))
+        })
 }
 
 fn render_state_tab(

@@ -15,6 +15,110 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::domain::{ToolKind, ToolStatus, WorkLogEntry};
 
+/// One selectable value returned by an ACP agent's `session/new` `configOptions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpConfigChoice {
+    pub value: String,
+    pub label: String,
+    pub group: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Sanitized dynamic config option advertised by an ACP agent (e.g. `model`, `thought_level`, `mode`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpDynamicConfigOption {
+    pub id: String,
+    pub name: String,
+    pub category: Option<String>,
+    pub current_value: Option<String>,
+    pub choices: Vec<AcpConfigChoice>,
+}
+
+/// Parses sanitized `sessionConfigOptionDetails` (or raw `configOptions`) from an ACP capability snapshot.
+#[must_use]
+pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
+    let Some(arr) = caps
+        .get("sessionConfigOptionDetails")
+        .or_else(|| caps.get("configOptions"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_owned();
+        let category = item
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let current_value = item
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut choices = Vec::new();
+        if let Some(opts) = item.get("options").and_then(Value::as_array) {
+            for opt in opts {
+                if let Some(group_opts) = opt.get("options").and_then(Value::as_array) {
+                    let group = opt
+                        .get("name")
+                        .or_else(|| opt.get("group"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    for sub in group_opts {
+                        if let Some(val) = sub.get("value").and_then(Value::as_str) {
+                            choices.push(AcpConfigChoice {
+                                value: val.to_owned(),
+                                label: sub
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(val)
+                                    .to_owned(),
+                                group: group.clone(),
+                                description: sub
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            });
+                        }
+                    }
+                } else if let Some(val) = opt.get("value").and_then(Value::as_str) {
+                    choices.push(AcpConfigChoice {
+                        value: val.to_owned(),
+                        label: opt
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(val)
+                            .to_owned(),
+                        group: opt
+                            .get("group")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        description: opt
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    });
+                }
+            }
+        }
+        out.push(AcpDynamicConfigOption {
+            id: id.to_owned(),
+            name,
+            category,
+            current_value,
+            choices,
+        });
+    }
+    out
+}
+
 /// Live streaming event emitted by a real `qioqio-harness` subprocess turn.
 #[derive(Clone, Debug)]
 pub enum LiveTurnEvent {
@@ -32,6 +136,12 @@ pub enum LiveTurnEvent {
         thread_id: String,
         turn_id: String,
         entry: WorkLogEntry,
+    },
+    AcpCapabilities {
+        thread_id: String,
+        turn_id: String,
+        executor_id: String,
+        options: Vec<AcpDynamicConfigOption>,
     },
     TurnComplete {
         thread_id: String,
@@ -145,10 +255,26 @@ pub fn parse_stream_json_line(
                 },
             })
         }
+        "acp_capabilities" => {
+            let caps = val.get("capabilities")?;
+            let options = parse_acp_config_options(caps);
+            let executor_id = val
+                .get("executor_id")
+                .and_then(Value::as_str)
+                .unwrap_or("acp")
+                .to_owned();
+            Some(LiveTurnEvent::AcpCapabilities {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                executor_id,
+                options,
+            })
+        }
         "final_result" => {
             let res = val.get("result")?;
             let final_text = res
-                .get("final_response")
+                .get("final_output")
+                .or_else(|| res.get("final_response"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let tokens_in = res
@@ -202,6 +328,7 @@ pub struct LiveTurnRequest {
     pub prompt: String,
     pub model_id: Option<String>,
     pub executor: Option<String>,
+    pub session_dir: Option<PathBuf>,
     pub mock_script: Option<PathBuf>,
 }
 
@@ -218,6 +345,7 @@ pub fn spawn_live_harness_turn(
         prompt,
         model_id,
         executor,
+        session_dir,
         mock_script,
     } = req;
     let (tx, rx) = mpsc::unbounded_channel();
@@ -237,6 +365,14 @@ pub fn spawn_live_harness_turn(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some(ref sdir) = session_dir {
+            let _ = std::fs::create_dir_all(sdir);
+            cmd.arg("--session-dir").arg(sdir);
+            let existing_log = sdir.join("events.jsonl");
+            if existing_log.is_file() {
+                cmd.arg("--resume").arg(existing_log);
+            }
+        }
         if let Some(m) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--model").arg(m);
         }

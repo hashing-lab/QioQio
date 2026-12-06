@@ -8,7 +8,6 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
 
-use crate::domain::ToastLevel;
 use crate::infra::git::resolve_existing_dir;
 use crate::state::AppState;
 use crate::theme::T3Palette;
@@ -223,11 +222,7 @@ pub fn render_git_modal(
                             Button::new("git-commit-go")
                                 .primary()
                                 .small()
-                                .label(if is_real_repo {
-                                    "Commit"
-                                } else {
-                                    "Mock Commit"
-                                })
+                                .label("Commit")
                                 .on_click(move |_, window, cx| {
                                     let msg = inp_commit.read(cx).value().to_string();
                                     inp_commit.update(cx, |i, cx| i.set_value("", window, cx));
@@ -241,47 +236,17 @@ pub fn render_git_modal(
                                 .primary()
                                 .small()
                                 .icon(Icon::new(LucideIcon::GitPullRequest))
-                                .label("Create Mock PR")
+                                .label("Push & Create PR")
                                 .on_click(move |_, _, cx| {
                                     let msg = inp_pr.read(cx).value().to_string();
                                     let title = if msg.trim().is_empty() {
-                                        "feat(desktop): T3 Code GPUI workspace".to_string()
+                                        format!("feat: {branch_pr}")
                                     } else {
                                         msg
                                     };
-                                    let br = branch_pr.clone();
-                                    let (rt, client) = {
-                                        let s = &st_pr.read(cx).store;
-                                        (s.runtime.clone(), s.http_client.clone())
-                                    };
-                                    let (tx, rx) = tokio::sync::oneshot::channel();
-                                    rt.spawn(async move {
-                                        let _ = tx
-                                            .send(client.create_mock_pull_request(&br, &title).await);
-                                    });
-                                    let weak = st_pr.downgrade();
                                     st_pr.update(cx, |s, cx| {
                                         s.store.git_modal_open = false;
-                                        cx.spawn(async move |_, cx| {
-                                            if let Ok(res) = rx.await {
-                                                let _ = weak.update(cx, |s, cx| {
-                                                    match res {
-                                                        Ok(url) => s.store.push_toast(
-                                                            ToastLevel::Success,
-                                                            "Pull Request Created (Mock)",
-                                                            Some(url),
-                                                        ),
-                                                        Err(e) => s.store.push_toast(
-                                                            ToastLevel::Error,
-                                                            "PR Creation Failed",
-                                                            Some(e.to_string()),
-                                                        ),
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            }
-                                        })
-                                        .detach();
+                                        s.push_and_create_pr_live(title, cx);
                                         cx.notify();
                                     });
                                 }),

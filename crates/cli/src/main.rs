@@ -115,6 +115,36 @@ async fn run_chat_or_print(
     let piped_stdin =
         read_piped_stdin_if_requested(&run_args.prompt, run_args.positional_prompt.as_deref());
     let mut resolved = run_args.resolve_effective_prompt(piped_stdin.as_deref())?;
+    let resume_log = if let Some(ref resume_path) = args.resume {
+        let rp = qioqio_cli::interactive::history::resolve_resume_paths(
+            resume_path,
+            run_args.session_dir.as_deref(),
+            qioqio_profiles::BlackboardBackend::JsonlGit,
+        )?;
+        if run_args.session_dir.is_none() {
+            run_args.session_dir = Some(rp.session_dir);
+        }
+        Some(rp.log_path)
+    } else {
+        run_args
+            .session_dir
+            .as_deref()
+            .map(|d| d.join("events.jsonl"))
+            .filter(|p| p.is_file())
+    };
+    if let Some(log_path) = resume_log
+        && let Ok(log) = qioqio_core::JsonlTreeEventLog::open(&log_path)
+        && let Ok(Some(head)) = qioqio_core::EventLog::head(&log).await
+        && let Ok(lineage) = qioqio_core::EventLog::lineage(&log, &head).await
+    {
+        let history =
+            qioqio_cli::interactive::history::rebuild_messages_from_lineage(&lineage, &[]);
+        if !history.is_empty() {
+            resolved = qioqio_cli::interactive::history::format_external_history_prompt(
+                &history, &resolved,
+            );
+        }
+    }
     if let Some(extra) = args
         .append_system_prompt
         .as_deref()

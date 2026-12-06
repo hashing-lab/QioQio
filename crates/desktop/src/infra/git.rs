@@ -570,6 +570,178 @@ pub fn language_from_path(path: &str) -> &'static str {
     }
 }
 
+/// Normalizes a raw clone input (`owner/repo`, `https://...`, or `git@...`) into `(url, dir_name)`.
+pub fn normalize_clone_target(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a Git URL or GitHub owner/repo in the search box first".to_string());
+    }
+    let url = if trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git@")
+    {
+        trimmed.to_string()
+    } else if trimmed.split('/').count() == 2 && !trimmed.contains(char::is_whitespace) {
+        format!("https://github.com/{trimmed}.git")
+    } else {
+        return Err(format!(
+            "Unsupported Git clone target '{trimmed}' (expected https://..., git@..., or owner/repo)"
+        ));
+    };
+    let tail = url
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("repo")
+        .trim_end_matches(".git");
+    let dir_name: String = tail
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if dir_name.is_empty() || dir_name == "." || dir_name == ".." {
+        return Err("Could not derive target folder name from Git URL".to_string());
+    }
+    Ok((url, dir_name))
+}
+
+/// Clones a real remote Git repository into `dest_parent/<repo_name>` and returns its local path.
+pub fn git_clone_repo(raw_url: &str, dest_parent: &Path) -> Result<PathBuf, String> {
+    let (url, dir_name) = normalize_clone_target(raw_url)?;
+    std::fs::create_dir_all(dest_parent)
+        .map_err(|e| format!("failed creating workspace root {}: {e}", dest_parent.display()))?;
+    let dest = dest_parent.join(&dir_name);
+    if dest.exists() {
+        if dest.join(".git").exists() {
+            return Ok(dest);
+        }
+        return Err(format!("Destination {} already exists", dest.display()));
+    }
+    let out = Command::new("git")
+        .args(["clone", "--"])
+        .arg(&url)
+        .arg(&dest)
+        .output()
+        .map_err(|e| format!("failed running git clone: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "git clone failed".to_string()
+        } else {
+            stderr
+        });
+    }
+    Ok(dest)
+}
+
+/// Builds a GitHub/GitLab compare PR URL from `origin` remote URL and branch name.
+#[must_use]
+pub fn build_compare_pr_url(remote_url: &str, branch: &str, title: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let https_base = if let Some(rest) = trimmed.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        format!("https://{host}/{path}")
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@") {
+        format!("https://{rest}")
+    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    let encoded_title: String = title
+        .trim()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            b' ' => "+".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect();
+    if https_base.contains("gitlab") {
+        Some(format!(
+            "{https_base}/-/merge_requests/new?merge_request%5Bsource_branch%5D={branch}"
+        ))
+    } else if encoded_title.is_empty() {
+        Some(format!("{https_base}/compare/{branch}?expand=1"))
+    } else {
+        Some(format!(
+            "{https_base}/compare/{branch}?expand=1&title={encoded_title}"
+        ))
+    }
+}
+
+/// Result of pushing the active branch and creating (or preparing) a Pull Request.
+#[derive(Clone, Debug)]
+pub struct SmartPrOutcome {
+    pub branch: String,
+    pub url: String,
+    pub created_via_gh: bool,
+}
+
+/// Pushes the active branch to `origin`, attempts non-blocking `gh pr create` (with DBus/prompt
+/// disabled so locked Linux keyrings never hang), and falls back to the compare PR URL.
+pub fn git_push_and_smart_pr(dir: &Path, title: &str) -> Result<SmartPrOutcome, String> {
+    let branch = detect_git_branch(dir).ok_or_else(|| "Not a Git repository".to_string())?;
+    let push_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["push", "-u", "origin", &branch])
+        .output()
+        .map_err(|e| format!("failed running git push: {e}"))?;
+    if !push_out.status.success() {
+        let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git push origin {branch} failed")
+        } else {
+            stderr
+        });
+    }
+
+    let clean_title = if title.trim().is_empty() {
+        format!("feat: {branch}")
+    } else {
+        title.trim().to_string()
+    };
+
+    // Attempt `gh pr create` with locked-keyring protection (never blocks on Secret Service).
+    if let Ok(gh_out) = Command::new("gh")
+        .current_dir(dir)
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env("GH_PROMPT_DISABLED", "1")
+        .args(["pr", "create", "--title", &clean_title, "--body", "", "--head", &branch])
+        .output()
+        && gh_out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&gh_out.stdout).trim().to_string();
+        if let Some(url) = stdout.lines().find(|l| l.starts_with("http")) {
+            return Ok(SmartPrOutcome {
+                branch,
+                url: url.trim().to_string(),
+                created_via_gh: true,
+            });
+        }
+    }
+
+    // Fallback: compute compare PR URL directly from `origin` remote.
+    let remote_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .map_err(|e| format!("failed reading git origin: {e}"))?;
+    let remote_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+    let url = build_compare_pr_url(&remote_url, &branch, &clean_title).ok_or_else(|| {
+        format!("Pushed branch '{branch}', but could not derive PR URL from origin '{remote_url}'")
+    })?;
+    Ok(SmartPrOutcome {
+        branch,
+        url,
+        created_via_gh: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +872,28 @@ mod tests {
             .output()
             .expect("git diff --cached");
         assert!(String::from_utf8_lossy(&cached_after.stdout).trim().is_empty());
+    }
+
+    #[test]
+    fn normalizes_clone_targets_and_builds_compare_pr_urls() {
+        let (url, dir) = normalize_clone_target("hashing-lab/QioQio").expect("slug");
+        assert_eq!(url, "https://github.com/hashing-lab/QioQio.git");
+        assert_eq!(dir, "QioQio");
+
+        let (ssh_url, ssh_dir) =
+            normalize_clone_target("git@github.com:Jayl1n/zcode-acp.git").expect("ssh");
+        assert_eq!(ssh_url, "git@github.com:Jayl1n/zcode-acp.git");
+        assert_eq!(ssh_dir, "zcode-acp");
+
+        let compare = build_compare_pr_url(
+            "git@github.com:hashing-lab/QioQio.git",
+            "feat/v08",
+            "Release v0.8",
+        )
+        .expect("compare url");
+        assert_eq!(
+            compare,
+            "https://github.com/hashing-lab/QioQio/compare/feat/v08?expand=1&title=Release+v0.8"
+        );
     }
 }

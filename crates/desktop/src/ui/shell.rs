@@ -147,7 +147,7 @@ impl DesktopShell {
                 .placeholder("Run shell command (git status, cargo check, ls, clear)...")
         });
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search threads, actions, or mock presets...")
+            InputState::new(window, cx).placeholder("Search threads, actions, or paste Git URL...")
         });
         let commit_input = cx.new(|cx| {
             InputState::new(window, cx)

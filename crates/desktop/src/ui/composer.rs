@@ -15,7 +15,7 @@ use crate::domain::{
     sample_prs, slash_commands,
 };
 use crate::infra::service::{AcpBackendStatus, AgentBackend};
-use crate::state::{AppState, ComposerPopupKind};
+use crate::state::{AcpConfigChoice, AppState, ComposerPopupKind};
 use crate::theme::T3Palette;
 
 const CHAT_MAX_WIDTH: f32 = 736.0;
@@ -41,6 +41,7 @@ pub fn render_composer(
     let has_prompt_history = !store.prompt_history.is_empty();
     let active_backend = store.active_agent_backend;
     let acp_backends = store.local_acp_backends.clone();
+    let dynamic_acp_models = store.dynamic_acp_models_for_active_backend();
 
     let (
         is_working,
@@ -85,10 +86,16 @@ pub fn render_composer(
             )
         });
 
-    let active_model_label = catalog_models()
-        .into_iter()
-        .find(|m| m.id == model_id)
-        .map(|m| m.short_badge)
+    let active_model_label = dynamic_acp_models
+        .iter()
+        .find(|c| c.value == model_id)
+        .map(|c| c.label.clone())
+        .or_else(|| {
+            catalog_models()
+                .into_iter()
+                .find(|m| m.id == model_id)
+                .map(|m| m.short_badge)
+        })
         .unwrap_or_else(|| model_id.clone());
 
     let mode_text = match work_mode {
@@ -116,7 +123,14 @@ pub fn render_composer(
         rgb(0xffffff)
     };
 
-    let model_popover = build_model_popover(app_state, &model_id, &active_model_label, *palette);
+    let model_popover = build_model_popover(
+        app_state,
+        active_backend,
+        dynamic_acp_models,
+        &model_id,
+        &active_model_label,
+        *palette,
+    );
     let effort_popover = build_effort_popover(app_state, effort, *palette);
     let backend_popover =
         build_backend_popover(app_state, active_backend, acp_backends, *palette);
@@ -494,6 +508,8 @@ pub fn render_composer(
 /// Anchored directly above the model trigger button.
 fn build_model_popover(
     app_state: &Entity<AppState>,
+    active_backend: AgentBackend,
+    dynamic_acp_models: Vec<AcpConfigChoice>,
     active_model_id: &str,
     active_model_label: &str,
     palette: T3Palette,
@@ -515,9 +531,87 @@ fn build_model_popover(
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let models = catalog_models();
+            let has_dynamic = !dynamic_acp_models.is_empty();
             v_flex()
-                .w(px(300.0))
+                .w(px(320.0))
                 .gap_0p5()
+                .when(has_dynamic, |col| {
+                    col.child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(10.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_muted)
+                            .child(format!("Live {} Models", active_backend.short_label())),
+                    )
+                    .children(dynamic_acp_models.iter().enumerate().map(|(idx, choice)| {
+                        let selected = choice.value == active_id;
+                        let val = choice.value.clone();
+                        let st = app.clone();
+                        let pop_close = pop.clone();
+                        h_flex()
+                            .id(ElementId::Name(format!("pop-acp-mdl-{idx}").into()))
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .bg(if selected {
+                                palette.bg_row_active
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .on_click(move |_, window, cx| {
+                                let id = val.clone();
+                                st.update(cx, |s, cx| {
+                                    s.store.set_active_model(&id);
+                                    cx.notify();
+                                });
+                                pop_close.update(cx, |p, cx| p.dismiss(window, cx));
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(div().w(px(12.0)).flex_shrink_0().child(if selected {
+                                        Icon::new(LucideIcon::Check)
+                                            .size(px(12.0))
+                                            .text_color(palette.accent)
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .truncate()
+                                            .child(choice.label.clone()),
+                                    ),
+                            )
+                            .when_some(choice.group.clone(), |row, grp| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_muted)
+                                        .child(grp),
+                                )
+                            })
+                    }))
+                    .child(
+                        div()
+                            .my_1()
+                            .border_t_1()
+                            .border_color(palette.border_subtle),
+                    )
+                })
                 .children(models.into_iter().map(|m| {
                     let selected = m.id == active_id;
                     let mid = m.id.clone();

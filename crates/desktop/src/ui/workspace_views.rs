@@ -4,7 +4,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -12,6 +13,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{ThemePreference, ToastLevel, UiDensity};
+use crate::infra::config::WindowCloseBehavior;
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
 use crate::state::{AppState, IntegrationsTab, ResourcesTab, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
@@ -24,6 +26,9 @@ pub struct WorkspaceViewInputs<'a> {
     pub dry_run_model: &'a Entity<InputState>,
 }
 
+/// Mandatory hover tooltip for all vendor-prohibited / abuse-blocked proxy entries.
+pub const ANTI_ABUSE_TOOLTIP: &str = "QioQio 不支持滥用";
+
 struct ProviderTemplate {
     label: &'static str,
     id: &'static str,
@@ -31,6 +36,7 @@ struct ProviderTemplate {
     base_url: &'static str,
     protocol: &'static str,
     local: bool,
+    abuse_blocked: bool,
 }
 
 const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
@@ -41,6 +47,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.anthropic.com",
         protocol: "anthropic",
         local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "OpenAI",
@@ -49,6 +56,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.openai.com/v1",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "DeepSeek",
@@ -57,6 +65,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.deepseek.com/v1",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "Gemini",
@@ -65,6 +74,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "Ollama",
@@ -73,6 +83,7 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "http://127.0.0.1:11434/v1",
         protocol: "openai-compat",
         local: true,
+        abuse_blocked: false,
     },
     ProviderTemplate {
         label: "Custom",
@@ -81,6 +92,40 @@ const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://api.example.com/v1",
         protocol: "openai-compat",
         local: false,
+        abuse_blocked: false,
+    },
+    ProviderTemplate {
+        label: "Antigravity (Proxy)",
+        id: "antigravity-reverse-proxy",
+        name: "Antigravity Reverse Proxy",
+        base_url: "",
+        protocol: "blocked",
+        local: false,
+        abuse_blocked: true,
+    },
+];
+
+struct BlockedAbuseChannel {
+    id: &'static str,
+    title: &'static str,
+    official_reason: &'static str,
+}
+
+const BLOCKED_ABUSE_CHANNELS: &[BlockedAbuseChannel] = &[
+    BlockedAbuseChannel {
+        id: "antigravity-reverse-proxy",
+        title: "Antigravity (Reverse Proxy)",
+        official_reason: "官方明确禁止反代私有端点或复用本地 OAuth Token；合规接入请使用 Integrations → Antigravity ACP",
+    },
+    BlockedAbuseChannel {
+        id: "claude-subscription-proxy",
+        title: "Claude Subscription (OAuth Relay)",
+        official_reason: "官方明确禁止将个人订阅 OAuth 凭证反代为第三方 API 或号池；请使用 Anthropic 官方 API Key",
+    },
+    BlockedAbuseChannel {
+        id: "local-client-credential-proxy",
+        title: "Third-Party Client Credential Proxy (Cursor / ZCode / WorkBuddy)",
+        official_reason: "禁止提取第三方客户端本地加密凭证/SQLite 或伪装官方客户端头进行 API 反代",
     },
 ];
 
@@ -251,9 +296,16 @@ pub fn render_resources_view(
     let live_providers = store.live_providers.clone();
     let selected_pid = store.selected_provider_id.clone();
     let add_open = store.add_provider_open;
-    let add_tpl_idx = store
-        .add_provider_template
-        .min(PROVIDER_TEMPLATES.len().saturating_sub(1));
+    let add_tpl_idx = {
+        let clamped = store
+            .add_provider_template
+            .min(PROVIDER_TEMPLATES.len().saturating_sub(1));
+        if PROVIDER_TEMPLATES[clamped].abuse_blocked {
+            0
+        } else {
+            clamped
+        }
+    };
     let confirm_remove_pid = store.provider_confirm_remove_id.clone();
     let test_results = store.provider_test_results.clone();
     let live_subs = store.live_subscriptions.clone();
@@ -421,6 +473,25 @@ pub fn render_resources_view(
                                                         .children(
                                                             PROVIDER_TEMPLATES.iter().enumerate().map(
                                                                 |(idx, t)| {
+                                                                    if t.abuse_blocked {
+                                                                        return div()
+                                                                            .id(ElementId::Name(
+                                                                                format!("add-prov-tpl-{}", t.id).into(),
+                                                                            ))
+                                                                            .cursor_not_allowed()
+                                                                            .opacity(0.45)
+                                                                            .px_2p5()
+                                                                            .py_1()
+                                                                            .rounded_md()
+                                                                            .text_size(px(12.0))
+                                                                            .text_color(palette.text_muted)
+                                                                            .tooltip(|window, cx| {
+                                                                                Tooltip::new(ANTI_ABUSE_TOOLTIP)
+                                                                                    .build(window, cx)
+                                                                            })
+                                                                            .child(t.label)
+                                                                            .into_any_element();
+                                                                    }
                                                                     let active = idx == add_tpl_idx;
                                                                     let st_t = app_state.clone();
                                                                     let n_in = name_in.clone();
@@ -460,6 +531,7 @@ pub fn render_resources_view(
                                                                             });
                                                                         })
                                                                         .child(t.label)
+                                                                        .into_any_element()
                                                                 },
                                                             ),
                                                         ),
@@ -715,6 +787,71 @@ pub fn render_resources_view(
                                                             .text_size(px(12.0))
                                                             .text_color(palette.text_secondary)
                                                             .child(format!("{:?}", sub.auth_status)),
+                                                    )
+                                            })),
+                                    )
+                                    // Vendor-prohibited reverse-proxy / credential-relay channels (permanently disabled)
+                                    .child(
+                                        v_flex()
+                                            .pt_3()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child("Unsupported Proxy Channels"),
+                                            )
+                                            .children(BLOCKED_ABUSE_CHANNELS.iter().map(|ch| {
+                                                h_flex()
+                                                    .id(ElementId::Name(
+                                                        format!("res-blocked-channel-{}", ch.id).into(),
+                                                    ))
+                                                    .cursor_not_allowed()
+                                                    .opacity(0.55)
+                                                    .py_2p5()
+                                                    .gap_3()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(ANTI_ABUSE_TOOLTIP)
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.text_secondary)
+                                                                    .child(ch.title),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(ch.official_reason),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                Button::new(ElementId::Name(
+                                                                    format!("res-blocked-btn-{}", ch.id)
+                                                                        .into(),
+                                                                ))
+                                                                .outline()
+                                                                .small()
+                                                                .disabled(true)
+                                                                .label("Disabled"),
+                                                            ),
                                                     )
                                             })),
                                     )
@@ -2013,7 +2150,13 @@ pub fn render_integrations_view(
                                     )
                                     .into_any_element()
                             }
-                            IntegrationsTab::Browser => v_flex()
+                            IntegrationsTab::Browser => {
+                                let gw_endpoint_label = store
+                                    .http_client
+                                    .gateway_config()
+                                    .map(|ep| format!("Connected to {} · Ready for pairing", ep.base_url));
+                                let st_ext_start = app_state.clone();
+                                v_flex()
                                 .gap_4()
                                 .child(
                                     h_flex()
@@ -2025,16 +2168,45 @@ pub fn render_integrations_view(
                                             palette,
                                         ))
                                         .child(
-                                            Button::new("int-ext-refresh")
-                                                .outline()
-                                                .small()
-                                                .label("Refresh")
-                                                .on_click(move |_, _, cx| {
-                                                    st_refresh.update(cx, |s, cx| {
-                                                        s.refresh_gateway_integrations(cx);
-                                                    });
-                                                }),
+                                            h_flex()
+                                                .gap_2()
+                                                .when(gw_endpoint_label.is_none(), |row| {
+                                                    row.child(
+                                                        Button::new("int-ext-start-gw")
+                                                            .primary()
+                                                            .small()
+                                                            .label("Start qioqiod")
+                                                            .on_click(move |_, _, cx| {
+                                                                st_ext_start.update(cx, |s, cx| {
+                                                                    s.start_or_connect_qioqiod(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("int-ext-refresh")
+                                                        .outline()
+                                                        .small()
+                                                        .label("Refresh")
+                                                        .on_click(move |_, _, cx| {
+                                                            st_refresh.update(cx, |s, cx| {
+                                                                s.refresh_gateway_integrations(cx);
+                                                            });
+                                                        }),
+                                                ),
                                         ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(if gw_endpoint_label.is_some() {
+                                            palette.success
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .child(gw_endpoint_label.unwrap_or_else(|| {
+                                            "qioqiod is not connected. Start qioqiod before pairing the Chrome extension.".to_owned()
+                                        })),
                                 )
                                 .child(
                                     v_flex()
@@ -2114,7 +2286,8 @@ pub fn render_integrations_view(
                                                 )
                                         })),
                                 )
-                                .into_any_element(),
+                                .into_any_element()
+                            }
                             IntegrationsTab::Endpoints => v_flex()
                                 .gap_5()
                                 .child(flat_section_heading(
@@ -2524,6 +2697,42 @@ pub fn render_settings_view(
                                                     cx.notify();
                                                 });
                                             },
+                                        ))
+                                        .child(setting_toggle_row(
+                                            "Hide window on close",
+                                            "Keep UI process alive in background when closing the window (closing UI never stops qioqiod).",
+                                            "set-view-close-behavior",
+                                            cfg.close_behavior == WindowCloseBehavior::HideToBackground,
+                                            palette,
+                                            {
+                                                let st_close = app_state.clone();
+                                                move |v, cx| {
+                                                    st_close.update(cx, |s, cx| {
+                                                        s.store.set_close_behavior(if v {
+                                                            WindowCloseBehavior::HideToBackground
+                                                        } else {
+                                                            WindowCloseBehavior::Quit
+                                                        });
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            },
+                                        ))
+                                        .child(setting_toggle_row(
+                                            "Auto-start local qioqiod on launch",
+                                            "Automatically connect or launch the local unified daemon for multi-turn sessions and Gateway.",
+                                            "set-view-auto-daemon",
+                                            cfg.auto_start_daemon,
+                                            palette,
+                                            {
+                                                let st_auto = app_state.clone();
+                                                move |v, cx| {
+                                                    st_auto.update(cx, |s, cx| {
+                                                        s.store.set_auto_start_daemon(v);
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            },
                                         )),
                                 )
                                 .into_any_element(),
@@ -2748,6 +2957,83 @@ pub fn render_settings_view(
                                                     ),
                                             ),
                                     )
+                                    .child({
+                                        let ca_status = crate::infra::service::inspect_local_ca_status();
+                                        let ca_path_str = ca_status.cert_path.display().to_string();
+                                        let ca_path_copy = ca_path_str.clone();
+                                        let st_ca_init = app_state.clone();
+                                        let st_ca_copy = app_state.clone();
+                                        v_flex()
+                                            .py_3p5()
+                                            .gap_3()
+                                            .border_b_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_primary)
+                                                            .child("Local Gateway Root CA"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(if ca_status.initialized {
+                                                                palette.success
+                                                            } else {
+                                                                palette.text_muted
+                                                            })
+                                                            .child(if ca_status.initialized {
+                                                                format!("Initialized · {ca_path_str}")
+                                                            } else {
+                                                                format!("Not initialized · Expected at {ca_path_str}")
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("set-net-ca-init")
+                                                            .outline()
+                                                            .small()
+                                                            .label(if ca_status.initialized {
+                                                                "Verify / Re-check CA"
+                                                            } else {
+                                                                "Initialize Local CA"
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                st_ca_init.update(cx, |s, cx| {
+                                                                    s.init_local_ca(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("set-net-ca-copy")
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Copy CA Path")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        ca_path_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                st_ca_copy.update(cx, |s, cx| {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Info,
+                                                                        "CA path copied",
+                                                                        Some(ca_path_copy.clone()),
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                    })
                                     .into_any_element()
                             }
                             SettingsTab::GitWorktrees => v_flex()
@@ -3053,4 +3339,30 @@ fn theme_option(
                 .text_color(palette.text_muted)
                 .child(subtitle.to_owned()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anti_abuse_redlines_block_antigravity_reverse_proxy() {
+        assert_eq!(ANTI_ABUSE_TOOLTIP, "QioQio 不支持滥用");
+        assert!(
+            PROVIDER_TEMPLATES
+                .iter()
+                .any(|t| t.id == "antigravity-reverse-proxy" && t.abuse_blocked),
+            "Antigravity reverse-proxy template must remain disabled"
+        );
+        assert!(
+            BLOCKED_ABUSE_CHANNELS
+                .iter()
+                .any(|c| c.id == "antigravity-reverse-proxy"),
+            "Antigravity reverse-proxy must be listed in blocked channels"
+        );
+        assert!(
+            !PROVIDER_TEMPLATES[0].abuse_blocked,
+            "default provider template must remain a compliant API provider"
+        );
+    }
 }

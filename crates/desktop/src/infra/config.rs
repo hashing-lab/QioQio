@@ -9,6 +9,25 @@ use crate::domain::{
 };
 use crate::infra::http_client::GatewayEndpointConfig;
 
+/// Controls what happens when the user closes the main Desktop window.
+/// Closing the UI window NEVER terminates `qioqiod`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowCloseBehavior {
+    #[default]
+    Quit,
+    HideToBackground,
+}
+
+impl WindowCloseBehavior {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quit => "Quit UI (keep qioqiod running)",
+            Self::HideToBackground => "Hide window to background",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -32,6 +51,10 @@ pub struct DesktopConfig {
     pub dev_panel_open_on_start: bool,
     pub show_developer_tools: bool,
     pub use_in_memory_db: bool,
+    /// Window close behavior (`quit` vs `hide_to_background`); never stops `qioqiod`.
+    pub close_behavior: WindowCloseBehavior,
+    /// Automatically detect and start local `qioqiod` on desktop launch.
+    pub auto_start_daemon: bool,
     /// Optional live `qioqiod` Gateway Control API base URL (e.g. `http://127.0.0.1:18082`).
     pub gateway_base_url: Option<String>,
     /// Optional path to the `0600` Bearer token file for Gateway Control API (never stores raw secrets in TOML).
@@ -65,6 +88,8 @@ impl Default for DesktopConfig {
             dev_panel_open_on_start: false,
             show_developer_tools: false,
             use_in_memory_db: false,
+            close_behavior: WindowCloseBehavior::Quit,
+            auto_start_daemon: true,
             gateway_base_url: None,
             gateway_token_path: None,
             harness_ipc_target: None,
@@ -93,7 +118,21 @@ impl DesktopConfig {
     }
 
     pub fn default_db_path() -> PathBuf {
-        Self::desktop_home_dir().join("desktop_mock.db")
+        Self::desktop_home_dir().join("desktop.db")
+    }
+
+    /// Returns `true` only when `QIOQIO_DEV_MOCK=1|true|on|yes` is explicitly set,
+    /// unlocking developer-only Mock Showcase injection controls inside Developer Panel.
+    #[must_use]
+    pub fn dev_mock_enabled() -> bool {
+        std::env::var("QIOQIO_DEV_MOCK")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+            .unwrap_or(false)
     }
 
     /// Resolves live Gateway Control API settings by reading the Bearer token from

@@ -557,6 +557,14 @@ fn push_message_from_payload(payload: &EventPayload, rebuilt: &mut Vec<ChatMessa
         {
             rebuilt.push(ChatMessage::tool_result(call_id.clone(), tool_name.clone(), output.content.clone()));
         }
+        EventPayload::ExternalAgentOutput {
+            stream,
+            content,
+            is_final: true,
+            ..
+        } if stream == "stdout" && !content.trim().is_empty() => {
+            rebuilt.push(ChatMessage::assistant(content.clone()));
+        }
         _ => {}
     }
 }
@@ -586,7 +594,7 @@ pub fn rebuild_messages_from_lineage(lineage: &[EventEnvelope], pinned_constrain
     rebuilt
 }
 
-pub(crate) fn format_external_history_prompt(history: &[ChatMessage], prompt: &str) -> String {
+pub fn format_external_history_prompt(history: &[ChatMessage], prompt: &str) -> String {
     if history.is_empty() {
         return prompt.to_owned();
     }

@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use anyhow::Result;
-use qioqio_core::{AgentRunOutcome, LlmStreamChunk, ModelStreamUpdate, SessionState};
+use qioqio_core::{AgentRunOutcome, EventPayload, LlmStreamChunk, ModelStreamUpdate, SessionState};
 use qioqio_plugins::m10_safety_guard::{Redactor, redaction::is_sensitive_env_key};
 use qioqio_profiles::ProfileConfig;
 use serde_json::{Value, json};
@@ -79,28 +79,75 @@ impl StreamJson {
 
         let mut attempts = HashMap::new();
         observer
-            .forward(finished, &redactor, &safety_redactor, |request_id, update| {
-                let ModelStreamUpdate::Delta(chunk) = update else {
-                    *attempts.entry(request_id).or_insert(0u64) += 1;
-                    return Ok(());
-                };
-                let request = request_id.as_str();
-                let attempt = attempts.get(&request_id).copied().unwrap_or(0);
-                let line = match chunk {
-                    LlmStreamChunk::TextDelta(delta) => json!({
-                        "type": "text_delta", "request_id": request, "attempt": attempt, "delta": delta,
-                    }),
-                    LlmStreamChunk::ReasoningDelta(delta) => json!({
-                        "type": "reasoning_delta", "request_id": request, "attempt": attempt, "delta": delta,
-                    }),
-                    LlmStreamChunk::ToolCallDelta { index, call_id, name, .. } => json!({
-                        "type": "tool_call_delta", "request_id": request, "attempt": attempt,
-                        "index": index, "call_id": call_id, "name": name,
-                    }),
-                    LlmStreamChunk::Done(_) => return Ok(()),
-                };
-                write_line(&line)
-            })
+            .forward_with_persisted(
+                finished,
+                &redactor,
+                &safety_redactor,
+                |request_id, update| {
+                    let ModelStreamUpdate::Delta(chunk) = update else {
+                        *attempts.entry(request_id).or_insert(0u64) += 1;
+                        return Ok(());
+                    };
+                    let request = request_id.as_str();
+                    let attempt = attempts.get(&request_id).copied().unwrap_or(0);
+                    let line = match chunk {
+                        LlmStreamChunk::TextDelta(delta) => json!({
+                            "type": "text_delta", "request_id": request, "attempt": attempt, "delta": delta,
+                        }),
+                        LlmStreamChunk::ReasoningDelta(delta) => json!({
+                            "type": "reasoning_delta", "request_id": request, "attempt": attempt, "delta": delta,
+                        }),
+                        LlmStreamChunk::ToolCallDelta { index, call_id, name, .. } => json!({
+                            "type": "tool_call_delta", "request_id": request, "attempt": attempt,
+                            "index": index, "call_id": call_id, "name": name,
+                        }),
+                        LlmStreamChunk::Done(_) => return Ok(()),
+                    };
+                    write_line(&line)
+                },
+                |env| {
+                    if let EventPayload::ExternalAgentOutput {
+                        executor_id,
+                        stream,
+                        content,
+                        ..
+                    } = env.payload
+                    {
+                        match stream.as_str() {
+                            "stdout" if !content.is_empty() => {
+                                let delta = redactor.redact_str(&content);
+                                write_line(&json!({
+                                    "type": "text_delta",
+                                    "request_id": executor_id,
+                                    "attempt": 0,
+                                    "delta": delta,
+                                }))?;
+                            }
+                            "thought" if !content.is_empty() => {
+                                let delta = redactor.redact_str(&content);
+                                write_line(&json!({
+                                    "type": "reasoning_delta",
+                                    "request_id": executor_id,
+                                    "attempt": 0,
+                                    "delta": delta,
+                                }))?;
+                            }
+                            "capability" => {
+                                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                                    let caps = redactor.redact_value(raw_val);
+                                    write_line(&json!({
+                                        "type": "acp_capabilities",
+                                        "executor_id": executor_id,
+                                        "capabilities": caps,
+                                    }))?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+            )
             .await?;
         Ok((redactor, safety_redactor))
     }

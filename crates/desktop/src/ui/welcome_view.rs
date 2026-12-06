@@ -220,14 +220,15 @@ pub fn render_welcome_view(
                                             Button::new("welcome-acp-browse")
                                                 .outline()
                                                 .xsmall()
-                                                .label("Browse")
+                                                .label("Open Agents")
                                                 .on_click(move |_, _, cx| {
                                                     st_browse_acp.update(cx, |s, cx| {
-                                                        s.store.push_toast(
-                                                            ToastLevel::Info,
-                                                            "ACP Registry (Mock)",
-                                                            Some("12 ACP v1 external agents available".into()),
-                                                        );
+                                                        s.store.onboarding_open = false;
+                                                        s.store.primary_mode =
+                                                            crate::state::PrimaryMode::Integrations;
+                                                        s.store.integrations_tab =
+                                                            crate::state::IntegrationsTab::Agents;
+                                                        s.refresh_local_acp_backends(cx);
                                                         cx.notify();
                                                     });
                                                 }),
@@ -361,21 +362,17 @@ pub fn render_welcome_view(
                                                 .text_xs()
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_primary)
-                                                .child("Connect phone or `qioqio-daemon --ws`"),
+                                                .child("Connect local `qioqiod` background service"),
                                         ),
                                 )
                                 .child(
                                     Button::new("welcome-phone-setup")
                                         .ghost()
                                         .xsmall()
-                                        .label("Set up ⌄")
+                                        .label("Connect")
                                         .on_click(move |_, _, cx| {
                                             st_phone.update(cx, |s, cx| {
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    "Remote Daemon Pairing (Mock)",
-                                                    Some("ws://127.0.0.1:8787 ready for attach".into()),
-                                                );
+                                                s.start_or_connect_qioqiod(cx);
                                                 cx.notify();
                                             });
                                         }),
@@ -414,10 +411,11 @@ pub fn render_welcome_view(
                                 .on_click(move |_, _, cx| {
                                     st_start.update(cx, |s, cx| {
                                         s.store.onboarding_open = false;
+                                        s.refresh_local_acp_backends(cx);
                                         s.store.push_toast(
                                             ToastLevel::Success,
                                             "Workbench Ready",
-                                            Some("Mock agents & projects initialized".into()),
+                                            Some("Add a local folder or start a thread to begin.".into()),
                                         );
                                         cx.notify();
                                     });

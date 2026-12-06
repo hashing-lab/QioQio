@@ -2,12 +2,14 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
 
-use crate::domain::{PresetId, RightDockTab, ToastLevel};
+use crate::domain::{PresetId, RightDockTab};
+use crate::infra::config::DesktopConfig;
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
 
@@ -30,7 +32,6 @@ pub fn render_command_palette(
     let st_new_proj = app_state.clone();
     let st_local_dir = app_state.clone();
     let st_git_url = app_state.clone();
-    let st_github = app_state.clone();
     let st_welcome = app_state.clone();
     let st_diff = app_state.clone();
     let st_term = app_state.clone();
@@ -167,35 +168,14 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "src-git-url",
                                     LucideIcon::Link,
-                                    "Git URL",
-                                    "Clone from a remote URL",
+                                    "Clone Git URL / GitHub Repo",
+                                    "Type https://..., git@..., or owner/repo above and click to clone",
                                     palette,
                                     move |cx| {
                                         st_git_url.update(cx, |s, cx| {
+                                            let raw = s.store.command_palette_query.clone();
                                             s.store.command_palette_open = false;
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                "Clone Git URL (Mock)",
-                                                Some("Ready to clone remote repo into workspace".into()),
-                                            );
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "src-github",
-                                    LucideIcon::GitBranch,
-                                    "GitHub repository",
-                                    "Clone GitHub owner/repo",
-                                    palette,
-                                    move |cx| {
-                                        st_github.update(cx, |s, cx| {
-                                            s.store.command_palette_open = false;
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                "GitHub Repository Picker (Mock)",
-                                                None,
-                                            );
+                                            s.clone_git_repo_live(raw, cx);
                                             cx.notify();
                                         });
                                     },
@@ -264,8 +244,8 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-dev",
                                     LucideIcon::Bug,
-                                    "Toggle Developer Mock Panel",
-                                    "Switch presets, inject events, inspect SQLite/TOML/Tracing",
+                                    "Toggle Developer Panel",
+                                    "Inspect SQLite/TOML/Tracing, Gateway endpoints & live qioqiod",
                                     palette,
                                     move |cx| {
                                         st_dev.update(cx, |s, cx| {
@@ -304,7 +284,11 @@ pub fn render_command_palette(
                                         .text_size(px(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
-                                        .child("Threads & Mock Presets"),
+                                        .child(if DesktopConfig::dev_mock_enabled() {
+                                            "Threads & Dev Presets"
+                                        } else {
+                                            "Threads"
+                                        }),
                                 )
                                 .children(
                                     threads
@@ -338,32 +322,34 @@ pub fn render_command_palette(
                                             )
                                         }),
                                 )
-                                .children(
-                                    PresetId::ALL
-                                        .into_iter()
-                                        .filter(|p| {
-                                            query.is_empty()
-                                                || p.title().to_ascii_lowercase().contains(&query)
-                                        })
-                                        .take(5)
-                                        .map(|preset| {
-                                            let st = app_state.clone();
-                                            rich_row(
-                                                &format!("cp-pre-{preset:?}"),
-                                                LucideIcon::SlidersHorizontal,
-                                                preset.title(),
-                                                preset.description(),
-                                                palette,
-                                                move |cx| {
-                                                    st.update(cx, |s, cx| {
-                                                        s.store.apply_preset(preset);
-                                                        s.store.command_palette_open = false;
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            )
-                                        }),
-                                ),
+                                .when(DesktopConfig::dev_mock_enabled(), |col| {
+                                    col.children(
+                                        PresetId::ALL
+                                            .into_iter()
+                                            .filter(|p| {
+                                                query.is_empty()
+                                                    || p.title().to_ascii_lowercase().contains(&query)
+                                            })
+                                            .take(5)
+                                            .map(|preset| {
+                                                let st = app_state.clone();
+                                                rich_row(
+                                                    &format!("cp-pre-{preset:?}"),
+                                                    LucideIcon::SlidersHorizontal,
+                                                    preset.title(),
+                                                    preset.description(),
+                                                    palette,
+                                                    move |cx| {
+                                                        st.update(cx, |s, cx| {
+                                                            s.store.apply_preset(preset);
+                                                            s.store.command_palette_open = false;
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                )
+                                            }),
+                                    )
+                                }),
                         ),
                 )
                 // Signature T3 Code bottom keyboard hints footer (Image 2)
