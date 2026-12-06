@@ -1,7 +1,9 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,6 +19,7 @@ use crate::infra::markdown::{MarkdownBlock, TextSpan, parse_markdown};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::AppState;
 use crate::theme::T3Palette;
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 
 /// Official T3 Code `--chat-content-max-width: 46rem` (736px).
 const CHAT_MAX_WIDTH: f32 = 736.0;
@@ -100,6 +103,7 @@ fn compute_visible_dot_window(
 
 pub fn render_messages_timeline(
     app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
     scroll_handle: &ScrollHandle,
     palette: &T3Palette,
     _window: &mut Window,
@@ -354,6 +358,7 @@ pub fn render_messages_timeline(
                                 .mx_auto()
                                 .child(render_timeline_item(
                                     app_state,
+                                    composer_input,
                                     item,
                                     &highlighter,
                                     palette,
@@ -559,6 +564,7 @@ pub fn render_empty_hero_header(
 
 fn render_timeline_item(
     app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
     item: TimelineItem,
     highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
@@ -569,8 +575,16 @@ fn render_timeline_item(
             text,
             chips,
             timestamp,
-        } => render_user_message(app_state, &id, &text, &chips, &timestamp, palette)
-            .into_any_element(),
+        } => render_user_message(
+            app_state,
+            composer_input,
+            &id,
+            &text,
+            &chips,
+            &timestamp,
+            palette,
+        )
+        .into_any_element(),
         TimelineItem::AssistantTurn {
             id,
             model_id,
@@ -696,6 +710,7 @@ fn render_timeline_item(
 
 fn render_user_message(
     app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
     id: &str,
     text: &str,
     chips: &[ContextChip],
@@ -703,11 +718,18 @@ fn render_user_message(
     palette: &T3Palette,
 ) -> impl IntoElement {
     let copy_user = text.to_string();
+    let copy_btn_text = text.to_string();
+    let revert_msg_id = id.to_string();
     let st_copy = app_state.clone();
+    let st_copy_btn = app_state.clone();
+    let st_revert = app_state.clone();
+    let inp_revert = composer_input.clone();
+
     v_flex()
         .id(ElementId::Name(format!("usr-{id}").into()))
         .w_full()
         .items_end()
+        .gap_1()
         .child(
             v_flex()
                 .id(ElementId::Name(format!("usr-bubble-{id}").into()))
@@ -729,9 +751,13 @@ fn render_user_message(
                             .border_1()
                             .border_color(palette.border)
                             .child(
-                                Icon::new(LucideIcon::FileText)
-                                    .size(palette.icon(11.0))
-                                    .text_color(palette.accent),
+                                Icon::new(match chip.kind {
+                                    ContextChipKind::Skill => LucideIcon::Sparkles,
+                                    ContextChipKind::PullRequest => LucideIcon::GitPullRequest,
+                                    _ => LucideIcon::FileText,
+                                })
+                                .size(palette.icon(11.0))
+                                .text_color(palette.accent),
                             )
                             .child(
                                 div()
@@ -740,27 +766,25 @@ fn render_user_message(
                                     .text_color(palette.accent)
                                     .child(chip.label.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_size(palette.fs(10.0))
-                                    .text_color(palette.text_muted)
-                                    .child(chip.detail.clone()),
-                            )
+                            .when(!chip.detail.is_empty(), |r| {
+                                r.child(
+                                    div()
+                                        .text_size(palette.fs(10.0))
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(chip.detail.clone()),
+                                )
+                            })
                     })))
                 })
                 .child(
-                    div()
-                        .text_size(palette.fs(14.0))
-                        .text_color(palette.text_primary)
-                        .child(text.to_string()),
-                )
-                .child(
-                    h_flex().justify_end().child(
-                        div()
-                            .text_size(palette.fs(10.0))
-                            .text_color(palette.text_muted)
-                            .child(timestamp.to_string()),
-                    ),
+                    TextView::markdown(
+                        ElementId::Name(format!("usr-sel-{id}").into()),
+                        text.to_string(),
+                    )
+                    .selectable(true)
+                    .text_size(palette.fonts.body)
+                    .text_color(palette.text_primary),
                 )
                 .context_menu(move |menu, _, _| {
                     let msg = copy_user.clone();
@@ -777,6 +801,71 @@ fn render_user_message(
                             }),
                     )
                 }),
+        )
+        // Right-aligned user action bar: `[time] [Copy] [Revert]`
+        .child(
+            h_flex()
+                .pr_1()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .child(timestamp.to_string()),
+                )
+                .child(
+                    h_flex()
+                        .id(ElementId::Name(format!("usr-copy-btn-{id}").into()))
+                        .cursor_pointer()
+                        .size(px(24.0))
+                        .rounded_md()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .tooltip(|window, cx| Tooltip::new("Copy prompt").build(window, cx))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_btn_text.clone()));
+                            st_copy_btn.update(cx, |s, cx| {
+                                s.store.push_toast(ToastLevel::Info, "Copied message", None);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(LucideIcon::Copy)
+                                .size(palette.icon(13.5))
+                                .text_color(palette.text_muted),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id(ElementId::Name(format!("usr-revert-btn-{id}").into()))
+                        .cursor_pointer()
+                        .size(px(24.0))
+                        .rounded_md()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Revert & edit prompt").build(window, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            let mid = revert_msg_id.clone();
+                            let restored = st_revert.update(cx, |s, cx| {
+                                let res = s.store.revert_thread_to_user_message(&mid);
+                                cx.notify();
+                                res
+                            });
+                            if let Some(txt) = restored {
+                                inp_revert.update(cx, |i, cx| i.set_value(txt, window, cx));
+                            }
+                        })
+                        .child(
+                            Icon::new(LucideIcon::Undo2)
+                                .size(palette.icon(13.5))
+                                .text_color(palette.text_muted),
+                        ),
+                ),
         )
 }
 
@@ -795,10 +884,9 @@ fn render_assistant_turn(
     tokens_out: u64,
     cached_tokens: u64,
     cost_usd: f64,
-    highlighter: &SyntaxHighlighter,
+    _highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
 ) -> impl IntoElement {
-    let blocks = parse_markdown(markdown);
     let turn_id_thinking = id.to_string();
     let turn_id_wl = id.to_string();
     let st_think = app_state.clone();
@@ -910,9 +998,15 @@ fn render_assistant_turn(
                                 .pl_4()
                                 .border_l_2()
                                 .border_color(palette.border)
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_muted)
-                                .child(tb.text),
+                                .child(
+                                    TextView::markdown(
+                                        ElementId::Name(format!("think-sel-{id}").into()),
+                                        tb.text,
+                                    )
+                                    .selectable(true)
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(palette.text_muted),
+                                ),
                         )
                     }),
             )
@@ -989,13 +1083,21 @@ fn render_assistant_turn(
                     }),
             )
         })
-        // Markdown Body
+        // Selectable Markdown Body (native drag-select + Cmd/Ctrl+C via gpui-kit TextView)
         .child(
             v_flex()
                 .gap_2p5()
-                .children(blocks.into_iter().enumerate().map(|(idx, block)| {
-                    render_markdown_block(&format!("{id}-md-{idx}"), block, highlighter, palette)
-                }))
+                .when(!markdown.trim().is_empty(), |col| {
+                    col.child(
+                        TextView::markdown(
+                            ElementId::Name(format!("asst-md-{id}").into()),
+                            markdown.to_string(),
+                        )
+                        .selectable(true)
+                        .text_size(palette.fonts.body)
+                        .text_color(palette.text_primary),
+                    )
+                })
                 .when(is_streaming, |this| {
                     this.child(
                         h_flex()
@@ -1011,35 +1113,109 @@ fn render_assistant_turn(
                     )
                 }),
         )
-        // Quiet Turn Metadata Footer
-        .child(
+        // Assistant Action Bar (Left: `[Copy] [Fork] · elapsed/time`, Right: brand icon + model + tokens)
+        .child({
+            let st_cp = app_state.clone();
+            let st_fork = app_state.clone();
+            let fork_turn_id = id.to_string();
+            let elapsed_label = if duration_ms >= 1000 {
+                format!("{:.1}s", duration_ms as f64 / 1000.0)
+            } else if is_streaming {
+                "streaming".to_owned()
+            } else {
+                "just now".to_owned()
+            };
+            let brand = BrandIcon::for_provider_or_model(model_id);
+            let has_tokens = tokens_in > 0 || tokens_out > 0;
             h_flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2()
-                        .text_size(palette.fs(11.0))
-                        .text_color(palette.text_muted)
-                        .child(model_id.to_string())
-                        .child(format!("{:.1}s", duration_ms as f64 / 1000.0))
-                        .child(format!(
-                            "{tokens_in} in · {tokens_out} out ({cached_tokens} cached)"
-                        ))
-                        .child(format!("${cost_usd:.3}")),
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .id(ElementId::Name(format!("copy-turn-{id}").into()))
+                                .cursor_pointer()
+                                .size(px(26.0))
+                                .rounded_md()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Copy response").build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    st_cp.update(cx, |s, cx| {
+                                        s.store.push_toast(
+                                            ToastLevel::Info,
+                                            "Copied response",
+                                            None,
+                                        );
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Copy)
+                                        .size(palette.icon(14.0))
+                                        .text_color(palette.text_muted),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id(ElementId::Name(format!("fork-turn-{id}").into()))
+                                .cursor_pointer()
+                                .size(px(26.0))
+                                .rounded_md()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Fork thread from this reply").build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let tid = fork_turn_id.clone();
+                                    st_fork.update(cx, |s, cx| {
+                                        s.store.fork_thread_at_item(&tid);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::GitFork)
+                                        .size(palette.icon(14.0))
+                                        .text_color(palette.text_muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl_1()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(elapsed_label),
+                        ),
                 )
                 .child(
-                    Button::new(ElementId::Name(format!("copy-turn-{id}").into()))
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(LucideIcon::Copy))
-                        .label("Copy")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .child(render_brand_icon(brand, palette.icon(12.5), palette))
+                        .child(model_id.to_string())
+                        .when(has_tokens, |row| {
+                            row.child(format!("· {tokens_in} in · {tokens_out} out"))
+                                .when(cached_tokens > 0, |r| {
+                                    r.child(format!("({cached_tokens} cached)"))
+                                })
+                                .when(cost_usd > 0.0, |r| r.child(format!("· ${cost_usd:.3}")))
                         }),
-                ),
-        )
+                )
+        })
 }
 
 fn render_work_log_row(

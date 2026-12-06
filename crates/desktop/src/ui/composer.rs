@@ -1,8 +1,10 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::ProgressCircle;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -16,21 +18,23 @@ use crate::domain::{
 };
 use crate::infra::config::DesktopConfig;
 use crate::infra::service::{AcpBackendStatus, AgentBackend};
-use crate::state::{AcpConfigChoice, AppState, ComposerPopupKind};
+use crate::state::{AcpConfigChoice, AppState, ComposerPopupKind, PrimaryMode, ResourcesTab};
 use crate::theme::T3Palette;
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 
 const CHAT_MAX_WIDTH: f32 = 736.0;
 
-/// Mac T3 Code-inspired `ChatComposer` (Images 3, 5, 6, 7):
+/// Unified ChatComposer:
 /// - `rounded-2xl` raised card (`max-w-[736px]`)
-/// - Inside bottom-left: native OS file picker (`📎`)
-/// - Inside bottom-right: anchored `Model ⌄` + `Effort ⌄` + circular `ProgressCircle` ctx ring
+/// - Inside bottom-left: `+` file attach button + Codex-style Permission Mode switcher (`Supervised / Plan / Full access`) + history recall
+/// - Inside bottom-right: unified `[BrandIcon] Model · Effort ⌄` picker + circular `ProgressCircle` ctx ring
 ///   + single circular action button (red `■` Stop while working, `↑` Send when idle)
 /// - Below card: clean borderless metadata bar (`Current checkout / Worktree` on left,
-///   `⎇ branch` + anchored `Supervised / Plan / Full access ⌄` on right)
+///   `⎇ branch` + clean LobeHub-branded Agent selector on right)
 pub fn render_composer(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
+    model_search_input: &Entity<InputState>,
     palette: &T3Palette,
     _window: &mut Window,
     cx: &App,
@@ -43,6 +47,7 @@ pub fn render_composer(
     let active_backend = store.active_agent_backend;
     let acp_backends = store.local_acp_backends.clone();
     let dynamic_acp_models = store.dynamic_acp_models_for_active_backend();
+    let live_catalog = store.live_model_catalog.clone();
 
     let (
         is_working,
@@ -92,6 +97,18 @@ pub fn render_composer(
         .find(|c| c.value == model_id)
         .map(|c| c.label.clone())
         .or_else(|| {
+            live_catalog
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| {
+                    if m.label.trim().is_empty() {
+                        m.id.clone()
+                    } else {
+                        m.label.clone()
+                    }
+                })
+        })
+        .or_else(|| {
             catalog_models()
                 .into_iter()
                 .find(|m| m.id == model_id)
@@ -126,13 +143,15 @@ pub fn render_composer(
 
     let model_popover = build_model_popover(
         app_state,
+        model_search_input,
         active_backend,
         dynamic_acp_models,
+        live_catalog,
         &model_id,
         &active_model_label,
+        effort,
         *palette,
     );
-    let effort_popover = build_effort_popover(app_state, effort, *palette);
     let backend_popover =
         build_backend_popover(app_state, active_backend, acp_backends, *palette);
     let mode_popover = build_mode_popover(app_state, work_mode, mode_text, *palette);
@@ -294,7 +313,8 @@ pub fn render_composer(
                                 .appearance(false)
                                 .bordered(false),
                         )
-                        // Mac T3 Code internal footer: Left = Paperclip, Right = Model + Effort + Ctx Ring + Send/Stop
+                        // Internal footer: Left = `+` attach + Codex-style Permission Switcher + History,
+                        // Right = unified `[Brand] Model · Effort` picker + Ctx Ring + Send/Stop
                         .child(
                             h_flex()
                                 .items_center()
@@ -303,12 +323,12 @@ pub fn render_composer(
                                 .child(
                                     h_flex()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(
                                             Button::new("cmp-attach-btn")
                                                 .ghost()
                                                 .small()
-                                                .icon(Icon::new(LucideIcon::Paperclip))
+                                                .icon(Icon::new(LucideIcon::Plus))
                                                 .tooltip("Attach files from file browser")
                                                 .on_click(move |_, _, cx| {
                                                     let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -366,6 +386,7 @@ pub fn render_composer(
                                                     .detach();
                                                 }),
                                         )
+                                        .child(mode_popover)
                                         .when(has_prompt_history, |row| {
                                             row.child(
                                                 Button::new("cmp-history-prev")
@@ -391,9 +412,8 @@ pub fn render_composer(
                                         .items_center()
                                         .gap_1()
                                         .child(model_popover)
-                                        .child(effort_popover)
                                         .child(ctx_ring_popover)
-                                        // Single primary circular button: vibrant red Stop when working, crisp Send when idle (Image 6)
+                                        // Single primary circular button: vibrant red Stop when working, crisp Send when idle
                                         .child(if is_working {
                                             div()
                                                 .id("cmp-stop-circle")
@@ -448,7 +468,7 @@ pub fn render_composer(
                                 ),
                         ),
                 )
-                // Clean borderless T3 Code metadata bar below composer (Images 3 & 5)
+                // Clean borderless metadata bar below composer: Left = Workspace mode, Right = Branch + Agent
                 .child(
                     h_flex()
                         .px_2()
@@ -506,133 +526,233 @@ pub fn render_composer(
                                                 .child(branch_label),
                                         ),
                                 )
-                                .child(backend_popover)
-                                .child(mode_popover),
+                                .child(backend_popover),
                         ),
                 ),
         )
 }
 
-/// Anchored directly above the model trigger button.
+#[derive(Clone)]
+struct PickerModelRow {
+    id: String,
+    label: String,
+    subtitle: String,
+    provider_key: &'static str,
+    brand: BrandIcon,
+    is_live_acp: bool,
+}
+
+fn provider_filter_key(brand: BrandIcon) -> &'static str {
+    match brand {
+        BrandIcon::Claude | BrandIcon::Anthropic => "claude",
+        BrandIcon::OpenAi => "openai",
+        BrandIcon::Zhipu => "zhipu",
+        BrandIcon::DeepSeek => "deepseek",
+        BrandIcon::Gemini | BrandIcon::Antigravity => "gemini",
+        BrandIcon::OpenRouter => "openrouter",
+        _ => "other",
+    }
+}
+
+/// Redesigned unified Model + Reasoning Picker synthesizing provider rail, live search,
+/// rich model metadata (ACP live + Gateway catalog + built-in), reasoning effort, and M6 routing.
+#[allow(clippy::too_many_arguments)]
 fn build_model_popover(
     app_state: &Entity<AppState>,
+    model_search_input: &Entity<InputState>,
     active_backend: AgentBackend,
     dynamic_acp_models: Vec<AcpConfigChoice>,
+    live_catalog: Vec<qioqio_contract::api::Model>,
     active_model_id: &str,
     active_model_label: &str,
+    current_effort: ReasoningEffort,
     palette: T3Palette,
 ) -> Popover {
     let active_id = active_model_id.to_string();
     let app = app_state.clone();
+    let search_in = model_search_input.clone();
+    let trigger_brand = BrandIcon::for_provider_or_model(active_model_id);
+    let trigger_label = active_model_label.to_string();
+    let trigger_effort = current_effort.label();
+
+    let trigger_btn = Button::new("cmp-model-btn")
+        .ghost()
+        .small()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(render_brand_icon(trigger_brand, palette.icon(14.5), &palette))
+                .child(
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(trigger_label),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.text_muted)
+                        .child(trigger_effort),
+                )
+                .child(
+                    Icon::new(LucideIcon::ChevronDown)
+                        .size(palette.icon(12.0))
+                        .text_color(palette.text_muted),
+                ),
+        );
 
     Popover::new("cmp-model-popover")
         .anchor(Anchor::BottomRight)
         .offset(px(6.0))
-        .p_1()
-        .trigger(
-            Button::new("cmp-model-btn")
-                .ghost()
-                .small()
-                .icon(Icon::new(LucideIcon::Bot))
-                .label(active_model_label.to_string()),
-        )
+        .p_0()
+        .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
-            let models = catalog_models();
-            let has_dynamic = !dynamic_acp_models.is_empty();
-            v_flex()
-                .w(px(320.0))
-                .gap_0p5()
-                .when(has_dynamic, |col| {
-                    col.child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .text_size(palette.fs(10.5))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_muted)
-                            .child(format!("Live {} Models", active_backend.short_label())),
-                    )
-                    .children(dynamic_acp_models.iter().enumerate().map(|(idx, choice)| {
-                        let selected = choice.value == active_id;
-                        let val = choice.value.clone();
-                        let st = app.clone();
-                        let pop_close = pop.clone();
-                        h_flex()
-                            .id(ElementId::Name(format!("pop-acp-mdl-{idx}").into()))
-                            .cursor_pointer()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .bg(if selected {
-                                palette.bg_row_active
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| s.bg(palette.bg_row_hover))
-                            .on_click(move |_, window, cx| {
-                                let id = val.clone();
-                                st.update(cx, |s, cx| {
-                                    s.store.set_active_model(&id);
-                                    cx.notify();
-                                });
-                                pop_close.update(cx, |p, cx| p.dismiss(window, cx));
-                            })
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(div().w(px(12.0)).flex_shrink_0().child(if selected {
-                                        Icon::new(LucideIcon::Check)
-                                            .size(palette.icon(12.0))
-                                            .text_color(palette.accent)
-                                            .into_any_element()
-                                    } else {
-                                        div().into_any_element()
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.xs)
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(choice.label.clone()),
-                                    ),
-                            )
-                            .when_some(choice.group.clone(), |row, grp| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(palette.fs(10.5))
-                                        .text_color(palette.text_muted)
-                                        .child(grp),
-                                )
-                            })
-                    }))
-                    .child(
-                        div()
-                            .my_1()
-                            .border_t_1()
-                            .border_color(palette.border_subtle),
-                    )
+            let store_snap = &app.read(cx).store;
+            let query = store_snap.model_picker_query.trim().to_ascii_lowercase();
+            let selected_provider = store_snap.model_picker_provider.clone();
+            let cur_effort = store_snap
+                .active_thread()
+                .map(|t| t.reasoning_effort)
+                .unwrap_or(current_effort);
+            let cur_adaptive = store_snap.config.adaptive_plugin_routing;
+
+            // Assemble unified deduplicated list: Live ACP -> Gateway Catalog -> Built-in
+            let mut seen = std::collections::HashSet::new();
+            let mut rows: Vec<PickerModelRow> = Vec::new();
+
+            for choice in &dynamic_acp_models {
+                if seen.insert(choice.value.clone()) {
+                    let hint = choice.group.as_deref().unwrap_or(&choice.value);
+                    let brand = BrandIcon::for_provider_or_model(&format!(
+                        "{} {} {}",
+                        choice.label, choice.value, hint
+                    ));
+                    let subtitle = match &choice.group {
+                        Some(grp) if !grp.trim().is_empty() => {
+                            format!("{grp} · {}", choice.value)
+                        }
+                        _ => format!("{} · {}", active_backend.short_label(), choice.value),
+                    };
+                    rows.push(PickerModelRow {
+                        id: choice.value.clone(),
+                        label: choice.label.clone(),
+                        subtitle,
+                        provider_key: provider_filter_key(brand),
+                        brand,
+                        is_live_acp: true,
+                    });
+                }
+            }
+
+            for m in &live_catalog {
+                if seen.insert(m.id.clone()) {
+                    let prov_str = if m.providers.is_empty() {
+                        "Gateway".to_owned()
+                    } else {
+                        m.providers.join(", ")
+                    };
+                    let brand =
+                        BrandIcon::for_provider_or_model(&format!("{} {}", m.id, prov_str));
+                    let label = if m.label.trim().is_empty() {
+                        m.id.clone()
+                    } else {
+                        m.label.clone()
+                    };
+                    let subtitle = if m.context.trim().is_empty() {
+                        format!("{prov_str} · {}", m.id)
+                    } else {
+                        format!("{prov_str} · {} · {}", m.id, m.context.trim())
+                    };
+                    rows.push(PickerModelRow {
+                        id: m.id.clone(),
+                        label,
+                        subtitle,
+                        provider_key: provider_filter_key(brand),
+                        brand,
+                        is_live_acp: false,
+                    });
+                }
+            }
+
+            for m in catalog_models() {
+                if seen.insert(m.id.clone()) {
+                    let brand =
+                        BrandIcon::for_provider_or_model(&format!("{} {}", m.id, m.provider));
+                    let ctx_label = if m.context_limit >= 1_000_000 {
+                        format!("{}M", m.context_limit / 1_000_000)
+                    } else {
+                        format!("{}k", m.context_limit / 1_000)
+                    };
+                    rows.push(PickerModelRow {
+                        id: m.id.clone(),
+                        label: m.display_name,
+                        subtitle: format!("{} · {} · {}", m.provider, m.id, ctx_label),
+                        provider_key: provider_filter_key(brand),
+                        brand,
+                        is_live_acp: false,
+                    });
+                }
+            }
+
+            let filtered: Vec<PickerModelRow> = rows
+                .into_iter()
+                .filter(|r| {
+                    let prov_ok = match selected_provider.as_deref() {
+                        None => true,
+                        Some(p) => r.provider_key == p,
+                    };
+                    let q_ok = query.is_empty()
+                        || r.label.to_ascii_lowercase().contains(&query)
+                        || r.id.to_ascii_lowercase().contains(&query)
+                        || r.subtitle.to_ascii_lowercase().contains(&query);
+                    prov_ok && q_ok
                 })
-                .children(models.into_iter().map(|m| {
-                    let selected = m.id == active_id;
-                    let mid = m.id.clone();
+                .collect();
+
+            let live_rows: Vec<PickerModelRow> =
+                filtered.iter().filter(|r| r.is_live_acp).cloned().collect();
+            let catalog_rows: Vec<PickerModelRow> = filtered
+                .iter()
+                .filter(|r| !r.is_live_acp)
+                .cloned()
+                .collect();
+            let total_shown = filtered.len();
+
+            let rail_providers: &[(&str, &str, BrandIcon)] = &[
+                ("claude", "Anthropic / Claude", BrandIcon::Claude),
+                ("openai", "OpenAI / Codex", BrandIcon::OpenAi),
+                ("zhipu", "Zhipu GLM", BrandIcon::Zhipu),
+                ("deepseek", "DeepSeek", BrandIcon::DeepSeek),
+                ("gemini", "Google Gemini", BrandIcon::Gemini),
+                ("openrouter", "OpenRouter", BrandIcon::OpenRouter),
+            ];
+
+            let st_all = app.clone();
+            let st_clear = app.clone();
+            let search_clear = search_in.clone();
+            let st_settings = app.clone();
+            let pop_settings = pop.clone();
+            let st_std = app.clone();
+            let st_adapt = app.clone();
+
+            let render_model_row =
+                |idx: usize, prefix: &'static str, row: PickerModelRow| {
+                    let selected = row.id == active_id;
+                    let mid = row.id.clone();
                     let st = app.clone();
                     let pop_close = pop.clone();
                     h_flex()
-                        .id(ElementId::Name(format!("pop-mdl-{}", m.id).into()))
+                        .id(ElementId::Name(format!("{prefix}-{idx}").into()))
                         .cursor_pointer()
                         .px_2p5()
                         .py_1p5()
-                        .rounded_md()
+                        .rounded_lg()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .bg(if selected {
                             palette.bg_row_active
                         } else {
@@ -651,39 +771,482 @@ fn build_model_popover(
                             h_flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().w(px(12.0)).child(if selected {
-                                    Icon::new(LucideIcon::Check)
-                                        .size(palette.icon(12.0))
-                                        .text_color(palette.accent)
-                                        .into_any_element()
+                                .flex_1()
+                                .min_w_0()
+                                .child(render_brand_icon(row.brand, palette.icon(16.0), &palette))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.sm)
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .truncate()
+                                                .child(row.label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fs(11.0))
+                                                .text_color(palette.text_muted)
+                                                .truncate()
+                                                .child(row.subtitle),
+                                        ),
+                                ),
+                        )
+                        .when(selected, |r| {
+                            r.child(
+                                Icon::new(LucideIcon::Check)
+                                    .size(palette.icon(13.5))
+                                    .text_color(palette.accent),
+                            )
+                        })
+                };
+
+            h_flex()
+                .w(px(576.0))
+                .h(px(348.0))
+                .items_stretch()
+                .overflow_hidden()
+                .rounded_xl()
+                // Column 1: Compact Provider Brand Rail
+                .child(
+                    v_flex()
+                        .w(px(46.0))
+                        .flex_shrink_0()
+                        .py_2()
+                        .gap_1()
+                        .items_center()
+                        .border_r_1()
+                        .border_color(palette.border_subtle)
+                        .bg(palette.bg_surface_elevated)
+                        .child(
+                            h_flex()
+                                .id("mdl-rail-all")
+                                .cursor_pointer()
+                                .size(px(32.0))
+                                .rounded_lg()
+                                .items_center()
+                                .justify_center()
+                                .bg(if selected_provider.is_none() {
+                                    palette.bg_row_active
                                 } else {
-                                    div().into_any_element()
-                                }))
+                                    gpui_kit::transparent_black()
+                                })
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .tooltip(|window, cx| Tooltip::new("All providers").build(window, cx))
+                                .on_click(move |_, _, cx| {
+                                    st_all.update(cx, |s, cx| {
+                                        s.store.model_picker_provider = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Star)
+                                        .size(palette.icon(15.0))
+                                        .text_color(if selected_provider.is_none() {
+                                            palette.accent
+                                        } else {
+                                            palette.text_muted
+                                        }),
+                                ),
+                        )
+                        .children(rail_providers.iter().map(|(key, tip, brand)| {
+                            let is_active = selected_provider.as_deref() == Some(*key);
+                            let st_p = app.clone();
+                            let k = (*key).to_string();
+                            h_flex()
+                                .id(ElementId::Name(format!("mdl-rail-{key}").into()))
+                                .cursor_pointer()
+                                .size(px(32.0))
+                                .rounded_lg()
+                                .items_center()
+                                .justify_center()
+                                .bg(if is_active {
+                                    palette.bg_row_active
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .tooltip({
+                                    let tip_str = *tip;
+                                    move |window, cx| Tooltip::new(tip_str).build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let next = k.clone();
+                                    st_p.update(cx, |s, cx| {
+                                        if s.store.model_picker_provider.as_deref() == Some(next.as_str()) {
+                                            s.store.model_picker_provider = None;
+                                        } else {
+                                            s.store.model_picker_provider = Some(next);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(render_brand_icon(*brand, palette.icon(16.0), &palette))
+                        })),
+                )
+                // Column 2: Searchable Model Catalog
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .border_r_1()
+                        .border_color(palette.border_subtle)
+                        // Search box
+                        .child(
+                            h_flex()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_1p5()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    Icon::new(LucideIcon::Search)
+                                        .size(palette.icon(13.5))
+                                        .text_color(palette.text_muted),
+                                )
                                 .child(
                                     div()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .child(m.display_name),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            Input::new(&search_in)
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .small(),
+                                        ),
                                 )
+                                .when(!query.is_empty(), |bar| {
+                                    bar.child(
+                                        h_flex()
+                                            .id("mdl-search-clear")
+                                            .cursor_pointer()
+                                            .size(px(20.0))
+                                            .rounded_md()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(palette.bg_row_hover))
+                                            .on_click(move |_, window, cx| {
+                                                search_clear.update(cx, |i, cx| {
+                                                    i.set_value("", window, cx);
+                                                });
+                                                st_clear.update(cx, |s, cx| {
+                                                    s.store.model_picker_query.clear();
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                Icon::new(LucideIcon::X)
+                                                    .size(palette.icon(11.5))
+                                                    .text_color(palette.text_muted),
+                                            ),
+                                    )
+                                }),
+                        )
+                        // Scrollable model list
+                        .child(
+                            v_flex()
+                                .id("mdl-picker-list-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .p_1p5()
+                                .gap_0p5()
+                                .when(!live_rows.is_empty(), |col| {
+                                    col.child(
+                                        h_flex()
+                                            .px_2p5()
+                                            .py_1()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(palette.success),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(palette.fs(10.5))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!(
+                                                        "Live {} Models",
+                                                        active_backend.short_label()
+                                                    )),
+                                            ),
+                                    )
+                                    .children(live_rows.into_iter().enumerate().map(|(i, r)| {
+                                        render_model_row(i, "pop-acp-mdl", r)
+                                    }))
+                                    .when(!catalog_rows.is_empty(), |c| {
+                                        c.child(
+                                            div()
+                                                .my_1()
+                                                .border_t_1()
+                                                .border_color(palette.border_subtle),
+                                        )
+                                    })
+                                })
+                                .children(catalog_rows.into_iter().enumerate().map(|(i, r)| {
+                                    render_model_row(i, "pop-cat-mdl", r)
+                                }))
+                                .when(total_shown == 0, |col| {
+                                    col.child(
+                                        div()
+                                            .px_3()
+                                            .py_6()
+                                            .text_center()
+                                            .text_size(palette.fonts.xs)
+                                            .text_color(palette.text_muted)
+                                            .child("No models match your filter"),
+                                    )
+                                }),
+                        )
+                        // Footer with provider settings link
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_1p5()
+                                .items_center()
+                                .justify_between()
+                                .border_t_1()
+                                .border_color(palette.border_subtle)
                                 .child(
                                     div()
                                         .text_size(palette.fs(11.0))
                                         .text_color(palette.text_muted)
-                                        .child(m.provider),
+                                        .child(format!("{total_shown} models")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .id("mdl-provider-settings")
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                        .on_click(move |_, window, cx| {
+                                            st_settings.update(cx, |s, cx| {
+                                                s.store.primary_mode = PrimaryMode::Resources;
+                                                s.store.resources_tab = ResourcesTab::Providers;
+                                                cx.notify();
+                                            });
+                                            pop_settings.update(cx, |p, cx| p.dismiss(window, cx));
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(palette.fs(11.5))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child("Provider settings"),
+                                        )
+                                        .child(
+                                            Icon::new(LucideIcon::ArrowRight)
+                                                .size(palette.icon(11.5))
+                                                .text_color(palette.text_muted),
+                                        ),
+                                ),
+                        ),
+                )
+                // Column 3: Reasoning Effort & M6 Adaptive Routing
+                .child(
+                    v_flex()
+                        .w(px(164.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(
+                            h_flex()
+                                .px_3()
+                                .py_2()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_muted)
+                                        .child("Reasoning"),
                                 ),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fs(10.5))
-                                .text_color(palette.text_muted)
-                                .child(format!("{}k", m.context_limit / 1000)),
+                            v_flex()
+                                .p_1p5()
+                                .gap_0p5()
+                                .children(ReasoningEffort::ALL.into_iter().map(|eff| {
+                                    let selected = eff == cur_effort;
+                                    let is_default = eff == ReasoningEffort::High;
+                                    let st = app.clone();
+                                    h_flex()
+                                        .id(ElementId::Name(format!("pop-eff-{eff:?}").into()))
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_lg()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(if selected {
+                                            palette.bg_row_active
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                        .on_click(move |_, _, cx| {
+                                            st.update(cx, |s, cx| {
+                                                s.store.set_active_reasoning_effort(eff);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.sm)
+                                                .font_weight(if selected {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(palette.text_primary)
+                                                .child(eff.label()),
+                                        )
+                                        .child(if selected {
+                                            Icon::new(LucideIcon::Check)
+                                                .size(palette.icon(13.0))
+                                                .text_color(palette.accent)
+                                                .into_any_element()
+                                        } else if is_default {
+                                            div()
+                                                .text_size(palette.fs(10.5))
+                                                .text_color(palette.text_muted)
+                                                .child("Default")
+                                                .into_any_element()
+                                        } else {
+                                            div().into_any_element()
+                                        })
+                                })),
                         )
-                }))
+                        // Bottom M6 Routing Segmented Toggle (Standard / Adaptive)
+                        .child(
+                            v_flex()
+                                .mt_auto()
+                                .p_2()
+                                .gap_1p5()
+                                .border_t_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .text_size(palette.fs(10.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted)
+                                        .child("Routing"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .p(px(2.0))
+                                        .rounded_lg()
+                                        .bg(palette.bg_surface_elevated)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .gap(px(2.0))
+                                        .child(
+                                            h_flex()
+                                                .id("mdl-route-standard")
+                                                .flex_1()
+                                                .cursor_pointer()
+                                                .py_1()
+                                                .rounded_md()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(if !cur_adaptive {
+                                                    palette.bg_surface
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    st_std.update(cx, |s, cx| {
+                                                        s.store.set_adaptive_plugin_routing(false);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(11.0))
+                                                        .font_weight(if !cur_adaptive {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if !cur_adaptive {
+                                                            palette.text_primary
+                                                        } else {
+                                                            palette.text_muted
+                                                        })
+                                                        .child("Standard"),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("mdl-route-adaptive")
+                                                .flex_1()
+                                                .cursor_pointer()
+                                                .py_1()
+                                                .gap(px(3.0))
+                                                .rounded_md()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(if cur_adaptive {
+                                                    palette.bg_surface
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    st_adapt.update(cx, |s, cx| {
+                                                        s.store.set_adaptive_plugin_routing(true);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .child(
+                                                    Icon::new(LucideIcon::Zap)
+                                                        .size(palette.icon(10.5))
+                                                        .text_color(if cur_adaptive {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.text_muted
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(11.0))
+                                                        .font_weight(if cur_adaptive {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if cur_adaptive {
+                                                            palette.text_primary
+                                                        } else {
+                                                            palette.text_muted
+                                                        })
+                                                        .child("Adaptive"),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
         })
 }
 
-/// Anchored directly above the reasoning effort trigger button.
+/// Clean LobeHub-branded Agent selector: shows ONLY the brand icon + clean agent name
+/// (e.g. `Antigravity`, `Claude Code`, `Codex`, `ZCode`, `Pi`, `QioQio`), with no command subtitle.
 fn build_backend_popover(
     app_state: &Entity<AppState>,
     current: AgentBackend,
@@ -691,16 +1254,30 @@ fn build_backend_popover(
     palette: T3Palette,
 ) -> Popover {
     let app = app_state.clone();
+    let current_brand = BrandIcon::for_agent_backend(current);
+
+    let trigger_btn = Button::new("cmp-backend-btn")
+        .ghost()
+        .xsmall()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(render_brand_icon(current_brand, palette.icon(13.0), &palette))
+                .child(
+                    div()
+                        .text_size(palette.fs(12.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child(current.short_label()),
+                ),
+        );
+
     Popover::new("cmp-backend-popover")
         .anchor(Anchor::BottomRight)
         .offset(px(6.0))
         .p_1()
-        .trigger(
-            Button::new("cmp-backend-btn")
-                .ghost()
-                .xsmall()
-                .label(current.short_label()),
-        )
+        .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let list = if statuses.is_empty() {
@@ -717,26 +1294,27 @@ fn build_backend_popover(
                 statuses.clone()
             };
             v_flex()
-                .w(px(290.0))
+                .w(px(210.0))
                 .gap_0p5()
                 .children(list.into_iter().map(|st_item| {
                     let b = st_item.backend;
                     let selected = b == current;
                     let st = app.clone();
                     let pop_close = pop.clone();
-                    let (dot_color, badge_txt) = if st_item.installed {
-                        (palette.success, "Ready")
+                    let dot_color = if st_item.installed {
+                        palette.success
                     } else if st_item.via_npx_fallback {
-                        (palette.warning, "npx")
+                        palette.warning
                     } else {
-                        (palette.text_muted, "Not found")
+                        palette.text_muted
                     };
+                    let brand = BrandIcon::for_agent_backend(b);
                     h_flex()
                         .id(ElementId::Name(format!("pop-backend-{b:?}").into()))
                         .cursor_pointer()
                         .px_2p5()
                         .py_1p5()
-                        .rounded_md()
+                        .rounded_lg()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -751,127 +1329,53 @@ fn build_backend_popover(
                                 s.store.active_agent_backend = b;
                                 s.store.push_toast(
                                     ToastLevel::Info,
-                                    format!("Execution backend -> {}", b.display_name()),
-                                    Some(b.command_summary().to_string()),
+                                    format!("Agent -> {}", b.display_name()),
+                                    None,
                                 );
                                 cx.notify();
                             });
                             pop_close.update(cx, |p, cx| p.dismiss(window, cx));
                         })
                         .child(
-                            v_flex()
-                                .flex_1()
+                            h_flex()
+                                .items_center()
+                                .gap_2()
                                 .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(dot_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.xs)
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(palette.text_primary)
-                                                .child(b.display_name()),
-                                        ),
-                                )
+                                .child(render_brand_icon(brand, palette.icon(15.0), &palette))
                                 .child(
                                     div()
-                                        .pl_3()
-                                        .text_size(palette.fs(10.5))
-                                        .text_color(palette.text_muted)
+                                        .text_size(palette.fonts.sm)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
                                         .truncate()
-                                        .child(b.command_summary()),
+                                        .child(b.display_name()),
                                 ),
                         )
                         .child(
-                            div()
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
                                 .flex_shrink_0()
-                                .text_size(palette.fs(10.5))
-                                .text_color(if selected {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                })
-                                .child(if selected { "Active" } else { badge_txt }),
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(dot_color),
+                                )
+                                .when(selected, |r| {
+                                    r.child(
+                                        Icon::new(LucideIcon::Check)
+                                            .size(palette.icon(13.0))
+                                            .text_color(palette.accent),
+                                    )
+                                }),
                         )
                 }))
         })
 }
 
-/// Anchored directly above the reasoning effort trigger button.
-fn build_effort_popover(
-    app_state: &Entity<AppState>,
-    current: ReasoningEffort,
-    palette: T3Palette,
-) -> Popover {
-    let app = app_state.clone();
-
-    Popover::new("cmp-effort-popover")
-        .anchor(Anchor::BottomRight)
-        .offset(px(6.0))
-        .p_1()
-        .trigger(
-            Button::new("cmp-effort-btn")
-                .ghost()
-                .small()
-                .label(current.label()),
-        )
-        .content(move |_, _, cx| {
-            let pop = cx.entity();
-            v_flex()
-                .w(px(150.0))
-                .gap_0p5()
-                .children(ReasoningEffort::ALL.into_iter().map(|effort| {
-                    let selected = effort == current;
-                    let st = app.clone();
-                    let pop_close = pop.clone();
-                    h_flex()
-                        .id(ElementId::Name(format!("pop-eff-{effort:?}").into()))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .items_center()
-                        .gap_2()
-                        .bg(if selected {
-                            palette.bg_row_active
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, window, cx| {
-                            st.update(cx, |s, cx| {
-                                s.store.set_active_reasoning_effort(effort);
-                                cx.notify();
-                            });
-                            pop_close.update(cx, |p, cx| p.dismiss(window, cx));
-                        })
-                        .child(div().w(px(12.0)).child(if selected {
-                            Icon::new(LucideIcon::Check)
-                                .size(palette.icon(12.0))
-                                .text_color(palette.accent)
-                                .into_any_element()
-                        } else {
-                            div().into_any_element()
-                        }))
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_primary)
-                                .child(effort.label()),
-                        )
-                }))
-        })
-}
-
-/// Anchored directly above the `Supervised / Plan / Full access` mode button.
+/// Codex-inspired Permission Switcher placed on the left of the Composer action row
+/// right beside the `+` button.
 fn build_mode_popover(
     app_state: &Entity<AppState>,
     current: WorkMode,
@@ -880,46 +1384,141 @@ fn build_mode_popover(
 ) -> Popover {
     let app = app_state.clone();
     let modes = [
-        (WorkMode::Act, "Supervised", "Ask approval before mutating tools"),
-        (WorkMode::Plan, "Plan", "Read-only planning before editing"),
+        (
+            WorkMode::Act,
+            LucideIcon::Hand,
+            "Supervised",
+            "Ask approval before editing files or running mutating tools",
+        ),
+        (
+            WorkMode::Plan,
+            LucideIcon::Eye,
+            "Plan",
+            "Read-only exploration and planning before making edits",
+        ),
         (
             WorkMode::Auto,
+            LucideIcon::ShieldAlert,
             "Full access",
-            "Auto-approve standard tools (guard high-risk)",
+            "Auto-approve standard tools and shell commands (guard high-risk)",
         ),
     ];
 
+    let full_access_fg: gpui_kit::Hsla = if palette.is_dark {
+        rgb(0xF59E6C).into()
+    } else {
+        rgb(0x9A4B1E).into()
+    };
+    let full_access_bg: gpui_kit::Hsla = if palette.is_dark {
+        gpui_kit::rgba(0x9a4b1e33).into()
+    } else {
+        gpui_kit::rgba(0x9a4b1e14).into()
+    };
+
+    let (trigger_icon, trigger_fg, trigger_bg) = match current {
+        WorkMode::Act => (
+            LucideIcon::Hand,
+            palette.text_secondary,
+            palette.bg_surface_elevated,
+        ),
+        WorkMode::Plan => (
+            LucideIcon::Eye,
+            palette.accent,
+            palette.bg_row_active,
+        ),
+        WorkMode::Auto => (
+            LucideIcon::ShieldAlert,
+            full_access_fg,
+            full_access_bg,
+        ),
+    };
+
     let trigger_btn = Button::new("cmp-mode-btn")
         .ghost()
-        .xsmall()
-        .label(mode_text.to_string())
-        .when(current == WorkMode::Plan, |b| b.text_color(palette.accent))
-        .when(current == WorkMode::Auto, |b| b.text_color(palette.warning));
+        .small()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py(px(2.0))
+                .rounded_full()
+                .bg(trigger_bg)
+                .child(
+                    Icon::new(trigger_icon)
+                        .size(palette.icon(13.5))
+                        .text_color(trigger_fg),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.xs)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(trigger_fg)
+                        .child(mode_text.to_string()),
+                ),
+        );
 
     Popover::new("cmp-mode-popover")
-        .anchor(Anchor::BottomRight)
+        .anchor(Anchor::BottomLeft)
         .offset(px(6.0))
-        .p_1()
+        .p_1p5()
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
             v_flex()
-                .w(px(270.0))
-                .gap_0p5()
-                .children(modes.into_iter().map(|(mode, title, desc)| {
+                .w(px(336.0))
+                .gap_1()
+                .child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_muted)
+                                .child("How should QioQio approve actions?"),
+                        ),
+                )
+                .children(modes.into_iter().map(|(mode, icon, title, desc)| {
                     let selected = mode == current;
+                    let is_full = mode == WorkMode::Auto;
                     let st = app.clone();
                     let pop_close = pop.clone();
+                    let title_fg = if is_full {
+                        full_access_fg
+                    } else {
+                        palette.text_primary
+                    };
+                    let icon_fg = if is_full {
+                        full_access_fg
+                    } else if mode == WorkMode::Plan {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    };
+                    let desc_fg = if is_full {
+                        full_access_fg
+                    } else {
+                        palette.text_muted
+                    };
                     h_flex()
                         .id(ElementId::Name(format!("pop-mode-{mode:?}").into()))
                         .cursor_pointer()
                         .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .items_start()
-                        .gap_2()
+                        .py_2()
+                        .rounded_xl()
+                        .items_center()
+                        .justify_between()
+                        .gap_2p5()
                         .bg(if selected {
-                            palette.bg_row_active
+                            if is_full {
+                                full_access_bg
+                            } else {
+                                palette.bg_row_active
+                            }
                         } else {
                             gpui_kit::transparent_black()
                         })
@@ -931,31 +1530,50 @@ fn build_mode_popover(
                             });
                             pop_close.update(cx, |p, cx| p.dismiss(window, cx));
                         })
-                        .child(div().mt_0p5().w(px(12.0)).child(if selected {
-                            Icon::new(LucideIcon::Check)
-                                .size(palette.icon(12.0))
-                                .text_color(palette.accent)
-                                .into_any_element()
-                        } else {
-                            div().into_any_element()
-                        }))
                         .child(
-                            v_flex()
-                                .gap(px(1.0))
+                            h_flex()
+                                .items_start()
+                                .gap_2p5()
+                                .flex_1()
+                                .min_w_0()
                                 .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .child(title),
+                                    div().pt(px(2.0)).flex_shrink_0().child(
+                                        Icon::new(icon)
+                                            .size(palette.icon(16.0))
+                                            .text_color(icon_fg),
+                                    ),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(palette.fs(10.5))
-                                        .text_color(palette.text_muted)
-                                        .child(desc),
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.sm)
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(title_fg)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fs(11.5))
+                                                .text_color(desc_fg)
+                                                .child(desc),
+                                        ),
                                 ),
                         )
+                        .when(selected, |row| {
+                            row.child(
+                                Icon::new(LucideIcon::Check)
+                                    .size(palette.icon(14.0))
+                                    .text_color(if is_full {
+                                        full_access_fg
+                                    } else {
+                                        palette.accent
+                                    }),
+                            )
+                        })
                 }))
         })
 }

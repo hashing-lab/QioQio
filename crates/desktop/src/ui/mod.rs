@@ -1,4 +1,5 @@
 pub mod approvals_drawer;
+pub mod brand_icons;
 pub mod chat_header;
 pub mod command_palette;
 pub mod composer;

@@ -18,6 +18,7 @@ use crate::infra::env_check::{EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::{CreateGatewayProviderRequest, GatewayProviderSummary};
 use crate::state::{AppState, IntegrationsTab, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 
 /// Interactive GPUI `InputState` handles owned by `DesktopShell` and passed into M4.2 views.
 pub struct WorkspaceViewInputs<'a> {
@@ -205,34 +206,19 @@ fn display_host(url: &str) -> String {
 }
 
 fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &T3Palette) -> impl IntoElement {
-    let lower = format!("{} {}", prov.id, prov.display_name()).to_ascii_lowercase();
-    let (mono, tint) = if lower.contains("anthropic") || lower.contains("claude") {
-        ("AN", palette.brand_mocha)
-    } else if lower.contains("openai") || lower.contains("codex") || lower.contains("gpt") {
-        ("OA", palette.text_secondary)
-    } else if lower.contains("deepseek") {
-        ("DS", palette.accent)
-    } else if lower.contains("gemini") || lower.contains("google") {
-        ("GM", palette.accent)
-    } else if lower.contains("ollama") || prov.is_local() {
-        ("OL", palette.brand_mocha)
-    } else {
-        ("AI", palette.text_muted)
-    };
+    let hint = format!("{} {} {}", prov.id, prov.display_name(), prov.base_url);
+    let brand = BrandIcon::for_provider_or_model(&hint);
 
     div()
         .w(px(28.0))
         .h(px(28.0))
         .flex_shrink_0()
-        .rounded_md()
+        .rounded_lg()
         .bg(palette.bg_row_hover)
         .flex()
         .items_center()
         .justify_center()
-        .text_size(palette.fs(11.0))
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(tint)
-        .child(mono)
+        .child(render_brand_icon(brand, palette.icon(16.0), palette))
 }
 
 /// Flat, native left sub-navigation column shared by Resources, Integrations, and Settings.
@@ -512,11 +498,17 @@ pub fn render_resources_view(
                                                         .children(
                                                             PROVIDER_TEMPLATES.iter().enumerate().map(
                                                                 |(idx, t)| {
+                                                                    let tpl_brand = BrandIcon::for_provider_or_model(&format!(
+                                                                        "{} {}",
+                                                                        t.id, t.label
+                                                                    ));
                                                                     if t.abuse_blocked {
-                                                                        return div()
+                                                                        return h_flex()
                                                                             .id(ElementId::Name(
                                                                                 format!("add-prov-tpl-{}", t.id).into(),
                                                                             ))
+                                                                            .items_center()
+                                                                            .gap_1p5()
                                                                             .cursor_not_allowed()
                                                                             .opacity(0.45)
                                                                             .px_2p5()
@@ -528,6 +520,11 @@ pub fn render_resources_view(
                                                                                 Tooltip::new(ANTI_ABUSE_TOOLTIP)
                                                                                     .build(window, cx)
                                                                             })
+                                                                            .child(render_brand_icon(
+                                                                                tpl_brand,
+                                                                                palette.icon(13.5),
+                                                                                palette,
+                                                                            ))
                                                                             .child(t.label)
                                                                             .into_any_element();
                                                                     }
@@ -537,10 +534,12 @@ pub fn render_resources_view(
                                                                     let u_in = url_in.clone();
                                                                     let t_name = t.name;
                                                                     let t_url = t.base_url;
-                                                                    div()
+                                                                    h_flex()
                                                                         .id(ElementId::Name(
                                                                             format!("add-prov-tpl-{}", t.id).into(),
                                                                         ))
+                                                                        .items_center()
+                                                                        .gap_1p5()
                                                                         .cursor_pointer()
                                                                         .px_2p5()
                                                                         .py_1()
@@ -569,6 +568,11 @@ pub fn render_resources_view(
                                                                                 cx.notify();
                                                                             });
                                                                         })
+                                                                        .child(render_brand_icon(
+                                                                            tpl_brand,
+                                                                            palette.icon(13.5),
+                                                                            palette,
+                                                                        ))
                                                                         .child(t.label)
                                                                         .into_any_element()
                                                                 },
@@ -1877,46 +1881,69 @@ pub fn render_integrations_view(
                                                             .border_b_1()
                                                             .border_color(palette.border_subtle)
                                                             .child(
-                                                                v_flex()
+                                                                h_flex()
                                                                     .flex_1()
                                                                     .min_w_0()
-                                                                    .gap_0p5()
+                                                                    .items_center()
+                                                                    .gap_3()
                                                                     .child(
-                                                                        h_flex()
+                                                                        div()
+                                                                            .w(px(28.0))
+                                                                            .h(px(28.0))
+                                                                            .flex_shrink_0()
+                                                                            .rounded_lg()
+                                                                            .bg(palette.bg_row_hover)
+                                                                            .flex()
                                                                             .items_center()
-                                                                            .gap_2()
-                                                                            .child(
-                                                                                div()
-                                                                                    .text_size(palette.fs(13.5))
-                                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                                    .text_color(palette.text_primary)
-                                                                                    .child(b.display_name()),
-                                                                            )
+                                                                            .justify_center()
+                                                                            .child(render_brand_icon(
+                                                                                BrandIcon::for_agent_backend(b),
+                                                                                palette.icon(16.0),
+                                                                                palette,
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        v_flex()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .gap_0p5()
                                                                             .child(
                                                                                 h_flex()
                                                                                     .items_center()
-                                                                                    .gap_1()
+                                                                                    .gap_2()
                                                                                     .child(
                                                                                         div()
-                                                                                            .w(px(6.0))
-                                                                                            .h(px(6.0))
-                                                                                            .rounded_full()
-                                                                                            .bg(dot_color),
+                                                                                            .text_size(palette.fs(13.5))
+                                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                            .text_color(palette.text_primary)
+                                                                                            .child(b.display_name()),
                                                                                     )
                                                                                     .child(
-                                                                                        div()
-                                                                                            .text_size(palette.fs(11.5))
-                                                                                            .text_color(palette.text_muted)
-                                                                                            .child(status_text),
+                                                                                        h_flex()
+                                                                                            .items_center()
+                                                                                            .gap_1()
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .w(px(6.0))
+                                                                                                    .h(px(6.0))
+                                                                                                    .rounded_full()
+                                                                                                    .bg(dot_color),
+                                                                                            )
+                                                                                            .child(
+                                                                                                div()
+                                                                                                    .text_size(palette.fs(11.5))
+                                                                                                    .text_color(palette.text_muted)
+                                                                                                    .child(status_text),
+                                                                                            ),
                                                                                     ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(palette.fs(11.5))
+                                                                                    .text_color(palette.text_muted)
+                                                                                    .truncate()
+                                                                                    .child(detail_line),
                                                                             ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(palette.fs(11.5))
-                                                                            .text_color(palette.text_muted)
-                                                                            .truncate()
-                                                                            .child(detail_line),
                                                                     ),
                                                             )
                                                             .child(if is_active {
@@ -3220,6 +3247,13 @@ pub fn render_settings_view(
                                                                     h_flex()
                                                                         .items_center()
                                                                         .gap_2()
+                                                                        .when(cat == EnvCheckCategory::AcpAgents, |row| {
+                                                                            row.child(render_brand_icon(
+                                                                                BrandIcon::for_provider_or_model(&item.title),
+                                                                                palette.icon(15.0),
+                                                                                palette,
+                                                                            ))
+                                                                        })
                                                                         .child(
                                                                             div()
                                                                                 .w(px(7.0))

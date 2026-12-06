@@ -560,25 +560,18 @@ impl AgentBackend {
     #[must_use]
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Native => "QioQio Native",
-            Self::AcpClaudeCode => "Claude Code ACP",
-            Self::AcpCodex => "Codex ACP",
-            Self::AcpAntigravity => "Antigravity ACP",
-            Self::AcpZcode => "ZCode ACP",
-            Self::AcpPi => "Pi Agent ACP",
+            Self::Native => "QioQio",
+            Self::AcpClaudeCode => "Claude Code",
+            Self::AcpCodex => "Codex",
+            Self::AcpAntigravity => "Antigravity",
+            Self::AcpZcode => "ZCode",
+            Self::AcpPi => "Pi",
         }
     }
 
     #[must_use]
     pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Native => "Native",
-            Self::AcpClaudeCode => "Claude ACP",
-            Self::AcpCodex => "Codex ACP",
-            Self::AcpAntigravity => "Antigravity",
-            Self::AcpZcode => "ZCode ACP",
-            Self::AcpPi => "Pi ACP",
-        }
+        self.display_name()
     }
 
     /// `--executor` flag passed to `qioqio-harness chat`. `None` means native harness loop.

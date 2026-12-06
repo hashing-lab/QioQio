@@ -207,6 +207,8 @@ pub struct DesktopStore {
     pub onboarding_enabled_agents: Vec<String>,
     pub onboarding_import_projects: bool,
     pub model_picker_open: bool,
+    pub model_picker_query: String,
+    pub model_picker_provider: Option<String>,
     pub composer_popup: Option<ComposerPopupKind>,
     pub composer_popup_query: String,
     pub workspace_files: Vec<String>,
@@ -478,6 +480,8 @@ impl DesktopStore {
             onboarding_enabled_agents: vec!["Claude".into(), "QioQio Native".into()],
             onboarding_import_projects: true,
             model_picker_open: false,
+            model_picker_query: String::new(),
+            model_picker_provider: None,
             composer_popup: None,
             composer_popup_query: String::new(),
             workspace_files: Vec::new(),
@@ -1781,6 +1785,73 @@ impl DesktopStore {
             self.set_active_status(SessionStatus::Idle);
             self.push_toast(ToastLevel::Info, "Requested plan revision", None);
         }
+    }
+
+    /// Forks the active thread up through `item_id` into a brand-new branch thread and switches to it.
+    pub fn fork_thread_at_item(&mut self, item_id: &str) -> Option<String> {
+        let src_tid = self.active_thread_id.clone()?;
+        let src_thread = self.threads.iter().find(|t| t.id == src_tid)?.clone();
+        let src_items = self.timelines.get(&src_tid)?.clone();
+        let cut_idx = src_items.iter().position(|item| match item {
+            TimelineItem::UserMessage { id, .. }
+            | TimelineItem::AssistantTurn { id, .. }
+            | TimelineItem::CheckpointMarker { id, .. }
+            | TimelineItem::ApprovalCard { id, .. }
+            | TimelineItem::AskUserCard { id, .. }
+            | TimelineItem::ProposedPlanCard { id, .. }
+            | TimelineItem::ErrorBanner { id, .. } => id == item_id,
+        })?;
+        let forked_items = src_items[..=cut_idx].to_vec();
+        let new_tid = format!("th-fork-{}", &Uuid::new_v4().to_string()[..8]);
+        let title = if src_thread.title.starts_with("Fork · ") {
+            src_thread.title.clone()
+        } else {
+            format!("Fork · {}", src_thread.title)
+        };
+        let mut forked = src_thread;
+        forked.id = new_tid.clone();
+        forked.title = title;
+        forked.status = SessionStatus::Idle;
+        forked.pinned = false;
+        forked.unread = false;
+        forked.updated_at = Utc::now().format("%H:%M").to_string();
+
+        let _ = self.db.upsert_thread(&forked);
+        self.threads.insert(0, forked);
+        self.timelines.insert(new_tid.clone(), forked_items);
+        self.select_thread(&new_tid);
+        self.push_toast(
+            ToastLevel::Success,
+            "Forked thread",
+            Some("Branched conversation from selected reply".to_owned()),
+        );
+        Some(new_tid)
+    }
+
+    /// Reverts the active thread to just before the user message `msg_id`, returning its original
+    /// prompt text so the composer can repopulate it for quick edit & resend.
+    pub fn revert_thread_to_user_message(&mut self, msg_id: &str) -> Option<String> {
+        let tid = self.active_thread_id.clone()?;
+        let items = self.timelines.get_mut(&tid)?;
+        let idx = items.iter().position(|item| {
+            matches!(item, TimelineItem::UserMessage { id, .. } if id == msg_id)
+        })?;
+        let original_text = match &items[idx] {
+            TimelineItem::UserMessage { text, .. } => text.clone(),
+            _ => return None,
+        };
+        items.truncate(idx);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+            t.status = SessionStatus::Idle;
+            t.updated_at = Utc::now().format("%H:%M").to_string();
+            let _ = self.db.upsert_thread(t);
+        }
+        self.push_toast(
+            ToastLevel::Info,
+            "Reverted to message",
+            Some("Prompt restored to input box for editing".to_owned()),
+        );
+        Some(original_text)
     }
 
     pub fn dismiss_error_banner(&mut self, banner_id: &str) {
@@ -5755,5 +5826,48 @@ mod tests {
                 .iter()
                 .any(|sk| sk.name == "my-release-check")
         );
+    }
+
+    #[test]
+    fn fork_and_revert_thread_timeline_work_cleanly() {
+        let mut store = test_store();
+        store.create_thread(None, Some("Fork Test".into()));
+        assert_eq!(store.active_timeline().len(), 0);
+        assert!(store.submit_composer_text("First prompt").is_some());
+        store.stop_active_stream();
+        assert!(store.submit_composer_text("Second prompt").is_some());
+        store.stop_active_stream();
+        assert_eq!(store.active_timeline().len(), 4);
+
+        let items = store.active_timeline().to_vec();
+        let first_turn_id = items
+            .iter()
+            .find_map(|i| match i {
+                TimelineItem::AssistantTurn { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("first turn");
+        let second_user_id = items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                TimelineItem::UserMessage { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("second user msg");
+
+        let orig_tid = store.active_thread_id.clone().unwrap();
+        let forked_tid = store
+            .fork_thread_at_item(&first_turn_id)
+            .expect("forked thread");
+        assert_ne!(forked_tid, orig_tid);
+        assert_eq!(store.active_timeline().len(), 2);
+
+        store.select_thread(&orig_tid);
+        let restored = store
+            .revert_thread_to_user_message(&second_user_id)
+            .expect("reverted text");
+        assert_eq!(restored, "Second prompt");
+        assert_eq!(store.active_timeline().len(), 2);
     }
 }
