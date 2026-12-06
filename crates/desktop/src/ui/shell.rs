@@ -1051,14 +1051,21 @@ fn render_session_tree_panel(
                 .children(events.into_iter().rev().take(24).map(|ev| {
                     let eid = ev.event_id.clone();
                     let short_id: String = ev.event_id.chars().take(8).collect();
+                    let indent_px = (ev.depth.min(4) as f32) * 10.0;
+                    let is_head = ev.is_head;
                     let st_rw = app_state.clone();
                     h_flex()
+                        .ml(px(indent_px))
                         .py_1p5()
                         .px_2()
                         .rounded_md()
                         .bg(palette.bg_surface)
                         .border_1()
-                        .border_color(palette.border_subtle)
+                        .border_color(if is_head {
+                            palette.border_focus
+                        } else {
+                            palette.border_subtle
+                        })
                         .justify_between()
                         .items_center()
                         .gap_2()
@@ -1082,6 +1089,19 @@ fn render_session_tree_panel(
                                                 .text_color(palette.accent)
                                                 .child(ev.kind),
                                         )
+                                        .when(is_head, |row| {
+                                            row.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(palette.accent)
+                                                    .text_size(palette.fs(9.5))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(gpui_kit::rgb(0xffffff))
+                                                    .child("HEAD"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_size(palette.fs(10.0))
@@ -1103,7 +1123,7 @@ fn render_session_tree_panel(
                             ))
                             .ghost()
                             .xsmall()
-                            .label("Rewind")
+                            .label(if is_head { "Active" } else { "Rewind" })
                             .on_click(move |_, _, cx| {
                                 let target = eid.clone();
                                 st_rw.update(cx, |s, cx| {

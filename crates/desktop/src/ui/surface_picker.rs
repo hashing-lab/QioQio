@@ -5,8 +5,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{RightDockTab, ToastLevel};
-use crate::state::AppState;
+use crate::domain::RightDockTab;
+use crate::state::{AppState, IntegrationsTab, PrimaryMode};
 use crate::theme::T3Palette;
 
 /// T3 Code-inspired `Open a surface` right-pane launcher (Image 4):
@@ -72,12 +72,14 @@ pub fn render_surface_picker(
                                             s.store.refresh_db_stats();
                                         }
                                         "welcome" => s.store.onboarding_open = true,
-                                        "settings" => s.store.settings_open = true,
-                                        _ => s.store.push_toast(
-                                            ToastLevel::Info,
-                                            format!("Opened {label} surface (mock)"),
-                                            None,
-                                        ),
+                                        "browser" => {
+                                            s.store.primary_mode = PrimaryMode::Integrations;
+                                            s.store.integrations_tab = IntegrationsTab::Browser;
+                                        }
+                                        "settings" => {
+                                            s.store.primary_mode = PrimaryMode::Settings;
+                                        }
+                                        _ => {}
                                     }
                                     cx.notify();
                                 });

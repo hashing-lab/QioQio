@@ -1376,8 +1376,7 @@ fn render_checkpoint_marker(
                         .on_click(move |_, _, cx| {
                             let gref = git_ref_owned.clone();
                             st_restore.update(cx, |s, cx| {
-                                s.store.restore_checkpoint(turn_index, &gref);
-                                cx.notify();
+                                s.restore_checkpoint_live(turn_index, gref, cx);
                             });
                         }),
                 ),

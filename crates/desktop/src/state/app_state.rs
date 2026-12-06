@@ -13,8 +13,9 @@ use crate::infra::config::{
 use crate::infra::db::{DbStats, DesktopDb};
 use crate::infra::git::{
     WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
-    git_commit_staged, git_list_branches, git_push_and_smart_pr, git_stage_file, git_stage_hunk,
-    git_worktree_add, git_worktree_merge_into_base, git_worktree_remove, inspect_workspace_git,
+    git_commit_staged, git_create_checkpoint, git_list_branches, git_push_and_smart_pr,
+    git_restore_checkpoint, git_stage_file, git_stage_hunk, git_worktree_add,
+    git_worktree_merge_into_base, git_worktree_remove, inspect_workspace_git,
     list_workspace_files, resolve_existing_dir,
 };
 use crate::infra::http_client::{
@@ -856,6 +857,94 @@ impl DesktopStore {
     pub fn set_close_behavior(&mut self, behavior: WindowCloseBehavior) {
         self.config.close_behavior = behavior;
         let _ = self.config.save(&self.config_path);
+    }
+
+    /// Persists whether M6 complexity-aware adaptive plugin routing (`QIOQIO_ADAPTIVE_PLUGINS=1`)
+    /// is enabled for live Harness turns.
+    pub fn set_adaptive_plugin_routing(&mut self, enabled: bool) {
+        self.config.adaptive_plugin_routing = enabled;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Distills the active thread into a reusable local `SKILL.md` under
+    /// `<active_workdir>/.qioqio/skills/<slug>/SKILL.md` (or `$QIOQIO_HOME/skills/<slug>/SKILL.md`),
+    /// then refreshes `local_skills` so `$<slug>` is immediately available in Composer.
+    pub fn distill_active_thread_to_skill(&mut self, raw_name: &str) -> Result<PathBuf, String> {
+        let slug: String = raw_name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_owned();
+        if slug.is_empty() {
+            return Err("Usage: /distill <skill-name> (alphanumeric/hyphens)".to_owned());
+        }
+        let timeline = self.active_timeline().to_vec();
+        if timeline.is_empty() {
+            return Err("Active thread is empty; run a conversation before distilling.".to_owned());
+        }
+        let thread_title = self
+            .active_thread()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| slug.clone());
+        let desc = format!("Distilled from QioQio thread: {}", thread_title.replace('"', "'"));
+
+        let mut body = format!(
+            "---\nname: {slug}\ndescription: \"{desc}\"\n---\n\n# {slug}\n\nDistilled workflow captured from QioQio Desktop thread `{thread_title}`.\n\n## Steps & Verified Findings\n\n"
+        );
+        for item in &timeline {
+            match item {
+                TimelineItem::UserMessage { text, .. } if !text.trim().is_empty() => {
+                    body.push_str("### Task\n");
+                    body.push_str(text.trim());
+                    body.push_str("\n\n");
+                }
+                TimelineItem::AssistantTurn { markdown, .. } if !markdown.trim().is_empty() => {
+                    body.push_str("### Outcome\n");
+                    body.push_str(markdown.trim());
+                    body.push_str("\n\n");
+                }
+                _ => {}
+            }
+        }
+
+        let base_dir = self
+            .active_workdir()
+            .map(|wd| wd.join(".qioqio").join("skills"))
+            .unwrap_or_else(|| {
+                let home = std::env::var("QIOQIO_HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        DesktopConfig::desktop_home_dir()
+                            .parent()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(DesktopConfig::desktop_home_dir)
+                    });
+                home.join("skills")
+            });
+        let skill_dir = base_dir.join(&slug);
+        std::fs::create_dir_all(&skill_dir)
+            .map_err(|e| format!("failed creating {}: {e}", skill_dir.display()))?;
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_path, body)
+            .map_err(|e| format!("failed writing {}: {e}", skill_path.display()))?;
+        self.refresh_local_skills();
+        self.push_toast(
+            ToastLevel::Success,
+            format!("Distilled ${slug}"),
+            Some(skill_path.display().to_string()),
+        );
+        Ok(skill_path)
     }
 
     /// Persists whether local `qioqiod` should be auto-started on desktop launch.
@@ -2744,6 +2833,22 @@ impl AppState {
                     self.spawn_parallel_worktree_compare(arg, cx);
                     return;
                 }
+                "/distill" => {
+                    let arg = trimmed.strip_prefix("/distill").unwrap_or("").trim().to_owned();
+                    if let Err(err) = self.store.distill_active_thread_to_skill(&arg) {
+                        self.store.push_toast(
+                            ToastLevel::Warning,
+                            "Skill Distill",
+                            Some(err),
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                "/checkpoint" => {
+                    self.create_checkpoint_live(cx);
+                    return;
+                }
                 "/agent" => {
                     let arg = trimmed.strip_prefix("/agent").unwrap_or("").trim();
                     if let Some(backend) = AgentBackend::from_alias(arg) {
@@ -2888,6 +2993,39 @@ impl AppState {
                     } else {
                         &safe_tid
                     });
+                if self.store.config.auto_checkpoint
+                    && detect_git_branch(&workdir).is_some()
+                    && let Ok(cp) = git_create_checkpoint(&workdir)
+                {
+                    let turn_idx = self
+                        .store
+                        .timelines
+                        .get(&thread_id)
+                        .map(|v| {
+                            v.iter()
+                                .filter(|i| matches!(i, TimelineItem::CheckpointMarker { .. }))
+                                .count()
+                                + 1
+                        })
+                        .unwrap_or(1);
+                    let marker = TimelineItem::CheckpointMarker {
+                        id: format!("cp-{}", Uuid::new_v4()),
+                        turn_index: turn_idx,
+                        git_ref: cp.git_ref,
+                        files_changed: cp.files_changed,
+                        added: cp.added,
+                        removed: cp.removed,
+                        summary: format!(
+                            "Auto-checkpoint before turn ({} file(s) changed)",
+                            cp.files_changed
+                        ),
+                    };
+                    if let Some(items) = self.store.timelines.get_mut(&thread_id) {
+                        let insert_pos = items.len().saturating_sub(2);
+                        items.insert(insert_pos, marker);
+                    }
+                }
+                let adaptive_plugins = self.store.config.adaptive_plugin_routing;
                 let (handle, mut rx) = spawn_live_harness_turn(
                     &rt,
                     LiveTurnRequest {
@@ -2900,6 +3038,7 @@ impl AppState {
                         executor,
                         session_dir: Some(session_dir),
                         mock_script: None,
+                        adaptive_plugins,
                     },
                 );
                 self.store.active_live_turn = Some(handle);
@@ -3200,6 +3339,7 @@ impl AppState {
             let session_dir = DesktopConfig::desktop_home_dir()
                 .join("sessions")
                 .join(&tid);
+            let adaptive_plugins = self.store.config.adaptive_plugin_routing;
             let (_handle, mut rx) = spawn_live_harness_turn(
                 &self.store.runtime,
                 LiveTurnRequest {
@@ -3212,6 +3352,7 @@ impl AppState {
                     executor: backend.executor_flag().map(str::to_owned),
                     session_dir: Some(session_dir),
                     mock_script: None,
+                    adaptive_plugins,
                 },
             );
             let weak = cx.entity().downgrade();
@@ -5024,6 +5165,135 @@ impl AppState {
         .detach();
     }
 
+    /// Creates a real non-destructive Git checkpoint for the active project (falling back to
+    /// an informational timeline marker only when no Git repository is attached).
+    pub fn create_checkpoint_live(&mut self, cx: &mut Context<Self>) {
+        let Some(workdir) = self.store.active_workdir() else {
+            self.store.inject_checkpoint_and_diff();
+            cx.notify();
+            return;
+        };
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(git_create_checkpoint(&workdir));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match res {
+                        Ok(cp) => {
+                            let turn_index = this
+                                .store
+                                .timelines
+                                .get(&tid)
+                                .map(|v| {
+                                    v.iter()
+                                        .filter(|i| {
+                                            matches!(i, TimelineItem::CheckpointMarker { .. })
+                                        })
+                                        .count()
+                                        + 1
+                                })
+                                .unwrap_or(1);
+                            let ref_label = cp.git_ref.clone();
+                            this.store
+                                .timelines
+                                .entry(tid.clone())
+                                .or_default()
+                                .push(TimelineItem::CheckpointMarker {
+                                    id: format!("cp-{}", Uuid::new_v4()),
+                                    turn_index,
+                                    git_ref: cp.git_ref,
+                                    files_changed: cp.files_changed,
+                                    added: cp.added,
+                                    removed: cp.removed,
+                                    summary: format!(
+                                        "Git checkpoint ({} file(s) tracked)",
+                                        cp.files_changed
+                                    ),
+                                });
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Checkpoint #{turn_index} saved ({ref_label})"),
+                                Some(format!("{} file(s) tracked", cp.files_changed)),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Warning,
+                                "Git Checkpoint Unavailable",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Restores tracked files in the active Git workdir back to `git_ref`, automatically saving
+    /// a safety backup SHA first when uncommitted edits exist.
+    pub fn restore_checkpoint_live(
+        &mut self,
+        turn_index: usize,
+        git_ref: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workdir) = self.store.active_workdir() else {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "No local Git project attached",
+                Some(format!("Cannot restore checkpoint #{turn_index} ({git_ref}) without a real workspace.")),
+            );
+            cx.notify();
+            return;
+        };
+        let rt = self.store.runtime.clone();
+        let gref = git_ref.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(git_restore_checkpoint(&workdir, &gref));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match res {
+                        Ok(backup_sha) => {
+                            this.store.diff_scope = DiffScope::Checkpoint(turn_index);
+                            let detail = match backup_sha {
+                                Some(b) => format!("Checked out {git_ref} (pre-restore backup: {b})"),
+                                None => format!("Checked out {git_ref}"),
+                            };
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Restored checkpoint #{turn_index}"),
+                                Some(detail),
+                            );
+                            this.refresh_live_git_diff(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Checkpoint #{turn_index} Restore Failed"),
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Gracefully detaches any live Harness session bridge and returns to mock mode.
     pub fn disconnect_harness_session(&mut self, cx: &mut Context<Self>) {
         if let Some(bridge) = self.store.active_harness_bridge.take() {
@@ -5143,5 +5413,30 @@ mod tests {
         let next_draft = store.create_thread(None, None);
         assert_ne!(next_draft, first_draft);
         assert_eq!(store.threads.len(), initial_len + 2);
+    }
+
+    #[test]
+    fn distill_active_thread_writes_valid_skill_md_and_refreshes_index() {
+        let mut store = test_store();
+        let ws = tempfile::tempdir().expect("ws");
+        store.add_project_from_path(ws.path());
+        assert!(
+            store
+                .submit_composer_text("Verify cargo clippy and test workspace")
+                .is_some()
+        );
+        let skill_path = store
+            .distill_active_thread_to_skill("My Release Check!")
+            .expect("distill skill");
+        assert!(skill_path.is_file());
+        let raw = std::fs::read_to_string(&skill_path).expect("read SKILL.md");
+        assert!(raw.contains("name: my-release-check"));
+        assert!(raw.contains("Verify cargo clippy and test workspace"));
+        assert!(
+            store
+                .local_skills
+                .iter()
+                .any(|sk| sk.name == "my-release-check")
+        );
     }
 }

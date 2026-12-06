@@ -3482,31 +3482,47 @@ pub fn render_settings_view(
                                     })
                                     .into_any_element()
                             }
-                            SettingsTab::GitWorktrees => v_flex()
-                                .gap_5()
-                                .child(flat_section_heading(
-                                    "Workspace & Git",
-                                    Some("Defaults used when creating new threads and isolated Git worktrees."),
-                                    palette,
-                                ))
-                                .child(
-                                    v_flex()
-                                        .border_t_1()
-                                        .border_color(palette.border_subtle)
-                                        .child(flat_info_row("Default model", &cfg.default_model_id, palette))
-                                        .child(flat_info_row(
-                                            "Default reasoning effort",
-                                            cfg.default_reasoning_effort.label(),
-                                            palette,
-                                        ))
-                                        .child(flat_info_row(
-                                            "Default work mode",
-                                            cfg.default_work_mode.label(),
-                                            palette,
-                                        ))
-                                        .child(flat_info_row("Worktree branch prefix", &cfg.worktree_prefix, palette)),
-                                )
-                                .into_any_element(),
+                            SettingsTab::GitWorktrees => {
+                                let st_adaptive = app_state.clone();
+                                v_flex()
+                                    .gap_5()
+                                    .child(flat_section_heading(
+                                        "Workspace & Git",
+                                        Some("Defaults used when creating new threads, isolated Git worktrees, and M6 adaptive Harness routing."),
+                                        palette,
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .border_t_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(flat_info_row("Default model", &cfg.default_model_id, palette))
+                                            .child(flat_info_row(
+                                                "Default reasoning effort",
+                                                cfg.default_reasoning_effort.label(),
+                                                palette,
+                                            ))
+                                            .child(flat_info_row(
+                                                "Default work mode",
+                                                cfg.default_work_mode.label(),
+                                                palette,
+                                            ))
+                                            .child(flat_info_row("Worktree branch prefix", &cfg.worktree_prefix, palette))
+                                            .child(setting_toggle_row(
+                                                "Adaptive Harness routing (M6)",
+                                                "Defers heavy hook plugins on lightweight read-only prompts while keeping security guards and KV-cache prefixes intact.",
+                                                "set-adaptive-routing",
+                                                cfg.adaptive_plugin_routing,
+                                                palette,
+                                                move |val, cx| {
+                                                    st_adaptive.update(cx, |s, cx| {
+                                                        s.store.set_adaptive_plugin_routing(val);
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            )),
+                                    )
+                                    .into_any_element()
+                            }
                             SettingsTab::StorageToml => v_flex()
                                 .gap_6()
                                 .child(

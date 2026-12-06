@@ -63,6 +63,9 @@ pub struct DesktopConfig {
     pub default_work_mode: WorkMode,
     pub worktree_prefix: String,
     pub auto_checkpoint: bool,
+    /// Enable M6 complexity-aware adaptive plugin routing (`QIOQIO_ADAPTIVE_PLUGINS=1`).
+    #[serde(default)]
+    pub adaptive_plugin_routing: bool,
     pub mock_stream_delay_ms: u64,
     pub mock_network_latency_ms: u64,
     pub default_preset: PresetId,
@@ -104,6 +107,7 @@ impl Default for DesktopConfig {
             default_work_mode: WorkMode::Act,
             worktree_prefix: "t3code/".to_string(),
             auto_checkpoint: true,
+            adaptive_plugin_routing: false,
             mock_stream_delay_ms: 45,
             mock_network_latency_ms: 120,
             default_preset: PresetId::IdleWorkspace,

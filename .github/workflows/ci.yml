@@ -1,4 +1,4 @@
-name: QioQio v0.8 Unified CI
+name: QioQio Unified CI
 
 on:
   push:
@@ -14,6 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux desktop & system build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libasound2-dev libfontconfig1-dev libssl-dev pkg-config
       - name: Install pinned toolchain (1.100.0)
         uses: dtolnay/rust-toolchain@master
         with:
@@ -22,12 +26,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace compilation
         run: cargo check --workspace --all-targets
-      - name: Run core, daemon, qioqiod, desktop, and gateway library tests
+      - name: Run unified workspace library & unit tests
         run: |
-          cargo test -p qioqio-core -p qioqio-llm -p qioqio-daemon -p qioqio-desktop -p qioqiod \
+          cargo test -p qioqio-core -p qioqio-llm -p qioqio-profiles -p qioqio-evals -p qioqio-daemon -p qioqio-desktop -p qioqiod \
             -p qioqio-contract -p qioqio-policy -p qioqio-platform -p qioqio-capture -p qioqio-gateway -p qioqio-gateway-cli
-      - name: Run CLI E2E delta/modes/swarm suite
-        run: cargo test -p qioqio-cli --test e2e_delta_modes_swarm
+      - name: Run CLI E2E suites
+        run: |
+          cargo test -p qioqio-cli --test e2e_delta_modes_swarm
+          cargo test -p qioqio-cli --test e2e_doctor_unified
+          cargo test -p qioqio-cli --test e2e_auth_gateway_live
+
+  rust-macos:
+    name: Rust Unified Workspace (macOS Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Check macOS GPUI Desktop, qioqiod, and CLI compilation
+        run: cargo check -p qioqio-desktop -p qioqiod -p qioqio-cli --all-targets
+      - name: Run macOS Desktop & Contract tests
+        run: cargo test -p qioqio-contract -p qioqio-desktop -q
 
   acp-fixtures:
     name: Python ACP Offline Fixtures
