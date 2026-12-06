@@ -1,5 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -12,20 +14,30 @@ use gpui_kit::{
 use crate::domain::{
     DiffFile, DiffLineKind, DiffScope, DiffViewMode, FileChangeStatus, ToastLevel,
 };
+use crate::i18n::{UiText, t};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::AppState;
 use crate::theme::T3Palette;
 
 pub fn render_diff_panel(
     app_state: &Entity<AppState>,
+    filter_input: &Entity<InputState>,
     palette: &T3Palette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
+    let branch_name = store
+        .git_branches
+        .first()
+        .cloned()
+        .or_else(|| store.active_thread().map(|t| t.workspace_strategy.short_badge()))
+        .unwrap_or_else(|| "main".to_owned());
     let all_files = store.active_diffs().to_vec();
     let scope = store.diff_scope.clone();
     let mode = store.diff_view_mode;
+    let filter_q = store.diff_filter.trim().to_ascii_lowercase();
     let selected_id = store.selected_diff_file_id.clone();
     let highlighter = store.highlighter.clone();
 
@@ -37,7 +49,15 @@ pub fn render_diff_panel(
             .collect(),
         _ => all_files.clone(),
     };
-    let visible_files = if files.is_empty() { all_files } else { files };
+    let scoped_files = if files.is_empty() { all_files } else { files };
+    let visible_files: Vec<DiffFile> = if filter_q.is_empty() {
+        scoped_files
+    } else {
+        scoped_files
+            .into_iter()
+            .filter(|f| f.path.to_ascii_lowercase().contains(&filter_q))
+            .collect()
+    };
 
     let active_file = selected_id
         .as_deref()
@@ -53,6 +73,7 @@ pub fn render_diff_panel(
     let st_scope = app_state.clone();
     let st_refresh = app_state.clone();
     let st_git = app_state.clone();
+    let st_branch = app_state.clone();
 
     v_flex()
         .flex_1()
@@ -73,6 +94,20 @@ pub fn render_diff_panel(
                     h_flex()
                         .items_center()
                         .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            Button::new("diff-branch-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::GitBranch))
+                                .label(branch_name)
+                                .on_click(move |_, _, cx| {
+                                    st_branch.update(cx, |s, cx| {
+                                        s.store.git_modal_open = true;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
                         .child(
                             Button::new("diff-scope-cycle")
                                 .outline()
@@ -113,7 +148,7 @@ pub fn render_diff_panel(
                             Button::new("diff-mode-unified")
                                 .ghost()
                                 .xsmall()
-                                .label("Unified")
+                                .label(t(locale, UiText::DiffUnified))
                                 .when(mode == DiffViewMode::Unified, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st_unified.update(cx, |s, cx| {
@@ -127,7 +162,7 @@ pub fn render_diff_panel(
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(LucideIcon::Columns2))
-                                .label("Split")
+                                .label(t(locale, UiText::DiffSplit))
                                 .when(mode == DiffViewMode::Split, |b| b.bg(palette.accent_soft))
                                 .on_click(move |_, _, cx| {
                                     st_split.update(cx, |s, cx| {
@@ -141,7 +176,7 @@ pub fn render_diff_panel(
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(LucideIcon::RefreshCw))
-                                .tooltip("Refresh Git Diff")
+                                .tooltip(t(locale, UiText::DiffRefreshTooltip))
                                 .on_click(move |_, _, cx| {
                                     st_refresh.update(cx, |s, cx| {
                                         s.refresh_live_git_diff(cx);
@@ -152,7 +187,7 @@ pub fn render_diff_panel(
                             Button::new("diff-commit-btn")
                                 .primary()
                                 .xsmall()
-                                .label("Commit")
+                                .label(t(locale, UiText::DiffCommitBtn))
                                 .on_click(move |_, _, cx| {
                                     st_git.update(cx, |s, cx| {
                                         s.store.git_modal_open = true;
@@ -162,14 +197,26 @@ pub fn render_diff_panel(
                         ),
                 ),
         )
-        // Changed Files List
+        // Diff Filter Row
         .child(
-            v_flex()
-                .p_2()
-                .gap_1()
+            div()
+                .id("diff-filter-row")
+                .px_3()
+                .py_1p5()
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .children(visible_files.iter().map(|file| {
+                .child(Input::new(filter_input).small())
+                .test_support(),
+        )
+        // Changed Files List
+        .when(!visible_files.is_empty(), |col| {
+            col.child(
+                v_flex()
+                    .p_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .children(visible_files.iter().map(|file| {
                     let is_sel = active_file.as_ref().is_some_and(|af| af.id == file.id);
                     let fid_sel = file.id.clone();
                     let fid_stage = file.id.clone();
@@ -269,7 +316,11 @@ pub fn render_diff_panel(
                                                 s.toggle_diff_file_staged_live(id, cx);
                                             });
                                         })
-                                        .child(if file.staged { "Staged" } else { "Stage" }),
+                                        .child(if file.staged {
+                                            t(locale, UiText::DiffStaged)
+                                        } else {
+                                            t(locale, UiText::DiffStage)
+                                        }),
                                 ),
                         )
                         .context_menu(move |menu, _, _| {
@@ -321,10 +372,11 @@ pub fn render_diff_panel(
                             )
                         })
                 })),
-        )
-        // Hunk Diff Viewport
-        .child(
-            v_flex()
+            )
+        })
+        // Hunk Diff Viewport or Codex Empty State
+        .child(match active_file {
+            Some(file) => v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -332,19 +384,59 @@ pub fn render_diff_panel(
                 .gap_3()
                 .overflow_y_scrollbar()
                 .id("diff-hunks-scroll")
-                .child(match active_file {
-                    Some(file) => {
-                        render_diff_file_hunks(app_state, &file, mode, &highlighter, palette)
-                            .into_any_element()
-                    }
-                    None => div()
-                        .p_6()
+                .child(render_diff_file_hunks(
+                    app_state,
+                    &file,
+                    mode,
+                    &highlighter,
+                    palette,
+                ))
+                .into_any_element(),
+            None => v_flex()
+                .id("diff-empty-state")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px_6()
+                .py_12()
+                .gap_2()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded_xl()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(LucideIcon::FileDiff)
+                                .size(palette.icon(17.0))
+                                .text_color(palette.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .text_center()
+                        .child(t(locale, UiText::DiffEmptyTitle)),
+                )
+                .child(
+                    div()
                         .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
-                        .child("No working tree changes in this thread. Inject a Checkpoint + Diff from the Developer Panel.")
-                        .into_any_element(),
-                }),
-        )
+                        .text_center()
+                        .child(t(locale, UiText::DiffEmptySub)),
+                )
+                .test_support()
+                .into_any_element(),
+        })
 }
 
 fn render_diff_file_hunks(

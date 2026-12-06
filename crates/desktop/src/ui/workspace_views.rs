@@ -18,6 +18,7 @@ use crate::i18n::{LanguagePreference, UiText, t};
 use crate::infra::config::WindowCloseBehavior;
 use crate::infra::env_check::{EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::GatewayProviderSummary;
+use crate::infra::service::AgentBackend;
 use crate::state::{
     AppState, DeleteConfirmTarget, IntegrationsTab, PrimaryMode, ProviderModalTab, ResourcesTab,
     SettingsTab,
@@ -288,6 +289,18 @@ fn render_subnav_column<T: Copy + PartialEq + 'static>(
                 .on_click(move |_, _, cx| cb(item, cx))
                 .child(label)
         }))
+}
+
+fn settings_group_card(palette: &T3Palette) -> gpui_kit::Div {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .px_4()
+        .rounded_xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .overflow_hidden()
 }
 
 fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette) -> impl IntoElement {
@@ -1239,18 +1252,15 @@ pub fn render_resources_view(
                                 v_flex()
                                     .gap_5()
                                     .child(flat_section_heading(
-                                        "Models & Routing",
-                                        Some("Single ordered rule list and live policy dry-run shared across Workspace and Gateway."),
+                                        t(locale, UiText::RoutingTitle),
+                                        Some(t(locale, UiText::RoutingSub)),
                                         palette,
                                     ))
                                     // Live Route Dry-Run tester (POST /api/rules/dry-run)
                                     .child(
-                                        v_flex()
+                                        settings_group_card(palette)
                                             .py_3p5()
                                             .gap_2p5()
-                                            .border_t_1()
-                                            .border_b_1()
-                                            .border_color(palette.border_subtle)
                                             .child(
                                                 div()
                                                     .text_size(palette.fs(12.5))
@@ -1535,6 +1545,17 @@ pub fn render_resources_view(
                                         "Live Gateway usage telemetry. Unknown prices remain unreported."
                                             .to_owned()
                                     });
+                                let mut prov_counts: std::collections::BTreeMap<String, usize> =
+                                    std::collections::BTreeMap::new();
+                                for req in &live_requests {
+                                    let p = if req.provider.trim().is_empty() {
+                                        "direct".to_owned()
+                                    } else {
+                                        req.provider.clone()
+                                    };
+                                    *prov_counts.entry(p).or_default() += 1;
+                                }
+                                let max_prov_hits = prov_counts.values().copied().max().unwrap_or(1).max(1);
                                 v_flex()
                                     .gap_5()
                                     .child(
@@ -1542,7 +1563,7 @@ pub fn render_resources_view(
                                             .justify_between()
                                             .items_center()
                                             .child(flat_section_heading(
-                                                "Usage & Traffic",
+                                                t(locale, UiText::UsageTitle),
                                                 Some(&coverage),
                                                 palette,
                                             ))
@@ -1550,7 +1571,7 @@ pub fn render_resources_view(
                                                 Button::new("res-usage-refresh")
                                                     .outline()
                                                     .small()
-                                                    .label("Refresh")
+                                                    .label(t(locale, UiText::ProvidersRefresh))
                                                     .on_click(move |_, _, cx| {
                                                         st_usage_refresh.update(cx, |s, cx| {
                                                             s.refresh_gateway_providers(cx);
@@ -1558,19 +1579,62 @@ pub fn render_resources_view(
                                                     }),
                                             ),
                                     )
-                                    // Plain flat summary row (no boxes/charts)
+                                    // 4 KPI Summary Cards
                                     .child(
                                         h_flex()
-                                            .py_3p5()
-                                            .gap_8()
-                                            .border_t_1()
-                                            .border_b_1()
-                                            .border_color(palette.border_subtle)
-                                            .child(metric_col("Requests", &reqs.to_string(), palette))
-                                            .child(metric_col("Input tokens", &tin.to_string(), palette))
-                                            .child(metric_col("Output tokens", &tout.to_string(), palette))
-                                            .child(metric_col("Errors", &errs.to_string(), palette)),
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_3()
+                                            .child(metric_col(t(locale, UiText::UsageRequests), &reqs.to_string(), palette))
+                                            .child(metric_col(t(locale, UiText::UsageInputTokens), &tin.to_string(), palette))
+                                            .child(metric_col(t(locale, UiText::UsageOutputTokens), &tout.to_string(), palette))
+                                            .child(metric_col(t(locale, UiText::UsageErrors), &errs.to_string(), palette)),
                                     )
+                                    // Proportional provider bar breakdown (when telemetry exists)
+                                    .when(!prov_counts.is_empty(), |col| {
+                                        col.child(
+                                            settings_group_card(palette)
+                                                .py_3()
+                                                .gap_2()
+                                                .children(prov_counts.into_iter().take(6).map(|(prov, cnt)| {
+                                                    let pct = ((cnt as f32 / max_prov_hits as f32) * 100.0).clamp(8.0, 100.0);
+                                                    h_flex()
+                                                        .gap_3()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .w(px(140.0))
+                                                                .text_size(palette.fonts.xs)
+                                                                .text_color(palette.text_secondary)
+                                                                .truncate()
+                                                                .child(prov),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .h(px(7.0))
+                                                                .rounded_full()
+                                                                .bg(palette.bg_surface_elevated)
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(gpui_kit::relative(pct / 100.0))
+                                                                        .rounded_full()
+                                                                        .bg(palette.accent),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(40.0))
+                                                                .text_right()
+                                                                .text_size(palette.fonts.micro)
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!("{cnt}")),
+                                                        )
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         v_flex()
                                             .gap_1()
@@ -1581,7 +1645,8 @@ pub fn render_resources_view(
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
                                                     .child(format!(
-                                                        "Recent Requests ({})",
+                                                        "{} ({})",
+                                                        t(locale, UiText::UsageRecentRequests),
                                                         live_requests.len()
                                                     )),
                                             )
@@ -1591,7 +1656,7 @@ pub fn render_resources_view(
                                                         .py_4()
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("No Gateway requests recorded yet."),
+                                                        .child(t(locale, UiText::UsageEmpty)),
                                                 )
                                             })
                                             .children(live_requests.iter().map(|req| {
@@ -2063,6 +2128,10 @@ pub fn render_integrations_view(
     let active_tab = store.integrations_tab;
     let agents = store.live_agents.clone();
     let acp_backends = store.local_acp_backends.clone();
+    let acp_model_counts: std::collections::HashMap<AgentBackend, usize> = acp_backends
+        .iter()
+        .map(|i| (i.backend, store.acp_probed_model_count(i.backend)))
+        .collect();
     let active_backend = store.active_agent_backend;
     let caps = store.live_capabilities.clone();
     let pairs = store.live_extension_pairs.clone();
@@ -2139,15 +2208,15 @@ pub fn render_integrations_view(
                                                     .justify_between()
                                                     .items_center()
                                                     .child(flat_section_heading(
-                                                        "ACP Coding Agents",
-                                                        Some("Select the execution backend for workspace turns (Native Harness or local ACP adapters)."),
+                                                        t(int_locale, UiText::AcpAgentsTitle),
+                                                        Some(t(int_locale, UiText::AcpAgentsSub)),
                                                         palette,
                                                     ))
                                                     .child(
                                                         Button::new("int-acp-rescan")
                                                             .outline()
                                                             .small()
-                                                            .label("Re-scan PATH")
+                                                            .label(t(int_locale, UiText::AcpRescanPath))
                                                             .on_click(move |_, _, cx| {
                                                                 st_rescan_acp.update(cx, |s, cx| {
                                                                     s.refresh_local_acp_backends(cx);
@@ -2156,13 +2225,13 @@ pub fn render_integrations_view(
                                                     ),
                                             )
                                             .child(
-                                                v_flex()
-                                                    .border_t_1()
-                                                    .border_color(palette.border_subtle)
+                                                settings_group_card(palette)
                                                     .children(acp_backends.into_iter().map(|item| {
                                                         let b = item.backend;
                                                         let is_active = b == active_backend;
+                                                        let model_count = acp_model_counts.get(&b).copied().unwrap_or(0);
                                                         let st_use = app_state.clone();
+                                                        let st_reprobe = app_state.clone();
                                                         let (dot_color, status_text) = if item.installed {
                                                             (palette.success, "Installed")
                                                         } else if item.via_npx_fallback {
@@ -2248,31 +2317,73 @@ pub fn render_integrations_view(
                                                                             ),
                                                                     ),
                                                             )
-                                                            .child(if is_active {
-                                                                div()
-                                                                    .px_2()
-                                                                    .text_size(palette.fs(12.0))
-                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                    .text_color(palette.accent)
-                                                                    .child("Active")
-                                                                    .into_any_element()
-                                                            } else {
-                                                                Button::new(ElementId::Name(
-                                                                    format!("int-acp-use-{b:?}").into(),
-                                                                ))
-                                                                .ghost()
-                                                                .small()
-                                                                .label("Use")
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_use.update(cx, |s, cx| {
-                                                                        if s.store.request_agent_backend_switch(b) {
-                                                                            s.probe_acp_models_for_backend(b, false, cx);
-                                                                        }
-                                                                        cx.notify();
-                                                                    });
-                                                                })
-                                                                .into_any_element()
-                                                            })
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .flex_shrink_0()
+                                                                    .when(b != AgentBackend::Native && model_count > 0, |r| {
+                                                                        r.child(
+                                                                            div()
+                                                                                .id(ElementId::Name(
+                                                                                    format!("int-acp-models-{b:?}").into(),
+                                                                                ))
+                                                                                .px_2()
+                                                                                .py_0p5()
+                                                                                .rounded_md()
+                                                                                .bg(palette.bg_surface_elevated)
+                                                                                .border_1()
+                                                                                .border_color(palette.border_subtle)
+                                                                                .text_size(palette.fonts.micro)
+                                                                                .text_color(palette.text_secondary)
+                                                                                .child(format!(
+                                                                                    "{model_count} {}",
+                                                                                    t(int_locale, UiText::AcpModelsReady)
+                                                                                ))
+                                                                                .test_support(),
+                                                                        )
+                                                                    })
+                                                                    .when(b != AgentBackend::Native, |r| {
+                                                                        r.child(
+                                                                            Button::new(ElementId::Name(
+                                                                                format!("int-acp-reprobe-{b:?}").into(),
+                                                                            ))
+                                                                            .outline()
+                                                                            .xsmall()
+                                                                            .label(t(int_locale, UiText::AcpReprobeModels))
+                                                                            .on_click(move |_, _, cx| {
+                                                                                st_reprobe.update(cx, |s, cx| {
+                                                                                    s.probe_acp_models_for_backend(b, true, cx);
+                                                                                });
+                                                                            }),
+                                                                        )
+                                                                    })
+                                                                    .child(if is_active {
+                                                                        div()
+                                                                            .px_2()
+                                                                            .text_size(palette.fs(12.0))
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(palette.accent)
+                                                                            .child(t(int_locale, UiText::AcpActive))
+                                                                            .into_any_element()
+                                                                    } else {
+                                                                        Button::new(ElementId::Name(
+                                                                            format!("int-acp-use-{b:?}").into(),
+                                                                        ))
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .label(t(int_locale, UiText::AcpUse))
+                                                                        .on_click(move |_, _, cx| {
+                                                                            st_use.update(cx, |s, cx| {
+                                                                                if s.store.request_agent_backend_switch(b) {
+                                                                                    s.probe_acp_models_for_backend(b, false, cx);
+                                                                                }
+                                                                                cx.notify();
+                                                                            });
+                                                                        })
+                                                                        .into_any_element()
+                                                                    }),
+                                                            )
                                                     })),
                                             ),
                                     )
@@ -3114,7 +3225,7 @@ pub fn render_settings_view(
                                     Some(t(locale, UiText::SettingsGeneralSub)),
                                     palette,
                                 ))
-                                // Theme picker: System / QioQio Cream / QioQio Midnight
+                                // Theme picker: System / Studio Light / Obsidian Dark
                                 .child(
                                     h_flex()
                                         .w_full()
@@ -3122,12 +3233,13 @@ pub fn render_settings_view(
                                         .items_stretch()
                                         .gap_3()
                                         .child(theme_option(
+                                            "system",
                                             t(locale, UiText::SettingsThemeSystem),
                                             t(locale, UiText::SettingsThemeSystemDesc),
                                             if system_is_dark {
-                                                rgb(0x15181D).into()
+                                                rgb(0x121215).into()
                                             } else {
-                                                rgb(0xFAF7F2).into()
+                                                rgb(0xFFFFFF).into()
                                             },
                                             palette.accent,
                                             cfg.theme_mode == ThemePreference::System,
@@ -3141,10 +3253,11 @@ pub fn render_settings_view(
                                             },
                                         ))
                                         .child(theme_option(
+                                            "light",
                                             t(locale, UiText::SettingsThemeCream),
                                             t(locale, UiText::SettingsThemeCreamDesc),
-                                            rgb(0xFAF7F2).into(),
-                                            rgb(0x326DA0).into(),
+                                            rgb(0xFFFFFF).into(),
+                                            rgb(0x2563EB).into(),
                                             cfg.theme_mode == ThemePreference::Light,
                                             palette,
                                             move |cx| {
@@ -3156,10 +3269,11 @@ pub fn render_settings_view(
                                             },
                                         ))
                                         .child(theme_option(
+                                            "dark",
                                             t(locale, UiText::SettingsThemeMidnight),
                                             t(locale, UiText::SettingsThemeMidnightDesc),
-                                            rgb(0x15181D).into(),
-                                            rgb(0x78B4E5).into(),
+                                            rgb(0x121215).into(),
+                                            rgb(0x5EA2F8).into(),
                                             cfg.theme_mode == ThemePreference::Dark,
                                             palette,
                                             move |cx| {
@@ -3172,9 +3286,7 @@ pub fn render_settings_view(
                                         )),
                                 )
                                 .child(
-                                    v_flex()
-                                        .border_t_1()
-                                        .border_color(palette.border_subtle)
+                                    settings_group_card(palette)
                                         // Language switcher row (System / English / 简体中文 — extensible)
                                         .child({
                                             let current_lang = cfg.language;
@@ -3859,7 +3971,7 @@ pub fn render_settings_view(
                                                         Button::new("set-net-restore")
                                                             .outline()
                                                             .small()
-                                                            .label("Restore System Proxy")
+                                                            .label(t(locale, UiText::SettingsRestoreProxy))
                                                             .on_click(move |_, _, cx| {
                                                                 st_restore.update(cx, |s, cx| {
                                                                     s.run_gateway_proxy_action(true, cx);
@@ -3881,10 +3993,12 @@ pub fn render_settings_view(
                                                         Button::new("set-net-offline-recovery")
                                                             .ghost()
                                                             .small()
-                                                            .label("Offline Emergency Restore")
+                                                            .label(t(locale, UiText::SettingsOfflineRestore))
                                                             .on_click(move |_, _, cx| {
                                                                 st_offline_rec.update(cx, |s, cx| {
-                                                                    s.emergency_restore_proxy_offline(cx);
+                                                                    s.store.delete_confirm_modal =
+                                                                        Some(DeleteConfirmTarget::RestoreProxy);
+                                                                    cx.notify();
                                                                 });
                                                             }),
                                                     )
@@ -4434,7 +4548,33 @@ pub fn render_settings_view(
                                                     cx.notify();
                                                 });
                                             },
-                                        )),
+                                        ))
+                                        .child({
+                                            let st_reset = app_state.clone();
+                                            h_flex()
+                                                .py_3p5()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(12.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child("TOML Preferences"),
+                                                )
+                                                .child(
+                                                    Button::new("set-reset-config-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .label(t(locale, UiText::SettingsResetConfig))
+                                                        .on_click(move |_, _, cx| {
+                                                            st_reset.update(cx, |s, cx| {
+                                                                s.store.delete_confirm_modal =
+                                                                    Some(DeleteConfirmTarget::ResetConfig);
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                )
+                                        }),
                                 )
                                 .into_any_element(),
                         }),
@@ -4520,11 +4660,19 @@ fn setting_toggle_row(
 
 fn metric_col(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
     v_flex()
-        .gap_0p5()
+        .flex_1()
+        .min_w_0()
+        .p_3p5()
+        .gap_1()
+        .rounded_xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
         .child(
             div()
-                .text_size(palette.fs(11.5))
+                .text_size(palette.fonts.micro)
                 .text_color(palette.text_muted)
+                .truncate()
                 .child(label.to_owned()),
         )
         .child(
@@ -4536,7 +4684,9 @@ fn metric_col(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn theme_option(
+    id_slug: &str,
     title: &str,
     subtitle: &str,
     bg_swatch: gpui_kit::Hsla,
@@ -4546,13 +4696,13 @@ fn theme_option(
     on_click: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
     v_flex()
-        .id(ElementId::Name(format!("theme-opt-{title}").into()))
+        .id(ElementId::Name(format!("set-theme-{id_slug}").into()))
         .flex_1()
         .min_w_0()
         .cursor_pointer()
         .p_3()
-        .gap_1p5()
-        .rounded_md()
+        .gap_2()
+        .rounded_xl()
         .bg(if selected {
             palette.bg_surface
         } else {
@@ -4567,6 +4717,27 @@ fn theme_option(
         .hover(|s| s.bg(palette.bg_row_hover))
         .on_click(move |_, _, cx| on_click(cx))
         .child(
+            div()
+                .w_full()
+                .h(px(28.0))
+                .rounded_md()
+                .bg(bg_swatch)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .p_1p5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(accent_swatch),
+                )
+                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(accent_swatch)),
+        )
+        .child(
             h_flex()
                 .justify_between()
                 .items_center()
@@ -4577,26 +4748,13 @@ fn theme_option(
                         .text_color(palette.text_primary)
                         .child(title.to_owned()),
                 )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .rounded_full()
-                                .bg(bg_swatch)
-                                .border_1()
-                                .border_color(palette.border),
-                        )
-                        .child(
-                            div()
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .rounded_full()
-                                .bg(accent_swatch),
-                        ),
-                ),
+                .when(selected, |r| {
+                    r.child(
+                        Icon::new(LucideIcon::Check)
+                            .size(palette.icon(13.0))
+                            .text_color(palette.accent),
+                    )
+                }),
         )
         .child(
             div()
@@ -4604,6 +4762,7 @@ fn theme_option(
                 .text_color(palette.text_muted)
                 .child(subtitle.to_owned()),
         )
+        .test_support()
 }
 
 #[cfg(test)]

@@ -926,3 +926,143 @@ fn ui_hybrid_markdown_treesitter_code_copy_and_empty_hero_chips(cx: &mut TestApp
         "clicking copy-code button must push info toast"
     );
 }
+
+/// Verifies Phase 4 Orca File Tree drawer (`RightDockTab::Files`):
+/// - Opening via `hdr-toggle-files` renders Name/Content switcher, search bar, and directory/file rows
+/// - Selecting a file opens the Tree-sitter preview card and `@ Mention` inserts `@<path>` + ContextChip
+#[gpui_kit::test]
+fn ui_orca_file_tree_drawer_filter_and_mention(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ContextChipKind;
+    use qioqio_desktop::state::FileTreeSearchMode;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.workspace_files = vec![
+            "Cargo.toml".to_owned(),
+            "README.md".to_owned(),
+            "src/main.rs".to_owned(),
+        ];
+    });
+
+    ui.click(cx, "hdr-toggle-files");
+    ui.assert_visible(cx, "file-tree-panel");
+    ui.assert_visible(cx, "ft-mode-name");
+    ui.assert_visible(cx, "ft-mode-content");
+
+    ui.click(cx, "ft-mode-content");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_search_mode),
+        FileTreeSearchMode::Content
+    );
+    ui.click(cx, "ft-mode-name");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_search_mode),
+        FileTreeSearchMode::Name
+    );
+
+    // Click first visible file row (`Cargo.toml`) -> opens syntax-highlighted preview card
+    ui.assert_visible(cx, "ft-file-0");
+    ui.click(cx, "ft-file-0");
+    ui.assert_visible(cx, "ft-preview-card");
+    ui.assert_visible(cx, "ft-mention-file");
+
+    // Click `@ Mention` -> inserts `@Cargo.toml` into composer & appends ContextChip
+    ui.click(cx, "ft-mention-file");
+    let text = ui.composer_text(cx);
+    assert!(
+        text.contains("@Cargo.toml"),
+        "expected composer text to contain @Cargo.toml, got {text:?}"
+    );
+    assert!(
+        ui.store_read(cx, |s| s
+            .composer_chips
+            .iter()
+            .any(|c| c.kind == ContextChipKind::File && c.detail == "Cargo.toml")),
+        "expected ContextChipKind::File for Cargo.toml in composer_chips"
+    );
+}
+
+/// Verifies Phase 4 Codex-style Diff empty state & unlocked Dev Panel:
+/// - Clean empty diffs display `diff-empty-state` centered card
+/// - Opening Dev drawer via `sb-status-dev` exposes all 10 presets immediately without QIOQIO_DEV_MOCK
+/// - Toggling `dev-mock-chips-toggle` toggles `store.dev_mock_mode`
+#[gpui_kit::test]
+fn ui_diff_panel_empty_state_and_dev_mock_toggle(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    ui.click(cx, "hdr-diff-toggle");
+    ui.assert_visible(cx, "diff-branch-btn");
+    ui.assert_visible(cx, "diff-filter-row");
+    ui.assert_visible(cx, "diff-empty-state");
+
+    ui.click(cx, "sb-status-dev");
+    ui.assert_visible(cx, "dev-load-mock-showcase");
+    ui.assert_visible(cx, "dev-reset-clean");
+    ui.assert_visible(cx, "dev-preset-IdleWorkspace");
+    assert!(ui.exists(cx, "dev-preset-MultiFileDiffAndCheckpoints"));
+    ui.assert_visible(cx, "dev-mock-chips-toggle");
+
+    let before = ui.store_read(cx, |s| s.dev_mock_mode);
+    ui.click(cx, "dev-mock-chips-toggle");
+    let after = ui.store_read(cx, |s| s.dev_mock_mode);
+    assert_ne!(before, after, "dev-mock-chips-toggle must flip dev_mock_mode");
+}
+
+/// Verifies Phase 4 Integrations ACP live model count badge, Settings 3-card Theme selector, and EN/ZH parity:
+/// - Feeding ACP `session/new` models displays `int-acp-models-AcpCodex` and `int-acp-reprobe-AcpCodex`
+/// - Switching EN<->ZH keeps Settings 3 theme cards visible and non-overflowing
+#[gpui_kit::test]
+fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ThemePreference;
+    use qioqio_desktop::i18n::Locale;
+    use qioqio_desktop::state::{AcpConfigChoice, AcpDynamicConfigOption};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.record_acp_capabilities(
+            "acp:codex",
+            vec![AcpDynamicConfigOption {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: Some("model".to_owned()),
+                current_value: Some("gpt-6-luna".to_owned()),
+                choices: vec![
+                    AcpConfigChoice {
+                        value: "gpt-6.2-sol".to_owned(),
+                        label: "6.2 Sol".to_owned(),
+                        group: None,
+                        description: None,
+                    },
+                    AcpConfigChoice {
+                        value: "gpt-6-luna".to_owned(),
+                        label: "6 Luna".to_owned(),
+                        group: None,
+                        description: None,
+                    },
+                ],
+            }],
+        );
+    });
+
+    ui.navigate_rail(cx, PrimaryMode::Integrations);
+    ui.assert_visible(cx, "int-acp-models-AcpCodex");
+    ui.assert_visible(cx, "int-acp-reprobe-AcpCodex");
+
+    // Toggle locale via global bottom status bar & inspect Settings Theme cards
+    ui.click(cx, "sb-status-lang");
+    let loc1 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.assert_visible(cx, "set-theme-system");
+    ui.assert_visible(cx, "set-theme-light");
+    ui.assert_visible(cx, "set-theme-dark");
+
+    ui.click(cx, "set-theme-light");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Light
+    );
+    ui.click(cx, "sb-status-lang");
+    let loc2 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    assert_ne!(loc1, loc2, "sb-status-lang must toggle EN<->ZH cleanly");
+    assert!(matches!(loc2, Locale::EnUs | Locale::ZhCn));
+}

@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
@@ -10,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::domain::*;
-use crate::infra::config::DesktopConfig;
+use crate::i18n::{UiText, t};
 use crate::infra::http_client::MockHttpMode;
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
@@ -110,78 +111,98 @@ fn render_presets_tab(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let current = store.current_preset;
-    let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
+    let quick_mock = store.dev_mock_mode;
     let st_showcase = app_state.clone();
     let st_clean = app_state.clone();
-    let st_unlock = app_state.clone();
+    let st_toggle_mock = app_state.clone();
+    let st_toggle_row = app_state.clone();
 
     v_flex()
         .w_full()
         .min_w_0()
-        .gap_2()
-        .when(!dev_mock, |col| {
-            col.child(section_title("MOCK WORKBENCH PRESETS", palette))
+        .gap_2p5()
+        .child(
+            h_flex()
+                .id("dev-mock-chips-toggle")
+                .cursor_pointer()
+                .p_2p5()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .on_click(move |_, _, cx| {
+                    st_toggle_row.update(cx, |s, cx| {
+                        s.store.dev_mock_mode = !s.store.dev_mock_mode;
+                        cx.notify();
+                    });
+                })
                 .child(
                     v_flex()
-                        .p_3()
-                        .gap_2()
-                        .rounded_lg()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
                         .child(
                             div()
                                 .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(t(locale, UiText::DevQuickMockToggleLabel)),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
                                 .text_color(palette.text_muted)
-                                .child("Enable fast-iteration mock presets for UI inspection, or launch with QIOQIO_DEV_MOCK=1."),
-                        )
-                        .child(
-                            Button::new("dev-enable-mock-mode")
-                                .primary()
-                                .xsmall()
-                                .label("Enable Mock Presets")
-                                .on_click(move |_, _, cx| {
-                                    st_unlock.update(cx, |s, cx| {
-                                        s.store.dev_mock_mode = true;
-                                        cx.notify();
-                                    });
-                                }),
+                                .child(t(locale, UiText::DevQuickMockToggleDesc)),
                         ),
                 )
-        })
-        .when(dev_mock, |col| {
-            col.child(section_title("DEVELOPER MOCK SHOWCASE (ACTIVE)", palette))
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("dev-load-mock-showcase")
-                                .primary()
-                                .small()
-                                .label("Load Mock Showcase")
-                                .on_click(move |_, _, cx| {
-                                    st_showcase.update(cx, |s, cx| {
-                                        s.store.load_mock_showcase();
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("dev-reset-clean")
-                                .outline()
-                                .small()
-                                .label("Reset to Clean")
-                                .on_click(move |_, _, cx| {
-                                    st_clean.update(cx, |s, cx| {
-                                        s.store.reset_to_clean_workspace();
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
+                    Switch::new("dev-mock-chips-switch")
+                        .checked(quick_mock)
+                        .on_change(move |v, _, cx| {
+                            let next = *v;
+                            st_toggle_mock.update(cx, |s, cx| {
+                                s.store.dev_mock_mode = next;
+                                cx.notify();
+                            });
+                        }),
                 )
-                .child(section_title("ONE-CLICK SCENARIO PRESETS (10)", palette))
-                .children(PresetId::ALL.into_iter().map(|preset| {
+                .test_support(),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("dev-load-mock-showcase")
+                        .primary()
+                        .small()
+                        .label(t(locale, UiText::DevLoadShowcase))
+                        .on_click(move |_, _, cx| {
+                            st_showcase.update(cx, |s, cx| {
+                                s.store.load_mock_showcase();
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("dev-reset-clean")
+                        .outline()
+                        .small()
+                        .label(t(locale, UiText::DevResetClean))
+                        .on_click(move |_, _, cx| {
+                            st_clean.update(cx, |s, cx| {
+                                s.store.reset_to_clean_workspace();
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(section_title(t(locale, UiText::DevPresetsTitle), palette))
+        .children(PresetId::ALL.into_iter().map(|preset| {
                     let active = preset == current;
                     let st = app_state.clone();
                     v_flex()
@@ -236,8 +257,8 @@ fn render_presets_tab(
                                 .text_color(palette.text_muted)
                                 .child(preset.description()),
                         )
+                        .test_support()
                 }))
-        })
 }
 
 fn render_state_tab(

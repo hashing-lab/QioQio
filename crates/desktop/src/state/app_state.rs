@@ -45,6 +45,13 @@ use crate::state::live_turn::{
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileTreeSearchMode {
+    #[default]
+    Name,
+    Content,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProviderModalTab {
     #[default]
@@ -279,6 +286,12 @@ pub struct DesktopStore {
     pub composer_popup: Option<ComposerPopupKind>,
     pub composer_popup_query: String,
     pub workspace_files: Vec<String>,
+    pub file_tree_search: String,
+    pub file_tree_search_mode: FileTreeSearchMode,
+    pub file_tree_expanded_dirs: std::collections::HashSet<String>,
+    pub file_tree_preview_path: Option<String>,
+    pub file_tree_preview_content: Option<String>,
+    pub diff_filter: String,
     pub local_skills: Vec<LocalSkillInfo>,
     pub git_branches: Vec<String>,
     pub recent_git_commits: Vec<(String, String)>,
@@ -580,6 +593,12 @@ impl DesktopStore {
             composer_popup: None,
             composer_popup_query: String::new(),
             workspace_files: Vec::new(),
+            file_tree_search: String::new(),
+            file_tree_search_mode: FileTreeSearchMode::Name,
+            file_tree_expanded_dirs: std::collections::HashSet::new(),
+            file_tree_preview_path: None,
+            file_tree_preview_content: None,
+            diff_filter: String::new(),
             local_skills: discover_local_skills(None),
             git_branches: Vec::new(),
             recent_git_commits: Vec::new(),
@@ -976,6 +995,54 @@ impl DesktopStore {
         self.acp_config_options.insert(backend, options);
         self.acp_probe_errors.remove(&backend);
         self.sync_active_thread_model_for_acp(backend);
+    }
+
+    /// Returns the number of live probed model choices for `backend` (`0` if unprobed).
+    pub fn acp_probed_model_count(&self, backend: AgentBackend) -> usize {
+        self.acp_config_options
+            .get(&backend)
+            .and_then(|opts| {
+                opts.iter().find(|o| {
+                    o.category
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                        || o.id.eq_ignore_ascii_case("model")
+                })
+            })
+            .map_or(0, |opt| opt.choices.len())
+    }
+
+    /// Loads a bounded UTF-8 preview for `rel_path` inside the active workspace (for File Tree drawer).
+    pub fn open_file_tree_preview(&mut self, rel_path: &str) {
+        self.file_tree_preview_path = Some(rel_path.to_owned());
+        if rel_path.contains("..") || std::path::Path::new(rel_path).is_absolute() {
+            self.file_tree_preview_content =
+                Some("// Preview blocked: path must remain inside active workspace.".to_owned());
+            return;
+        }
+        let Some(workdir) = self.active_workdir() else {
+            self.file_tree_preview_content =
+                Some("// No active local workspace folder attached to this project.".to_owned());
+            return;
+        };
+        let target = workdir.join(rel_path);
+        match std::fs::read(&target) {
+            Ok(bytes) => {
+                let capped = &bytes[..bytes.len().min(32 * 1024)];
+                let text = String::from_utf8_lossy(capped);
+                let lines: Vec<&str> = text.lines().take(180).collect();
+                let mut joined = lines.join("\n");
+                if bytes.len() > 32 * 1024 {
+                    joined.push_str("\n// … truncated at 32 KB");
+                }
+                self.file_tree_preview_content = Some(joined);
+            }
+            Err(_) => {
+                self.file_tree_preview_content = Some(format!(
+                    "// Virtual/uncommitted path: {rel_path}\n// Ready to @mention in composer."
+                ));
+            }
+        }
     }
 
     /// Synchronizes the active thread's `model_id` to an ACP backend's live advertised model

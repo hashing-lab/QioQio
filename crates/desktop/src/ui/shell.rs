@@ -22,6 +22,7 @@ use crate::ui::command_palette::render_command_palette;
 use crate::ui::composer::render_composer;
 use crate::ui::dev_panel::render_dev_panel;
 use crate::ui::diff_panel::render_diff_panel;
+use crate::ui::file_tree_panel::render_file_tree_panel;
 use crate::ui::git_modal::render_git_modal;
 use crate::ui::messages_timeline::{render_empty_hero_header, render_messages_timeline};
 use crate::ui::motion;
@@ -136,6 +137,8 @@ pub struct DesktopShell {
     remote_ws_token_input: Entity<InputState>,
     blackboard_note_input: Entity<InputState>,
     model_search_input: Entity<InputState>,
+    file_tree_search_input: Entity<InputState>,
+    diff_filter_input: Entity<InputState>,
     last_applied_dark: Option<bool>,
     last_applied_font_size: Option<f32>,
     _subscriptions: Vec<Subscription>,
@@ -216,6 +219,10 @@ impl DesktopShell {
         });
         let model_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+        let file_tree_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter files or content…"));
+        let diff_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter changed files…"));
 
         let mut subs = Vec::new();
 
@@ -232,6 +239,36 @@ impl DesktopShell {
                     let val = input.read(cx).value().to_string();
                     st_search.update(cx, |s, cx| {
                         s.store.sidebar_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_ft_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &file_tree_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_ft_search.update(cx, |s, cx| {
+                        s.store.file_tree_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_diff_filter = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &diff_filter_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_diff_filter.update(cx, |s, cx| {
+                        s.store.diff_filter = val;
                         cx.notify();
                     });
                 }
@@ -369,6 +406,8 @@ impl DesktopShell {
             remote_ws_token_input,
             blackboard_note_input,
             model_search_input,
+            file_tree_search_input,
+            diff_filter_input,
             last_applied_dark: None,
             last_applied_font_size: None,
             _subscriptions: subs,
@@ -552,17 +591,23 @@ impl Render for DesktopShell {
                                 render_surface_picker(&self.app_state, &palette, window, cx)
                                     .into_any_element()
                             }
-                            RightDockTab::Files => render_surface_picker(
+                            RightDockTab::Files => render_file_tree_panel(
                                 &self.app_state,
+                                &self.file_tree_search_input,
+                                &self.composer_input,
                                 &palette,
                                 window,
                                 cx,
                             )
                             .into_any_element(),
-                            RightDockTab::Diff => {
-                                render_diff_panel(&self.app_state, &palette, window, cx)
-                                    .into_any_element()
-                            }
+                            RightDockTab::Diff => render_diff_panel(
+                                &self.app_state,
+                                &self.diff_filter_input,
+                                &palette,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
                             RightDockTab::SessionTree => render_session_tree_panel(
                                 &self.app_state,
                                 &self.blackboard_note_input,
