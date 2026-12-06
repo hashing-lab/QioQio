@@ -12,6 +12,7 @@ set -euo pipefail
 
 GATEWAY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKSPACE_ROOT="$(cd "$GATEWAY_ROOT/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$WORKSPACE_ROOT/target}"
 OUT_ROOT="${QIOQIO_PACK_OUT:-$WORKSPACE_ROOT/target/pack}"
 ARCH="$(uname -m)"
 TARGET="${ARCH}-apple-darwin"
@@ -56,15 +57,19 @@ echo "   out       : $APP_DIR"
 
 if [[ "$UNIVERSAL" -eq 1 && "$(uname)" == "Darwin" ]]; then
   TARGET="universal-apple-darwin"
-  (cd "$WORKSPACE_ROOT" && cargo build "${BUILD_FLAGS[@]}" -p qioqio-desktop --target aarch64-apple-darwin)
-  (cd "$WORKSPACE_ROOT" && cargo build "${BUILD_FLAGS[@]}" -p qioqio-desktop --target x86_64-apple-darwin)
-  lipo -create \
-    "$WORKSPACE_ROOT/target/aarch64-apple-darwin/$PROFILE_DIR/qioqio-desktop" \
-    "$WORKSPACE_ROOT/target/x86_64-apple-darwin/$PROFILE_DIR/qioqio-desktop" \
-    -output "$APP_DIR/Contents/MacOS/qioqio-desktop"
+  (cd "$WORKSPACE_ROOT" && cargo build "${BUILD_FLAGS[@]}" -p qioqio-desktop -p qioqiod -p qioqio-cli --target aarch64-apple-darwin)
+  (cd "$WORKSPACE_ROOT" && cargo build "${BUILD_FLAGS[@]}" -p qioqio-desktop -p qioqiod -p qioqio-cli --target x86_64-apple-darwin)
+  for bin in qioqio-desktop qioqiod qioqio-harness; do
+    lipo -create \
+      "$TARGET_ROOT/aarch64-apple-darwin/$PROFILE_DIR/$bin" \
+      "$TARGET_ROOT/x86_64-apple-darwin/$PROFILE_DIR/$bin" \
+      -output "$APP_DIR/Contents/MacOS/$bin"
+  done
 else
-  (cd "$WORKSPACE_ROOT" && cargo build "${BUILD_FLAGS[@]}" -p qioqio-desktop)
-  cp -p "$WORKSPACE_ROOT/target/$PROFILE_DIR/qioqio-desktop" "$APP_DIR/Contents/MacOS/qioqio-desktop"
+  (cd "$WORKSPACE_ROOT" && cargo build "${BUILD_FLAGS[@]}" -p qioqio-desktop -p qioqiod -p qioqio-cli)
+  for bin in qioqio-desktop qioqiod qioqio-harness; do
+    cp -p "$TARGET_ROOT/$PROFILE_DIR/$bin" "$APP_DIR/Contents/MacOS/$bin"
+  done
 fi
 
 # 2) 官方图标与 Info.plist（严格保留 com.qioqio.desktop / QioQio / qioqio:// URI）
