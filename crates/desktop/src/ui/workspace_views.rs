@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -493,6 +494,7 @@ pub fn render_resources_view(
                                                 .border_color(palette.border_subtle)
                                                 .child(
                                                     h_flex()
+                                                        .flex_wrap()
                                                         .gap_1p5()
                                                         .items_center()
                                                         .children(
@@ -526,6 +528,7 @@ pub fn render_resources_view(
                                                                                 palette,
                                                                             ))
                                                                             .child(t.label)
+                                                                            .test_support()
                                                                             .into_any_element();
                                                                     }
                                                                     let active = idx == add_tpl_idx;
@@ -574,6 +577,7 @@ pub fn render_resources_view(
                                                                             palette,
                                                                         ))
                                                                         .child(t.label)
+                                                                        .test_support()
                                                                         .into_any_element()
                                                                 },
                                                             ),
@@ -2899,6 +2903,7 @@ pub fn render_settings_view(
                                                 )
                                                 .child(
                                                     h_flex()
+                                                        .flex_wrap()
                                                         .gap_1p5()
                                                         .items_center()
                                                         .flex_shrink_0()

@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::popover::Popover;
@@ -437,6 +438,8 @@ pub fn render_composer(
                                                         .size(palette.icon(10.5))
                                                         .text_color(rgb(0xffffff)),
                                                 )
+                                                .test_support()
+                                                .into_any_element()
                                         } else {
                                             div()
                                                 .id("cmp-send-circle")
@@ -466,6 +469,8 @@ pub fn render_composer(
                                                         .size(palette.icon(14.0))
                                                         .text_color(send_fg),
                                                 )
+                                                .test_support()
+                                                .into_any_element()
                                         }),
                                 ),
                         ),
@@ -833,6 +838,7 @@ fn build_model_popover(
                                     .text_color(palette.accent),
                             )
                         })
+                        .test_support()
                 };
 
             h_flex()
@@ -880,7 +886,8 @@ fn build_model_popover(
                                         } else {
                                             palette.text_muted
                                         }),
-                                ),
+                                )
+                                .test_support(),
                         )
                         .children(rail_providers.iter().map(|(key, tip, brand)| {
                             let is_active = selected_provider.as_deref() == Some(*key);
@@ -915,6 +922,7 @@ fn build_model_popover(
                                     });
                                 })
                                 .child(render_brand_icon(*brand, palette.icon(16.0), &palette))
+                                .test_support()
                         })),
                 )
                 // Column 2: Searchable Model Catalog
@@ -1172,6 +1180,7 @@ fn build_model_popover(
                                         } else {
                                             div().into_any_element()
                                         })
+                                        .test_support()
                                 })),
                         )
                         // Bottom M6 Routing Segmented Toggle (Standard / Adaptive)
@@ -1240,7 +1249,8 @@ fn build_model_popover(
                                                             palette.text_muted
                                                         })
                                                         .child("Standard"),
-                                                ),
+                                                )
+                                                .test_support(),
                                         )
                                         .child(
                                             h_flex()
@@ -1294,7 +1304,8 @@ fn build_model_popover(
                                                             palette.text_muted
                                                         })
                                                         .child("Adaptive"),
-                                                ),
+                                                )
+                                                .test_support(),
                                         ),
                                 ),
                         )
@@ -1442,6 +1453,7 @@ fn build_backend_popover(
                                     )
                                 }),
                         )
+                        .test_support()
                 }))
                 .when(has_messages, |col| {
                     col.child(
@@ -1685,6 +1697,7 @@ fn build_mode_popover(
                                     }),
                             )
                         })
+                        .test_support()
                 }))
         })
 }

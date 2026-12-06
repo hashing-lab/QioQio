@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -90,7 +91,8 @@ pub fn render_command_palette(
                                     Icon::new(LucideIcon::ArrowLeft)
                                         .size(palette.icon(14.0))
                                         .text_color(palette.text_muted),
-                                ),
+                                )
+                                .test_support(),
                         )
                         .child(
                             div()
@@ -415,7 +417,8 @@ pub fn render_command_palette(
                         .child(kbd_hint("↑↓", "Navigate", palette))
                         .child(kbd_hint("Enter", "Select", palette))
                         .child(kbd_hint("Esc", "Close", palette)),
-                ),
+                )
+                .test_support(),
         )
 }
 
