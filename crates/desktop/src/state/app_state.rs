@@ -27,7 +27,7 @@ use crate::infra::git::{
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
     GatewayCapabilitiesSummary, GatewayCapabilityApproval, GatewayProviderSummary, MockHttpMode,
-    ProbeResponse,
+    ProbeResponse, UpdateGatewayProviderRequest,
 };
 use crate::infra::logging::TracingRingBuffer;
 use crate::infra::service::{
@@ -44,6 +44,29 @@ use crate::state::live_turn::{
     spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileTreeSearchMode {
+    #[default]
+    Name,
+    Content,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProviderModalTab {
+    #[default]
+    ApiKey,
+    LocalServer,
+    OAuth,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteConfirmTarget {
+    Provider { id: String, name: String },
+    Subscription { id: String, label: String },
+    ResetConfig,
+    RestoreProxy,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingOAuthFlow {
@@ -232,6 +255,8 @@ pub struct DesktopStore {
     pub rail_open: bool,
     pub approvals_drawer_open: bool,
     pub sidebar_open: bool,
+    pub sidebar_search_open: bool,
+    pub dev_mock_mode: bool,
     pub sidebar_view_mode: SidebarViewMode,
     pub sidebar_search: String,
     pub sidebar_filter: SidebarFilter,
@@ -261,6 +286,12 @@ pub struct DesktopStore {
     pub composer_popup: Option<ComposerPopupKind>,
     pub composer_popup_query: String,
     pub workspace_files: Vec<String>,
+    pub file_tree_search: String,
+    pub file_tree_search_mode: FileTreeSearchMode,
+    pub file_tree_expanded_dirs: std::collections::HashSet<String>,
+    pub file_tree_preview_path: Option<String>,
+    pub file_tree_preview_content: Option<String>,
+    pub diff_filter: String,
     pub local_skills: Vec<LocalSkillInfo>,
     pub git_branches: Vec<String>,
     pub recent_git_commits: Vec<(String, String)>,
@@ -302,6 +333,12 @@ pub struct DesktopStore {
     pub live_providers_error: Option<String>,
     pub selected_provider_id: Option<String>,
     pub add_provider_open: bool,
+    pub provider_modal_tab: ProviderModalTab,
+    pub editing_provider_id: Option<String>,
+    pub provider_modal_test_result: Option<Result<String, String>>,
+    pub provider_modal_testing: bool,
+    pub credential_scan_modal_open: bool,
+    pub delete_confirm_modal: Option<DeleteConfirmTarget>,
     pub add_provider_template: usize,
     pub add_provider_protocol: String,
     pub add_provider_error: Option<String>,
@@ -523,9 +560,11 @@ impl DesktopStore {
             primary_mode: initial_mode,
             resources_tab: initial_resources_tab,
             integrations_tab: initial_integrations_tab,
-            rail_open: true,
+            rail_open: false,
             approvals_drawer_open: initial_approvals_open,
             sidebar_open: true,
+            sidebar_search_open: false,
+            dev_mock_mode: DesktopConfig::dev_mock_enabled(),
             sidebar_view_mode: SidebarViewMode::Workbench,
             sidebar_search: String::new(),
             sidebar_filter: SidebarFilter::All,
@@ -554,6 +593,12 @@ impl DesktopStore {
             composer_popup: None,
             composer_popup_query: String::new(),
             workspace_files: Vec::new(),
+            file_tree_search: String::new(),
+            file_tree_search_mode: FileTreeSearchMode::Name,
+            file_tree_expanded_dirs: std::collections::HashSet::new(),
+            file_tree_preview_path: None,
+            file_tree_preview_content: None,
+            diff_filter: String::new(),
             local_skills: discover_local_skills(None),
             git_branches: Vec::new(),
             recent_git_commits: Vec::new(),
@@ -582,6 +627,12 @@ impl DesktopStore {
             live_providers_error: None,
             selected_provider_id: initial_selected_provider,
             add_provider_open: false,
+            provider_modal_tab: ProviderModalTab::ApiKey,
+            editing_provider_id: None,
+            provider_modal_test_result: None,
+            provider_modal_testing: false,
+            credential_scan_modal_open: false,
+            delete_confirm_modal: None,
             add_provider_template: 0,
             add_provider_protocol: "anthropic".to_owned(),
             add_provider_error: None,
@@ -944,6 +995,54 @@ impl DesktopStore {
         self.acp_config_options.insert(backend, options);
         self.acp_probe_errors.remove(&backend);
         self.sync_active_thread_model_for_acp(backend);
+    }
+
+    /// Returns the number of live probed model choices for `backend` (`0` if unprobed).
+    pub fn acp_probed_model_count(&self, backend: AgentBackend) -> usize {
+        self.acp_config_options
+            .get(&backend)
+            .and_then(|opts| {
+                opts.iter().find(|o| {
+                    o.category
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                        || o.id.eq_ignore_ascii_case("model")
+                })
+            })
+            .map_or(0, |opt| opt.choices.len())
+    }
+
+    /// Loads a bounded UTF-8 preview for `rel_path` inside the active workspace (for File Tree drawer).
+    pub fn open_file_tree_preview(&mut self, rel_path: &str) {
+        self.file_tree_preview_path = Some(rel_path.to_owned());
+        if rel_path.contains("..") || std::path::Path::new(rel_path).is_absolute() {
+            self.file_tree_preview_content =
+                Some("// Preview blocked: path must remain inside active workspace.".to_owned());
+            return;
+        }
+        let Some(workdir) = self.active_workdir() else {
+            self.file_tree_preview_content =
+                Some("// No active local workspace folder attached to this project.".to_owned());
+            return;
+        };
+        let target = workdir.join(rel_path);
+        match std::fs::read(&target) {
+            Ok(bytes) => {
+                let capped = &bytes[..bytes.len().min(32 * 1024)];
+                let text = String::from_utf8_lossy(capped);
+                let lines: Vec<&str> = text.lines().take(180).collect();
+                let mut joined = lines.join("\n");
+                if bytes.len() > 32 * 1024 {
+                    joined.push_str("\n// … truncated at 32 KB");
+                }
+                self.file_tree_preview_content = Some(joined);
+            }
+            Err(_) => {
+                self.file_tree_preview_content = Some(format!(
+                    "// Virtual/uncommitted path: {rel_path}\n// Ready to @mention in composer."
+                ));
+            }
+        }
     }
 
     /// Synchronizes the active thread's `model_id` to an ACP backend's live advertised model
@@ -6165,6 +6264,8 @@ impl AppState {
                         Ok((key_saved, test_res)) => {
                             if from_add_form {
                                 this.store.add_provider_open = false;
+                                this.store.editing_provider_id = None;
+                                this.store.provider_modal_test_result = None;
                                 this.store.add_provider_error = None;
                             }
                             this.store.selected_provider_id = Some(provider_id_ui.clone());
@@ -6196,6 +6297,134 @@ impl AppState {
                             );
                         }
                     }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Updates an existing gateway provider's metadata and optionally replaces its OS Keychain API key.
+    pub fn update_gateway_provider_and_key(
+        &mut self,
+        provider_id: String,
+        req: UpdateGatewayProviderRequest,
+        api_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.add_provider_submitting = true;
+        self.store.add_provider_error = None;
+        cx.notify();
+
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let pid_bg = provider_id.clone();
+        let pid_ui = provider_id;
+        let clean_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            if let Err(err) = client.update_provider_metadata(&pid_bg, &req).await {
+                let _ = tx.send(Err(err.to_string()));
+                return;
+            }
+            if let Some(ref key) = clean_key
+                && let Err(err) = client.put_provider_key(&pid_bg, key).await
+            {
+                let _ = tx.send(Err(format!("Metadata saved, but Keychain update failed: {err}")));
+                return;
+            }
+            let test_res = client.test_provider(&pid_bg, None).await.ok();
+            let _ = tx.send(Ok(test_res));
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.add_provider_submitting = false;
+                    match result {
+                        Ok(test_res) => {
+                            this.store.add_provider_open = false;
+                            this.store.editing_provider_id = None;
+                            this.store.provider_modal_test_result = None;
+                            this.store.add_provider_error = None;
+                            this.store.selected_provider_id = Some(pid_ui.clone());
+                            if let Some(tr) = test_res {
+                                this.store.provider_test_results.insert(pid_ui.clone(), tr);
+                            }
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Updated provider '{pid_ui}'"),
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            this.store.add_provider_error = Some(err.clone());
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Update provider '{pid_ui}' failed"),
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Probes a provider or local OpenAI-compatible server directly from inside the Provider modal.
+    pub fn probe_provider_modal_connection(
+        &mut self,
+        editing_id: Option<String>,
+        base_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.provider_modal_testing = true;
+        self.store.provider_modal_test_result = None;
+        cx.notify();
+
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res: Result<String, String> = if let Some(pid) = editing_id {
+                match client.test_provider(&pid, None).await {
+                    Ok(tr) => {
+                        let lat = tr
+                            .latency_ms
+                            .map(|ms| format!(" ({:.0} ms)", ms))
+                            .unwrap_or_default();
+                        let models = tr
+                            .discovered_models
+                            .as_ref()
+                            .map_or(0, std::vec::Vec::len);
+                        if tr.ok {
+                            Ok(format!("Connected{lat} · {models} model(s)"))
+                        } else {
+                            Err(tr.error.unwrap_or_else(|| "Connection probe failed".to_owned()))
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                match AgentHttpClient::probe_local_models_url(&base_url).await {
+                    Ok(models) => Ok(format!("Reachable · {} model(s) detected", models.len())),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            let _ = tx.send(res);
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.provider_modal_testing = false;
+                    this.store.provider_modal_test_result = Some(res);
                     cx.notify();
                 });
             }
@@ -6562,6 +6791,9 @@ impl AppState {
         } else {
             "openai"
         };
+        self.store.add_provider_open = true;
+        self.store.editing_provider_id = None;
+        self.store.provider_modal_tab = ProviderModalTab::OAuth;
         self.store.pending_oauth_flow = Some(PendingOAuthFlow {
             account_id: account_id.clone(),
             adapter_id: adapter_id.clone(),
@@ -6733,6 +6965,9 @@ impl AppState {
                                 }
                             } else {
                                 this.store.pending_oauth_flow = None;
+                                if this.store.provider_modal_tab == ProviderModalTab::OAuth {
+                                    this.store.add_provider_open = false;
+                                }
                                 this.store.push_toast(
                                     ToastLevel::Success,
                                     format!("Connected '{label_ui}' OAuth account"),

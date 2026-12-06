@@ -61,7 +61,7 @@ pub fn render_command_palette(
                 cx.notify();
             });
         })
-        .child(
+        .child(crate::ui::motion::animate_modal_card(
             v_flex()
                 .id("cmd-palette-card")
                 .w(px(560.0))
@@ -451,7 +451,8 @@ pub fn render_command_palette(
                         .child(kbd_hint("Esc", "Close", palette)),
                 )
                 .test_support(),
-        )
+            "anim-cmd-palette-card",
+        ))
 }
 
 fn rich_row<F: Fn(&mut App) + 'static>(

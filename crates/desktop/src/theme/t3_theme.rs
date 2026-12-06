@@ -139,34 +139,34 @@ impl T3Palette {
         px((base_px * gentle).round())
     }
 
-    /// QioQio Midnight (Warm Native Tech default dark theme):
-    /// warm ink-charcoal canvas `#15181D`, `#191C21` rail/sidebar, `#20242B` surface,
-    /// `#F3ECE3` ivory primary text, `#78B4E5` cat-eye blue primary accent.
+    /// QioQio Obsidian (Orca × Antigravity refined dark workbench palette):
+    /// `#121215` canvas, `#18181C` sidebar/drawer, `#1F1F24` elevated card surface,
+    /// subtle low-opacity hairlines (`6%`/`9%`), `#EDEDEF` crisp neutral text, `#5EA2F8` primary accent.
     pub fn dark() -> Self {
         let fonts = UiTypography::from_ui_font_size(UI_FONT_SIZE_DEFAULT);
         Self {
             is_dark: true,
             ui_scale: fonts.scale,
             fonts,
-            bg_canvas: rgb(0x15181D).into(),
-            bg_sidebar: rgb(0x191C21).into(),
-            bg_titlebar: rgb(0x191C21).into(),
-            bg_surface: rgb(0x20242B).into(),
-            bg_surface_elevated: rgb(0x292E36).into(),
-            bg_message_user: rgb(0x232830).into(),
-            bg_row_hover: rgb(0x252A31).into(),
-            bg_row_active: rgb(0x2A303A).into(),
-            bg_code: rgb(0x111419).into(),
-            bg_terminal: rgb(0x111419).into(),
-            border: rgb(0x3D424B).into(),
-            border_subtle: rgb(0x2B3037).into(),
-            border_focus: rgb(0x78B4E5).into(),
-            text_primary: rgb(0xF3ECE3).into(),
-            text_secondary: rgb(0xBFC1C6).into(),
-            text_muted: rgb(0x969BA3).into(),
-            accent: rgb(0x78B4E5).into(),
-            on_accent: rgb(0x141A20).into(),
-            accent_soft: rgb(0x263748).into(),
+            bg_canvas: rgb(0x121215).into(),
+            bg_sidebar: rgb(0x18181C).into(),
+            bg_titlebar: rgb(0x121215).into(),
+            bg_surface: rgb(0x1F1F24).into(),
+            bg_surface_elevated: rgb(0x26262C).into(),
+            bg_message_user: rgb(0x23232A).into(),
+            bg_row_hover: rgba(0xFFFFFF0D).into(),
+            bg_row_active: rgba(0xFFFFFF16).into(),
+            bg_code: rgb(0x0E0E11).into(),
+            bg_terminal: rgb(0x0E0E11).into(),
+            border: rgba(0xFFFFFF17).into(),
+            border_subtle: rgba(0xFFFFFF0F).into(),
+            border_focus: rgb(0x5EA2F8).into(),
+            text_primary: rgb(0xEDEDEF).into(),
+            text_secondary: rgb(0xB4B4BC).into(),
+            text_muted: rgb(0x7C7C86).into(),
+            accent: rgb(0x5EA2F8).into(),
+            on_accent: rgb(0x0D1117).into(),
+            accent_soft: rgba(0x5EA2F824).into(),
             brand_peach: rgb(0xEAB0A3).into(),
             brand_mocha: rgb(0xB39583).into(),
             success: rgb(0x4ADE80).into(),
@@ -184,34 +184,34 @@ impl T3Palette {
         }
     }
 
-    /// QioQio Cream (Warm Native Tech light theme):
-    /// warm paper cream `#FAF7F2` canvas, `#F1ECE5` rail/sidebar, `#FFFCF8` surface,
-    /// `#22252C` ink text, `#326DA0` cat-eye blue primary accent.
+    /// QioQio Studio Light (clean neutral-white workbench palette):
+    /// `#FFFFFF` crisp canvas, `#F6F7F8` cool gray sidebar/drawer, `#F9FAFB` elevated surface,
+    /// neutral ink `#141519`, `#2563EB` primary accent, zero warm paper/yellow cast.
     pub fn light() -> Self {
         let fonts = UiTypography::from_ui_font_size(UI_FONT_SIZE_DEFAULT);
         Self {
             is_dark: false,
             ui_scale: fonts.scale,
             fonts,
-            bg_canvas: rgb(0xFAF7F2).into(),
-            bg_sidebar: rgb(0xF1ECE5).into(),
-            bg_titlebar: rgb(0xF1ECE5).into(),
-            bg_surface: rgb(0xFFFCF8).into(),
-            bg_surface_elevated: rgb(0xFFFFFF).into(),
-            bg_message_user: rgb(0xEFEAE2).into(),
-            bg_row_hover: rgb(0xEAE5DD).into(),
-            bg_row_active: rgb(0xE4DDD3).into(),
-            bg_code: rgb(0xE9E2D7).into(),
-            bg_terminal: rgb(0x15181D).into(),
-            border: rgb(0xDCD3C9).into(),
-            border_subtle: rgb(0xE9E2D9).into(),
-            border_focus: rgb(0x326DA0).into(),
-            text_primary: rgb(0x22252C).into(),
-            text_secondary: rgb(0x545B65).into(),
-            text_muted: rgb(0x62666C).into(),
-            accent: rgb(0x326DA0).into(),
+            bg_canvas: rgb(0xFFFFFF).into(),
+            bg_sidebar: rgb(0xF6F7F8).into(),
+            bg_titlebar: rgb(0xFFFFFF).into(),
+            bg_surface: rgb(0xFFFFFF).into(),
+            bg_surface_elevated: rgb(0xF9FAFB).into(),
+            bg_message_user: rgb(0xF2F4F7).into(),
+            bg_row_hover: rgba(0x0000000A).into(),
+            bg_row_active: rgba(0x00000012).into(),
+            bg_code: rgb(0xF6F8FA).into(),
+            bg_terminal: rgb(0x141519).into(),
+            border: rgba(0x00000018).into(),
+            border_subtle: rgba(0x00000010).into(),
+            border_focus: rgb(0x2563EB).into(),
+            text_primary: rgb(0x141519).into(),
+            text_secondary: rgb(0x4B5563).into(),
+            text_muted: rgb(0x6B7280).into(),
+            accent: rgb(0x2563EB).into(),
             on_accent: rgb(0xFFFFFF).into(),
-            accent_soft: rgb(0xE3EDF5).into(),
+            accent_soft: rgba(0x2563EB18).into(),
             brand_peach: rgb(0xF1B1A4).into(),
             brand_mocha: rgb(0x805D50).into(),
             success: rgb(0x15803D).into(),
@@ -346,16 +346,16 @@ pub fn apply_t3_theme_resolved(is_dark: bool, cx: &mut App) {
     let p = T3Palette::for_resolved_dark(is_dark);
     let (primary_hover, primary_active, danger_bg, danger_hover, danger_fg) = if p.is_dark {
         (
-            rgb(0x8FC2EC).into(),
-            rgb(0x63A4DA).into(),
+            rgb(0x7CB5FA).into(),
+            rgb(0x478CE6).into(),
             rgba(0xF8717126).into(),
             rgba(0xF8717138).into(),
             rgb(0xFCA5A5).into(),
         )
     } else {
         (
-            rgb(0x295D8B).into(),
-            rgb(0x214D74).into(),
+            rgb(0x1D4ED8).into(),
+            rgb(0x1E40AF).into(),
             rgba(0xDC26261A).into(),
             rgba(0xDC262629).into(),
             rgb(0xB91C1C).into(),

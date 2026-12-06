@@ -4,8 +4,8 @@ pub mod live_turn;
 pub mod mock_engine;
 
 pub use app_state::{
-    AppState, ComposerPopupKind, DesktopStore, IntegrationsTab, PendingAgentSwitch, PrimaryMode,
-    ResourcesTab, SettingsTab,
+    AppState, ComposerPopupKind, DeleteConfirmTarget, DesktopStore, FileTreeSearchMode,
+    IntegrationsTab, PendingAgentSwitch, PrimaryMode, ProviderModalTab, ResourcesTab, SettingsTab,
 };
 pub use harness_bridge::{HarnessSessionBridge, HarnessUiDelta, translate_server_frame};
 pub use live_turn::{

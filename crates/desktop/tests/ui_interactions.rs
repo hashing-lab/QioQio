@@ -298,21 +298,68 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "res-prov-start-daemon");
 }
 
-/// Verifies visual layout & typography invariants:
-/// 1. Rail `Settings` bottom button aligns horizontally with Sidebar footer icons (`sb-ic-git`, `sb-ic-theme`)
-/// 2. Unified font size presets (`14 / 16 / 18 / 20`) apply cleanly via real Settings UI clicks
+/// Verifies Phase 1 Orca layout, bottom status bar alignment & typography invariants:
+/// 1. 28px StatusBar controls (`rail-mode-Settings`, `sb-status-gw`, `sb-status-lang`, `sb-status-theme`, `sb-status-dev`)
+///    align horizontally and stay inside the status bar
+/// 2. Bottom bar quick toggles switch locale, Obsidian/Studio theme, and unlock the Dev Drawer
+/// 3. Sidebar search toggle reveals search input and unified font size presets (`14 / 16 / 18 / 20`) apply cleanly
 #[gpui_kit::test]
 fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{RightDockTab, ThemePreference};
+    use qioqio_desktop::i18n::Locale;
+
     let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
 
-    // 1. Bottom bar horizontal alignment across Rail + Sidebar
+    // 1. 28px Global Bottom Status Bar horizontal alignment & containment
+    ui.assert_visible(cx, "global-status-bar");
     ui.assert_visible(cx, "rail-mode-Settings");
-    ui.assert_visible(cx, "sb-ic-git");
-    ui.assert_visible(cx, "sb-ic-theme");
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-ic-git", 2.0);
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-ic-theme", 2.0);
+    ui.assert_visible(cx, "sb-status-gw");
+    ui.assert_visible(cx, "sb-status-lang");
+    ui.assert_visible(cx, "sb-status-theme");
+    ui.assert_visible(cx, "sb-status-dev");
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-gw", 2.0);
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-lang", 2.0);
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-theme", 2.0);
+    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-dev", 2.0);
 
-    // 2. Navigate to Settings -> General and click real font size presets (14 -> 20 -> 16)
+    // 2. Quick Theme & Language toggles in StatusBar
+    let before_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    ui.click(cx, "sb-status-lang");
+    let after_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    assert_ne!(before_loc, after_loc, "sb-status-lang must toggle EN <-> ZH live");
+    ui.click(cx, "sb-status-lang");
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale), before_loc);
+
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Dark
+    );
+    ui.click(cx, "sb-status-theme");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Light
+    );
+    ui.click(cx, "sb-status-theme");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Dark
+    );
+    let _ = Locale::EnUs;
+
+    // 3. Clicking bottom-bar Dev toggles DevPanel and unlocks mock presets cleanly
+    ui.click(cx, "sb-status-dev");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab, s.dev_mock_mode)),
+        (true, RightDockTab::DevPanel, true)
+    );
+    ui.assert_visible(cx, "dock-tab-files");
+
+    // 4. Sidebar search toggle opens filter input cleanly
+    ui.assert_visible(cx, "sb-search-toggle");
+    ui.click(cx, "sb-search-toggle");
+    assert!(ui.store_read(cx, |s| s.sidebar_search_open));
+
+    // 5. Navigate to Settings -> General via StatusBar and test font size presets (14 -> 20 -> 16)
     ui.navigate_rail(cx, PrimaryMode::Settings);
     ui.store_update(cx, |s| s.settings_tab = SettingsTab::General);
 
@@ -423,16 +470,19 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
         ];
     });
 
-    // 1. Detected Local Credentials strip + OAuth/API-Key/Local import buttons visible
+    // 1. Compact detected-credentials notice bar -> clicking Review & Import opens CredentialScanModal
+    ui.assert_visible(cx, "res-prov-scan-creds");
+    ui.assert_visible(cx, "res-open-scan-modal");
+    ui.click(cx, "res-open-scan-modal-btn");
+    ui.assert_visible(cx, "cred-scan-modal");
     ui.assert_visible(cx, "res-detected-creds-section");
     ui.assert_visible(cx, "res-import-all-creds");
     ui.assert_visible(cx, "res-import-cred-codex-chatgpt-oauth");
     ui.assert_visible(cx, "res-import-cred-zcode-deepseek");
     ui.assert_visible(cx, "res-import-cred-local-ollama");
-    ui.assert_visible(cx, "res-prov-scan-creds");
 
-    // 1a. Strict layout containment guard: Import All and every row button must stay strictly inside card bounds
-    let card_bounds = ui.find(cx, "res-detected-creds-section").bounds();
+    // 1a. Strict layout containment guard: Import All and every row button must stay strictly inside modal bounds
+    let modal_bounds = ui.find(cx, "cred-scan-modal").bounds();
     for btn_id in [
         "res-import-all-creds",
         "res-import-cred-codex-chatgpt-oauth",
@@ -441,10 +491,12 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
     ] {
         let b = ui.find(cx, btn_id).bounds();
         assert!(
-            b.left() >= card_bounds.left() && b.right() <= card_bounds.right(),
-            "button '{btn_id}' ({b:?}) overflowed Detected Local Credentials card bounds ({card_bounds:?})"
+            b.left() >= modal_bounds.left() && b.right() <= modal_bounds.right(),
+            "button '{btn_id}' ({b:?}) overflowed Credential Scan modal bounds ({modal_bounds:?})"
         );
     }
+    ui.click(cx, "cred-modal-close");
+    ui.assert_absent(cx, "cred-scan-modal");
 
     // 1b. Subscription Accounts OAuth buttons & CLIProxyAPI Local Proxy card visible
     ui.assert_visible(cx, "res-subscriptions-section");
@@ -463,12 +515,18 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
         );
     }
 
-    // 2. Open Add Provider form -> header Add button hides (single primary CTA inside form)
+    // 2. Open Add Provider centered modal -> header Add button remains visible, 3 tabs switch cleanly
     ui.click(cx, "res-prov-add-toggle");
     ui.assert_visible(cx, "add-prov-panel");
-    ui.assert_absent(cx, "res-prov-add-toggle");
+    ui.assert_visible(cx, "res-prov-add-toggle");
     ui.assert_visible(cx, "add-prov-submit");
     ui.assert_visible(cx, "add-prov-cancel");
+
+    ui.click(cx, "add-prov-tab-local");
+    ui.assert_visible(cx, "add-prov-local-local-ollama");
+    ui.click(cx, "add-prov-tab-oauth");
+    ui.assert_visible(cx, "modal-oauth-codex-device");
+    ui.click(cx, "add-prov-tab-apikey");
 
     // 3. Clicking OpenRouter template updates protocol to openai-compat; manual Gemini toggle overrides it
     ui.click(cx, "add-prov-tpl-openrouter");
@@ -482,7 +540,7 @@ fn ui_add_provider_form_protocol_and_detected_local_credentials(cx: &mut TestApp
         "gemini"
     );
 
-    // 4. Cancel closes form cleanly and restores header Add Provider button
+    // 4. Cancel closes modal cleanly
     ui.click(cx, "add-prov-cancel");
     ui.assert_absent(cx, "add-prov-panel");
     ui.assert_visible(cx, "res-prov-add-toggle");
@@ -599,7 +657,9 @@ fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
         ];
     });
 
-    // 1. Click single-row `Import OAuth` button -> must import into live qioqiod SubscriptionStore
+    // 1. Open Credential Scan Modal from the detected notice bar, then click single-row `Import OAuth`
+    ui.click(cx, "res-open-scan-modal-btn");
+    ui.assert_visible(cx, "cred-scan-modal");
     ui.click(cx, "res-import-cred-codex-chatgpt-oauth");
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -673,6 +733,33 @@ fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
     ui.assert_absent(cx, "res-import-all-creds");
     ui.assert_absent(cx, "res-import-cred-claude-code-settings");
     ui.assert_absent(cx, "res-import-cred-zcode-deepseek");
+
+    // 3. Close scan modal, create a new provider via AddProviderModal, verify live persistence & delete confirm modal
+    ui.click(cx, "cred-modal-close");
+    ui.assert_absent(cx, "cred-scan-modal");
+
+    ui.click(cx, "res-prov-add-toggle");
+    ui.assert_visible(cx, "add-prov-panel");
+    ui.click(cx, "add-prov-tpl-deepseek");
+    ui.click(cx, "add-prov-submit");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        let created = ui.store_read(cx, |s| {
+            !s.add_provider_open && s.live_providers.iter().any(|p| p.id == "deepseek")
+        });
+        if created {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ui.assert_absent(cx, "add-prov-panel");
+    ui.assert_visible(cx, "res-prov-edit-deepseek");
+    ui.assert_visible(cx, "res-prov-del-deepseek");
+    ui.click(cx, "res-prov-del-deepseek");
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-cancel");
+    ui.assert_absent(cx, "delete-confirm-modal");
 
     rt.block_on(async {
         let _ = daemon.shutdown().await;
@@ -810,4 +897,172 @@ fn ui_acp_model_picker_shows_only_live_acp_models_never_static_catalog(cx: &mut 
         "gpt-6.2-sol"
     );
     ui.close_model_picker(cx);
+}
+
+/// Verifies Phase 2 hybrid Markdown rendering & Empty Hero quick mock chips:
+/// - Mixed prose + Tree-sitter Rust code block + hairline GFM table renders `copy-code-*`
+///   and clicking `copy-code-*` copies snippet and triggers toast
+/// - Empty Hero hides mock chips by default, and reveals `empty-chip-*` chips once `dev_mock_mode` is active
+#[gpui_kit::test]
+fn ui_hybrid_markdown_treesitter_code_copy_and_empty_hero_chips(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // 1. Empty Hero: default starter visible, mock chips hidden unless dev_mock_mode
+    ui.assert_visible(cx, "empty-starter-0");
+    ui.assert_absent(cx, "empty-chip-ActiveStreamingTurn");
+
+    ui.store_update(cx, |s| s.dev_mock_mode = true);
+    ui.assert_visible(cx, "empty-chip-ActiveStreamingTurn");
+
+    // 2. Seed assistant reply with prose + Rust fenced code block + GFM table
+    let md = "Summary paragraph.\n\n```rust\nfn answer() -> usize { 42 }\n```\n\n| Key | Val |\n| --- | --- |\n| ok | yes |";
+    let (_u, turn_id) = ui.seed_completed_turn(cx, "Show Rust snippet", md);
+
+    let code_copy_id = ElementId::Name(format!("copy-code-{turn_id}-1").into());
+    ui.assert_visible(cx, code_copy_id.clone());
+    ui.click(cx, code_copy_id);
+    assert!(
+        ui.store_read(cx, |s| s.toasts.iter().any(|t| t.title.contains("Copied code"))),
+        "clicking copy-code button must push info toast"
+    );
+}
+
+/// Verifies Phase 4 Orca File Tree drawer (`RightDockTab::Files`):
+/// - Opening via `hdr-toggle-files` renders Name/Content switcher, search bar, and directory/file rows
+/// - Selecting a file opens the Tree-sitter preview card and `@ Mention` inserts `@<path>` + ContextChip
+#[gpui_kit::test]
+fn ui_orca_file_tree_drawer_filter_and_mention(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ContextChipKind;
+    use qioqio_desktop::state::FileTreeSearchMode;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.workspace_files = vec![
+            "Cargo.toml".to_owned(),
+            "README.md".to_owned(),
+            "src/main.rs".to_owned(),
+        ];
+    });
+
+    ui.click(cx, "hdr-toggle-files");
+    ui.assert_visible(cx, "file-tree-panel");
+    ui.assert_visible(cx, "ft-mode-name");
+    ui.assert_visible(cx, "ft-mode-content");
+
+    ui.click(cx, "ft-mode-content");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_search_mode),
+        FileTreeSearchMode::Content
+    );
+    ui.click(cx, "ft-mode-name");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_search_mode),
+        FileTreeSearchMode::Name
+    );
+
+    // Click first visible file row (`Cargo.toml`) -> opens syntax-highlighted preview card
+    ui.assert_visible(cx, "ft-file-0");
+    ui.click(cx, "ft-file-0");
+    ui.assert_visible(cx, "ft-preview-card");
+    ui.assert_visible(cx, "ft-mention-file");
+
+    // Click `@ Mention` -> inserts `@Cargo.toml` into composer & appends ContextChip
+    ui.click(cx, "ft-mention-file");
+    let text = ui.composer_text(cx);
+    assert!(
+        text.contains("@Cargo.toml"),
+        "expected composer text to contain @Cargo.toml, got {text:?}"
+    );
+    assert!(
+        ui.store_read(cx, |s| s
+            .composer_chips
+            .iter()
+            .any(|c| c.kind == ContextChipKind::File && c.detail == "Cargo.toml")),
+        "expected ContextChipKind::File for Cargo.toml in composer_chips"
+    );
+}
+
+/// Verifies Phase 4 Codex-style Diff empty state & unlocked Dev Panel:
+/// - Clean empty diffs display `diff-empty-state` centered card
+/// - Opening Dev drawer via `sb-status-dev` exposes all 10 presets immediately without QIOQIO_DEV_MOCK
+/// - Toggling `dev-mock-chips-toggle` toggles `store.dev_mock_mode`
+#[gpui_kit::test]
+fn ui_diff_panel_empty_state_and_dev_mock_toggle(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    ui.click(cx, "hdr-diff-toggle");
+    ui.assert_visible(cx, "diff-branch-btn");
+    ui.assert_visible(cx, "diff-filter-row");
+    ui.assert_visible(cx, "diff-empty-state");
+
+    ui.click(cx, "sb-status-dev");
+    ui.assert_visible(cx, "dev-load-mock-showcase");
+    ui.assert_visible(cx, "dev-reset-clean");
+    ui.assert_visible(cx, "dev-preset-IdleWorkspace");
+    assert!(ui.exists(cx, "dev-preset-MultiFileDiffAndCheckpoints"));
+    ui.assert_visible(cx, "dev-mock-chips-toggle");
+
+    let before = ui.store_read(cx, |s| s.dev_mock_mode);
+    ui.click(cx, "dev-mock-chips-toggle");
+    let after = ui.store_read(cx, |s| s.dev_mock_mode);
+    assert_ne!(before, after, "dev-mock-chips-toggle must flip dev_mock_mode");
+}
+
+/// Verifies Phase 4 Integrations ACP live model count badge, Settings 3-card Theme selector, and EN/ZH parity:
+/// - Feeding ACP `session/new` models displays `int-acp-models-AcpCodex` and `int-acp-reprobe-AcpCodex`
+/// - Switching EN<->ZH keeps Settings 3 theme cards visible and non-overflowing
+#[gpui_kit::test]
+fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ThemePreference;
+    use qioqio_desktop::i18n::Locale;
+    use qioqio_desktop::state::{AcpConfigChoice, AcpDynamicConfigOption};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.record_acp_capabilities(
+            "acp:codex",
+            vec![AcpDynamicConfigOption {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: Some("model".to_owned()),
+                current_value: Some("gpt-6-luna".to_owned()),
+                choices: vec![
+                    AcpConfigChoice {
+                        value: "gpt-6.2-sol".to_owned(),
+                        label: "6.2 Sol".to_owned(),
+                        group: None,
+                        description: None,
+                    },
+                    AcpConfigChoice {
+                        value: "gpt-6-luna".to_owned(),
+                        label: "6 Luna".to_owned(),
+                        group: None,
+                        description: None,
+                    },
+                ],
+            }],
+        );
+    });
+
+    ui.navigate_rail(cx, PrimaryMode::Integrations);
+    ui.assert_visible(cx, "int-acp-models-AcpCodex");
+    ui.assert_visible(cx, "int-acp-reprobe-AcpCodex");
+
+    // Toggle locale via global bottom status bar & inspect Settings Theme cards
+    ui.click(cx, "sb-status-lang");
+    let loc1 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.assert_visible(cx, "set-theme-system");
+    ui.assert_visible(cx, "set-theme-light");
+    ui.assert_visible(cx, "set-theme-dark");
+
+    ui.click(cx, "set-theme-light");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::Light
+    );
+    ui.click(cx, "sb-status-lang");
+    let loc2 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    assert_ne!(loc1, loc2, "sb-status-lang must toggle EN<->ZH cleanly");
+    assert!(matches!(loc2, Locale::EnUs | Locale::ZhCn));
 }

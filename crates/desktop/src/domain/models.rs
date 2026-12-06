@@ -8,14 +8,14 @@ pub type ThreadId = String;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
-    #[default]
     System,
     Light,
+    #[default]
     Dark,
 }
 
 impl ThemePreference {
-    /// Resolves whether the dark (QioQio Midnight) palette should be rendered given OS appearance.
+    /// Resolves whether the dark (Obsidian Dark) palette should be rendered given OS appearance.
     pub fn resolve_dark(self, system_is_dark: bool) -> bool {
         match self {
             Self::System => system_is_dark,
@@ -35,8 +35,8 @@ impl ThemePreference {
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
-            Self::Light => "QioQio Cream",
-            Self::Dark => "QioQio Midnight",
+            Self::Light => "Studio Light",
+            Self::Dark => "Obsidian Dark",
         }
     }
 }
@@ -714,6 +714,7 @@ impl SidebarViewMode {
 #[serde(rename_all = "snake_case")]
 pub enum RightDockTab {
     SurfacePicker,
+    Files,
     #[default]
     Diff,
     SessionTree,

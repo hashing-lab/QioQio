@@ -17,11 +17,14 @@ use gpui_kit::{
 use crate::domain::*;
 use crate::i18n::{Locale, UiText, t};
 use crate::infra::config::DesktopConfig;
-use crate::infra::markdown::{MarkdownBlock, TextSpan, parse_markdown};
+use crate::infra::markdown::{
+    MarkdownBlock, MarkdownSegment, TextSpan, parse_markdown, split_markdown_segments,
+};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
+use crate::ui::motion;
 
 /// Official T3 Code `--chat-content-max-width: 46rem` (736px).
 const CHAT_MAX_WIDTH: f32 = 736.0;
@@ -220,6 +223,11 @@ pub fn render_messages_timeline(
     let rail_handle = scroll_handle.clone();
     let st_rail_wheel = app_state.clone();
     let locale = app_state.read(cx).store.active_locale();
+    let max_y = f32::from(scroll_handle.max_offset().y);
+    let cur_y = f32::from(scroll_handle.offset().y);
+    let distance_from_bottom = (max_y + cur_y).max(0.0);
+    let show_scroll_bottom = max_y > 40.0 && distance_from_bottom > 48.0;
+    let jump_handle = scroll_handle.clone();
 
     h_flex()
         .flex_1()
@@ -228,19 +236,21 @@ pub fn render_messages_timeline(
         .items_stretch()
         .overflow_hidden()
         .bg(palette.bg_canvas)
-        // Left-side minimalist floating circular dot rail with generous breathing room on both sides
+        // Subtle edge dot rail (tucked compactly along the left margin)
         .when(total_dots >= 2, |this| {
             this.child(
                 v_flex()
                     .id("timeline-dot-rail")
-                    .w(px(44.0))
+                    .w(px(24.0))
                     .h_full()
                     .min_h_0()
                     .flex_shrink_0()
-                    .pl_3()
-                    .pr_2()
+                    .pl_1()
+                    .pr_0p5()
                     .items_center()
                     .justify_center()
+                    .opacity(0.55)
+                    .hover(|s| s.opacity(1.0))
                     .on_scroll(move |event, _, cx| {
                         let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
                         if dy.abs() < 0.5 || rail_dots.is_empty() {
@@ -369,17 +379,69 @@ pub fn render_messages_timeline(
                                 ))
                         })),
                 )
-                .vertical_scrollbar(scroll_handle),
+                .vertical_scrollbar(scroll_handle)
+                // Soft bottom transition edge above composer
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(palette.border_subtle.opacity(0.65)),
+                )
+                // Floating centered Scroll-to-Bottom button when scrolled upward
+                .when(show_scroll_bottom, |wrap| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .bottom_3()
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(motion::animate_popover(
+                                h_flex()
+                                    .id("tl-scroll-bottom")
+                                    .cursor_pointer()
+                                    .h(px(28.0))
+                                    .px_2p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(palette.bg_surface_elevated)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .shadow_md()
+                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                    .on_click(move |_, _, cx| {
+                                        jump_handle.scroll_to_bottom();
+                                        cx.refresh_windows();
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::ChevronDown)
+                                            .size(palette.icon(13.0))
+                                            .text_color(palette.text_primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_secondary)
+                                            .child(t(locale, UiText::ScrollToBottom)),
+                                    )
+                                    .test_support(),
+                                "anim-tl-scroll-bottom",
+                            )),
+                    )
+                }),
         )
 }
 
-/// Centered Mac T3 Code empty-thread headline shown directly above the centered Composer (Images 3 & 5).
+/// ZCode / Antigravity-inspired calm empty-thread hero directly above centered Composer.
 pub fn render_empty_hero_header(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let has_project = store.active_project().is_some();
     let env_blocking = store
         .env_check_report
@@ -389,181 +451,207 @@ pub fn render_empty_hero_header(
         .active_project()
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "workspace".to_string());
-    let dev_mock = DesktopConfig::dev_mock_enabled();
+    let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
     let st_scratch = app_state.clone();
 
-    let action_chips: AnyElement = if dev_mock {
-        let quick_chips = [
-            ("Streaming turn", PresetId::ActiveStreamingTurn),
-            ("Tool storm", PresetId::ToolExecutionStorm),
-            ("High-risk approval", PresetId::PendingHighRiskApproval),
-            ("Plan review", PresetId::PlanModeReview),
-            ("Multi-file diff", PresetId::MultiFileDiffAndCheckpoints),
-        ];
-        h_flex()
-            .pt_2()
-            .flex_wrap()
-            .justify_center()
-            .gap_1p5()
-            .children(quick_chips.into_iter().map(|(label, preset)| {
-                let st = app_state.clone();
+    let mut real_starters: Vec<(String, &'static str, bool)> = Vec::new();
+    if env_blocking > 0 {
+        real_starters.push((
+            format!("Fix {env_blocking} setup issue(s)"),
+            "__OPEN_ENV_CHECK__",
+            true,
+        ));
+    } else {
+        real_starters.push((
+            t(locale, UiText::HeroStarterEnvCheck).to_owned(),
+            "__OPEN_ENV_CHECK__",
+            false,
+        ));
+    }
+    if has_project {
+        real_starters.push((
+            t(locale, UiText::HeroStarterExplainRepo).to_owned(),
+            "Summarize this repository's architecture, main modules, and build/test commands.",
+            false,
+        ));
+        real_starters.push((
+            t(locale, UiText::HeroStarterRunTests).to_owned(),
+            "Run the workspace test suite and summarize any failures or warnings.",
+            false,
+        ));
+        real_starters.push((
+            t(locale, UiText::HeroStarterReviewDiff).to_owned(),
+            "__OPEN_DIFF__",
+            false,
+        ));
+    } else {
+        real_starters.push((
+            t(locale, UiText::HeroStarterOpenProject).to_owned(),
+            "__OPEN_PALETTE__",
+            false,
+        ));
+        real_starters.push((
+            t(locale, UiText::ProvidersStartDaemon).to_owned(),
+            "__START_DAEMON__",
+            false,
+        ));
+    }
+
+    let starter_pills = h_flex()
+        .pt_2()
+        .flex_wrap()
+        .justify_center()
+        .gap_1p5()
+        .children(real_starters.into_iter().enumerate().map(|(idx, (label, action, urgent))| {
+            let st = app_state.clone();
+            div()
+                .id(ElementId::Name(format!("empty-starter-{idx}").into()))
+                .cursor_pointer()
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .bg(if urgent {
+                    palette.danger_soft
+                } else {
+                    palette.bg_surface
+                })
+                .border_1()
+                .border_color(if urgent {
+                    palette.danger
+                } else {
+                    palette.border_subtle
+                })
+                .text_size(palette.fonts.xs)
+                .text_color(if urgent {
+                    palette.danger
+                } else {
+                    palette.text_secondary
+                })
+                .hover(|s| {
+                    s.bg(palette.bg_surface_elevated)
+                        .text_color(palette.text_primary)
+                        .border_color(palette.border_focus)
+                })
+                .on_click(move |_, _, cx| {
+                    st.update(cx, |s, cx| match action {
+                        "__OPEN_ENV_CHECK__" => {
+                            s.store.primary_mode = crate::state::PrimaryMode::Settings;
+                            s.store.settings_tab = crate::state::SettingsTab::Environment;
+                            s.refresh_env_self_check(cx);
+                            cx.notify();
+                        }
+                        "__OPEN_DIFF__" => {
+                            s.store.right_dock_open = true;
+                            s.store.right_dock_tab = RightDockTab::Diff;
+                            s.refresh_live_git_diff(cx);
+                            cx.notify();
+                        }
+                        "__OPEN_PALETTE__" => {
+                            s.store.command_palette_open = true;
+                            cx.notify();
+                        }
+                        "__START_DAEMON__" => {
+                            s.start_or_connect_qioqiod(cx);
+                        }
+                        prompt => {
+                            s.submit_prompt_and_stream(prompt.to_owned(), cx);
+                        }
+                    });
+                })
+                .child(label)
+                .test_support()
+        }));
+
+    let quick_chips = [
+        ("Streaming", PresetId::ActiveStreamingTurn),
+        ("Tool Storm", PresetId::ToolExecutionStorm),
+        ("Approval", PresetId::PendingHighRiskApproval),
+        ("Plan", PresetId::PlanModeReview),
+        ("Multi-Diff", PresetId::MultiFileDiffAndCheckpoints),
+    ];
+
+    motion::animate_message_enter(
+        v_flex()
+            .w_full()
+            .items_center()
+            .pb_5()
+            .gap_2()
+            .child(
                 div()
-                    .id(ElementId::Name(format!("empty-chip-{preset:?}").into()))
+                    .text_size(palette.fonts.hero)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.text_primary)
+                    .child(format!(
+                        "{} {project_name}",
+                        t(locale, UiText::HeroGreetingPrefix)
+                    )),
+            )
+            .child(
+                div()
+                    .id("hero-start-without-project")
                     .cursor_pointer()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_size(palette.fs(11.0))
+                    .text_size(palette.fonts.xs)
                     .text_color(palette.text_muted)
-                    .hover(|s| {
-                        s.bg(palette.bg_surface_elevated)
-                            .text_color(palette.text_primary)
-                            .border_color(palette.border_focus)
-                    })
+                    .hover(|s| s.text_color(palette.text_secondary))
                     .on_click(move |_, _, cx| {
-                        st.update(cx, |s, cx| {
-                            s.store.apply_preset(preset);
+                        st_scratch.update(cx, |s, cx| {
+                            s.store.onboarding_open = true;
                             cx.notify();
                         });
                     })
-                    .child(label)
-            }))
-            .into_any_element()
-    } else {
-        let mut real_starters: Vec<(String, &'static str, bool)> = Vec::new();
-        if env_blocking > 0 {
-            real_starters.push((
-                format!("Fix {env_blocking} setup issue(s)"),
-                "__OPEN_ENV_CHECK__",
-                true,
-            ));
-        } else {
-            real_starters.push((
-                "Environment check".to_owned(),
-                "__OPEN_ENV_CHECK__",
-                false,
-            ));
-        }
-        if has_project {
-            real_starters.push((
-                "Explain repo architecture".to_owned(),
-                "Summarize this repository's architecture, main modules, and build/test commands.",
-                false,
-            ));
-            real_starters.push((
-                "Run tests & diagnose".to_owned(),
-                "Run the workspace test suite and summarize any failures or warnings.",
-                false,
-            ));
-            real_starters.push(("Review git diff".to_owned(), "__OPEN_DIFF__", false));
-            real_starters.push(("Event Tree & Blackboard".to_owned(), "__OPEN_TREE__", false));
-        } else {
-            real_starters.push(("Open local project…".to_owned(), "__OPEN_PALETTE__", false));
-            real_starters.push(("Connect qioqiod".to_owned(), "__START_DAEMON__", false));
-            real_starters.push(("Event Tree & Blackboard".to_owned(), "__OPEN_TREE__", false));
-        }
-        h_flex()
-            .pt_2()
-            .flex_wrap()
-            .justify_center()
-            .gap_1p5()
-            .children(real_starters.into_iter().enumerate().map(|(idx, (label, action, urgent))| {
-                let st = app_state.clone();
-                div()
-                    .id(ElementId::Name(format!("empty-starter-{idx}").into()))
-                    .cursor_pointer()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .bg(if urgent {
-                        palette.danger_soft
-                    } else {
-                        palette.bg_surface
-                    })
-                    .border_1()
-                    .border_color(if urgent {
-                        palette.danger
-                    } else {
-                        palette.border
-                    })
-                    .text_size(palette.fs(11.0))
-                    .text_color(if urgent {
-                        palette.danger
-                    } else {
-                        palette.text_muted
-                    })
-                    .hover(|s| {
-                        s.bg(palette.bg_surface_elevated)
-                            .text_color(palette.text_primary)
-                            .border_color(palette.border_focus)
-                    })
-                    .on_click(move |_, _, cx| {
-                        st.update(cx, |s, cx| match action {
-                            "__OPEN_ENV_CHECK__" => {
-                                s.store.primary_mode = crate::state::PrimaryMode::Settings;
-                                s.store.settings_tab = crate::state::SettingsTab::Environment;
-                                s.refresh_env_self_check(cx);
-                                cx.notify();
-                            }
-                            "__OPEN_DIFF__" => {
-                                s.store.right_dock_open = true;
-                                s.store.right_dock_tab = RightDockTab::Diff;
-                                s.refresh_live_git_diff(cx);
-                                cx.notify();
-                            }
-                            "__OPEN_TREE__" => {
-                                s.store.right_dock_open = true;
-                                s.store.right_dock_tab = RightDockTab::SessionTree;
-                                cx.notify();
-                            }
-                            "__OPEN_PALETTE__" => {
-                                s.store.command_palette_open = true;
-                                cx.notify();
-                            }
-                            "__START_DAEMON__" => {
-                                s.start_or_connect_qioqiod(cx);
-                            }
-                            prompt => {
-                                s.submit_prompt_and_stream(prompt.to_owned(), cx);
-                            }
-                        });
-                    })
-                    .child(label)
-            }))
-            .into_any_element()
-    };
-
-    v_flex()
-        .w_full()
-        .items_center()
-        .pb_4()
-        .gap_2()
-        .child(
-            div()
-                .text_size(palette.fs(26.0))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(palette.text_primary)
-                .child(format!("What should we build in {project_name}?")),
-        )
-        .child(
-            div()
-                .id("hero-start-without-project")
-                .cursor_pointer()
-                .text_size(palette.fonts.xs)
-                .text_color(palette.text_muted)
-                .hover(|s| s.text_color(palette.text_secondary))
-                .on_click(move |_, _, cx| {
-                    st_scratch.update(cx, |s, cx| {
-                        s.store.onboarding_open = true;
-                        cx.notify();
-                    });
-                })
-                .child("or open Welcome & Agent setup"),
-        )
-        .child(action_chips)
+                    .child(t(locale, UiText::WelcomeSub)),
+            )
+            .child(starter_pills)
+            .when(dev_mock, |col| {
+                col.child(
+                    v_flex()
+                        .pt_2()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(t(locale, UiText::HeroQuickMockLabel)),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap_1p5()
+                                .children(quick_chips.into_iter().map(|(label, preset)| {
+                                    let st = app_state.clone();
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("empty-chip-{preset:?}").into(),
+                                        ))
+                                        .cursor_pointer()
+                                        .px_2p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(palette.warning_soft)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.warning)
+                                        .hover(|s| {
+                                            s.bg(palette.bg_surface_elevated)
+                                                .border_color(palette.warning)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st.update(cx, |s, cx| {
+                                                s.store.apply_preset(preset);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(label)
+                                        .test_support()
+                                })),
+                        ),
+                )
+            }),
+        "anim-empty-hero",
+    )
 }
 
 fn render_timeline_item(
@@ -574,7 +662,16 @@ fn render_timeline_item(
     palette: &T3Palette,
     locale: Locale,
 ) -> AnyElement {
-    match item {
+    let item_id = match &item {
+        TimelineItem::UserMessage { id, .. }
+        | TimelineItem::AssistantTurn { id, .. }
+        | TimelineItem::CheckpointMarker { id, .. }
+        | TimelineItem::ApprovalCard { id, .. }
+        | TimelineItem::AskUserCard { id, .. }
+        | TimelineItem::ProposedPlanCard { id, .. }
+        | TimelineItem::ErrorBanner { id, .. } => id.clone(),
+    };
+    let el: AnyElement = match item {
         TimelineItem::UserMessage {
             id,
             text,
@@ -686,6 +783,7 @@ fn render_timeline_item(
             status,
             highlighter,
             palette,
+            locale,
         )
         .into_any_element(),
         TimelineItem::ErrorBanner {
@@ -712,7 +810,9 @@ fn render_timeline_item(
                 .into_any_element()
             }
         }
-    }
+    };
+    motion::animate_message_enter(el, ElementId::Name(format!("anim-msg-{item_id}").into()))
+        .into_any_element()
 }
 
 fn render_user_message(
@@ -893,7 +993,7 @@ fn render_assistant_turn(
     tokens_out: u64,
     cached_tokens: u64,
     cost_usd: f64,
-    _highlighter: &SyntaxHighlighter,
+    highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -973,17 +1073,26 @@ fn render_assistant_turn(
                                     cx.notify();
                                 });
                             })
-                            .child(
-                                Icon::new(if tb.is_active {
-                                    LucideIcon::Brain
-                                } else if tb.expanded {
+                            .child(if tb.is_active {
+                                motion::animate_pulse(
+                                    Icon::new(LucideIcon::Brain)
+                                        .size(palette.icon(13.0))
+                                        .text_color(palette.accent),
+                                    ElementId::Name(format!("anim-think-{id}").into()),
+                                    0.4,
+                                    1300,
+                                )
+                                .into_any_element()
+                            } else {
+                                Icon::new(if tb.expanded {
                                     LucideIcon::ChevronDown
                                 } else {
                                     LucideIcon::ChevronRight
                                 })
                                 .size(palette.icon(13.0))
-                                .text_color(palette.text_muted),
-                            )
+                                .text_color(palette.text_muted)
+                                .into_any_element()
+                            })
                             .child(
                                 div()
                                     .text_size(palette.fonts.xs)
@@ -1009,7 +1118,7 @@ fn render_assistant_turn(
                             ),
                     )
                     .when(tb.expanded, |box_el| {
-                        box_el.child(
+                        box_el.child(motion::animate_expand_reveal(
                             div()
                                 .pl_4()
                                 .border_l_2()
@@ -1023,7 +1132,8 @@ fn render_assistant_turn(
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_muted),
                                 ),
-                        )
+                            ElementId::Name(format!("anim-think-body-{id}").into()),
+                        ))
                     }),
             )
         })
@@ -1088,38 +1198,65 @@ fn render_assistant_turn(
                             ),
                     )
                     .when(!work_log_collapsed, |box_el| {
-                        box_el.child(
+                        box_el.child(motion::animate_expand_reveal(
                             v_flex()
                                 .border_t_1()
                                 .border_color(palette.border_subtle)
                                 .children(work_log.into_iter().map(|entry| {
                                     render_work_log_row(app_state, id, entry, palette)
                                 })),
-                        )
+                            ElementId::Name(format!("anim-wl-body-{id}").into()),
+                        ))
                     }),
             )
         })
-        // Selectable Markdown Body (native drag-select + Cmd/Ctrl+C via gpui-kit TextView)
+        // Hybrid Markdown Body: selectable `TextView::markdown` for prose + Tree-sitter highlighted CodeBlocks + hairline Tables
         .child(
             v_flex()
-                .gap_2p5()
+                .gap_3()
                 .when(!markdown.trim().is_empty(), |col| {
-                    col.child(
-                        TextView::markdown(
-                            ElementId::Name(format!("asst-md-{id}").into()),
-                            markdown.to_string(),
-                        )
-                        .selectable(true)
-                        .text_size(palette.fonts.body)
-                        .text_color(palette.text_primary),
-                    )
+                    let segments = split_markdown_segments(markdown);
+                    col.children(segments.into_iter().enumerate().map(|(idx, seg)| match seg {
+                        MarkdownSegment::Prose(chunk) => div()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                TextView::markdown(
+                                    ElementId::Name(format!("asst-md-{id}-{idx}").into()),
+                                    chunk,
+                                )
+                                .selectable(true)
+                                .text_size(palette.fonts.body)
+                                .text_color(palette.text_primary),
+                            )
+                            .into_any_element(),
+                        MarkdownSegment::CodeBlock { language, code } => {
+                            render_treesitter_code_card(
+                                app_state,
+                                &format!("{id}-{idx}"),
+                                &language,
+                                &code,
+                                highlighter,
+                                palette,
+                                locale,
+                            )
+                        }
+                        MarkdownSegment::Table { headers, rows } => {
+                            render_hairline_table(headers, rows, palette)
+                        }
+                    }))
                 })
                 .when(is_streaming, |this| {
                     this.child(
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().w(px(6.0)).h(px(14.0)).rounded_xs().bg(palette.accent))
+                            .child(motion::animate_pulse(
+                                div().w(px(6.0)).h(px(14.0)).rounded_xs().bg(palette.accent),
+                                ElementId::Name(format!("anim-stream-cur-{id}").into()),
+                                0.2,
+                                900,
+                            ))
                             .child(
                                 div()
                                     .text_size(palette.fonts.xs)
@@ -1133,7 +1270,7 @@ fn render_assistant_turn(
                     )
                 }),
         )
-        // Assistant Action Bar (Left: `[Copy] [Fork] · elapsed/time`, Right: brand icon + model + tokens)
+        // Minimalist Assistant Action Bar (Left: `[Copy] [Fork] · elapsed`, Right: brand icon + model + hover metrics)
         .child({
             let st_cp = app_state.clone();
             let st_fork = app_state.clone();
@@ -1153,6 +1290,9 @@ fn render_assistant_turn(
             };
             let brand = BrandIcon::for_provider_or_model(model_id);
             let has_tokens = tokens_in > 0 || tokens_out > 0;
+            let token_tooltip = format!(
+                "{tokens_in} in · {tokens_out} out ({cached_tokens} cached) · ${cost_usd:.4}"
+            );
             h_flex()
                 .items_center()
                 .justify_between()
@@ -1170,8 +1310,8 @@ fn render_assistant_turn(
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(palette.bg_row_hover))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Copy response").build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(t(locale, UiText::ActionCopy)).build(window, cx)
                                 })
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1188,7 +1328,7 @@ fn render_assistant_turn(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::Copy)
-                                        .size(palette.icon(14.0))
+                                        .size(palette.icon(13.5))
                                         .text_color(palette.text_muted),
                                 )
                                 .test_support(),
@@ -1202,8 +1342,8 @@ fn render_assistant_turn(
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(palette.bg_row_hover))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Fork thread from this reply").build(window, cx)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(t(locale, UiText::ActionFork)).build(window, cx)
                                 })
                                 .on_click(move |_, _, cx| {
                                     let tid = fork_turn_id.clone();
@@ -1214,7 +1354,7 @@ fn render_assistant_turn(
                                 })
                                 .child(
                                     Icon::new(LucideIcon::GitFork)
-                                        .size(palette.icon(14.0))
+                                        .size(palette.icon(13.5))
                                         .text_color(palette.text_muted),
                                 )
                                 .test_support(),
@@ -1233,14 +1373,23 @@ fn render_assistant_turn(
                         .gap_1p5()
                         .text_size(palette.fonts.micro)
                         .text_color(palette.text_muted)
-                        .child(render_brand_icon(brand, palette.icon(12.5), palette))
+                        .child(render_brand_icon(brand, palette.icon(12.0), palette))
                         .child(model_id.to_string())
                         .when(has_tokens, |row| {
-                            row.child(format!("· {tokens_in} in · {tokens_out} out"))
-                                .when(cached_tokens > 0, |r| {
-                                    r.child(format!("({cached_tokens} cached)"))
-                                })
-                                .when(cost_usd > 0.0, |r| r.child(format!("· ${cost_usd:.3}")))
+                            row.child(
+                                div()
+                                    .id(ElementId::Name(format!("turn-tok-{id}").into()))
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .bg(palette.bg_surface)
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(token_tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(format!("{} tok", tokens_in + tokens_out)),
+                            )
                         }),
                 )
         })
@@ -1387,18 +1536,160 @@ fn render_work_log_row(
         })
 }
 
+fn render_treesitter_code_card(
+    app_state: &Entity<AppState>,
+    key: &str,
+    language: &str,
+    code: &str,
+    highlighter: &SyntaxHighlighter,
+    palette: &T3Palette,
+    locale: Locale,
+) -> AnyElement {
+    let highlighted = highlighter.highlight(language, code);
+    let copy_code = code.to_owned();
+    let st_cp = app_state.clone();
+    let lang_label = if language.trim().is_empty() {
+        "text".to_owned()
+    } else {
+        language.to_owned()
+    };
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded_xl()
+        .bg(palette.bg_code)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .h(px(30.0))
+                .px_3()
+                .items_center()
+                .justify_between()
+                .bg(palette.bg_surface)
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .child(lang_label),
+                )
+                .child(
+                    Button::new(ElementId::Name(format!("copy-code-{key}").into()))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(LucideIcon::Copy))
+                        .label(t(locale, UiText::ActionCopy))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
+                            st_cp.update(cx, |s, cx| {
+                                s.store.push_toast(ToastLevel::Info, "Copied code", None);
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .px_3p5()
+                .py_2p5()
+                .gap_0p5()
+                .children(highlighted.into_iter().enumerate().map(|(ln, line)| {
+                    h_flex()
+                        .gap_3()
+                        .text_size(palette.fonts.code)
+                        .child(
+                            div()
+                                .w(px(24.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_color(palette.text_muted.opacity(0.55))
+                                .child(format!("{}", ln + 1)),
+                        )
+                        .child(h_flex().flex_wrap().min_w_0().children(line.tokens.into_iter().map(
+                            |tok| {
+                                div()
+                                    .text_color(palette.syntax_color(tok.scope))
+                                    .child(tok.text)
+                            },
+                        )))
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_hairline_table(
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+    palette: &T3Palette,
+) -> AnyElement {
+    let row_count = rows.len();
+    v_flex()
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette.border_subtle)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .bg(palette.bg_surface)
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .children(headers.into_iter().map(|h| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .w_0()
+                        .px_3()
+                        .py_2()
+                        .text_size(palette.fonts.xs)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(h)
+                })),
+        )
+        .children(rows.into_iter().enumerate().map(|(ridx, row)| {
+            h_flex()
+                .w_full()
+                .items_start()
+                .when(ridx + 1 < row_count, |r| {
+                    r.border_b_1().border_color(palette.border_subtle)
+                })
+                .children(row.into_iter().map(|cell| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .w_0()
+                        .px_3()
+                        .py_2()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.text_secondary)
+                        .child(cell)
+                }))
+        }))
+        .into_any_element()
+}
+
 fn render_markdown_block(
+    app_state: &Entity<AppState>,
     key: &str,
     block: MarkdownBlock,
     highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
+    locale: Locale,
 ) -> AnyElement {
     match block {
         MarkdownBlock::Heading { level, spans } => {
             let size = match level {
-                1 => px(18.0),
-                2 => px(16.0),
-                _ => px(14.5),
+                1 => palette.fs(18.0),
+                2 => palette.fs(16.0),
+                _ => palette.fs(14.5),
             };
             render_spans_line(spans, palette)
                 .text_size(size)
@@ -1449,118 +1740,9 @@ fn render_markdown_block(
                     )
             }))
             .into_any_element(),
-        MarkdownBlock::Table { headers, rows } => {
-            let row_count = rows.len();
-            v_flex()
-                .w_full()
-                .rounded_lg()
-                .border_1()
-                .border_color(palette.border)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .bg(palette.bg_surface)
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .children(headers.into_iter().map(|h| {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .w_0()
-                                .px_3()
-                                .py_2()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(h)
-                        })),
-                )
-                .children(rows.into_iter().enumerate().map(|(ridx, row)| {
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .when(ridx + 1 < row_count, |r| {
-                            r.border_b_1().border_color(palette.border_subtle)
-                        })
-                        .children(row.into_iter().map(|cell| {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .w_0()
-                                .px_3()
-                                .py_2()
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_secondary)
-                                .child(cell)
-                        }))
-                }))
-                .into_any_element()
-        }
+        MarkdownBlock::Table { headers, rows } => render_hairline_table(headers, rows, palette),
         MarkdownBlock::CodeBlock { language, code } => {
-            let highlighted = highlighter.highlight(&language, &code);
-            let copy_code = code.clone();
-            v_flex()
-                .rounded_xl()
-                .bg(palette.bg_code)
-                .border_1()
-                .border_color(palette.border)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .px_3()
-                        .py_1p5()
-                        .items_center()
-                        .justify_between()
-                        .bg(palette.bg_surface)
-                        .border_b_1()
-                        .border_color(palette.border_subtle)
-                        .child(
-                            div()
-                                .text_size(palette.fs(11.0))
-                                .text_color(palette.text_muted)
-                                .child(language),
-                        )
-                        .child(
-                            Button::new(ElementId::Name(format!("copy-code-{key}").into()))
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::Copy))
-                                .label("Copy")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_code.clone(),
-                                    ));
-                                }),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .px_3()
-                        .py_2p5()
-                        .gap_0p5()
-                        .children(highlighted.into_iter().enumerate().map(|(ln, line)| {
-                            h_flex()
-                                .gap_3()
-                                .text_size(palette.fs(12.0))
-                                .child(
-                                    div()
-                                        .w(px(22.0))
-                                        .text_right()
-                                        .text_color(palette.text_muted)
-                                        .child(format!("{}", ln + 1)),
-                                )
-                                .child(h_flex().flex_wrap().children(line.tokens.into_iter().map(
-                                    |tok| {
-                                        div()
-                                            .text_color(palette.syntax_color(tok.scope))
-                                            .child(tok.text)
-                                    },
-                                )))
-                        })),
-                )
-                .into_any_element()
+            render_treesitter_code_card(app_state, key, &language, &code, highlighter, palette, locale)
         }
         MarkdownBlock::ThematicBreak => div()
             .h(px(1.0))
@@ -2032,6 +2214,7 @@ fn render_plan_card(
     status: PlanStatus,
     highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
+    locale: Locale,
 ) -> impl IntoElement {
     let blocks = parse_markdown(markdown);
     let id_ok = id.to_string();
@@ -2070,7 +2253,14 @@ fn render_plan_card(
                 ),
         )
         .children(blocks.into_iter().enumerate().map(|(idx, b)| {
-            render_markdown_block(&format!("plan-{id}-{idx}"), b, highlighter, palette)
+            render_markdown_block(
+                app_state,
+                &format!("plan-{id}-{idx}"),
+                b,
+                highlighter,
+                palette,
+                locale,
+            )
         }))
         .child(
             v_flex()

@@ -39,7 +39,7 @@ pub fn render_settings_modal(
                 cx.notify();
             });
         })
-        .child(
+        .child(crate::ui::motion::animate_modal_card(
             v_flex()
                 .id("settings-dialog")
                 .w(px(720.0))
@@ -167,7 +167,8 @@ pub fn render_settings_modal(
                                 )),
                         ),
                 ),
-        )
+            "anim-settings-modal-card",
+        ))
 }
 
 fn render_settings_tab_body(

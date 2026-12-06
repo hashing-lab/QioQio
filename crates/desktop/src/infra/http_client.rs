@@ -133,6 +133,16 @@ pub struct CreateGatewayProviderRequest {
     pub local: bool,
 }
 
+/// Payload for updating an existing provider's metadata via `PATCH /api/providers/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateGatewayProviderRequest {
+    pub name: String,
+    pub base_url: String,
+    pub protocol: String,
+    pub local: bool,
+}
+
 /// Lightweight decoded skill summary from `GET /api/capabilities/snapshot`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -760,7 +770,7 @@ impl AgentHttpClient {
         Ok(())
     }
 
-    /// Updates a provider's enabled state or metadata (`PATCH /api/providers/{id}`).
+    /// Updates a provider's enabled state (`PATCH /api/providers/{id}`).
     pub async fn set_provider_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         let cfg = self.require_gateway()?;
         let started = Instant::now();
@@ -784,6 +794,69 @@ impl AgentHttpClient {
             return Err(anyhow!("PATCH {endpoint} returned HTTP {status}: {err_text}"));
         }
         Ok(())
+    }
+
+    /// Updates an existing provider's name, base URL, protocol, and local flag (`PATCH /api/providers/{id}`).
+    pub async fn update_provider_metadata(
+        &self,
+        id: &str,
+        req: &UpdateGatewayProviderRequest,
+    ) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/providers/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.patch(&url).json(req), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("PATCH {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        self.push_trace("PATCH", &endpoint, status, elapsed, id);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("PATCH {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Directly probes a local OpenAI-compatible server (`{base_url}/models`) to inspect available models.
+    pub async fn probe_local_models_url(base_url: &str) -> Result<Vec<String>> {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return Err(anyhow!("URL must start with http:// or https://"));
+        }
+        let target = if trimmed.ends_with("/v1") || trimmed.ends_with("/models") {
+            if trimmed.ends_with("/models") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/models")
+            }
+        } else {
+            format!("{trimmed}/v1/models")
+        };
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .build()?;
+        let resp = client
+            .get(&target)
+            .send()
+            .await
+            .with_context(|| format!("GET {target} failed"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("GET {target} returned HTTP {}", resp.status()));
+        }
+        let body: Value = resp.json().await.context("decode /models JSON")?;
+        let mut ids = Vec::new();
+        if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// Tests live upstream connectivity for a provider (`POST /api/providers/{id}/test`).

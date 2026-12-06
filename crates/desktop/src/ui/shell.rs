@@ -22,11 +22,16 @@ use crate::ui::command_palette::render_command_palette;
 use crate::ui::composer::render_composer;
 use crate::ui::dev_panel::render_dev_panel;
 use crate::ui::diff_panel::render_diff_panel;
+use crate::ui::file_tree_panel::render_file_tree_panel;
 use crate::ui::git_modal::render_git_modal;
 use crate::ui::messages_timeline::{render_empty_hero_header, render_messages_timeline};
-use crate::ui::rail::render_primary_rail;
+use crate::ui::motion;
+use crate::ui::provider_modal::{
+    render_credential_scan_modal, render_delete_confirm_modal, render_provider_modal,
+};
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::sidebar::render_sidebar;
+use crate::ui::status_bar::render_status_bar;
 use crate::ui::surface_picker::render_surface_picker;
 use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::welcome_view::render_welcome_view;
@@ -132,6 +137,8 @@ pub struct DesktopShell {
     remote_ws_token_input: Entity<InputState>,
     blackboard_note_input: Entity<InputState>,
     model_search_input: Entity<InputState>,
+    file_tree_search_input: Entity<InputState>,
+    diff_filter_input: Entity<InputState>,
     last_applied_dark: Option<bool>,
     last_applied_font_size: Option<f32>,
     _subscriptions: Vec<Subscription>,
@@ -212,6 +219,10 @@ impl DesktopShell {
         });
         let model_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+        let file_tree_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter files or content…"));
+        let diff_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter changed files…"));
 
         let mut subs = Vec::new();
 
@@ -228,6 +239,36 @@ impl DesktopShell {
                     let val = input.read(cx).value().to_string();
                     st_search.update(cx, |s, cx| {
                         s.store.sidebar_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_ft_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &file_tree_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_ft_search.update(cx, |s, cx| {
+                        s.store.file_tree_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_diff_filter = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &diff_filter_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_diff_filter.update(cx, |s, cx| {
+                        s.store.diff_filter = val;
                         cx.notify();
                     });
                 }
@@ -365,6 +406,8 @@ impl DesktopShell {
             remote_ws_token_input,
             blackboard_note_input,
             model_search_input,
+            file_tree_search_input,
+            diff_filter_input,
             last_applied_dark: None,
             last_applied_font_size: None,
             _subscriptions: subs,
@@ -405,23 +448,26 @@ impl Render for DesktopShell {
         let store = &self.app_state.read(cx).store;
         let palette = T3Palette::for_resolved_dark(resolved_dark).with_font_size(font_size_ui);
         let primary_mode = store.primary_mode;
-        let rail_open = store.rail_open;
         let sidebar_open = store.sidebar_open;
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
         let right_dock_tab = store.right_dock_tab;
-        let show_dev_tools =
-            store.config.show_developer_tools || right_dock_tab == RightDockTab::DevPanel;
+        let show_dev_tools = store.dev_mock_mode
+            || store.config.show_developer_tools
+            || right_dock_tab == RightDockTab::DevPanel;
         let approvals_drawer_open = store.approvals_drawer_open;
         let command_palette_open = store.command_palette_open;
         let settings_open = store.settings_open;
         let git_modal_open = store.git_modal_open;
         let onboarding_open = store.onboarding_open;
+        let add_provider_open = store.add_provider_open;
+        let credential_scan_modal_open = store.credential_scan_modal_open;
+        let delete_confirm_modal = store.delete_confirm_modal.clone();
         let pending_agent_switch = store.pending_agent_switch.clone();
         let is_empty_thread = store.active_timeline().is_empty();
         let toasts = store.toasts.clone();
 
-        let st_dock_surf = self.app_state.clone();
+        let st_dock_files = self.app_state.clone();
         let st_dock_diff = self.app_state.clone();
         let st_dock_tree = self.app_state.clone();
         let st_dock_dev = self.app_state.clone();
@@ -434,35 +480,35 @@ impl Render for DesktopShell {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .rounded_br(radii.bottom_right)
             .bg(palette.bg_sidebar)
             .border_l_1()
-            .border_color(palette.border)
+            .border_color(palette.border_subtle)
             .child(
                 h_flex()
-                    .h(px(40.0))
+                    .h(px(38.0))
                     .px_2p5()
                     .items_center()
                     .justify_between()
-                    .bg(palette.bg_titlebar)
+                    .bg(palette.bg_sidebar)
                     .border_b_1()
-                    .border_color(palette.border)
+                    .border_color(palette.border_subtle)
                     .child(
                         h_flex()
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("dock-tab-surf")
+                                Button::new("dock-tab-files")
                                     .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::Plus))
-                                    .tooltip("Open a surface")
-                                    .when(right_dock_tab == RightDockTab::SurfacePicker, |b| {
+                                    .xsmall()
+                                    .icon(Icon::new(LucideIcon::FolderOpen))
+                                    .label("Files")
+                                    .when(right_dock_tab == RightDockTab::Files, |b| {
                                         b.bg(palette.bg_row_active)
                                     })
                                     .on_click(move |_, _, cx| {
-                                        st_dock_surf.update(cx, |s, cx| {
-                                            s.store.right_dock_tab = RightDockTab::SurfacePicker;
+                                        st_dock_files.update(cx, |s, cx| {
+                                            s.store.right_dock_tab = RightDockTab::Files;
+                                            s.refresh_live_git_diff(cx);
                                             cx.notify();
                                         });
                                     }),
@@ -470,7 +516,7 @@ impl Render for DesktopShell {
                             .child(
                                 Button::new("dock-tab-diff")
                                     .ghost()
-                                    .small()
+                                    .xsmall()
                                     .icon(Icon::new(LucideIcon::Diff))
                                     .label("Diff")
                                     .when(right_dock_tab == RightDockTab::Diff, |b| {
@@ -487,9 +533,9 @@ impl Render for DesktopShell {
                             .child(
                                 Button::new("dock-tab-tree")
                                     .ghost()
-                                    .small()
+                                    .xsmall()
                                     .icon(Icon::new(LucideIcon::GitBranch))
-                                    .label("Tree / BB")
+                                    .label("Tree")
                                     .when(right_dock_tab == RightDockTab::SessionTree, |b| {
                                         b.bg(palette.bg_row_active)
                                     })
@@ -504,9 +550,9 @@ impl Render for DesktopShell {
                                 row.child(
                                     Button::new("dock-tab-dev")
                                         .ghost()
-                                        .small()
+                                        .xsmall()
                                         .icon(Icon::new(LucideIcon::Bug))
-                                        .label("Dev Panel")
+                                        .label("Dev")
                                         .when(right_dock_tab == RightDockTab::DevPanel, |b| {
                                             b.bg(palette.warning_soft)
                                         })
@@ -523,7 +569,7 @@ impl Render for DesktopShell {
                     .child(
                         Button::new("dock-close")
                             .ghost()
-                            .small()
+                            .xsmall()
                             .icon(Icon::new(LucideIcon::X))
                             .on_click(move |_, _, cx| {
                                 st_dock_close.update(cx, |s, cx| {
@@ -539,27 +585,43 @@ impl Render for DesktopShell {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(match right_dock_tab {
-                        RightDockTab::SurfacePicker => {
-                            render_surface_picker(&self.app_state, &palette, window, cx)
-                                .into_any_element()
-                        }
-                        RightDockTab::Diff => {
-                            render_diff_panel(&self.app_state, &palette, window, cx)
-                                .into_any_element()
-                        }
-                        RightDockTab::SessionTree => render_session_tree_panel(
-                            &self.app_state,
-                            &self.blackboard_note_input,
-                            &palette,
-                            cx,
-                        )
-                        .into_any_element(),
-                        RightDockTab::DevPanel => {
-                            render_dev_panel(&self.app_state, &palette, window, cx)
-                                .into_any_element()
-                        }
-                    }),
+                    .child(motion::animate_drawer_right(
+                        match right_dock_tab {
+                            RightDockTab::SurfacePicker => {
+                                render_surface_picker(&self.app_state, &palette, window, cx)
+                                    .into_any_element()
+                            }
+                            RightDockTab::Files => render_file_tree_panel(
+                                &self.app_state,
+                                &self.file_tree_search_input,
+                                &self.composer_input,
+                                &palette,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                            RightDockTab::Diff => render_diff_panel(
+                                &self.app_state,
+                                &self.diff_filter_input,
+                                &palette,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                            RightDockTab::SessionTree => render_session_tree_panel(
+                                &self.app_state,
+                                &self.blackboard_note_input,
+                                &palette,
+                                cx,
+                            )
+                            .into_any_element(),
+                            RightDockTab::DevPanel => {
+                                render_dev_panel(&self.app_state, &palette, window, cx)
+                                    .into_any_element()
+                            }
+                        },
+                        ElementId::Name(format!("anim-dock-{right_dock_tab:?}").into()),
+                    )),
             );
 
         let chat_pane = if is_empty_thread {
@@ -715,10 +777,16 @@ impl Render for DesktopShell {
                     .w_full()
                     .items_stretch()
                     .overflow_hidden()
-                    .child(primary_surface)
+                    .child(motion::animate_page_enter(
+                        primary_surface,
+                        ElementId::Name(format!("anim-page-{primary_mode:?}").into()),
+                    ))
                     // Global Non-Blocking Approvals Drawer (available from any primary surface)
                     .when(approvals_drawer_open, |row| {
-                        row.child(render_approvals_drawer(&self.app_state, &palette, window, cx))
+                        row.child(motion::animate_drawer_right(
+                            render_approvals_drawer(&self.app_state, &palette, window, cx),
+                            "anim-approvals-drawer",
+                        ))
                     }),
             );
 
@@ -727,8 +795,8 @@ impl Render for DesktopShell {
                 h_resizable("ws-sidebar-main-split")
                     .child(
                         resizable_panel()
-                            .size(px(258.0))
-                            .size_range(px(200.0)..px(420.0))
+                            .size(px(252.0))
+                            .size_range(px(210.0)..px(380.0))
                             .child(
                                 v_flex()
                                     .size_full()
@@ -760,11 +828,7 @@ impl Render for DesktopShell {
             .w_full()
             .items_stretch()
             .overflow_hidden()
-            // Far-Left: 48px QioQio Primary Icon Rail (Workspace / Resources / Integrations + bottom Settings)
-            .when(rail_open, |this| {
-                this.child(render_primary_rail(&self.app_state, &palette, window, cx))
-            })
-            // Resizable Workspace Split (Sidebar | Chat + Terminal + Right Dock)
+            // Unified Orca Shell: single 252px sidebar + workspace/mode body (48px Rail retired)
             .child(
                 v_flex()
                     .flex_1()
@@ -837,6 +901,7 @@ impl Render for DesktopShell {
             }))
             .on_action(cx.listener(|this, _: &ToggleDevPanel, _, cx| {
                 this.app_state.update(cx, |s, cx| {
+                    s.store.dev_mock_mode = true;
                     s.store.toggle_right_dock(RightDockTab::DevPanel);
                     cx.notify();
                 });
@@ -875,6 +940,10 @@ impl Render for DesktopShell {
                     s.store.git_modal_open = false;
                     s.store.onboarding_open = false;
                     s.store.model_picker_open = false;
+                    s.store.add_provider_open = false;
+                    s.store.editing_provider_id = None;
+                    s.store.credential_scan_modal_open = false;
+                    s.store.delete_confirm_modal = None;
                     s.store.pending_agent_switch = None;
                     s.store.composer_popup = None;
                     cx.notify();
@@ -893,6 +962,7 @@ impl Render for DesktopShell {
                 this.child(render_chat_header(&self.app_state, &palette, window, cx))
             })
             .child(workspace_row)
+            .child(render_status_bar(&self.app_state, &palette, window, cx))
             // Floating Modal Overlays
             .when(command_palette_open, |this| {
                 this.child(render_command_palette(
@@ -925,12 +995,40 @@ impl Render for DesktopShell {
             .when(onboarding_open, |this| {
                 this.child(render_welcome_view(&self.app_state, &palette, window, cx))
             })
-            // Floating Bottom-Right Toast Stack
+            .when(add_provider_open, |this| {
+                this.child(render_provider_modal(
+                    &self.app_state,
+                    &self.provider_name_input,
+                    &self.provider_url_input,
+                    &self.add_provider_key_input,
+                    &self.oauth_code_input,
+                    &palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(credential_scan_modal_open, |this| {
+                this.child(render_credential_scan_modal(
+                    &self.app_state,
+                    &palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when_some(delete_confirm_modal, |this, target| {
+                this.child(render_delete_confirm_modal(
+                    &self.app_state,
+                    &target,
+                    &palette,
+                    cx,
+                ))
+            })
+            // Floating Bottom-Right Toast Stack (above 28px StatusBar)
             .when(!toasts.is_empty(), |this| {
                 this.child(
                     v_flex()
                         .absolute()
-                        .bottom_4()
+                        .bottom_9()
                         .right_4()
                         .w(px(320.0))
                         .gap_2()
@@ -942,58 +1040,62 @@ impl Render for DesktopShell {
                                 ToastLevel::Error => palette.danger,
                             };
                             let tid = toast.id.clone();
+                            let tid_anim = toast.id.clone();
                             let st_rm = self.app_state.clone();
-                            h_flex()
-                                .id(ElementId::Name(format!("toast-{}", toast.id).into()))
-                                .p_2p5()
-                                .gap_2()
-                                .items_start()
-                                .justify_between()
-                                .rounded_xl()
-                                .bg(palette.bg_surface_elevated)
-                                .border_1()
-                                .border_color(border)
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.xs)
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary)
-                                                .truncate()
-                                                .child(toast.title),
-                                        )
-                                        .when_some(toast.detail, |inner, detail| {
-                                            inner.child(
+                            motion::animate_toast_enter(
+                                h_flex()
+                                    .id(ElementId::Name(format!("toast-{}", toast.id).into()))
+                                    .p_2p5()
+                                    .gap_2()
+                                    .items_start()
+                                    .justify_between()
+                                    .rounded_xl()
+                                    .bg(palette.bg_surface_elevated)
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .gap_0p5()
+                                            .child(
                                                 div()
-                                                    .text_size(palette.fs(11.0))
-                                                    .text_color(palette.text_muted)
+                                                    .text_size(palette.fonts.xs)
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
                                                     .truncate()
-                                                    .child(detail),
+                                                    .child(toast.title),
                                             )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id(ElementId::Name(format!("toast-x-{}", toast.id).into()))
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            let id = tid.clone();
-                                            st_rm.update(cx, |s, cx| {
-                                                s.store.dismiss_toast(&id);
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::X)
-                                                .size(palette.icon(12.0))
-                                                .text_color(palette.text_muted),
-                                        ),
-                                )
+                                            .when_some(toast.detail, |inner, detail| {
+                                                inner.child(
+                                                    div()
+                                                        .text_size(palette.fs(11.0))
+                                                        .text_color(palette.text_muted)
+                                                        .truncate()
+                                                        .child(detail),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name(format!("toast-x-{}", toast.id).into()))
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let id = tid.clone();
+                                                st_rm.update(cx, |s, cx| {
+                                                    s.store.dismiss_toast(&id);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                Icon::new(LucideIcon::X)
+                                                    .size(palette.icon(12.0))
+                                                    .text_color(palette.text_muted),
+                                            ),
+                                    ),
+                                ElementId::Name(format!("anim-toast-{tid_anim}").into()),
+                            )
                         })),
                 )
             })
@@ -1404,7 +1506,7 @@ fn render_agent_switch_modal(
                 cx.notify();
             });
         })
-        .child(
+        .child(motion::animate_modal_card(
             v_flex()
                 .id("agent-switch-dialog")
                 .w(px(508.0))
@@ -1598,7 +1700,8 @@ fn render_agent_switch_modal(
                         ),
                 )
                 .test_support(),
-        )
+            "anim-agent-switch-dialog",
+        ))
         .test_support()
 }
 

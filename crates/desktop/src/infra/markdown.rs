@@ -51,6 +51,136 @@ struct StyleFlags {
     link_url: Option<String>,
 }
 
+/// Hybrid segment output preserving raw prose for selectable `TextView::markdown` while
+/// splitting out fenced code blocks (for Tree-sitter highlighting) and GFM pipe tables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkdownSegment {
+    Prose(String),
+    CodeBlock {
+        language: String,
+        code: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+}
+
+fn parse_pipe_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(|c| c.trim().to_owned()).collect()
+}
+
+fn is_gfm_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('-') || !trimmed.contains('|') {
+        return false;
+    }
+    let cells = parse_pipe_row(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let c = cell.trim().trim_start_matches(':').trim_end_matches(':');
+            !c.is_empty() && c.chars().all(|ch| ch == '-') && c.len() >= 2
+        })
+}
+
+fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = trimmed[count..].trim();
+    if ch == '`' && rest.contains('`') {
+        return None;
+    }
+    let lang = rest.split_whitespace().next().unwrap_or("text").to_owned();
+    Some((ch, count, lang))
+}
+
+fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
+    let trimmed = line.trim();
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+/// Splits raw Markdown into selectable prose segments, fenced code blocks (including in-progress
+/// streaming code fences), and GFM pipe tables.
+pub fn split_markdown_segments(input: &str) -> Vec<MarkdownSegment> {
+    let lines: Vec<&str> = input.split('\n').collect();
+    let mut segments = Vec::new();
+    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+
+    let flush_prose = |buf: &mut Vec<&str>, out: &mut Vec<MarkdownSegment>| {
+        if !buf.is_empty() {
+            let joined = buf.join("\n");
+            if !joined.trim().is_empty() {
+                out.push(MarkdownSegment::Prose(joined));
+            }
+            buf.clear();
+        }
+    };
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((f_ch, f_len, lang)) = parse_fence_open(line) {
+            flush_prose(&mut prose_lines, &mut segments);
+            let mut code_lines = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                if is_fence_close(lines[i], f_ch, f_len) {
+                    i += 1;
+                    break;
+                }
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            segments.push(MarkdownSegment::CodeBlock {
+                language: if lang.is_empty() {
+                    "text".to_owned()
+                } else {
+                    lang
+                },
+                code: code_lines.join("\n"),
+            });
+            continue;
+        }
+
+        if line.contains('|') && i + 1 < lines.len() && is_gfm_table_separator(lines[i + 1]) {
+            let headers = parse_pipe_row(line);
+            if !headers.is_empty() {
+                flush_prose(&mut prose_lines, &mut segments);
+                i += 2;
+                let mut rows = Vec::new();
+                while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                    let mut cells = parse_pipe_row(lines[i]);
+                    cells.resize(headers.len(), String::new());
+                    cells.truncate(headers.len());
+                    rows.push(cells);
+                    i += 1;
+                }
+                segments.push(MarkdownSegment::Table { headers, rows });
+                continue;
+            }
+        }
+
+        prose_lines.push(line);
+        i += 1;
+    }
+
+    flush_prose(&mut prose_lines, &mut segments);
+    segments
+}
+
 /// Parses GitHub-Flavored Markdown via `pulldown-cmark` into structured UI blocks.
 pub fn parse_markdown(input: &str) -> Vec<MarkdownBlock> {
     let options = Options::ENABLE_TABLES
@@ -314,5 +444,16 @@ fn main() { println!("hi"); }
         assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::List { ordered: false, items } if items.len() == 2 && items[0].checked == Some(true))));
         assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::CodeBlock { language, code } if language == "rust" && code.contains("println!"))));
         assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::BlockQuote { .. })));
+    }
+
+    #[test]
+    fn splits_hybrid_segments_for_prose_treesitter_code_tables_and_streaming_fence() {
+        let md = "Intro **text**.\n\n```rust\nlet x = 42;\n```\n\n| Col | Val |\n| --- | --- |\n| a | 1 |\n\n```python\nprint('streaming')";
+        let segs = split_markdown_segments(md);
+        assert_eq!(segs.len(), 4);
+        assert!(matches!(&segs[0], MarkdownSegment::Prose(p) if p.contains("Intro **text**.")));
+        assert!(matches!(&segs[1], MarkdownSegment::CodeBlock { language, code } if language == "rust" && code == "let x = 42;"));
+        assert!(matches!(&segs[2], MarkdownSegment::Table { headers, rows } if headers == &vec!["Col", "Val"] && rows.len() == 1));
+        assert!(matches!(&segs[3], MarkdownSegment::CodeBlock { language, code } if language == "python" && code.contains("streaming")));
     }
 }
