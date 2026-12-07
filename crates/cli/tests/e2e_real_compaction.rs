@@ -213,7 +213,7 @@ async fn real_multiturn_native_compaction_shrinks_next_http_request_and_preserve
     assert!(o1.success, "turn 1 failed: {}\n{}", o1.stdout, o1.stderr);
     let o2 = run_chat(&prompt2, Some(log_path.clone()));
     assert!(o2.success, "turn 2 failed: {}\n{}", o2.stdout, o2.stderr);
-    let o3 = run_chat(&prompt3, Some(log_path.clone()));
+    let o3 = run_chat(prompt3, Some(log_path.clone()));
     assert!(o3.success, "turn 3 failed: {}\n{}", o3.stdout, o3.stderr);
 
     let events_before = read_events_jsonl(&log_path);
@@ -269,7 +269,7 @@ async fn real_multiturn_native_compaction_shrinks_next_http_request_and_preserve
     );
 
     // Turn 4 against real mock HTTP server: verify the actual serialized HTTP request shrinks
-    let o4 = run_chat(&prompt4, Some(log_path.clone()));
+    let o4 = run_chat(prompt4, Some(log_path.clone()));
     assert!(o4.success, "turn 4 failed: {}\n{}", o4.stdout, o4.stderr);
 
     srv_handle.abort();
