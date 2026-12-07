@@ -214,6 +214,13 @@ pub fn render_composer(
     };
     let model_picker_open = store.model_picker_open;
     let viewport_w = f32::from(window.viewport_size().width);
+    let compact_toolbar = viewport_w < 1120.0 || palette.ui_scale >= 1.25;
+    let model_trigger_max_w = if compact_toolbar {
+        px(148.0)
+    } else {
+        px(210.0)
+    };
+    let picker_trigger_max_w = compact_toolbar.then(|| px(116.0));
 
     let model_popover = build_model_popover(
         app_state,
@@ -225,6 +232,7 @@ pub fn render_composer(
         model_picker_open,
         timeline_scroll_y,
         viewport_w,
+        model_trigger_max_w,
         locale,
         *palette,
     );
@@ -234,6 +242,7 @@ pub fn render_composer(
             &active_model_label,
             effective_effort,
             sup,
+            picker_trigger_max_w,
             locale,
             *palette,
         )
@@ -243,6 +252,7 @@ pub fn render_composer(
         active_backend,
         acp_backends,
         timeline_scroll_y,
+        picker_trigger_max_w,
         *palette,
     );
     let mode_popover = build_mode_popover(
@@ -250,6 +260,7 @@ pub fn render_composer(
         active_backend,
         work_mode,
         mode_text,
+        picker_trigger_max_w,
         *palette,
         locale,
         cx,
@@ -353,6 +364,7 @@ pub fn render_composer(
                 // Main Composer Card (`rounded-2xl` with subtle resting border & shadow in light themes)
                 .child(
                     v_flex()
+                        .id("cmp-card")
                         .w_full()
                         .rounded_2xl()
                         .bg(palette.bg_surface)
@@ -368,6 +380,7 @@ pub fn render_composer(
                         .pt_3()
                         .pb_2p5()
                         .gap_2()
+                        .test_support()
                         // Quiet context chips
                         .when(!chips.is_empty(), |this| {
                             this.child(h_flex().flex_wrap().gap_1p5().children(chips.into_iter().map(
@@ -495,13 +508,18 @@ pub fn render_composer(
                         // Right = unified `[Brand] Model · Effort` picker + Ctx Ring + Send/Stop
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
+                                .gap_x_2()
+                                .gap_y_1p5()
                                 .pt_1()
                                 .child(
                                     h_flex()
+                                        .flex_wrap()
+                                        .min_w_0()
                                         .items_center()
-                                        .gap_1p5()
+                                        .gap_1()
                                         .child(
                                             icon_button(
                                                 "cmp-attach-btn",
@@ -625,6 +643,8 @@ pub fn render_composer(
                                 )
                                 .child(
                                     h_flex()
+                                        .ml_auto()
+                                        .flex_shrink_0()
                                         .items_center()
                                         .gap_1()
                                         .child(model_popover)

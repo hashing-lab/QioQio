@@ -1413,9 +1413,15 @@ impl Render for DesktopShell {
                     cx,
                 ))
             })
-            // Floating Bottom-Right Toast Stack (above 29px StatusBar)
+            // Mode-aware Floating Toast Stack (top-right in Workspace, bottom-right on Settings/Secondary views)
             .when(!toasts.is_empty(), |this| {
-                this.child(render_toast_stack(&self.app_state, toasts, &palette, cx))
+                this.child(render_toast_stack(
+                    &self.app_state,
+                    toasts,
+                    primary_mode,
+                    &palette,
+                    cx,
+                ))
             })
     }
 }

@@ -67,6 +67,7 @@ pub fn render_resources_view(
                         .w_full()
                         .max_w(px(940.0))
                         .mx_auto()
+                        .pb_16()
                         .gap_6()
                         .child(render_page_subtabs(
                             t(locale, UiText::ModeResources),

@@ -330,7 +330,10 @@ pub(super) fn render_settings_appearance_tab(
                                 can_dec,
                                 can_inc,
                                 can_reset,
-                                tr(locale, "Reset to default (16 px)", "恢复默认 (16 px)"),
+                                crate::ui::controls::format_font_reset_tooltip(
+                                    locale,
+                                    UI_FONT_SIZE_DEFAULT,
+                                ),
                                 font_stepper_focus,
                                 palette,
                                 move |_, cx| {
@@ -648,7 +651,10 @@ pub(super) fn render_settings_appearance_tab(
                                 can_dec,
                                 can_inc,
                                 can_reset,
-                                tr(locale, "Reset to default (14.5 px)", "恢复默认 (14.5 px)"),
+                                crate::ui::controls::format_font_reset_tooltip(
+                                    locale,
+                                    CODE_FONT_SIZE_DEFAULT,
+                                ),
                                 code_font_stepper_focus,
                                 palette,
                                 move |_, cx| {

@@ -399,7 +399,7 @@ pub fn numeric_stepper_with_reset(
     can_dec: bool,
     can_inc: bool,
     can_reset: bool,
-    reset_tooltip: &'static str,
+    reset_tooltip: impl Into<SharedString>,
     focus_handle: Option<&FocusHandle>,
     palette: &T3Palette,
     on_dec: impl Fn(&mut Window, &mut App) + 'static,
@@ -409,6 +409,7 @@ pub fn numeric_stepper_with_reset(
     let pal = *palette;
     let m = pal.controls;
     let val: SharedString = value_label.into();
+    let reset_tooltip: SharedString = reset_tooltip.into();
     let dec_cb = std::rc::Rc::new(on_dec);
     let inc_cb = std::rc::Rc::new(on_inc);
     let reset_cb = std::rc::Rc::new(on_reset);
@@ -535,6 +536,21 @@ pub fn numeric_stepper_with_reset(
         )
         .child(stepper_box)
         .into_any_element()
+}
+
+/// Formats the reset-to-default tooltip directly from a `*_FONT_SIZE_DEFAULT` constant
+/// so UI copy never drifts from the actual default px value.
+#[must_use]
+pub fn format_font_reset_tooltip(locale: crate::i18n::Locale, default_px: f32) -> String {
+    let num = if default_px.fract().abs() < 0.01 {
+        format!("{default_px:.0}")
+    } else {
+        format!("{default_px:.1}")
+    };
+    match locale {
+        crate::i18n::Locale::EnUs => format!("Reset to default ({num} px)"),
+        crate::i18n::Locale::ZhCn => format!("恢复默认 ({num} px)"),
+    }
 }
 
 /// Miniature `24x16px` code-editor syntax swatch (`bg` + tiny `keyword/function/string/type` bars)

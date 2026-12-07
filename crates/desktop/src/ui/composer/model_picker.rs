@@ -15,6 +15,7 @@ pub(super) fn build_model_popover(
     model_picker_open: bool,
     timeline_scroll_y: f32,
     viewport_w: f32,
+    trigger_max_w: gpui_kit::Pixels,
     trigger_locale: Locale,
     palette: T3Palette,
 ) -> Popover {
@@ -61,7 +62,7 @@ pub(super) fn build_model_popover(
         mock_badge,
         None,
         palette.text_primary,
-        Some(px(210.0)),
+        Some(trigger_max_w),
         &palette,
     )
     .on_click(move |_, _, cx| {

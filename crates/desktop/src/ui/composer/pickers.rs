@@ -7,6 +7,7 @@ pub(super) fn build_effort_popover(
     model_label: &str,
     current_effort: ReasoningEffort,
     support: ReasoningEffortSupport,
+    trigger_max_w: Option<gpui_kit::Pixels>,
     locale: Locale,
     palette: T3Palette,
 ) -> Popover {
@@ -20,7 +21,7 @@ pub(super) fn build_effort_popover(
         None,
         None,
         palette.text_secondary,
-        None,
+        trigger_max_w,
         &palette,
     );
 
@@ -111,6 +112,7 @@ pub(super) fn build_backend_popover(
     current: AgentBackend,
     statuses: Vec<AcpBackendStatus>,
     timeline_scroll_y: f32,
+    trigger_max_w: Option<gpui_kit::Pixels>,
     palette: T3Palette,
 ) -> Popover {
     let app = app_state.clone();
@@ -122,7 +124,7 @@ pub(super) fn build_backend_popover(
         None,
         None,
         palette.text_primary,
-        None,
+        trigger_max_w,
         &palette,
     );
 
@@ -345,11 +347,13 @@ pub(super) fn build_backend_popover(
 
 /// Codex-inspired Permission Switcher placed beside the inline Agent Switch.
 /// In Native Agent mode, also surfaces the real M6 Adaptive Plugin Routing toggle cleanly in footer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_mode_popover(
     app_state: &Entity<AppState>,
     active_backend: AgentBackend,
     current: WorkMode,
     mode_text: &str,
+    trigger_max_w: Option<gpui_kit::Pixels>,
     palette: T3Palette,
     locale: Locale,
     cx: &App,
@@ -407,7 +411,7 @@ pub(super) fn build_mode_popover(
         None,
         (current == WorkMode::Auto).then_some(palette.warning_soft),
         trigger_fg,
-        None,
+        trigger_max_w,
         &palette,
     );
 

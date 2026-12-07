@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use crate::domain::{ToastLevel, ToastMessage};
 use crate::i18n::{UiText, t};
-use crate::state::AppState;
+use crate::state::{AppState, PrimaryMode};
 use crate::theme::T3Palette;
 use crate::ui::motion;
 
@@ -28,11 +28,14 @@ pub fn truncate_toast_detail(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Elevated floating notification stack anchored top-right below the 48px TitleBar
-/// so it never obscures the Composer toolbar, Context Ring, or Settings controls.
+/// Elevated floating notification stack positioned cleanly per `PrimaryMode`:
+/// - `Workspace`: anchored top-right below the 48px TitleBar (clear of Composer & Context Ring).
+/// - Secondary pages (`Settings` / `Resources` / `Integrations`): anchored bottom-right above
+///   the 29px StatusBar so top page headers and flat underline subtabs are never occluded.
 pub fn render_toast_stack(
     app_state: &Entity<AppState>,
     toasts: Vec<ToastMessage>,
+    primary_mode: PrimaryMode,
     palette: &T3Palette,
     cx: &App,
 ) -> impl IntoElement {
@@ -41,14 +44,20 @@ pub fn render_toast_stack(
     let st_clear = app_state.clone();
     let card_bg = palette.bg_surface_elevated;
 
-    v_flex()
+    let mut stack = v_flex()
         .id("toast-stack")
         .absolute()
-        .top(px(56.0))
         .right_4()
-        .w(px(344.0))
+        .w(px(320.0))
         .gap_1p5()
-        .items_end()
+        .items_end();
+    stack = match primary_mode {
+        PrimaryMode::Workspace => stack.top(px(56.0)),
+        PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations => {
+            stack.bottom(px(36.0))
+        }
+    };
+    stack
         .when(count >= 2, |stack| {
             stack.child(
                 h_flex()

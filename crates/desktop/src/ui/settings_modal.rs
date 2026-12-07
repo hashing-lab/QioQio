@@ -340,7 +340,10 @@ fn render_settings_tab_body(
                                 can_dec,
                                 can_inc,
                                 can_reset,
-                                tr(locale, "Reset to default (16 px)", "恢复默认 (16 px)"),
+                                crate::ui::controls::format_font_reset_tooltip(
+                                    locale,
+                                    crate::infra::config::UI_FONT_SIZE_DEFAULT,
+                                ),
                                 None,
                                 palette,
                                 move |_, cx| {
