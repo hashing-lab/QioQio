@@ -564,3 +564,254 @@ fn compaction_capability_blocks_streaming_and_unknown_context_never_fabricates()
         assert!(cap.blocked_reason.is_some());
     }
 }
+
+#[test]
+fn projection_recovery_backfills_runtime_committed_compaction_after_sqlite_failure_and_reopen() {
+    use qioqio_core::{
+        AgentId, ChatMessage, EventEnvelope, EventId, EventLog, EventPayload, ExecutorKind,
+        JsonlTreeEventLog, TokenUsage,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("desktop.toml");
+    let db_path = dir.path().join("desktop.db");
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+
+    let mut store = DesktopStore::bootstrap(
+        Arc::clone(&rt),
+        cfg_path.clone(),
+        db_path.clone(),
+        false,
+        TracingRingBuffer::new(),
+    );
+    let proj_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    store.add_project_from_path(&proj_dir);
+    let tid = store.create_thread(None, Some("Recovery Session".into()));
+    store.timelines.entry(tid.clone()).or_default().push(
+        TimelineItem::UserMessage {
+            id: "u-orig-1".to_owned(),
+            text: "Original user message must survive".to_owned(),
+            chips: Vec::new(),
+            timestamp: "10:00".to_owned(),
+        },
+    );
+    {
+        let th = store.threads.iter().find(|t| t.id == tid).expect("th").clone();
+        let tl = store.timelines.get(&tid).expect("tl").clone();
+        store.db.commit_thread_and_timeline(&th, &tl).expect("seed thread");
+    }
+
+    // Write real committed runtime events (incl. CompactionCheckpoint) to <dir>/sessions/<tid>/events.jsonl
+    let session_dir = store.thread_session_dir(&tid);
+    std::fs::create_dir_all(&session_dir).expect("mkdir session");
+    let log_path = session_dir.join("events.jsonl");
+    let ckpt_id_str = "01999999-aaaa-bbbb-cccc-111111111111";
+    let pre_ckpt_id = rt.block_on(async {
+        let log = JsonlTreeEventLog::open(&log_path).expect("open log");
+        let e1 = log
+            .append(EventEnvelope::new(
+                None,
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "Original user message must survive".to_owned(),
+                    metadata: Default::default(),
+                },
+            ))
+            .await
+            .expect("e1");
+        let e2 = log
+            .append(EventEnvelope::new(
+                Some(e1.clone()),
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "gpt-4o-mini".to_owned(),
+                    content: "Initial reply".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        input_tokens: 321,
+                        output_tokens: 45,
+                        ..TokenUsage::default()
+                    },
+                    finish_reason: qioqio_core::FinishReason::Stop,
+                },
+            ))
+            .await
+            .expect("e2");
+        let mut ckpt_env = EventEnvelope::new(
+            Some(e2.clone()),
+            AgentId::from_string("worker"),
+            ExecutorKind::Native,
+            EventPayload::CompactionCheckpoint {
+                summary: "Recovered runtime compaction summary".to_owned(),
+                pruned_up_to: e1,
+                pinned_constraints_hash: "h".to_owned(),
+                kept_messages: vec![ChatMessage::assistant("Initial reply")],
+                request_id: Some("req-recover-1".to_owned()),
+            },
+        );
+        ckpt_env.id = EventId::from_string(ckpt_id_str);
+        log.append(ckpt_env).await.expect("ckpt");
+        e2
+    });
+
+    // Simulate SQLite write failure right after runtime committed compaction
+    store.db.inject_timeline_write_failure_for_test();
+    store.apply_compaction_outcome(
+        &tid,
+        Ok(HarnessCompactOutcome {
+            compacted: true,
+            checkpoint_event_id: Some(ckpt_id_str.to_owned()),
+            pruned_up_to: None,
+            summary: Some("Recovered runtime compaction summary".to_owned()),
+            before_messages: 2,
+            after_messages: 2,
+            kept_messages_count: 1,
+            before_estimated_tokens: 900,
+            after_estimated_tokens: 240,
+            reason: None,
+            idempotent_replay: false,
+        }),
+    );
+    assert!(
+        store
+            .timelines
+            .get(&tid)
+            .expect("tl")
+            .iter()
+            .all(|i| !matches!(i, TimelineItem::ContextCompaction { .. })),
+        "failed DB commit must roll back uncommitted UI card"
+    );
+    store.db.clear_timeline_write_failure_for_test();
+    drop(store);
+
+    // Reopen Desktop store from disk -> automatic runtime lineage reconciliation must backfill the card
+    let mut reopened = DesktopStore::bootstrap(
+        Arc::clone(&rt),
+        cfg_path,
+        db_path,
+        false,
+        TracingRingBuffer::new(),
+    );
+    let recovered_tl = reopened.timelines.get(&tid).expect("reopened timeline");
+    assert!(
+        recovered_tl
+            .iter()
+            .any(|i| matches!(i, TimelineItem::UserMessage { id, .. } if id == "u-orig-1")),
+        "original user history must remain intact"
+    );
+    let compactions: Vec<_> = recovered_tl
+        .iter()
+        .filter_map(|i| match i {
+            TimelineItem::ContextCompaction {
+                id,
+                checkpoint_event_id,
+                summary,
+                ..
+            } => Some((id.clone(), checkpoint_event_id.clone(), summary.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compactions.len(), 1);
+    assert_eq!(compactions[0].0, format!("compact-{ckpt_id_str}"));
+    assert_eq!(compactions[0].1, ckpt_id_str);
+    assert_eq!(compactions[0].2, "Recovered runtime compaction summary");
+
+    // Verify SQLite itself persisted the reconciled card (not only in-memory)
+    let loaded = reopened.db.load_workspace().expect("load").expect("snap");
+    let db_compactions = loaded
+        .timelines
+        .get(&tid)
+        .expect("db tl")
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+        .count();
+    assert_eq!(db_compactions, 1);
+
+    // Roll back runtime head before checkpoint -> reconciliation drops off-branch card, preserves UserMessage
+    rt.block_on(async {
+        let log = JsonlTreeEventLog::open(&log_path).expect("open log");
+        log.set_head(Some(pre_ckpt_id)).await.expect("rollback head");
+    });
+    assert!(reopened.reconcile_thread_projection_from_runtime(&tid));
+    let after_rollback_tl = reopened.timelines.get(&tid).expect("after rollback tl");
+    assert!(
+        after_rollback_tl
+            .iter()
+            .any(|i| matches!(i, TimelineItem::UserMessage { id, .. } if id == "u-orig-1"))
+    );
+    assert_eq!(
+        after_rollback_tl
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn daemon_compaction_replay_is_idempotent_in_memory_and_sqlite_and_preserves_full_id() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Daemon Replay".into()));
+    let full_id_a = "sharedprefix-aaaa-1111-2222-333333333333".to_owned();
+    let full_id_b = "sharedprefix-bbbb-4444-5555-666666666666".to_owned();
+
+    // Replay the exact same checkpoint twice (simulating CompactResult + EventDelta or reconnect replay)
+    for _ in 0..2 {
+        store.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
+            thread_id: tid.clone(),
+            checkpoint_event_id: full_id_a.clone(),
+            summary: "First daemon compaction".to_owned(),
+            kept_messages_count: 2,
+            active_context_tokens_est: 420,
+        });
+    }
+    let ui_count_after_replay = store
+        .timelines
+        .get(&tid)
+        .expect("tl")
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+        .count();
+    let db_count_after_replay = store
+        .db
+        .load_workspace()
+        .expect("load")
+        .expect("snap")
+        .timelines
+        .get(&tid)
+        .expect("db tl")
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+        .count();
+    assert_eq!(ui_count_after_replay, 1, "UI must deduplicate replayed checkpoint");
+    assert_eq!(db_count_after_replay, 1, "SQLite must match UI count == 1");
+
+    // Distinct checkpoint sharing the same 12-char prefix must NOT collide
+    store.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
+        thread_id: tid.clone(),
+        checkpoint_event_id: full_id_b.clone(),
+        summary: "Second daemon compaction".to_owned(),
+        kept_messages_count: 2,
+        active_context_tokens_est: 310,
+    });
+    let ids: Vec<String> = store
+        .timelines
+        .get(&tid)
+        .expect("tl")
+        .iter()
+        .filter_map(|i| match i {
+            TimelineItem::ContextCompaction { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            format!("compact-{full_id_a}"),
+            format!("compact-{full_id_b}"),
+        ]
+    );
+}

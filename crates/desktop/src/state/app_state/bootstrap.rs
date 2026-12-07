@@ -332,6 +332,9 @@ impl DesktopStore {
             high_risk_confirm_id: None,
         };
         store.deduplicate_empty_draft_threads();
+        if !in_memory_db && !store.config.use_in_memory_db {
+            store.reconcile_all_persisted_threads_from_runtime();
+        }
         if let Ok(raw_proj) = std::env::var("QIOQIO_DESKTOP_OPEN_PROJECT")
             && let Some(dir) = resolve_existing_dir(&raw_proj)
         {
@@ -1163,13 +1166,17 @@ impl DesktopStore {
                 }
             })
             .collect();
-        DesktopConfig::desktop_home_dir()
-            .join("sessions")
-            .join(if safe_tid.is_empty() {
-                "default"
-            } else {
-                &safe_tid
-            })
+        let base = self
+            .config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(DesktopConfig::desktop_home_dir);
+        base.join("sessions").join(if safe_tid.is_empty() {
+            "default"
+        } else {
+            &safe_tid
+        })
     }
 
     /// Returns the persistent per-thread Harness session directory (`<desktop_home>/sessions/<tid>`).
@@ -1307,6 +1314,9 @@ impl DesktopStore {
         };
         match rollback_thread_session_to(&self.runtime, &dir, event_id) {
             Ok(()) => {
+                if let Some(tid) = self.active_thread_id.clone() {
+                    self.reconcile_thread_projection_from_runtime(&tid);
+                }
                 self.push_toast(
                     ToastLevel::Success,
                     "Session Tree Rewound",

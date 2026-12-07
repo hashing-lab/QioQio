@@ -540,6 +540,83 @@ impl DesktopDb {
         Ok(())
     }
 
+    /// Atomically persists both a thread metadata update and its full timeline projection inside
+    /// a single SQLite transaction so partial failure never leaves thread usage and timeline cards
+    /// out of sync.
+    pub fn commit_thread_and_timeline(&self, thread: &Thread, items: &[TimelineItem]) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO threads (
+                id, project_id, title, pinned, status_json, work_mode_json,
+                workspace_strategy_json, model_id, reasoning_effort_json,
+                context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
+                last_input_tokens, active_context_tokens_est
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                pinned = excluded.pinned,
+                status_json = excluded.status_json,
+                work_mode_json = excluded.work_mode_json,
+                workspace_strategy_json = excluded.workspace_strategy_json,
+                model_id = excluded.model_id,
+                reasoning_effort_json = excluded.reasoning_effort_json,
+                context_used_tokens = excluded.context_used_tokens,
+                context_limit_tokens = excluded.context_limit_tokens,
+                diff_added = excluded.diff_added,
+                diff_removed = excluded.diff_removed,
+                updated_at = excluded.updated_at,
+                unread = excluded.unread,
+                agent_backend_json = excluded.agent_backend_json,
+                last_activity_ms = excluded.last_activity_ms,
+                pinned_at_ms = excluded.pinned_at_ms,
+                last_input_tokens = excluded.last_input_tokens,
+                active_context_tokens_est = excluded.active_context_tokens_est",
+            params![
+                thread.id,
+                thread.project_id,
+                thread.title,
+                i32::from(thread.pinned),
+                serde_json::to_string(&thread.status)?,
+                serde_json::to_string(&thread.work_mode)?,
+                serde_json::to_string(&thread.workspace_strategy)?,
+                thread.model_id,
+                serde_json::to_string(&thread.reasoning_effort)?,
+                thread.context_used_tokens as i64,
+                thread.context_limit_tokens as i64,
+                thread.diff_added as i64,
+                thread.diff_removed as i64,
+                thread.updated_at,
+                i32::from(thread.unread),
+                serde_json::to_string(&thread.agent_backend)?,
+                thread.last_activity_ms,
+                thread.pinned_at_ms,
+                thread.last_input_tokens.map(|v| v as i64),
+                thread.active_context_tokens_est.map(|v| v as i64),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM timeline_items WHERE thread_id = ?1",
+            params![thread.id],
+        )?;
+        for (pos, item) in items.iter().enumerate() {
+            tx.execute(
+                "INSERT OR REPLACE INTO timeline_items (id, thread_id, position, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    format!("{}::{}", thread.id, item.id()),
+                    thread.id,
+                    pos as i64,
+                    serde_json::to_string(item)?,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Self::record_audit(&conn, "COMMIT_THREAD_TIMELINE", &thread.id);
+        Ok(())
+    }
+
     pub fn reset_all(&self) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute_batch(
@@ -614,6 +691,14 @@ impl DesktopDb {
                  SELECT RAISE(ABORT, 'injected db write failure'); END;",
             )
             .expect("install timeline write failure trigger");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_timeline_write_failure_for_test(&self) {
+        let guard = self.conn.lock().expect("db conn lock");
+        guard
+            .execute_batch("DROP TRIGGER IF EXISTS test_fail_timeline_insert;")
+            .expect("drop timeline write failure trigger");
     }
 }
 

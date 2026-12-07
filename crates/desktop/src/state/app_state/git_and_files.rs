@@ -372,23 +372,7 @@ impl AppState {
                         WorkMode::Act | WorkMode::Auto => prompt,
                     };
                     let executor = active_backend.executor_flag().map(str::to_string);
-                    let safe_tid: String = thread_id
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let session_dir = DesktopConfig::desktop_home_dir()
-                        .join("sessions")
-                        .join(if safe_tid.is_empty() {
-                            "default"
-                        } else {
-                            &safe_tid
-                        });
+                    let session_dir = self.store.thread_session_dir(&thread_id);
                     if self.store.config.auto_checkpoint
                         && detect_git_branch(&workdir).is_some()
                         && let Ok(cp) = git_create_checkpoint(&workdir)

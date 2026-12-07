@@ -1437,22 +1437,23 @@ impl DesktopStore {
                 last_turn_input_tokens: _,
                 context_limit_tokens,
             } => {
-                if let Some(t) = self
-                    .active_thread_id
-                    .clone()
-                    .and_then(|tid| self.threads.iter_mut().find(|t| t.id == tid))
-                {
-                    if let Some(est) = active_context_tokens_est {
-                        t.active_context_tokens_est = Some(est);
+                if let Some(tid) = self.active_thread_id.clone() {
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                        if let Some(est) = active_context_tokens_est {
+                            t.active_context_tokens_est = Some(est);
+                        }
+                        if let Some(lin) = last_input_tokens {
+                            t.last_input_tokens = Some(lin);
+                        }
+                        if let Some(lim) = context_limit_tokens {
+                            t.context_limit_tokens = lim;
+                        }
+                        let clone = t.clone();
+                        let _ = self.db.upsert_thread(&clone);
                     }
-                    if let Some(lin) = last_input_tokens {
-                        t.last_input_tokens = Some(lin);
+                    if !self.config.use_in_memory_db {
+                        self.reconcile_thread_projection_from_runtime(&tid);
                     }
-                    if let Some(lim) = context_limit_tokens {
-                        t.context_limit_tokens = lim;
-                    }
-                    let clone = t.clone();
-                    let _ = self.db.upsert_thread(&clone);
                 }
                 self.push_toast(
                     ToastLevel::Success,
@@ -1608,7 +1609,6 @@ impl DesktopStore {
                             *status = HandoffStatus::Delivered;
                         }
                     }
-                    let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
@@ -1616,7 +1616,15 @@ impl DesktopStore {
                     if tokens_in > 0 {
                         t.last_input_tokens = Some(tokens_in);
                     }
-                    let _ = self.db.upsert_thread(t);
+                    let thread_clone = t.clone();
+                    let items_slice = self
+                        .timelines
+                        .get(&thread_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let _ = self.db.commit_thread_and_timeline(&thread_clone, items_slice);
+                } else if let Some(items) = self.timelines.get(&thread_id) {
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
             }
             HarnessUiDelta::CompactionRecorded {
@@ -1636,11 +1644,9 @@ impl DesktopStore {
                     .find(|t| t.id == thread_id)
                     .and_then(|t| t.active_context_tokens_est);
                 let prev_thread = self.threads.iter().find(|t| t.id == thread_id).cloned();
+                let prev_timeline = self.timelines.get(&thread_id).cloned();
                 let card = TimelineItem::ContextCompaction {
-                    id: format!(
-                        "compact-{}",
-                        &checkpoint_event_id[..checkpoint_event_id.len().min(12)]
-                    ),
+                    id: format!("compact-{checkpoint_event_id}"),
                     checkpoint_event_id,
                     summary,
                     before_messages: 0,
@@ -1651,20 +1657,33 @@ impl DesktopStore {
                     expanded: false,
                 };
                 let items = self.timelines.entry(thread_id.clone()).or_default();
-                items.push(card);
-                let tl_res = self.db.replace_thread_timeline(&thread_id, items);
-                let th_res = if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                let inserted_new = Self::upsert_compaction_card_in_slice(items, card);
+                let persist_res = if let Some(t) =
+                    self.threads.iter_mut().find(|t| t.id == thread_id)
+                {
                     t.active_context_tokens_est = Some(active_context_tokens_est);
                     t.updated_at = "just now".to_string();
                     t.last_activity_ms = Utc::now().timestamp_millis();
                     let clone = t.clone();
-                    self.db.upsert_thread(&clone)
+                    let items_slice = self
+                        .timelines
+                        .get(&thread_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    self.db.commit_thread_and_timeline(&clone, items_slice)
+                } else if let Some(items) = self.timelines.get(&thread_id) {
+                    self.db.replace_thread_timeline(&thread_id, items)
                 } else {
                     Ok(())
                 };
-                if let Err(err) = tl_res.and(th_res) {
-                    if let Some(items) = self.timelines.get_mut(&thread_id) {
-                        items.pop();
+                if let Err(err) = persist_res {
+                    match prev_timeline {
+                        Some(prev) => {
+                            self.timelines.insert(thread_id.clone(), prev);
+                        }
+                        None => {
+                            self.timelines.remove(&thread_id);
+                        }
                     }
                     if let (Some(prev), Some(t)) = (
                         prev_thread,
@@ -1676,24 +1695,26 @@ impl DesktopStore {
                         ToastLevel::Error,
                         tr(
                             locale,
-                            "Failed saving compaction projection",
-                            "保存压缩状态失败",
+                            "Runtime compaction committed, but saving Desktop view failed; reopen or retry to resync",
+                            "运行时压缩已提交，但保存桌面视图失败；重开会话或重试后将自动同步",
                         ),
                         Some(err.to_string()),
                     );
                 } else {
-                    self.push_toast(
-                        ToastLevel::Success,
-                        tr(
-                            locale,
-                            "Session context compacted by daemon owner",
-                            "权威会话运行时已完成上下文压缩",
-                        ),
-                        Some(format!(
-                            "est. {:.1}k active tokens",
-                            active_context_tokens_est as f64 / 1000.0
-                        )),
-                    );
+                    if inserted_new {
+                        self.push_toast(
+                            ToastLevel::Success,
+                            tr(
+                                locale,
+                                "Session context compacted by daemon owner",
+                                "权威会话运行时已完成上下文压缩",
+                            ),
+                            Some(format!(
+                                "est. {:.1}k active tokens",
+                                active_context_tokens_est as f64 / 1000.0
+                            )),
+                        );
+                    }
                     self.refresh_db_stats();
                 }
             }
@@ -1843,20 +1864,36 @@ impl DesktopStore {
                             *status = HandoffStatus::Delivered;
                         }
                     }
-                    let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
                 let est_dir = self.thread_session_dir(&thread_id);
-                let active_est = estimate_session_active_context_tokens(&self.runtime, &est_dir);
+                let projection = read_session_lineage_projection(&self.runtime, &est_dir);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
                     t.last_activity_ms = Utc::now().timestamp_millis();
-                    if tokens_in > 0 {
+                    if let Some(ref proj) = projection {
+                        if let Some(req_in) = proj.last_request_input_tokens {
+                            t.last_input_tokens = Some(req_in);
+                        } else if tokens_in > 0 {
+                            t.last_input_tokens = Some(tokens_in);
+                        }
+                        if let Some(est) = proj.active_context_tokens_est {
+                            t.active_context_tokens_est = Some(est);
+                        }
+                    } else if tokens_in > 0 {
                         t.last_input_tokens = Some(tokens_in);
                     }
-                    if let Some(est) = active_est {
-                        t.active_context_tokens_est = Some(est);
-                    }
-                    let _ = self.db.upsert_thread(t);
+                    let thread_clone = t.clone();
+                    let items_slice = self
+                        .timelines
+                        .get(&thread_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let _ = self.db.commit_thread_and_timeline(&thread_clone, items_slice);
+                } else if let Some(items) = self.timelines.get(&thread_id) {
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
+                }
+                if projection.is_some() {
+                    self.reconcile_thread_projection_from_runtime(&thread_id);
                 }
                 self.refresh_db_stats();
             }
@@ -1966,6 +2003,175 @@ impl DesktopStore {
         Some(next.text)
     }
 
+    /// Idempotently inserts or updates a `TimelineItem::ContextCompaction` card keyed by full
+    /// `checkpoint_event_id`. Returns `true` when a new card was inserted, `false` when updated
+    /// in place (preventing duplicates across Daemon replays, retries, and reconciliations).
+    fn upsert_compaction_card_in_slice(items: &mut Vec<TimelineItem>, card: TimelineItem) -> bool {
+        let TimelineItem::ContextCompaction {
+            id: new_id,
+            checkpoint_event_id: new_ckpt,
+            summary: new_summary,
+            before_messages: new_before_msgs,
+            after_messages: new_after_msgs,
+            before_estimated_tokens: new_before_toks,
+            after_estimated_tokens: new_after_toks,
+            timestamp: new_ts,
+            expanded: new_expanded,
+        } = card
+        else {
+            items.push(card);
+            return true;
+        };
+
+        for item in items.iter_mut() {
+            if let TimelineItem::ContextCompaction {
+                id,
+                checkpoint_event_id,
+                summary,
+                before_messages,
+                after_messages,
+                before_estimated_tokens,
+                after_estimated_tokens,
+                ..
+            } = item
+                && *checkpoint_event_id == new_ckpt
+            {
+                *id = new_id;
+                if summary.trim().is_empty() && !new_summary.trim().is_empty() {
+                    *summary = new_summary;
+                }
+                if *before_messages == 0 && new_before_msgs > 0 {
+                    *before_messages = new_before_msgs;
+                }
+                if *after_messages == 0 && new_after_msgs > 0 {
+                    *after_messages = new_after_msgs;
+                }
+                if before_estimated_tokens.is_none() && new_before_toks.is_some() {
+                    *before_estimated_tokens = new_before_toks;
+                }
+                if after_estimated_tokens.is_none() && new_after_toks.is_some() {
+                    *after_estimated_tokens = new_after_toks;
+                }
+                return false;
+            }
+        }
+
+        items.push(TimelineItem::ContextCompaction {
+            id: new_id,
+            checkpoint_event_id: new_ckpt,
+            summary: new_summary,
+            before_messages: new_before_msgs,
+            after_messages: new_after_msgs,
+            before_estimated_tokens: new_before_toks,
+            after_estimated_tokens: new_after_toks,
+            timestamp: new_ts,
+            expanded: new_expanded,
+        });
+        true
+    }
+
+    /// Reconciles Desktop's SQLite projection for `thread_id` against the authoritative active
+    /// lineage in `<session_dir>/events.jsonl` (read-only).
+    ///
+    /// - Backfills committed `CompactionCheckpoint` cards missed due to prior DB write errors or
+    ///   external CLI/daemon compaction.
+    /// - Drops off-branch `ContextCompaction` cards if `.head` was rolled back before them.
+    /// - NEVER modifies or removes original `UserMessage` / `AssistantTurn` / attachment /
+    ///   checkpoint records.
+    pub fn reconcile_thread_projection_from_runtime(&mut self, thread_id: &str) -> bool {
+        let session_dir = self.thread_session_dir(thread_id);
+        self.reconcile_thread_projection_from_session_dir(thread_id, &session_dir)
+    }
+
+    pub fn reconcile_thread_projection_from_session_dir(
+        &mut self,
+        thread_id: &str,
+        session_dir: &std::path::Path,
+    ) -> bool {
+        let Some(proj) = read_session_lineage_projection(&self.runtime, session_dir) else {
+            return false;
+        };
+        let Some(prev_thread) = self.threads.iter().find(|t| t.id == thread_id).cloned() else {
+            return false;
+        };
+        let prev_timeline = self.timelines.get(thread_id).cloned().unwrap_or_default();
+
+        let active_ckpt_ids: std::collections::HashSet<&str> = proj
+            .compactions
+            .iter()
+            .map(|c| c.checkpoint_event_id.as_str())
+            .collect();
+
+        let mut next_timeline = Vec::with_capacity(prev_timeline.len() + proj.compactions.len());
+        let mut seen_ckpts: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in &prev_timeline {
+            if let TimelineItem::ContextCompaction {
+                checkpoint_event_id,
+                ..
+            } = item
+            {
+                if !active_ckpt_ids.contains(checkpoint_event_id.as_str()) {
+                    continue;
+                }
+                if !seen_ckpts.insert(checkpoint_event_id.clone()) {
+                    continue;
+                }
+            }
+            next_timeline.push(item.clone());
+        }
+
+        for rec in &proj.compactions {
+            let card = TimelineItem::ContextCompaction {
+                id: format!("compact-{}", rec.checkpoint_event_id),
+                checkpoint_event_id: rec.checkpoint_event_id.clone(),
+                summary: rec.summary.clone(),
+                before_messages: rec.before_messages,
+                after_messages: rec.after_messages,
+                before_estimated_tokens: rec.before_estimated_tokens,
+                after_estimated_tokens: rec.after_estimated_tokens,
+                timestamp: rec.timestamp.clone(),
+                expanded: false,
+            };
+            Self::upsert_compaction_card_in_slice(&mut next_timeline, card);
+        }
+
+        let mut next_thread = prev_thread.clone();
+        if let Some(est) = proj.active_context_tokens_est {
+            next_thread.active_context_tokens_est = Some(est);
+        }
+        if let Some(req_in) = proj.last_request_input_tokens {
+            next_thread.last_input_tokens = Some(req_in);
+        }
+
+        let timeline_changed = next_timeline != prev_timeline;
+        let thread_changed = next_thread != prev_thread;
+        if !timeline_changed && !thread_changed {
+            return false;
+        }
+
+        if let Err(err) = self.db.commit_thread_and_timeline(&next_thread, &next_timeline) {
+            tracing::warn!(
+                thread_id,
+                error = %err,
+                "failed committing runtime projection reconciliation to sqlite"
+            );
+            return false;
+        }
+        self.timelines.insert(thread_id.to_owned(), next_timeline);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            *t = next_thread;
+        }
+        self.refresh_db_stats();
+        true
+    }
+
+    pub fn reconcile_all_persisted_threads_from_runtime(&mut self) {
+        let tids: Vec<String> = self.threads.iter().map(|t| t.id.clone()).collect();
+        for tid in tids {
+            self.reconcile_thread_projection_from_runtime(&tid);
+        }
+    }
+
     pub(crate) fn apply_compaction_outcome(
         &mut self,
         tid: &str,
@@ -1985,7 +2191,7 @@ impl DesktopStore {
                     )
                 });
                 let card = TimelineItem::ContextCompaction {
-                    id: format!("compact-{}", &ckpt_id[..ckpt_id.len().min(12)]),
+                    id: format!("compact-{ckpt_id}"),
                     checkpoint_event_id: ckpt_id,
                     summary,
                     before_messages: out.before_messages,
@@ -1996,27 +2202,29 @@ impl DesktopStore {
                     expanded: false,
                 };
                 let prev_thread = self.threads.iter().find(|t| t.id == tid).cloned();
-                self.timelines
-                    .entry(tid.to_owned())
-                    .or_default()
-                    .push(card);
-                let tl_res = if let Some(items) = self.timelines.get(tid) {
-                    self.db.replace_thread_timeline(tid, items)
-                } else {
-                    Ok(())
-                };
-                let th_res = if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                let prev_timeline = self.timelines.get(tid).cloned();
+                let items = self.timelines.entry(tid.to_owned()).or_default();
+                let inserted_new = Self::upsert_compaction_card_in_slice(items, card);
+                let persist_res = if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
                     t.active_context_tokens_est = Some(out.after_estimated_tokens);
                     t.updated_at = "just now".to_string();
                     t.last_activity_ms = Utc::now().timestamp_millis();
                     let clone = t.clone();
-                    self.db.upsert_thread(&clone)
+                    let items_slice = self.timelines.get(tid).map(Vec::as_slice).unwrap_or(&[]);
+                    self.db.commit_thread_and_timeline(&clone, items_slice)
+                } else if let Some(items) = self.timelines.get(tid) {
+                    self.db.replace_thread_timeline(tid, items)
                 } else {
                     Ok(())
                 };
-                if let Err(err) = tl_res.and(th_res) {
-                    if let Some(items) = self.timelines.get_mut(tid) {
-                        items.pop();
+                if let Err(err) = persist_res {
+                    match prev_timeline {
+                        Some(prev) => {
+                            self.timelines.insert(tid.to_owned(), prev);
+                        }
+                        None => {
+                            self.timelines.remove(tid);
+                        }
                     }
                     if let (Some(prev), Some(t)) =
                         (prev_thread, self.threads.iter_mut().find(|t| t.id == tid))
@@ -2027,32 +2235,34 @@ impl DesktopStore {
                         ToastLevel::Error,
                         tr(
                             locale,
-                            "Database persistence failed; compaction rolled back in UI",
-                            "数据库持久化失败，已回滚界面压缩卡片",
+                            "Runtime compaction committed, but saving Desktop view failed; reopen or retry to resync",
+                            "运行时压缩已提交，但保存桌面视图失败；重开会话或重试后将自动同步",
                         ),
                         Some(err.to_string()),
                     );
                 } else {
-                    self.push_toast(
-                        ToastLevel::Success,
-                        match locale {
-                            Locale::EnUs => format!(
-                                "Context compacted: {} → {} msgs (est. {:.1}k → {:.1}k tok)",
-                                out.before_messages,
-                                out.after_messages,
-                                out.before_estimated_tokens as f64 / 1000.0,
-                                out.after_estimated_tokens as f64 / 1000.0
-                            ),
-                            Locale::ZhCn => format!(
-                                "上下文已压缩：{} → {} 条消息（约 {:.1}k → {:.1}k tok）",
-                                out.before_messages,
-                                out.after_messages,
-                                out.before_estimated_tokens as f64 / 1000.0,
-                                out.after_estimated_tokens as f64 / 1000.0
-                            ),
-                        },
-                        None,
-                    );
+                    if inserted_new {
+                        self.push_toast(
+                            ToastLevel::Success,
+                            match locale {
+                                Locale::EnUs => format!(
+                                    "Context compacted: {} → {} msgs (est. {:.1}k → {:.1}k tok)",
+                                    out.before_messages,
+                                    out.after_messages,
+                                    out.before_estimated_tokens as f64 / 1000.0,
+                                    out.after_estimated_tokens as f64 / 1000.0
+                                ),
+                                Locale::ZhCn => format!(
+                                    "上下文已压缩：{} → {} 条消息（约 {:.1}k → {:.1}k tok）",
+                                    out.before_messages,
+                                    out.after_messages,
+                                    out.before_estimated_tokens as f64 / 1000.0,
+                                    out.after_estimated_tokens as f64 / 1000.0
+                                ),
+                            },
+                            None,
+                        );
+                    }
                     self.refresh_db_stats();
                 }
             }

@@ -1198,13 +1198,36 @@ pub fn run_harness_compact_blocking(
         .map_err(|e| format!("invalid compact JSON output: {e}"))
 }
 
-/// Estimates active model-context tokens from `<session_dir>/events.jsonl` lineage,
-/// respecting the latest `CompactionCheckpoint` (`summary` + `kept_messages`).
+/// Authoritative compaction checkpoint record projected from `<session_dir>/events.jsonl` active lineage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCompactionRecord {
+    pub checkpoint_event_id: String,
+    pub summary: String,
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_estimated_tokens: Option<u64>,
+    pub after_estimated_tokens: Option<u64>,
+    pub timestamp: String,
+}
+
+/// Read-only authoritative runtime projection recovered from `<session_dir>/events.jsonl` active lineage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionLineageProjection {
+    pub compactions: Vec<SessionCompactionRecord>,
+    pub active_context_tokens_est: Option<u64>,
+    /// Prompt input tokens from the single latest model request in active lineage.
+    pub last_request_input_tokens: Option<u64>,
+    /// Cumulative prompt input tokens summed across all model requests in the latest turn.
+    pub last_turn_input_tokens: Option<u64>,
+}
+
+/// Reads active lineage from `<session_dir>/events.jsonl` strictly read-only to recover committed
+/// runtime compaction checkpoints and truthful active-context / request-vs-turn token usage.
 #[must_use]
-pub fn estimate_session_active_context_tokens(
+pub fn read_session_lineage_projection(
     rt: &tokio::runtime::Runtime,
     session_dir: &Path,
-) -> Option<u64> {
+) -> Option<SessionLineageProjection> {
     let log_path = session_dir.join("events.jsonl");
     if !log_path.is_file() {
         return None;
@@ -1215,9 +1238,10 @@ pub fn estimate_session_active_context_tokens(
         qioqio_core::EventLog::lineage(&log, &head).await.ok()
     })?;
     if lineage.is_empty() {
-        return None;
+        return Some(SessionLineageProjection::default());
     }
     let mut active: Vec<qioqio_core::ChatMessage> = Vec::new();
+    let mut compactions = Vec::new();
     for (idx, env) in lineage.iter().enumerate() {
         match &env.payload {
             qioqio_core::EventPayload::CompactionCheckpoint {
@@ -1226,6 +1250,9 @@ pub fn estimate_session_active_context_tokens(
                 kept_messages,
                 ..
             } => {
+                let before_messages = active.len();
+                let before_estimated_tokens = (!active.is_empty())
+                    .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
                 active.clear();
                 active.push(qioqio_core::ChatMessage::system(format!(
                     "Compaction summary:\n{summary}"
@@ -1237,18 +1264,60 @@ pub fn estimate_session_active_context_tokens(
                         push_active_msg_from_event(&ev.payload, &mut active);
                     }
                 }
+                let after_messages = active.len();
+                let after_estimated_tokens = (!active.is_empty())
+                    .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
+                compactions.push(SessionCompactionRecord {
+                    checkpoint_event_id: env.id.as_str().to_owned(),
+                    summary: summary.clone(),
+                    before_messages,
+                    after_messages,
+                    before_estimated_tokens,
+                    after_estimated_tokens,
+                    timestamp: env.timestamp.format("%H:%M").to_string(),
+                });
             }
             other => push_active_msg_from_event(other, &mut active),
         }
     }
-    if active.is_empty() {
-        return None;
-    }
-    Some(qioqio_core::estimate_input_tokens(
-        "",
-        &active,
-        std::iter::empty(),
-    ))
+    let active_context_tokens_est = (!active.is_empty())
+        .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
+    let last_request_input_tokens = lineage.iter().rev().find_map(|env| match &env.payload {
+        qioqio_core::EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
+            Some(usage.input_tokens)
+        }
+        _ => None,
+    });
+    let last_user_idx = lineage
+        .iter()
+        .rposition(|env| matches!(env.payload, qioqio_core::EventPayload::UserInput { .. }))
+        .unwrap_or(0);
+    let turn_input_sum: u64 = lineage[last_user_idx..]
+        .iter()
+        .filter_map(|env| match &env.payload {
+            qioqio_core::EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
+                Some(usage.input_tokens)
+            }
+            _ => None,
+        })
+        .sum();
+    let last_turn_input_tokens = (turn_input_sum > 0).then_some(turn_input_sum);
+    Some(SessionLineageProjection {
+        compactions,
+        active_context_tokens_est,
+        last_request_input_tokens,
+        last_turn_input_tokens,
+    })
+}
+
+/// Estimates active model-context tokens from `<session_dir>/events.jsonl` lineage,
+/// respecting the latest `CompactionCheckpoint` (`summary` + `kept_messages`).
+#[must_use]
+pub fn estimate_session_active_context_tokens(
+    rt: &tokio::runtime::Runtime,
+    session_dir: &Path,
+) -> Option<u64> {
+    read_session_lineage_projection(rt, session_dir).and_then(|p| p.active_context_tokens_est)
 }
 
 fn push_active_msg_from_event(

@@ -17,6 +17,9 @@ impl DesktopStore {
                 t.unread = false;
                 let _ = self.db.upsert_thread(t);
             }
+            if !self.config.use_in_memory_db {
+                self.reconcile_thread_projection_from_runtime(thread_id);
+            }
             self.active_agent_backend = self.thread_agent_backend(thread_id);
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
