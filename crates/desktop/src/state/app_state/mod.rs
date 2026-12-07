@@ -13,7 +13,7 @@ use crate::infra::config::{
     UI_FONT_SIZE_MIN, WindowCloseBehavior,
 };
 use crate::infra::db::{DbStats, DesktopDb};
-use crate::theme::CodeThemePreference;
+use crate::theme::{CodeThemePreference, UiFontMode, UiFontRole, UiTypographySettings};
 use crate::infra::env_check::{
     DetectedCredentialKind, DetectedLocalCredential, EnvCheckReport, EnvFixAction,
     run_env_self_check_blocking, run_migrate_legacy_credentials_blocking,
@@ -514,6 +514,10 @@ pub struct DesktopStore {
     pub context_popover_open: bool,
     pub model_picker_query: String,
     pub model_picker_provider: Option<String>,
+    pub ui_font_picker_target: Option<UiFontRole>,
+    pub ui_font_picker_query: String,
+    pub ui_font_picker_focus_index: Option<usize>,
+    pub font_inventory_generation: u64,
     pub composer_popup: Option<ComposerPopupKind>,
     pub composer_popup_query: String,
     pub provider_search_query: String,

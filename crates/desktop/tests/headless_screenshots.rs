@@ -39,7 +39,10 @@ use qioqio_desktop::infra::service::AgentBackend;
 use qioqio_desktop::state::{
     AppState, DesktopStore, PendingAgentSwitch, PrimaryMode, SettingsTab,
 };
-use qioqio_desktop::theme::{CodeThemeId, CodeThemePreference, T3Palette, apply_t3_theme};
+use qioqio_desktop::theme::{
+    CodeThemeId, CodeThemePreference, T3Palette, UiFontMode, UiTypographySettings, apply_t3_theme,
+    cached_font_inventory,
+};
 use qioqio_desktop::ui::brand_icons::QioQioAssets;
 use qioqio_desktop::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, code_theme_mini_swatch,
@@ -152,6 +155,21 @@ impl HeadlessHarness {
                 window.render_frame(cx);
             })
             .expect("click offscreen element");
+        self.settle_frames();
+    }
+
+    fn scroll(&mut self, id: impl Into<ElementId>, delta_y: f32) {
+        let id = id.into();
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                window.scroll(
+                    id,
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(delta_y))),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .expect("scroll offscreen element");
         self.settle_frames();
     }
 
@@ -409,6 +427,7 @@ fn capture_headless_showcase_screenshots() {
             s.settings_tab = SettingsTab::General;
             s.set_code_theme(CodeThemePreference::TokyoNight);
         });
+        h.scroll("set-language-row", -680.0);
         h.click("set-code-theme-btn");
         h.capture_png(&out_dir.join("settings_code_theme.png"));
     }
@@ -547,6 +566,89 @@ fn capture_headless_showcase_screenshots() {
             );
         });
         h.capture_png(&out_dir.join("settings_toast_bottom_right.png"));
+    }
+
+    if should_run(&filter, "settings_typography") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1440.0), px(1080.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::General;
+            s.set_language(LanguagePreference::ZhCn);
+        });
+        h.scroll("set-language-row", -220.0);
+        h.capture_png(&out_dir.join("settings_typography.png"));
+    }
+
+    if should_run(&filter, "settings_font_picker") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1440.0), px(1080.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::General;
+            s.set_language(LanguagePreference::ZhCn);
+            s.set_ui_font_mode(UiFontMode::Custom);
+        });
+        h.scroll("set-language-row", -180.0);
+        h.click("set-ui-latin-font-btn");
+        h.capture_png(&out_dir.join("settings_font_picker.png"));
+    }
+
+    if should_run(&filter, "typography_compare_default") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.set_ui_font_mode(UiFontMode::Auto);
+        });
+        h.capture_png(&out_dir.join("typography_compare_default.png"));
+    }
+
+    if should_run(&filter, "typography_compare_custom") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        let inv = h.cx.update(|cx| cached_font_inventory(cx));
+        let custom_lat = ["DejaVu Sans", "Liberation Sans", "Ubuntu Sans", "Adwaita Sans"]
+            .iter()
+            .find_map(|cand| {
+                inv.installed_families
+                    .iter()
+                    .find(|f| f.eq_ignore_ascii_case(cand))
+                    .cloned()
+            });
+        let custom_cjk = ["Noto Serif CJK SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei"]
+            .iter()
+            .find_map(|cand| {
+                inv.installed_families
+                    .iter()
+                    .find(|f| f.eq_ignore_ascii_case(cand))
+                    .cloned()
+            });
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.config.ui_typography = UiTypographySettings {
+                mode: UiFontMode::Custom,
+                latin_font_family: custom_lat,
+                cjk_font_family: custom_cjk,
+            };
+        });
+        h.capture_png(&out_dir.join("typography_compare_custom.png"));
     }
 }
 

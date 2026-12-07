@@ -1807,6 +1807,7 @@ fn ui_settings_code_theme_switcher_and_page_back(cx: &mut TestAppContext) {
     ui.click(cx, "rail-mode-Settings");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
     ui.assert_visible(cx, "hdr-page-back");
+    ui.scroll(cx, "set-language-row", -680.0);
     ui.assert_visible(cx, "set-code-theme-btn");
 
     ui.click(cx, "set-code-theme-btn");
@@ -1944,6 +1945,7 @@ fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) 
         s.set_code_font_size(CODE_FONT_SIZE_DEFAULT);
     });
     ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.scroll(cx, "set-language-row", -320.0);
     ui.assert_visible(cx, "set-font-inc");
     ui.assert_absent(cx, "set-font-reset");
 
@@ -1959,7 +1961,7 @@ fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) 
     ui.assert_absent(cx, "set-font-reset");
 
     // Scroll down over Code & Markdown section -> step Code font size up -> verify persistence -> reset
-    ui.scroll(cx, "set-code-theme-btn", -420.0);
+    ui.scroll(cx, "set-font-stepper", -560.0);
     ui.assert_visible(cx, "set-code-size-inc");
     ui.assert_absent(cx, "set-code-size-reset");
     ui.click(cx, "set-code-size-inc");
@@ -2501,4 +2503,508 @@ fn ui_right_sidebar_closed_by_default_and_panel_toggles_work(cx: &mut TestAppCon
         ui.click(cx, "hdr-open-sb");
         assert!(ui.store_read(cx, |s| s.sidebar_open));
     }
+}
+
+/// Verifies real GPUI `TextSystem` shaping for mixed Chinese + English + digits + Emoji:
+/// - Latin glyphs resolve to the configured Latin family
+/// - Simplified Chinese glyphs resolve to the configured CJK fallback family
+/// - Modifying Latin font keeps CJK runs intact, and modifying CJK font keeps Latin runs intact
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn launch_real_font_shell(
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
+) -> (
+    gpui_kit::HeadlessAppContext,
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<qioqio_desktop::ui::shell::DesktopShell>,
+    gpui_kit::Entity<qioqio_desktop::state::AppState>,
+    tempfile::TempDir,
+) {
+    use std::sync::Arc;
+    use gpui_kit::{
+        AppContext as _, Bounds, HeadlessAppContext, Point, WindowBounds, WindowOptions,
+    };
+    use qioqio_desktop::infra::logging::TracingRingBuffer;
+    use qioqio_desktop::state::{AppState, DesktopStore};
+    use qioqio_desktop::theme::apply_t3_theme;
+    use qioqio_desktop::ui::brand_icons::QioQioAssets;
+    use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
+
+    let tmp = tempfile::TempDir::new().expect("temp dir");
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let mut store = DesktopStore::bootstrap(
+        rt,
+        tmp.path().join("desktop.toml"),
+        tmp.path().join("desktop.sqlite"),
+        true,
+        TracingRingBuffer::new(),
+    );
+    store.config.auto_start_daemon = false;
+    store.disable_auto_acp_probe = true;
+    let initial_theme = store.config.theme_mode;
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(QioQioAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        apply_t3_theme(initial_theme, cx);
+        bind_global_keys(cx);
+    });
+    let app_state = cx.update(|cx| cx.new(|_| AppState::new(store)));
+    let app_for_win = app_state.clone();
+    let (handle, shell) = cx
+        .update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: viewport,
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
+            )
+        })
+        .expect("open real-font headless DesktopShell window");
+    cx.update_window(handle, |_, window, cx| {
+        use gpui_kit::test::TestWindowExt as _;
+        window.render_frame(cx);
+    })
+    .expect("initial headless frame");
+    (cx, handle, shell, app_state, tmp)
+}
+
+/// Verifies against the live OS GPUI `TextSystem` (not mocked `TestTextSystem`) that mixed
+/// Simplified Chinese + Latin + emoji text shapes with zero missing glyphs and switches CJK
+/// and Latin fonts independently.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ui_mixed_latin_cjk_shaping_uses_independent_fonts_in_gpui_text_system() {
+    use gpui_kit::{SharedString, TextStyle};
+    use qioqio_desktop::theme::{
+        HostFontPlatform, UiFontMode, UiTypographySettings, cached_font_inventory,
+        resolve_ui_typography,
+    };
+
+    let (mut cx, handle, _, _, _tmp) = launch_real_font_shell(size(px(1360.0), px(900.0)));
+    let inventory = cx.update(|cx| cached_font_inventory(cx));
+
+    let latin_pool = [
+        "Inter",
+        "Adwaita Sans",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Cantarell",
+        "Ubuntu Sans",
+        "Noto Sans",
+        "Segoe UI",
+        "Helvetica Neue",
+    ];
+    let cjk_pool = [
+        "Noto Sans CJK SC",
+        "Noto Serif CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "PingFang SC",
+        "Microsoft YaHei UI",
+        "WenQuanYi Micro Hei",
+    ];
+
+    let installed_latins: Vec<String> = latin_pool
+        .iter()
+        .filter_map(|&name| {
+            inventory
+                .installed_families
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(name))
+                .cloned()
+        })
+        .collect();
+    let installed_cjks: Vec<String> = cjk_pool
+        .iter()
+        .filter_map(|&name| {
+            inventory
+                .installed_families
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(name))
+                .cloned()
+        })
+        .collect();
+
+    assert!(
+        !installed_latins.is_empty(),
+        "expected at least 1 installed Latin sans font in {:?}",
+        inventory.installed_families
+    );
+    assert!(
+        !installed_cjks.is_empty(),
+        "expected at least 1 installed CJK font in {:?}",
+        inventory.installed_families
+    );
+
+    let lat_a = installed_latins[0].clone();
+    let lat_b = installed_latins
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| lat_a.clone());
+    let cjk_a = installed_cjks[0].clone();
+    let cjk_b = installed_cjks
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| cjk_a.clone());
+
+    let text = "正在使用 Claude Sonnet 执行代码审查 · 42,831 tokens 🚀";
+    let byte_cjk = text.find('正').expect("cjk char");
+    let byte_latin = text.find("Claude").expect("latin word");
+
+    let mut shape_for = |lat: &str, cjk: &str| -> (String, gpui_kit::FontId, gpui_kit::FontId, u32, u32, bool) {
+        let settings = UiTypographySettings {
+            mode: UiFontMode::Custom,
+            latin_font_family: Some(lat.to_owned()),
+            cjk_font_family: Some(cjk.to_owned()),
+        };
+        let resolved = resolve_ui_typography(&settings, HostFontPlatform::Linux, &inventory);
+        assert_eq!(resolved.primary_family, lat);
+        assert_eq!(resolved.cjk_family.as_deref(), Some(cjk));
+
+        cx.update_window(handle, |_, window, _| {
+            let ts = window.text_system();
+
+            // Shape "正" directly with the target CJK font to obtain its exact expected GlyphId.
+            let cjk_only_text = "正";
+            let direct_cjk_style = TextStyle {
+                font_family: SharedString::from(cjk.to_owned()),
+                ..Default::default()
+            };
+            let direct_cjk_run = direct_cjk_style.to_run(cjk_only_text.len());
+            let direct_cjk_shaped = ts.shape_line(
+                SharedString::from(cjk_only_text),
+                px(16.0),
+                &[direct_cjk_run],
+                None,
+            );
+            let direct_cjk_glyph_id = direct_cjk_shaped
+                .runs
+                .first()
+                .and_then(|r| r.glyphs.first())
+                .map(|g| g.id.0)
+                .unwrap_or(0);
+
+            let style = TextStyle {
+                font_family: SharedString::from(resolved.primary_family.clone()),
+                font_fallbacks: resolved.gpui_font_fallbacks(),
+                ..Default::default()
+            };
+            let run = style.to_run(text.len());
+            let shaped = ts.shape_line(SharedString::from(text), px(16.0), &[run], None);
+            let mut cjk_font_id = gpui_kit::FontId(usize::MAX);
+            let mut cjk_glyph_id = 0u32;
+            let mut latin_font_id = gpui_kit::FontId(usize::MAX);
+            let mut latin_family = String::new();
+            let mut has_missing_glyph = false;
+            for run in &shaped.runs {
+                let fam = ts
+                    .get_font_for_id(run.font_id)
+                    .map(|f| f.family.to_string())
+                    .unwrap_or_default();
+                for g in &run.glyphs {
+                    if g.id.0 == 0 {
+                        has_missing_glyph = true;
+                    }
+                    if g.index == byte_cjk {
+                        cjk_font_id = run.font_id;
+                        cjk_glyph_id = g.id.0;
+                    }
+                    if g.index == byte_latin {
+                        latin_font_id = run.font_id;
+                        latin_family = fam.clone();
+                    }
+                }
+            }
+            (
+                latin_family,
+                latin_font_id,
+                cjk_font_id,
+                cjk_glyph_id,
+                direct_cjk_glyph_id,
+                has_missing_glyph,
+            )
+        })
+        .expect("shape in window")
+    };
+
+    let (lat_fam_a, lat_fid_a, cjk_fid_a, cjk_gid_a, direct_gid_a, missing_a) =
+        shape_for(&lat_a, &cjk_a);
+    assert!(!missing_a, "unexpected missing glyph in {text:?}");
+    assert_eq!(lat_fam_a, lat_a);
+    assert_ne!(
+        cjk_fid_a, lat_fid_a,
+        "CJK glyph run must resolve via fallback font rather than Latin font"
+    );
+    assert_ne!(cjk_gid_a, 0);
+    assert_eq!(
+        cjk_gid_a, direct_gid_a,
+        "CJK glyph in mixed text must match direct shaping of {cjk_a}"
+    );
+
+    if cjk_b != cjk_a {
+        let (lat_fam_after_cjk, _, cjk_fid_b, cjk_gid_b, direct_gid_b, missing_b) =
+            shape_for(&lat_a, &cjk_b);
+        assert!(!missing_b);
+        assert_eq!(
+            lat_fam_after_cjk, lat_a,
+            "changing CJK font must not alter Latin font run"
+        );
+        assert_ne!(
+            cjk_fid_b, cjk_fid_a,
+            "changing CJK font must switch CJK FontId ({cjk_a} -> {cjk_b})"
+        );
+        assert_eq!(
+            cjk_gid_b, direct_gid_b,
+            "CJK glyph after switch must match direct shaping of {cjk_b}"
+        );
+    }
+
+    if lat_b != lat_a {
+        let (lat_fam_b, lat_fid_b, cjk_fid_after_lat, cjk_gid_after_lat, _, missing_c) =
+            shape_for(&lat_b, &cjk_a);
+        assert!(!missing_c);
+        assert_eq!(
+            lat_fam_b, lat_b,
+            "changing Latin font must switch Latin glyph shaping"
+        );
+        assert_ne!(lat_fid_b, lat_fid_a);
+        assert_eq!(
+            cjk_fid_after_lat, cjk_fid_a,
+            "changing Latin font must not alter CJK FontId"
+        );
+        assert_eq!(
+            cjk_gid_after_lat, direct_gid_a,
+            "changing Latin font must not alter CJK glyph"
+        );
+    }
+}
+
+/// Verifies Settings -> Appearance Typography section, strategy switching, searchable Font Picker
+/// with real OS fonts, live preview, layout bounds at 16px/20px, and isolation from theme, code
+/// font, active thread, and composer draft.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ui_typography_settings_modes_font_picker_preview_and_isolation() {
+    use gpui_kit::test::TestWindowExt as _;
+    use qioqio_desktop::theme::UiFontMode;
+
+    let (mut cx, handle, shell, app_state, _tmp) =
+        launch_real_font_shell(size(px(1440.0), px(1080.0)));
+    let click = |cx: &mut gpui_kit::HeadlessAppContext, id: &str| {
+        let eid = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, cx| {
+            window.click(eid, cx);
+            window.render_frame(cx);
+        })
+        .expect("click");
+    };
+    let exists = |cx: &mut gpui_kit::HeadlessAppContext, id: &str| -> bool {
+        let eid = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, _| window.try_find(eid).is_some())
+            .expect("exists")
+    };
+    let find = |cx: &mut gpui_kit::HeadlessAppContext, id: &str| {
+        let eid = ElementId::Name(id.to_owned().into());
+        cx.update_window(handle, |_, window, _| window.find(eid))
+            .expect("find")
+    };
+
+    cx.update(|cx| {
+        app_state.update(cx, |s, cx| {
+            s.store.apply_preset(PresetId::IdleWorkspace);
+            s.store
+                .set_theme_mode(qioqio_desktop::domain::ThemePreference::QioQioCream);
+            s.store
+                .set_code_font_family(Some("JetBrains Mono".to_owned()));
+            s.store.set_code_font_size(14.5);
+            cx.notify();
+        });
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let inp = shell.read(cx).composer_input();
+        inp.update(cx, |i, cx| {
+            i.set_value("Draft preserved across font change", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("set draft");
+    let before_thread = cx.update(|cx| app_state.read(cx).store.active_thread_id.clone());
+
+    click(&mut cx, "rail-mode-Settings");
+    assert!(find(&mut cx, "set-ui-font-mode-btn").visible());
+    assert!(find(&mut cx, "set-ui-latin-font-row").visible());
+    assert!(find(&mut cx, "set-ui-cjk-font-row").visible());
+    assert!(find(&mut cx, "set-font-stepper").visible());
+    assert!(exists(&mut cx, "set-ui-font-preview"));
+
+    // Scroll down gently so Typography Preview is inside the scroll viewport
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            ElementId::Name("set-ui-font-mode-row".into()),
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-360.0))),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("scroll settings down");
+    assert!(find(&mut cx, "set-ui-font-preview").visible());
+
+    // Scroll back up so the Font Strategy & Font Picker buttons are visible
+    cx.update_window(handle, |_, window, cx| {
+        window.scroll(
+            ElementId::Name("set-ui-font-mode-row".into()),
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(360.0))),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("scroll settings back up");
+
+    // 1. Cycle Auto -> System -> Unified -> Custom
+    click(&mut cx, "set-ui-font-mode-btn");
+    click(&mut cx, "set-ui-font-mode-system");
+    assert_eq!(
+        cx.update(|cx| app_state.read(cx).store.config.ui_typography.mode),
+        UiFontMode::System
+    );
+
+    click(&mut cx, "set-ui-font-mode-btn");
+    click(&mut cx, "set-ui-font-mode-unified");
+    assert_eq!(
+        cx.update(|cx| app_state.read(cx).store.config.ui_typography.mode),
+        UiFontMode::Unified
+    );
+
+    click(&mut cx, "set-ui-font-mode-btn");
+    click(&mut cx, "set-ui-font-mode-custom");
+    assert_eq!(
+        cx.update(|cx| app_state.read(cx).store.config.ui_typography.mode),
+        UiFontMode::Custom
+    );
+
+    // 2. Open Latin Font Picker, select first recommended/installed item independently
+    click(&mut cx, "set-ui-latin-font-btn");
+    assert!(find(&mut cx, "set-font-picker-panel").visible());
+    assert!(find(&mut cx, "set-font-picker-search").visible());
+    let latin_item_id = if exists(&mut cx, "set-font-picker-rec-0") {
+        "set-font-picker-rec-0"
+    } else {
+        "set-font-picker-inst-0"
+    };
+    click(&mut cx, latin_item_id);
+    let (lat_after, cjk_after_lat) = cx.update(|cx| {
+        let st = &app_state.read(cx).store;
+        (
+            st.config.ui_typography.latin_font_family.clone(),
+            st.config.ui_typography.cjk_font_family.clone(),
+        )
+    });
+    assert!(lat_after.is_some(), "expected Latin font to be committed");
+    assert_eq!(
+        cjk_after_lat, None,
+        "selecting Latin font must not mutate CJK font"
+    );
+    assert!(!exists(&mut cx, "set-font-picker-panel"));
+
+    // 3. Open CJK Font Picker and select independently
+    click(&mut cx, "set-ui-cjk-font-btn");
+    assert!(find(&mut cx, "set-font-picker-panel").visible());
+    let cjk_item_id = if exists(&mut cx, "set-font-picker-rec-0") {
+        "set-font-picker-rec-0"
+    } else {
+        "set-font-picker-inst-0"
+    };
+    click(&mut cx, cjk_item_id);
+    let (lat_after_cjk, cjk_after) = cx.update(|cx| {
+        let st = &app_state.read(cx).store;
+        (
+            st.config.ui_typography.latin_font_family.clone(),
+            st.config.ui_typography.cjk_font_family.clone(),
+        )
+    });
+    assert_eq!(
+        lat_after_cjk, lat_after,
+        "selecting CJK font must not mutate Latin font"
+    );
+    assert!(cjk_after.is_some(), "expected CJK font to be committed");
+
+    // 4. Verify Theme, Code Font, Active Thread, and Composer Draft were untouched
+    let (theme_now, code_fam_now, code_sz_now, thread_now) = cx.update(|cx| {
+        let st = &app_state.read(cx).store;
+        (
+            st.config.theme_mode,
+            st.config.code_font_family.clone(),
+            st.config.font_size_code,
+            st.active_thread_id.clone(),
+        )
+    });
+    assert_eq!(
+        theme_now,
+        qioqio_desktop::domain::ThemePreference::QioQioCream
+    );
+    assert_eq!(code_fam_now.as_deref(), Some("JetBrains Mono"));
+    assert!((code_sz_now - 14.5).abs() < 0.01);
+    assert_eq!(thread_now, before_thread);
+
+    // 5. Verify Settings preview/stepper fit cleanly at 20px large font
+    cx.update(|cx| {
+        app_state.update(cx, |s, cx| {
+            s.store.set_ui_font_size(20.0);
+            cx.notify();
+        });
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("render 20px");
+    let preview_b = find(&mut cx, "set-ui-font-preview").bounds();
+    let stepper_b = find(&mut cx, "set-font-stepper").bounds();
+    assert!(
+        f32::from(preview_b.size.width) > 200.0
+            && f32::from(preview_b.origin.x) + f32::from(preview_b.size.width) <= 1441.0
+    );
+    assert!(f32::from(stepper_b.origin.x) + f32::from(stepper_b.size.width) <= 1441.0);
+
+    // 6. Reset UI Typography defaults without altering Code Font or Theme
+    click(&mut cx, "set-ui-font-reset");
+    let (reset_typo, reset_ui_sz, reset_code_fam, reset_theme) = cx.update(|cx| {
+        let st = &app_state.read(cx).store;
+        (
+            st.config.ui_typography.clone(),
+            st.config.font_size_ui,
+            st.config.code_font_family.clone(),
+            st.config.theme_mode,
+        )
+    });
+    assert_eq!(reset_typo.mode, UiFontMode::Auto);
+    assert_eq!(reset_typo.latin_font_family, None);
+    assert_eq!(reset_typo.cjk_font_family, None);
+    assert!((reset_ui_sz - 16.0).abs() < 0.01);
+    assert_eq!(reset_code_fam.as_deref(), Some("JetBrains Mono"));
+    assert_eq!(
+        reset_theme,
+        qioqio_desktop::domain::ThemePreference::QioQioCream
+    );
+
+    // Back to Workspace: composer draft still intact
+    click(&mut cx, "rail-mode-Workspace");
+    let draft_now = cx.update(|cx| shell.read(cx).composer_value(cx));
+    assert_eq!(draft_now, "Draft preserved across font change");
 }

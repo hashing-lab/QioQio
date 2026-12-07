@@ -9,7 +9,7 @@ use crate::domain::{
 };
 use crate::i18n::LanguagePreference;
 use crate::infra::http_client::GatewayEndpointConfig;
-use crate::theme::CodeThemePreference;
+use crate::theme::{CodeThemePreference, UiTypographySettings};
 
 pub const UI_FONT_SIZE_MIN: f32 = 14.0;
 pub const UI_FONT_SIZE_MAX: f32 = 20.0;
@@ -75,6 +75,8 @@ pub struct DesktopConfig {
     pub accent_hex: String,
     pub density: UiDensity,
     pub font_size_ui: f32,
+    #[serde(default)]
+    pub ui_typography: UiTypographySettings,
     pub font_size_code: f32,
     #[serde(default)]
     pub code_font_family: Option<String>,
@@ -125,6 +127,7 @@ impl Default for DesktopConfig {
             accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,
             font_size_ui: UI_FONT_SIZE_DEFAULT,
+            ui_typography: UiTypographySettings::default(),
             font_size_code: CODE_FONT_SIZE_DEFAULT,
             code_font_family: None,
             favorite_model_ids: Vec::new(),
@@ -438,5 +441,44 @@ mod tests {
         explicit_open.save(&path).expect("save v5");
         let reloaded = DesktopConfig::load_or_default(&path).expect("reload v5");
         assert!(reloaded.dev_panel_open_on_start);
+    }
+
+    #[test]
+    fn ui_typography_roundtrip_and_legacy_config_compat() {
+        use crate::theme::UiFontMode;
+
+        // Legacy TOML missing `ui_typography` defaults to Auto + None + None
+        let legacy = DesktopConfig::from_toml_str("theme_mode = \"light\"\n").expect("legacy");
+        assert_eq!(legacy.ui_typography.mode, UiFontMode::Auto);
+        assert_eq!(legacy.ui_typography.latin_font_family, None);
+        assert_eq!(legacy.ui_typography.cjk_font_family, None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ui_typo.toml");
+        let mut cfg = DesktopConfig {
+            ui_typography: UiTypographySettings {
+                mode: UiFontMode::Custom,
+                latin_font_family: Some("Inter".to_owned()),
+                cjk_font_family: Some("Noto Sans CJK SC".to_owned()),
+            },
+            ..DesktopConfig::default()
+        };
+        cfg.save(&path).expect("save");
+        let loaded = DesktopConfig::load_or_default(&path).expect("load");
+        assert_eq!(loaded.ui_typography, cfg.ui_typography);
+
+        // Switching away from Custom preserves saved latin/cjk custom selections
+        cfg.ui_typography.mode = UiFontMode::Unified;
+        cfg.save(&path).expect("save unified");
+        let loaded_unified = DesktopConfig::load_or_default(&path).expect("load unified");
+        assert_eq!(loaded_unified.ui_typography.mode, UiFontMode::Unified);
+        assert_eq!(
+            loaded_unified.ui_typography.latin_font_family.as_deref(),
+            Some("Inter")
+        );
+        assert_eq!(
+            loaded_unified.ui_typography.cjk_font_family.as_deref(),
+            Some("Noto Sans CJK SC")
+        );
     }
 }

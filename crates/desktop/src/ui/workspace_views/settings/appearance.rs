@@ -1,9 +1,12 @@
 use super::super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_settings_appearance_tab(
     app_state: &Entity<AppState>,
     font_stepper_focus: Option<&FocusHandle>,
     code_font_stepper_focus: Option<&FocusHandle>,
+    ui_font_search: Option<&Entity<InputState>>,
+    resolved_ui: Option<&ResolvedUiTypography>,
     palette: &T3Palette,
     system_is_dark: bool,
     cx: &App,
@@ -219,8 +222,6 @@ pub(super) fn render_settings_appearance_tab(
                             .gap_4()
                             .justify_between()
                             .items_center()
-                            .border_b_1()
-                            .border_color(palette.border_subtle)
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -291,78 +292,16 @@ pub(super) fn render_settings_appearance_tab(
                                     }),
                             )
                             .test_support()
-                    })
-                    .child({
-                        let current_font = cfg.clamped_ui_font_size();
-                        let can_dec = current_font > UI_FONT_SIZE_MIN + 0.01;
-                        let can_inc = current_font < UI_FONT_SIZE_MAX - 0.01;
-                        let can_reset = (current_font - UI_FONT_SIZE_DEFAULT).abs() > 0.01;
-                        let st_dec = app_state.clone();
-                        let st_inc = app_state.clone();
-                        let st_rst = app_state.clone();
-                        h_flex()
-                            .py_3p5()
-                            .gap_4()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(palette.fs(13.5))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(t(locale, UiText::SettingsFontSizeLabel)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(palette.fs(12.0))
-                                            .text_color(palette.text_muted)
-                                            .child(t(locale, UiText::SettingsFontSizeDesc)),
-                                    ),
-                            )
-                            .child(numeric_stepper_with_reset(
-                                "set-font",
-                                format!("{current_font:.0} px"),
-                                can_dec,
-                                can_inc,
-                                can_reset,
-                                crate::ui::controls::format_font_reset_tooltip(
-                                    locale,
-                                    UI_FONT_SIZE_DEFAULT,
-                                ),
-                                font_stepper_focus,
-                                palette,
-                                move |_, cx| {
-                                    st_dec.update(cx, |s, cx| {
-                                        let next = (s.store.config.clamped_ui_font_size() - 1.0)
-                                            .round()
-                                            .clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX);
-                                        s.store.set_ui_font_size(next);
-                                        cx.notify();
-                                    });
-                                },
-                                move |_, cx| {
-                                    st_inc.update(cx, |s, cx| {
-                                        let next = (s.store.config.clamped_ui_font_size() + 1.0)
-                                            .round()
-                                            .clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX);
-                                        s.store.set_ui_font_size(next);
-                                        cx.notify();
-                                    });
-                                },
-                                move |_, cx| {
-                                    st_rst.update(cx, |s, cx| {
-                                        s.store.set_ui_font_size(UI_FONT_SIZE_DEFAULT);
-                                        cx.notify();
-                                    });
-                                },
-                            ))
                     }),
             )
+            .child(super::render_ui_typography_section(
+                app_state,
+                font_stepper_focus,
+                ui_font_search,
+                resolved_ui,
+                palette,
+                cx,
+            ))
             .child(flat_section_heading(
                 t(locale, UiText::SettingsCodeSectionTitle),
                 Some(t(locale, UiText::SettingsCodeThemeDesc)),

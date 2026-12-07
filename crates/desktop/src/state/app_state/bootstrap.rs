@@ -242,6 +242,10 @@ impl DesktopStore {
             context_popover_open: false,
             model_picker_query: String::new(),
             model_picker_provider: None,
+            ui_font_picker_target: None,
+            ui_font_picker_query: String::new(),
+            ui_font_picker_focus_index: None,
+            font_inventory_generation: 0,
             composer_popup: None,
             composer_popup_query: String::new(),
             provider_search_query: String::new(),
@@ -967,6 +971,50 @@ impl DesktopStore {
             crate::infra::config::UI_FONT_SIZE_DEFAULT
         };
         self.config.font_size_ui = clamped;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Switches the UI font strategy (`Auto` / `System` / `Unified` / `Custom`) while preserving
+    /// previously saved custom Latin/CJK family choices.
+    pub fn set_ui_font_mode(&mut self, mode: UiFontMode) {
+        self.config.ui_typography.mode = mode;
+        if mode != UiFontMode::Custom {
+            self.ui_font_picker_target = None;
+            self.ui_font_picker_query.clear();
+            self.ui_font_picker_focus_index = None;
+        }
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Sets the custom Latin UI font family independently of `cjk_font_family` and persists silently.
+    pub fn set_ui_latin_font(&mut self, family: Option<String>) {
+        self.config.ui_typography.latin_font_family = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if self.config.ui_typography.latin_font_family.is_some() {
+            self.config.ui_typography.mode = UiFontMode::Custom;
+        }
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Sets the custom Simplified Chinese UI font family independently of `latin_font_family` and persists silently.
+    pub fn set_ui_cjk_font(&mut self, family: Option<String>) {
+        self.config.ui_typography.cjk_font_family = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if self.config.ui_typography.cjk_font_family.is_some() {
+            self.config.ui_typography.mode = UiFontMode::Custom;
+        }
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Resets UI typography strategy (`Auto`) and UI font size (`16px`) without modifying code font or theme.
+    pub fn reset_ui_typography_defaults(&mut self) {
+        self.config.ui_typography = UiTypographySettings::default();
+        self.config.font_size_ui = crate::infra::config::UI_FONT_SIZE_DEFAULT;
+        self.ui_font_picker_target = None;
+        self.ui_font_picker_query.clear();
+        self.ui_font_picker_focus_index = None;
         let _ = self.config.save(&self.config_path);
     }
 

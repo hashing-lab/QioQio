@@ -2,12 +2,15 @@ use super::*;
 
 mod appearance;
 mod environment_and_models;
+mod font_picker;
+mod typography_panel;
 mod workspace_and_storage;
 
 use appearance::render_settings_appearance_tab;
 use environment_and_models::{
     render_settings_environment_tab, render_settings_gateway_tab, render_settings_models_tab,
 };
+use typography_panel::render_ui_typography_section;
 use workspace_and_storage::{
     render_settings_git_worktrees_tab, render_settings_storage_toml_tab,
 };
@@ -79,6 +82,8 @@ pub fn render_settings_view(
                             app_state,
                             inputs.font_stepper_focus,
                             inputs.code_font_stepper_focus,
+                            inputs.ui_font_search,
+                            inputs.resolved_ui_typography,
                             palette,
                             system_is_dark,
                             cx,

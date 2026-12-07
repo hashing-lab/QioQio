@@ -29,8 +29,8 @@ use crate::state::{
     SettingsTab,
 };
 use crate::theme::{
-    CodeThemePreference, T3Palette, apply_t3_theme_resolved, available_mono_fonts,
-    resolve_mono_font_family,
+    CodeThemePreference, ResolvedUiTypography, T3Palette, apply_t3_theme_resolved,
+    available_mono_fonts, resolve_mono_font_family,
 };
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
 use crate::ui::controls::{
@@ -62,6 +62,8 @@ pub struct WorkspaceViewInputs<'a> {
     pub remote_ws_token: &'a Entity<InputState>,
     pub font_stepper_focus: Option<&'a FocusHandle>,
     pub code_font_stepper_focus: Option<&'a FocusHandle>,
+    pub ui_font_search: Option<&'a Entity<InputState>>,
+    pub resolved_ui_typography: Option<&'a ResolvedUiTypography>,
 }
 
 fn friendly_protocol(proto: &str, locale: Locale) -> &'static str {

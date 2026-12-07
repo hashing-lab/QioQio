@@ -19,8 +19,9 @@ use crate::state::{
     AppState, ComposerPopupKind, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode,
 };
 use crate::theme::{
-    T3Palette, apply_t3_theme_resolved, apply_typography_to_gpui_theme, rem_size_for_ui_font,
-    resolve_mono_font_family, resolve_preferred_ui_font,
+    T3Palette, UiFontRole, UiTypographySettings, apply_t3_theme_resolved,
+    apply_typography_to_gpui_theme, build_font_picker_sections, cached_font_inventory,
+    rem_size_for_ui_font, resolve_mono_font_family, resolve_ui_typography_live,
 };
 use crate::ui::approvals_drawer::render_approvals_drawer;
 use crate::ui::brand_icons::render_agent_runtime_icon;
@@ -159,13 +160,16 @@ pub struct DesktopShell {
     remote_ws_token_input: Entity<InputState>,
     blackboard_note_input: Entity<InputState>,
     model_search_input: Entity<InputState>,
+    ui_font_search_input: Entity<InputState>,
     file_tree_search_input: Entity<InputState>,
     diff_filter_input: Entity<InputState>,
     last_applied_theme: Option<ResolvedTheme>,
     last_applied_font_size: Option<f32>,
     last_applied_code_font: Option<(f32, &'static str)>,
+    last_applied_ui_typography: Option<(UiTypographySettings, u64)>,
     last_applied_locale: Option<Locale>,
     last_model_picker_open: bool,
+    last_ui_font_picker_target: Option<UiFontRole>,
     scheduled_toast_ids: std::collections::HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -300,6 +304,9 @@ impl DesktopShell {
         self.model_search_input.update(cx, |i, cx| {
             i.set_placeholder(tr(locale, "Search models...", "搜索模型…"), window, cx);
         });
+        self.ui_font_search_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Search fonts...", "搜索字体…"), window, cx);
+        });
         self.file_tree_search_input.update(cx, |i, cx| {
             i.set_placeholder(t(locale, UiText::FileTreeSearchPlaceholder), window, cx);
         });
@@ -410,6 +417,10 @@ impl DesktopShell {
         let model_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr(initial_locale, "Search models...", "搜索模型…"))
+        });
+        let ui_font_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_locale, "Search fonts...", "搜索字体…"))
         });
         let file_tree_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -592,6 +603,54 @@ impl DesktopShell {
             },
         ));
 
+        let st_font_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &ui_font_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    st_font_search.update(cx, |s, cx| {
+                        s.store.ui_font_picker_query = q;
+                        s.store.ui_font_picker_focus_index = None;
+                        cx.notify();
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    let inventory = cached_font_inventory(cx);
+                    st_font_search.update(cx, |s, cx| {
+                        let Some(role) = s.store.ui_font_picker_target else {
+                            return;
+                        };
+                        let sections = build_font_picker_sections(
+                            role,
+                            &s.store.ui_font_picker_query,
+                            &inventory,
+                        );
+                        let mut flat = sections.recommended;
+                        flat.extend(sections.installed);
+                        if flat.is_empty() {
+                            return;
+                        }
+                        let idx = s
+                            .store
+                            .ui_font_picker_focus_index
+                            .filter(|&i| i < flat.len())
+                            .unwrap_or(0);
+                        let fam = flat[idx].clone();
+                        match role {
+                            UiFontRole::Latin => s.store.set_ui_latin_font(Some(fam)),
+                            UiFontRole::Cjk => s.store.set_ui_cjk_font(Some(fam)),
+                        }
+                        s.store.ui_font_picker_target = None;
+                        s.store.ui_font_picker_focus_index = None;
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            },
+        ));
+
         let st_prov_search = app_state.clone();
         subs.push(cx.subscribe_in(
             &provider_search_input,
@@ -638,13 +697,16 @@ impl DesktopShell {
             remote_ws_token_input,
             blackboard_note_input,
             model_search_input,
+            ui_font_search_input,
             file_tree_search_input,
             diff_filter_input,
             last_applied_theme: None,
             last_applied_font_size: None,
             last_applied_code_font: None,
+            last_applied_ui_typography: None,
             last_applied_locale: Some(initial_locale),
             last_model_picker_open: false,
+            last_ui_font_picker_target: None,
             scheduled_toast_ids: std::collections::HashSet::new(),
             _subscriptions: subs,
         }
@@ -675,11 +737,15 @@ impl Render for DesktopShell {
             font_size_code,
             code_theme_pref,
             code_font_pref,
+            ui_typography_pref,
+            font_inv_gen,
             active_locale,
             need_bottom,
             restore_y,
             model_open,
             model_query_empty,
+            ui_font_picker_target,
+            ui_font_query_empty,
         ) = {
             let store = &self.app_state.read(cx).store;
             (
@@ -687,15 +753,20 @@ impl Render for DesktopShell {
                 store.config.clamped_code_font_size(),
                 store.config.code_theme,
                 store.config.code_font_family.clone(),
+                store.config.ui_typography.clone(),
+                store.font_inventory_generation,
                 store.active_locale(),
                 store.pending_scroll_to_bottom,
                 store.pending_restore_scroll_y,
                 store.model_picker_open,
                 store.model_picker_query.is_empty(),
+                store.ui_font_picker_target,
+                store.ui_font_picker_query.is_empty(),
             )
         };
         let resolved_mono_font = resolve_mono_font_family(code_font_pref.as_deref(), cx);
-        let ui_font = resolve_preferred_ui_font(cx);
+        let resolved_ui_typography = resolve_ui_typography_live(&ui_typography_pref, cx);
+        let ui_typo_key = (ui_typography_pref, font_inv_gen);
         let theme_changed = self.last_applied_theme != Some(resolved_theme);
         if theme_changed {
             self.last_applied_theme = Some(resolved_theme);
@@ -704,14 +775,16 @@ impl Render for DesktopShell {
         if theme_changed
             || self.last_applied_font_size != Some(font_size_ui)
             || self.last_applied_code_font != Some((font_size_code, resolved_mono_font))
+            || self.last_applied_ui_typography.as_ref() != Some(&ui_typo_key)
         {
             self.last_applied_font_size = Some(font_size_ui);
             self.last_applied_code_font = Some((font_size_code, resolved_mono_font));
+            self.last_applied_ui_typography = Some(ui_typo_key);
             apply_typography_to_gpui_theme(
                 font_size_ui,
                 font_size_code,
                 resolved_mono_font,
-                ui_font,
+                &resolved_ui_typography,
                 cx,
             );
             window.set_rem_size(rem_size_for_ui_font(font_size_ui));
@@ -739,6 +812,19 @@ impl Render for DesktopShell {
                 .focus(window, cx);
         }
         self.last_model_picker_open = model_open;
+        if ui_font_picker_target.is_some()
+            && self.last_ui_font_picker_target != ui_font_picker_target
+        {
+            if ui_font_query_empty && !self.ui_font_search_input.read(cx).value().is_empty() {
+                self.ui_font_search_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            self.ui_font_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        self.last_ui_font_picker_target = ui_font_picker_target;
         if self.last_applied_locale != Some(active_locale) {
             self.last_applied_locale = Some(active_locale);
             self.apply_locale_placeholders(active_locale, window, cx);
@@ -1070,6 +1156,8 @@ impl Render for DesktopShell {
                     remote_ws_token: &self.remote_ws_token_input,
                     font_stepper_focus: None,
                     code_font_stepper_focus: None,
+                    ui_font_search: None,
+                    resolved_ui_typography: None,
                 },
                 &palette,
                 window,
@@ -1093,6 +1181,8 @@ impl Render for DesktopShell {
                     remote_ws_token: &self.remote_ws_token_input,
                     font_stepper_focus: Some(&self.font_stepper_focus),
                     code_font_stepper_focus: Some(&self.code_font_stepper_focus),
+                    ui_font_search: Some(&self.ui_font_search_input),
+                    resolved_ui_typography: Some(&resolved_ui_typography),
                 },
                 &palette,
                 system_is_dark,
@@ -1191,11 +1281,14 @@ impl Render for DesktopShell {
         // Unified shell root:
         // - macOS (`unified_top`): single full-width 48px TitleBar above Rail + Sidebar (clear of traffic lights).
         // - Linux/Windows: full-height draggable Rail + Sidebar top 48px flush alongside the TitleBar.
-        v_flex()
+        let mut root_shell = v_flex()
             .size_full()
             .items_stretch()
             .overflow_hidden()
             .relative()
+            .font_family(resolved_ui_typography.primary_family.clone());
+        root_shell.text_style().font_fallbacks = resolved_ui_typography.gpui_font_fallbacks();
+        root_shell
             .when(scroll_debug, |this| {
                 this.on_scroll(move |ev, _, _| {
                     tracing::info!(
@@ -1298,6 +1391,8 @@ impl Render for DesktopShell {
                     s.store.git_modal_open = false;
                     s.store.onboarding_open = false;
                     s.store.model_picker_open = false;
+                    s.store.ui_font_picker_target = None;
+                    s.store.ui_font_picker_focus_index = None;
                     s.store.context_popover_open = false;
                     s.store.add_provider_open = false;
                     s.store.editing_provider_id = None;

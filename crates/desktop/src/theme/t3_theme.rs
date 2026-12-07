@@ -93,41 +93,41 @@ const PREFERRED_MONO_CANDIDATES: &[&str] = &[
     "Noto Sans Mono CJK SC",
 ];
 
-const PREFERRED_UI_CANDIDATES: &[&str] = &[
-    "Inter",
-    "SF Pro Text",
-    "Segoe UI",
-    "Noto Sans",
-    "Adwaita Sans",
-    "Noto Sans CJK SC",
-];
-
-fn installed_font_list(cx: &App) -> &'static [String] {
-    static INSTALLED: OnceLock<Vec<String>> = OnceLock::new();
-    INSTALLED.get_or_init(|| cx.text_system().all_font_names())
+fn intern_font_str(name: &str) -> &'static str {
+    static INTERN_CACHE: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let mut guard = INTERN_CACHE
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap();
+    if let Some(&existing) = guard.iter().find(|s| **s == name) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    guard.push(leaked);
+    leaked
 }
 
-fn find_static_installed_font(name: &str, installed: &'static [String]) -> Option<&'static str> {
+fn find_static_installed_font(name: &str, installed: &[String]) -> Option<&'static str> {
     installed
         .iter()
         .find(|f| f.eq_ignore_ascii_case(name))
-        .map(String::as_str)
+        .map(|s| intern_font_str(s))
 }
 
 /// Returns all installed monospace font candidates on the current OS, ordered cleanly by quality.
 #[must_use]
 pub fn available_mono_fonts(cx: &App) -> Vec<&'static str> {
-    let installed = installed_font_list(cx);
+    let installed = super::font_resolver::installed_font_names(cx);
     let mut out = Vec::new();
     for &cand in PREFERRED_MONO_CANDIDATES {
-        if let Some(exact) = find_static_installed_font(cand, installed)
+        if let Some(exact) = find_static_installed_font(cand, &installed)
             && !out.contains(&exact)
         {
             out.push(exact);
         }
     }
     if out.is_empty()
-        && let Some(exact) = find_static_installed_font(".SystemUIFont", installed)
+        && let Some(exact) = find_static_installed_font(".SystemUIFont", &installed)
     {
         out.push(exact);
     }
@@ -138,37 +138,17 @@ pub fn available_mono_fonts(cx: &App) -> Vec<&'static str> {
 /// Never returns an uninstalled family name (prevents GPUI text layout panics).
 #[must_use]
 pub fn resolve_mono_font_family(preferred: Option<&str>, cx: &App) -> &'static str {
-    let installed = installed_font_list(cx);
+    let installed = super::font_resolver::installed_font_names(cx);
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(exact) = find_static_installed_font(pref, installed)
+        && let Some(exact) = find_static_installed_font(pref, &installed)
     {
         return exact;
     }
     if let Some(&first) = available_mono_fonts(cx).first() {
         return first;
     }
-    static FALLBACK_CACHE: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
     let fallback = cx.theme().mono_font_family.to_string();
-    let mut guard = FALLBACK_CACHE
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap();
-    if let Some(&existing) = guard.iter().find(|s| **s == fallback) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(fallback.into_boxed_str());
-    guard.push(leaked);
-    leaked
-}
-
-/// Probes preferred system UI fonts (`Inter`, `SF Pro Text`, `Segoe UI`, `Noto Sans CJK SC`, ...)
-/// and returns one only if explicitly installed on the machine.
-#[must_use]
-pub fn resolve_preferred_ui_font(cx: &App) -> Option<&'static str> {
-    let installed = installed_font_list(cx);
-    PREFERRED_UI_CANDIDATES
-        .iter()
-        .find_map(|cand| find_static_installed_font(cand, installed))
+    intern_font_str(&fallback)
 }
 
 /// Shared control dimensions that scale gently with the active UI font size (`font_size_ui`)
@@ -630,12 +610,12 @@ pub fn apply_ui_font_size(font_size_ui: f32, cx: &mut App) {
     });
 }
 
-/// Synchronizes UI font size, monospace code font size & family, and preferred system UI family.
+/// Synchronizes UI font size, monospace code font size & family, and resolved UI font family.
 pub fn apply_typography_to_gpui_theme(
     font_size_ui: f32,
     font_size_code: f32,
     mono_family: &'static str,
-    ui_family: Option<&'static str>,
+    resolved_ui: &super::typography::ResolvedUiTypography,
     cx: &mut App,
 ) {
     let fonts = UiTypography::from_ui_font_size(font_size_ui);
@@ -644,13 +624,12 @@ pub fn apply_typography_to_gpui_theme(
     } else {
         CODE_FONT_SIZE_DEFAULT
     };
+    let primary_ui: gpui_kit::SharedString = resolved_ui.primary_family.clone().into();
     Theme::update(cx, |theme| {
         theme.font_size = fonts.body;
         theme.mono_font_size = px((clamped_code * 2.0).round() / 2.0);
         theme.mono_font_family = mono_family.into();
-        if let Some(ui) = ui_family {
-            theme.font_family = ui.into();
-        }
+        theme.font_family = primary_ui;
     });
 }
 
