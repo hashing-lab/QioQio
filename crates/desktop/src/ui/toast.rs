@@ -28,7 +28,8 @@ pub fn truncate_toast_detail(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Elevated floating notification stack anchored bottom-right above the 29px global status bar.
+/// Elevated floating notification stack anchored top-right below the 48px TitleBar
+/// so it never obscures the Composer toolbar, Context Ring, or Settings controls.
 pub fn render_toast_stack(
     app_state: &Entity<AppState>,
     toasts: Vec<ToastMessage>,
@@ -43,7 +44,7 @@ pub fn render_toast_stack(
     v_flex()
         .id("toast-stack")
         .absolute()
-        .bottom(px(40.0))
+        .top(px(56.0))
         .right_4()
         .w(px(344.0))
         .gap_1p5()

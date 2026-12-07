@@ -137,12 +137,14 @@ pub(super) fn render_orca_thread_row(
     let pal_more = *palette;
     let prefix_owned = prefix.to_string();
 
-    let row_h = match (density, show_project_subtitle) {
+    let base_row_h = match (density, show_project_subtitle) {
         (UiDensity::Comfortable, true) => 42.0,
         (UiDensity::Compact, true) => 36.0,
         (UiDensity::Comfortable, false) => 34.0,
         (UiDensity::Compact, false) => 30.0,
     };
+    let row_scale = 1.0 + (palette.ui_scale - (16.0 / 14.0)).max(0.0) * 0.95;
+    let row_h = (base_row_h * row_scale).round();
 
     let more_popover = Popover::new(ElementId::Name(
         format!("wb-more-pop-{prefix}-{}", thread.id).into(),
@@ -374,6 +376,7 @@ pub(super) fn render_orca_thread_row(
                     div()
                         .w_full()
                         .text_size(palette.fonts.sm)
+                        .line_height(gpui_kit::relative(1.22))
                         .font_weight(if is_active {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
@@ -393,6 +396,7 @@ pub(super) fn render_orca_thread_row(
                         div()
                             .w_full()
                             .text_size(palette.fs(10.5))
+                            .line_height(gpui_kit::relative(1.22))
                             .text_color(palette.text_muted)
                             .whitespace_nowrap()
                             .truncate()

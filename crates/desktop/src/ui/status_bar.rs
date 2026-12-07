@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
@@ -276,7 +276,10 @@ fn build_status_theme_popover(
     let st_open = app_state.clone();
     let trigger = Button::new("sb-status-theme")
         .ghost()
-        .xsmall()
+        .with_size(gpui_kit::component::Size::Small)
+        .rounded(ButtonRounded::Size(palette.controls.radius_sm))
+        .h(px(22.0))
+        .px_1p5()
         .child(
             h_flex()
                 .items_center()

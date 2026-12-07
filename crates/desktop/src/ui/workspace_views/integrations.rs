@@ -566,7 +566,7 @@ pub fn render_integrations_view(
                                                                     "Reject",
                                                                     "拒绝",
                                                                 ),
-                                                                ControlTone::Danger,
+                                                                ControlTone::Secondary,
                                                                 ControlSize::Compact,
                                                                 palette,
                                                             )

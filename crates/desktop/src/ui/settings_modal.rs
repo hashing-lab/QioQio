@@ -1064,7 +1064,7 @@ fn render_settings_tab_body(
                                             format!("set-appr-deny-{}", appr.approval_id).into(),
                                         ),
                                         tr(locale, "Deny", "拒绝"),
-                                        ControlTone::Danger,
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )

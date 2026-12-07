@@ -4,8 +4,9 @@ use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, ElementId, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px,
 };
 
 use crate::theme::{CodeThemePalette, T3Palette};
@@ -374,11 +375,49 @@ pub fn numeric_stepper(
     on_dec: impl Fn(&mut Window, &mut App) + 'static,
     on_inc: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    numeric_stepper_with_reset(
+        id_prefix,
+        value_label,
+        can_dec,
+        can_inc,
+        false,
+        "",
+        None,
+        palette,
+        on_dec,
+        on_inc,
+        |_, _| {},
+    )
+}
+
+/// Joined `[ − | value | + ]` numeric stepper with optional keyboard focus stepping
+/// (`ArrowLeft`/`ArrowDown`/`-`, `ArrowRight`/`ArrowUp`/`+`, `0`/`r` reset) and quiet reset-to-default button.
+#[allow(clippy::too_many_arguments)]
+pub fn numeric_stepper_with_reset(
+    id_prefix: &str,
+    value_label: impl Into<SharedString>,
+    can_dec: bool,
+    can_inc: bool,
+    can_reset: bool,
+    reset_tooltip: &'static str,
+    focus_handle: Option<&FocusHandle>,
+    palette: &T3Palette,
+    on_dec: impl Fn(&mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&mut Window, &mut App) + 'static,
+    on_reset: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
     let pal = *palette;
     let m = pal.controls;
     let val: SharedString = value_label.into();
+    let dec_cb = std::rc::Rc::new(on_dec);
+    let inc_cb = std::rc::Rc::new(on_inc);
+    let reset_cb = std::rc::Rc::new(on_reset);
+    let dec_click = dec_cb.clone();
+    let inc_click = inc_cb.clone();
+    let reset_click = reset_cb.clone();
+    let focus_clone = focus_handle.cloned();
 
-    h_flex()
+    let stepper_box = h_flex()
         .id(ElementId::Name(format!("{id_prefix}-stepper").into()))
         .h(m.default_h)
         .items_center()
@@ -388,6 +427,32 @@ pub fn numeric_stepper(
         .border_1()
         .border_color(pal.border)
         .overflow_hidden()
+        .when_some(focus_clone, |box_el, fh| {
+            let dec_k = dec_cb.clone();
+            let inc_k = inc_cb.clone();
+            let reset_k = reset_cb.clone();
+            box_el
+                .track_focus(&fh)
+                .focus(|s| s.border_color(pal.border_focus))
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    match key {
+                        "left" | "down" | "-" if can_dec => {
+                            dec_k(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "right" | "up" | "+" | "=" if can_inc => {
+                            inc_k(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "0" | "r" if can_reset => {
+                            reset_k(window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                })
+        })
         .child(
             div()
                 .id(ElementId::Name(format!("{id_prefix}-dec").into()))
@@ -402,7 +467,7 @@ pub fn numeric_stepper(
                     d.cursor_pointer()
                         .hover(move |s| s.bg(pal.bg_row_hover))
                         .active(move |s| s.bg(pal.bg_row_active))
-                        .on_click(move |_, window, cx| on_dec(window, cx))
+                        .on_click(move |_, window, cx| dec_click(window, cx))
                 })
                 .when(!can_dec, |d| d.cursor_not_allowed().opacity(0.38))
                 .child(
@@ -438,7 +503,7 @@ pub fn numeric_stepper(
                     d.cursor_pointer()
                         .hover(move |s| s.bg(pal.bg_row_hover))
                         .active(move |s| s.bg(pal.bg_row_active))
-                        .on_click(move |_, window, cx| on_inc(window, cx))
+                        .on_click(move |_, window, cx| inc_click(window, cx))
                 })
                 .when(!can_inc, |d| d.cursor_not_allowed().opacity(0.38))
                 .child(
@@ -448,7 +513,27 @@ pub fn numeric_stepper(
                 )
                 .test_support(),
         )
-        .test_support()
+        .test_support();
+
+    if !can_reset {
+        return stepper_box.into_any_element();
+    }
+
+    h_flex()
+        .items_center()
+        .gap_1p5()
+        .flex_shrink_0()
+        .child(
+            icon_button(
+                ElementId::Name(format!("{id_prefix}-reset").into()),
+                LucideIcon::RotateCcw,
+                ControlSize::Compact,
+                &pal,
+            )
+            .when(!reset_tooltip.is_empty(), |b| b.tooltip(reset_tooltip))
+            .on_click(move |_, window, cx| reset_click(window, cx)),
+        )
+        .child(stepper_box)
         .into_any_element()
 }
 

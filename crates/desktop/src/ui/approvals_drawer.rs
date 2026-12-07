@@ -431,7 +431,7 @@ pub fn render_approvals_drawer(
                                                 format!("drw-h-deny-{cid}").into(),
                                             ),
                                             tr(locale, "Deny", "拒绝"),
-                                            ControlTone::Danger,
+                                            ControlTone::Secondary,
                                             ControlSize::Compact,
                                             palette,
                                         )
@@ -577,7 +577,7 @@ pub fn render_approvals_drawer(
                                             format!("drw-gw-deny-{}", appr.approval_id).into(),
                                         ),
                                         tr(locale, "Deny", "拒绝"),
-                                        ControlTone::Danger,
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )

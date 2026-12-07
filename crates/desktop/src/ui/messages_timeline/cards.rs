@@ -243,7 +243,7 @@ pub(super) fn render_approval_card(
                         action_button(
                             ElementId::Name(format!("appr-deny-{id}").into()),
                             tr(locale, "Deny", "拒绝"),
-                            ControlTone::Danger,
+                            ControlTone::Secondary,
                             ControlSize::Default,
                             palette,
                         )

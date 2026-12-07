@@ -46,7 +46,7 @@ pub fn render_chat_header(
     let window_controls_reserve = if cfg!(target_os = "macos") {
         if window.is_fullscreen() { 24.0 } else { 88.0 }
     } else {
-        164.0
+        112.0
     };
     let bar_max_w = (viewport_w - left_chrome_w - window_controls_reserve).max(260.0);
     let mod_key = if cfg!(target_os = "macos") {
@@ -337,6 +337,9 @@ pub fn render_chat_header(
                                     .child(project_folder_icon(false, palette))
                                     .child(
                                         div()
+                                            .when(bar_max_w < 680.0, |d| {
+                                                d.max_w(px(136.0)).truncate()
+                                            })
                                             .text_size(palette.fonts.sm)
                                             .text_color(palette.text_muted)
                                             .child(project_name.clone()),
@@ -352,7 +355,7 @@ pub fn render_chat_header(
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(72.0))
                                     .text_size(palette.fonts.sm)
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
@@ -386,6 +389,9 @@ pub fn render_chat_header(
                                     )
                                     .child(
                                         div()
+                                            .when(bar_max_w < 680.0, |d| {
+                                                d.max_w(px(116.0)).truncate()
+                                            })
                                             .text_size(palette.fonts.micro)
                                             .text_color(palette.text_muted)
                                             .child(branch_label),

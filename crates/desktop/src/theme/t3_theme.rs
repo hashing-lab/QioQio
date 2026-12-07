@@ -196,11 +196,11 @@ impl ControlMetrics {
             compact_h: round_px(26.0),
             default_h: round_px(30.0),
             large_h: round_px(36.0),
-            radius_sm: px(6.0),
-            radius_md: px(8.0),
-            radius_lg: px(10.0),
-            icon_sm: round_px(13.0),
-            icon_md: round_px(14.5),
+            radius_sm: px(5.0),
+            radius_md: px(6.0),
+            radius_lg: px(8.0),
+            icon_sm: round_px(13.5),
+            icon_md: round_px(15.0),
             chevron_sz: round_px(12.0),
         }
     }
@@ -738,7 +738,7 @@ pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
     };
     let switch_thumb: Hsla = rgb(0xFFFFFF).into();
     Theme::update(cx, |theme| {
-        theme.radius = px(7.0);
+        theme.radius = px(6.0);
         theme.window_radius = px(10.0);
         theme.shadow = false;
         theme.colors.background = p.bg_canvas;
