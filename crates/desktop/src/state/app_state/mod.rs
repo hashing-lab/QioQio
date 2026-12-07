@@ -93,6 +93,16 @@ pub(crate) struct DeferredDaemonStatus {
     pub context_limit_tokens: Option<u64>,
 }
 
+/// Staged initial attach sync (`Welcome` snapshot + catch-up `EventDelta` compaction records)
+/// committed atomically once `InitialSyncComplete` arrives, preventing cold-start `Welcome`
+/// usage metrics from persisting to SQLite ahead of a failing `ContextCompaction` card insert.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingInitialDaemonSync {
+    pub status: DeferredDaemonStatus,
+    pub staged_compactions: Vec<TimelineItem>,
+    pub matched_request_ids: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionSupport {
     Supported,
@@ -553,9 +563,12 @@ pub struct DesktopStore {
     pub active_live_turn: Option<LiveTurnHandle>,
     pub compaction_in_flight: Option<ThreadId>,
     /// Compaction timeline cards that succeeded in runtime/daemon but failed SQLite persistence.
-    /// Held so subsequent standalone `StatusUpdate` frames cannot persist post-compaction usage
-    /// without atomically committing the paired compaction card in `commit_thread_and_timeline`.
-    pub(crate) unpersisted_compaction_projections: HashMap<ThreadId, TimelineItem>,
+    /// Held so subsequent standalone `StatusUpdate` / `Welcome` frames cannot persist usage
+    /// without atomically committing all paired compaction cards in `commit_thread_and_timeline`.
+    pub(crate) unpersisted_compaction_projections: HashMap<ThreadId, Vec<TimelineItem>>,
+    /// Staged initial attach sync (`Welcome` + catch-up historical `EventDelta`s) awaiting
+    /// `InitialSyncComplete` before atomic SQLite commit.
+    pub(crate) pending_initial_daemon_sync: HashMap<ThreadId, PendingInitialDaemonSync>,
     /// Daemon `StatusUpdate` usage snapshots received while compaction is still in-flight for a
     /// thread; flushed only once compaction settles transactionally.
     pub(crate) deferred_daemon_status: HashMap<ThreadId, DeferredDaemonStatus>,

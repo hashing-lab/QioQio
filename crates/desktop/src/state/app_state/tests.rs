@@ -1128,6 +1128,7 @@ fn daemon_historical_replay_backfills_card_without_rewinding_newer_welcome_estim
     store.apply_harness_delta(HarnessUiDelta::Connected {
         session_id: qioqio_core::SessionId::from_string("s-replay"),
         head_seq: 9,
+        awaiting_catchup: true,
         compaction_capability: qioqio_daemon::SessionCapability::Supported,
         active_context_tokens_est: Some(1_357),
         last_input_tokens: Some(890),
@@ -1150,6 +1151,9 @@ fn daemon_historical_replay_backfills_card_without_rewinding_newer_welcome_estim
         kept_messages_count: 2,
         active_context_tokens_est: 403,
         is_historical: true,
+    });
+    store.apply_harness_delta(HarnessUiDelta::InitialSyncComplete {
+        thread_id: tid.clone(),
     });
 
     let th = store.threads.iter().find(|t| t.id == tid).unwrap();
@@ -1261,4 +1265,203 @@ fn compaction_outcome_distinguishes_unknown_vs_definitive_rejection_for_request_
             .pending_compaction_request_id,
         None
     );
+}
+
+#[test]
+fn cold_start_initial_daemon_sync_is_atomic_under_sqlite_fault_and_preserves_newer_owner_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("desktop.toml");
+    let db_path = dir.path().join("cold-start.db");
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    DesktopConfig {
+        auto_start_daemon: false,
+        use_in_memory_db: false,
+        ..DesktopConfig::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+
+    // 1. Original DesktopStore persists pre-compaction state (925 tokens, 0 cards), then exits completely
+    let proj_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    let tid = {
+        let mut orig = DesktopStore::bootstrap(
+            Arc::clone(&rt),
+            cfg_path.clone(),
+            db_path.clone(),
+            false,
+            TracingRingBuffer::new(),
+        );
+        orig.disable_auto_acp_probe = true;
+        orig.add_project_from_path(&proj_dir);
+        let tid = orig.ensure_live_session_thread("cold-ext-daemon");
+        orig.apply_harness_delta(HarnessUiDelta::StatusSynced {
+            thread_id: tid.clone(),
+            compaction_capability: qioqio_daemon::SessionCapability::Supported,
+            active_context_tokens_est: Some(925),
+            last_input_tokens: Some(810),
+            last_turn_input_tokens: Some(810),
+            context_limit_tokens: None,
+        });
+        tid
+    };
+
+    // 2. Install SQLite fault blocking `context_compaction` inserts BEFORE cold-starting a brand-new DesktopStore
+    let conn = rusqlite::Connection::open(&db_path).expect("open db");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_cold_card BEFORE INSERT ON timeline_items \
+         WHEN NEW.payload_json LIKE '%context_compaction%' \
+         BEGIN SELECT RAISE(ABORT, 'cold-start sqlite fault'); END;",
+    )
+    .expect("install trigger");
+
+    // 3. Brand-new DesktopStore cold-starts (empty in-memory unpersisted_compaction_projections!)
+    //    and receives Welcome (newer owner usage 1357) + historical CompactionCheckpoint (403) + InitialSyncComplete
+    let mut cold = DesktopStore::bootstrap(
+        Arc::clone(&rt),
+        cfg_path,
+        db_path,
+        false,
+        TracingRingBuffer::new(),
+    );
+    cold.disable_auto_acp_probe = true;
+    let reselected = cold.ensure_live_session_thread("cold-ext-daemon");
+    assert_eq!(reselected, tid);
+
+    cold.apply_harness_delta(HarnessUiDelta::Connected {
+        session_id: qioqio_core::SessionId::from_string("cold-ext-daemon"),
+        head_seq: 9,
+        awaiting_catchup: true,
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(1_357),
+        last_input_tokens: Some(990),
+        last_turn_input_tokens: Some(990),
+        context_limit_tokens: None,
+    });
+    // Mid-catchup (before InitialSyncComplete): SQLite MUST still hold 925
+    assert_eq!(
+        cold.db
+            .load_workspace()
+            .unwrap()
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .active_context_tokens_est,
+        Some(925)
+    );
+
+    cold.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
+        thread_id: tid.clone(),
+        checkpoint_event_id: "ckpt-cold-1".to_owned(),
+        request_id: Some("req-cold-1".to_owned()),
+        summary: "Cold compaction summary".to_owned(),
+        kept_messages_count: 2,
+        active_context_tokens_est: 403,
+        is_historical: true,
+    });
+    cold.apply_harness_delta(HarnessUiDelta::InitialSyncComplete {
+        thread_id: tid.clone(),
+    });
+
+    // Initial sync failed atomically: SQLite & memory MUST remain at 925 with 0 cards
+    assert!(cold.toasts.iter().any(|t| t.level == ToastLevel::Error));
+    let snap_fault = cold.db.load_workspace().unwrap().unwrap();
+    let db_th_fault = snap_fault.threads.iter().find(|t| t.id == tid).unwrap();
+    let db_cards_fault = snap_fault
+        .timelines
+        .get(&tid)
+        .map(|tl| {
+            tl.iter()
+                .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(db_cards_fault, 0);
+    assert_eq!(
+        db_th_fault.active_context_tokens_est,
+        Some(925),
+        "cold-start Welcome MUST NOT persist 1357 in SQLite when paired historical compaction card fails"
+    );
+
+    // 4. Subsequent live StatusUpdate while fault persists MUST also stay blocked
+    cold.apply_harness_delta(HarnessUiDelta::StatusSynced {
+        thread_id: tid.clone(),
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(1_420),
+        last_input_tokens: Some(1_050),
+        last_turn_input_tokens: Some(1_050),
+        context_limit_tokens: None,
+    });
+    assert_eq!(
+        cold.db
+            .load_workspace()
+            .unwrap()
+            .unwrap()
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .active_context_tokens_est,
+        Some(925)
+    );
+
+    // 5. Clear SQLite fault -> next StatusUpdate commits card + latest owner usage (1420) atomically
+    conn.execute_batch("DROP TRIGGER reject_cold_card;")
+        .expect("drop trigger");
+    cold.apply_harness_delta(HarnessUiDelta::StatusSynced {
+        thread_id: tid.clone(),
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(1_420),
+        last_input_tokens: Some(1_050),
+        last_turn_input_tokens: Some(1_050),
+        context_limit_tokens: None,
+    });
+    let snap_ok = cold.db.load_workspace().unwrap().unwrap();
+    let db_th_ok = snap_ok.threads.iter().find(|t| t.id == tid).unwrap();
+    let db_cards_ok = snap_ok.timelines[&tid]
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+        .count();
+    assert_eq!(db_cards_ok, 1, "missing historical card commits atomically once DB recovers");
+    assert_eq!(
+        db_th_ok.active_context_tokens_est,
+        Some(1_420),
+        "latest authoritative owner usage must be preserved (never rewound to 403)"
+    );
+    assert_eq!(db_th_ok.last_input_tokens, Some(1_050));
+
+    // 6. Ordinary session without historical compaction records commits cleanly on InitialSyncComplete
+    let plain_tid = cold.ensure_live_session_thread("plain-no-compaction");
+    cold.apply_harness_delta(HarnessUiDelta::Connected {
+        session_id: qioqio_core::SessionId::from_string("plain-no-compaction"),
+        head_seq: 2,
+        awaiting_catchup: true,
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(333),
+        last_input_tokens: Some(222),
+        last_turn_input_tokens: Some(222),
+        context_limit_tokens: None,
+    });
+    cold.apply_harness_delta(HarnessUiDelta::TurnComplete {
+        thread_id: plain_tid.clone(),
+        turn_id: "plain-1".to_owned(),
+        tokens_in: 111,
+        is_historical: true,
+    });
+    cold.apply_harness_delta(HarnessUiDelta::InitialSyncComplete {
+        thread_id: plain_tid.clone(),
+    });
+    let plain_db = cold
+        .db
+        .load_workspace()
+        .unwrap()
+        .unwrap()
+        .threads
+        .into_iter()
+        .find(|t| t.id == plain_tid)
+        .unwrap();
+    assert_eq!(plain_db.active_context_tokens_est, Some(333));
+    assert_eq!(plain_db.last_input_tokens, Some(222));
 }

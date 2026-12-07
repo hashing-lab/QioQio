@@ -22,11 +22,15 @@ pub enum HarnessUiDelta {
     Connected {
         session_id: SessionId,
         head_seq: u64,
+        awaiting_catchup: bool,
         compaction_capability: SessionCapability,
         active_context_tokens_est: Option<u64>,
         last_input_tokens: Option<u64>,
         last_turn_input_tokens: Option<u64>,
         context_limit_tokens: Option<u64>,
+    },
+    InitialSyncComplete {
+        thread_id: String,
     },
     StatusSynced {
         thread_id: String,
@@ -99,11 +103,13 @@ impl HarnessSessionBridge {
         thread_id: String,
         turn_id: String,
     ) -> Result<(Self, mpsc::UnboundedReceiver<HarnessUiDelta>)> {
+        let from_seq = options.subscribe_from_seq;
         let mut attached = attach_session(target, options)
             .await
             .context("attach to Harness daemon session")?;
         let session_id = attached.session_id().clone();
         let head_seq = attached.welcome.current_head_seq;
+        let mut awaiting_initial_catchup = head_seq > from_seq;
         let snap = attached.welcome.status_snapshot.clone();
         let compaction_capability =
             std::sync::Arc::new(std::sync::RwLock::new(snap.compaction_capability));
@@ -115,12 +121,18 @@ impl HarnessSessionBridge {
         let _ = delta_tx.send(HarnessUiDelta::Connected {
             session_id: session_id.clone(),
             head_seq,
+            awaiting_catchup: awaiting_initial_catchup,
             compaction_capability: snap.compaction_capability,
             active_context_tokens_est: snap.active_context_tokens_est,
             last_input_tokens: snap.last_input_tokens,
             last_turn_input_tokens: snap.last_turn_input_tokens,
             context_limit_tokens: snap.context_limit_tokens,
         });
+        if awaiting_initial_catchup {
+            // Ping serves as a protocol-level catch-up completion barrier if cold replay stops
+            // before `head_seq`; the daemon handles ClientFrames strictly after catch-up finishes.
+            let _ = attached.send(&ClientFrame::Ping { ts_ms: 0 }).await;
+        }
 
         tokio::spawn(async move {
             loop {
@@ -156,6 +168,30 @@ impl HarnessSessionBridge {
                                 {
                                     *g = status_snapshot.compaction_capability;
                                 }
+                                let (finish_before, finish_after) = if awaiting_initial_catchup {
+                                    match &frame {
+                                        ServerFrame::EventDelta { seq, .. } if *seq < head_seq => {
+                                            (false, false)
+                                        }
+                                        ServerFrame::EventDelta { seq, .. } if *seq == head_seq => {
+                                            (false, true)
+                                        }
+                                        _ => (true, false),
+                                    }
+                                } else {
+                                    (false, false)
+                                };
+                                if finish_before {
+                                    awaiting_initial_catchup = false;
+                                    if delta_tx
+                                        .send(HarnessUiDelta::InitialSyncComplete {
+                                            thread_id: thread_id.clone(),
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
                                 for delta in translate_server_frame_with_baseline(
                                     frame,
                                     &thread_id,
@@ -163,6 +199,17 @@ impl HarnessSessionBridge {
                                     head_seq,
                                 ) {
                                     if delta_tx.send(delta).is_err() {
+                                        return;
+                                    }
+                                }
+                                if finish_after {
+                                    awaiting_initial_catchup = false;
+                                    if delta_tx
+                                        .send(HarnessUiDelta::InitialSyncComplete {
+                                            thread_id: thread_id.clone(),
+                                        })
+                                        .is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -301,6 +348,7 @@ pub fn translate_server_frame_with_baseline(
         } => vec![HarnessUiDelta::Connected {
             session_id,
             head_seq: current_head_seq,
+            awaiting_catchup: current_head_seq > 0,
             compaction_capability: status_snapshot.compaction_capability,
             active_context_tokens_est: status_snapshot.active_context_tokens_est,
             last_input_tokens: status_snapshot.last_input_tokens,

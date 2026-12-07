@@ -1446,12 +1446,132 @@ impl DesktopStore {
         }
     }
 
+    fn merge_deferred_daemon_status(
+        target: &mut DeferredDaemonStatus,
+        update: &DeferredDaemonStatus,
+    ) {
+        if update.active_context_tokens_est.is_some() {
+            target.active_context_tokens_est = update.active_context_tokens_est;
+        }
+        if update.last_input_tokens.is_some() {
+            target.last_input_tokens = update.last_input_tokens;
+        }
+        if update.last_turn_input_tokens.is_some() {
+            target.last_turn_input_tokens = update.last_turn_input_tokens;
+        }
+        if update.context_limit_tokens.is_some() {
+            target.context_limit_tokens = update.context_limit_tokens;
+        }
+    }
+
+    fn record_unpersisted_compaction_cards(
+        &mut self,
+        thread_id: &str,
+        cards: impl IntoIterator<Item = TimelineItem>,
+    ) {
+        let entry = self
+            .unpersisted_compaction_projections
+            .entry(thread_id.to_owned())
+            .or_default();
+        for card in cards {
+            Self::upsert_compaction_card_in_slice(entry, card);
+        }
+    }
+
+    /// Commits a staged initial daemon attach sync (`Welcome` status + catch-up historical
+    /// `CompactionCheckpoint` cards) in one atomic SQLite transaction so a cold-started client
+    /// can never persist `Welcome` usage metrics without its paired compaction projection cards.
+    fn commit_initial_daemon_sync(&mut self, thread_id: &str) {
+        let Some(sync) = self.pending_initial_daemon_sync.remove(thread_id) else {
+            return;
+        };
+
+        let mut combined_cards: Vec<TimelineItem> = self
+            .unpersisted_compaction_projections
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default();
+        for card in sync.staged_compactions {
+            Self::upsert_compaction_card_in_slice(&mut combined_cards, card);
+        }
+
+        if combined_cards.is_empty() {
+            self.apply_daemon_status_update(thread_id, sync.status);
+            if !self.config.use_in_memory_db {
+                self.reconcile_thread_projection_from_runtime(thread_id);
+            }
+            return;
+        }
+
+        let Some(prev_thread) = self.threads.iter().find(|t| t.id == thread_id).cloned() else {
+            return;
+        };
+        let mut next_thread = prev_thread;
+        if let Some(est) = sync.status.active_context_tokens_est {
+            next_thread.active_context_tokens_est = Some(est);
+        }
+        if let Some(lin) = sync.status.last_input_tokens {
+            next_thread.last_input_tokens = Some(lin);
+        }
+        if let Some(ltin) = sync.status.last_turn_input_tokens {
+            next_thread.last_turn_input_tokens = Some(ltin);
+        }
+        if let Some(lim) = sync.status.context_limit_tokens {
+            next_thread.context_limit_tokens = lim;
+        }
+        if let Some(ref pending_req) = next_thread.pending_compaction_request_id
+            && sync.matched_request_ids.iter().any(|r| r == pending_req)
+        {
+            next_thread.pending_compaction_request_id = None;
+        }
+
+        let mut next_timeline = self.timelines.get(thread_id).cloned().unwrap_or_default();
+        for card in &combined_cards {
+            Self::upsert_compaction_card_in_slice(&mut next_timeline, card.clone());
+        }
+
+        match self
+            .db
+            .commit_thread_and_timeline(&next_thread, &next_timeline)
+        {
+            Ok(()) => {
+                self.unpersisted_compaction_projections.remove(thread_id);
+                self.timelines.insert(thread_id.to_owned(), next_timeline);
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    *t = next_thread;
+                }
+                self.refresh_db_stats();
+                if !self.config.use_in_memory_db {
+                    self.reconcile_thread_projection_from_runtime(thread_id);
+                }
+            }
+            Err(err) => {
+                let locale = self.active_locale();
+                self.record_unpersisted_compaction_cards(thread_id, combined_cards);
+                tracing::warn!(
+                    thread_id,
+                    error = %err,
+                    "initial daemon sync failed atomic SQLite commit; retaining unpersisted compaction projections"
+                );
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Failed saving synced daemon compaction view to Desktop DB; will resync once storage recovers",
+                        "同步 Daemon 压缩视图至桌面数据库失败；存储恢复后将自动重新同步",
+                    ),
+                    Some(err.to_string()),
+                );
+            }
+        }
+    }
+
     /// Persists a daemon status update (`Welcome` or `StatusUpdate`) for `thread_id`.
     ///
-    /// If a paired `ContextCompaction` card previously failed SQLite persistence for `thread_id`,
-    /// this attempts an atomic `commit_thread_and_timeline` containing BOTH the card and the new
-    /// usage snapshot — never allowing a standalone `StatusUpdate` to overwrite `threads` usage
-    /// in SQLite without its paired compaction card.
+    /// If one or more paired `ContextCompaction` cards previously failed SQLite persistence for
+    /// `thread_id`, this attempts an atomic `commit_thread_and_timeline` containing BOTH all
+    /// pending cards and the new usage snapshot — never allowing a standalone `StatusUpdate` to
+    /// overwrite `threads` usage in SQLite without its paired compaction cards.
     fn apply_daemon_status_update(&mut self, thread_id: &str, update: DeferredDaemonStatus) {
         let Some(prev_thread) = self.threads.iter().find(|t| t.id == thread_id).cloned() else {
             return;
@@ -1470,10 +1590,16 @@ impl DesktopStore {
             next_thread.context_limit_tokens = lim;
         }
 
-        if let Some(pending_card) = self.unpersisted_compaction_projections.get(thread_id).cloned()
+        if let Some(pending_cards) = self
+            .unpersisted_compaction_projections
+            .get(thread_id)
+            .filter(|cards| !cards.is_empty())
+            .cloned()
         {
             let mut next_timeline = self.timelines.get(thread_id).cloned().unwrap_or_default();
-            Self::upsert_compaction_card_in_slice(&mut next_timeline, pending_card);
+            for card in pending_cards {
+                Self::upsert_compaction_card_in_slice(&mut next_timeline, card);
+            }
             next_thread.pending_compaction_request_id = None;
             match self
                 .db
@@ -1517,6 +1643,7 @@ impl DesktopStore {
             HarnessUiDelta::Connected {
                 session_id,
                 head_seq,
+                awaiting_catchup,
                 compaction_capability: _,
                 active_context_tokens_est,
                 last_input_tokens,
@@ -1524,17 +1651,27 @@ impl DesktopStore {
                 context_limit_tokens,
             } => {
                 if let Some(tid) = self.active_thread_id.clone() {
-                    self.apply_daemon_status_update(
-                        &tid,
-                        DeferredDaemonStatus {
-                            active_context_tokens_est,
-                            last_input_tokens,
-                            last_turn_input_tokens,
-                            context_limit_tokens,
-                        },
-                    );
-                    if !self.config.use_in_memory_db {
-                        self.reconcile_thread_projection_from_runtime(&tid);
+                    let welcome_status = DeferredDaemonStatus {
+                        active_context_tokens_est,
+                        last_input_tokens,
+                        last_turn_input_tokens,
+                        context_limit_tokens,
+                    };
+                    if awaiting_catchup {
+                        self.pending_initial_daemon_sync.insert(
+                            tid,
+                            PendingInitialDaemonSync {
+                                status: welcome_status,
+                                staged_compactions: Vec::new(),
+                                matched_request_ids: Vec::new(),
+                            },
+                        );
+                    } else {
+                        self.pending_initial_daemon_sync.remove(&tid);
+                        self.apply_daemon_status_update(&tid, welcome_status);
+                        if !self.config.use_in_memory_db {
+                            self.reconcile_thread_projection_from_runtime(&tid);
+                        }
                     }
                 }
                 self.push_toast(
@@ -1542,6 +1679,9 @@ impl DesktopStore {
                     format!("Attached to session {session_id}"),
                     Some(format!("head_seq={head_seq}")),
                 );
+            }
+            HarnessUiDelta::InitialSyncComplete { thread_id } => {
+                self.commit_initial_daemon_sync(&thread_id);
             }
             HarnessUiDelta::StatusSynced {
                 thread_id,
@@ -1551,30 +1691,19 @@ impl DesktopStore {
                 last_turn_input_tokens,
                 context_limit_tokens,
             } => {
-                if self.compaction_in_flight.as_deref() == Some(thread_id.as_str()) {
+                let update = DeferredDaemonStatus {
+                    active_context_tokens_est,
+                    last_input_tokens,
+                    last_turn_input_tokens,
+                    context_limit_tokens,
+                };
+                if let Some(sync) = self.pending_initial_daemon_sync.get_mut(&thread_id) {
+                    Self::merge_deferred_daemon_status(&mut sync.status, &update);
+                } else if self.compaction_in_flight.as_deref() == Some(thread_id.as_str()) {
                     let entry = self.deferred_daemon_status.entry(thread_id).or_default();
-                    if active_context_tokens_est.is_some() {
-                        entry.active_context_tokens_est = active_context_tokens_est;
-                    }
-                    if last_input_tokens.is_some() {
-                        entry.last_input_tokens = last_input_tokens;
-                    }
-                    if last_turn_input_tokens.is_some() {
-                        entry.last_turn_input_tokens = last_turn_input_tokens;
-                    }
-                    if context_limit_tokens.is_some() {
-                        entry.context_limit_tokens = context_limit_tokens;
-                    }
+                    Self::merge_deferred_daemon_status(entry, &update);
                 } else {
-                    self.apply_daemon_status_update(
-                        &thread_id,
-                        DeferredDaemonStatus {
-                            active_context_tokens_est,
-                            last_input_tokens,
-                            last_turn_input_tokens,
-                            context_limit_tokens,
-                        },
-                    );
+                    self.apply_daemon_status_update(&thread_id, update);
                 }
             }
             HarnessUiDelta::MarkdownChunk {
@@ -1687,6 +1816,14 @@ impl DesktopStore {
                 tokens_in,
                 is_historical,
             } => {
+                if is_historical
+                    && let Some(sync) = self.pending_initial_daemon_sync.get_mut(&thread_id)
+                {
+                    if tokens_in > 0 && sync.status.last_input_tokens.is_none() {
+                        sync.status.last_input_tokens = Some(tokens_in);
+                    }
+                    return;
+                }
                 let mut matched_turn = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
@@ -1754,6 +1891,29 @@ impl DesktopStore {
                 active_context_tokens_est,
                 is_historical,
             } => {
+                if is_historical
+                    && let Some(sync) = self.pending_initial_daemon_sync.get_mut(&thread_id)
+                {
+                    let card = TimelineItem::ContextCompaction {
+                        id: format!("compact-{checkpoint_event_id}"),
+                        checkpoint_event_id,
+                        summary,
+                        before_messages: 0,
+                        after_messages: kept_messages_count + 1,
+                        before_estimated_tokens: None,
+                        after_estimated_tokens: Some(active_context_tokens_est),
+                        timestamp: Utc::now().format("%H:%M").to_string(),
+                        expanded: false,
+                    };
+                    Self::upsert_compaction_card_in_slice(&mut sync.staged_compactions, card);
+                    if sync.status.active_context_tokens_est.is_none() {
+                        sync.status.active_context_tokens_est = Some(active_context_tokens_est);
+                    }
+                    if let Some(req) = request_id {
+                        sync.matched_request_ids.push(req);
+                    }
+                    return;
+                }
                 if !is_historical
                     && self.compaction_in_flight.as_deref() == Some(thread_id.as_str())
                 {
@@ -1782,7 +1942,15 @@ impl DesktopStore {
                     expanded: false,
                 };
                 let card_for_retry = card.clone();
+                let prior_unpersisted = self
+                    .unpersisted_compaction_projections
+                    .get(&thread_id)
+                    .cloned()
+                    .unwrap_or_default();
                 let items = self.timelines.entry(thread_id.clone()).or_default();
+                for prior in prior_unpersisted {
+                    Self::upsert_compaction_card_in_slice(items, prior);
+                }
                 let inserted_new = Self::upsert_compaction_card_in_slice(items, card);
                 let persist_res = if let Some(t) =
                     self.threads.iter_mut().find(|t| t.id == thread_id)
@@ -1829,8 +1997,7 @@ impl DesktopStore {
                     ) {
                         *t = prev;
                     }
-                    self.unpersisted_compaction_projections
-                        .insert(thread_id.clone(), card_for_retry);
+                    self.record_unpersisted_compaction_cards(&thread_id, [card_for_retry]);
                     self.deferred_daemon_status.remove(&thread_id);
                     self.push_toast(
                         ToastLevel::Error,
@@ -1864,11 +2031,12 @@ impl DesktopStore {
                 }
             }
             HarnessUiDelta::Disconnected { reason } => {
-                // Clear transient transport state but retain `pending_compaction_request_id`
-                // (outcome is unconfirmed) and `unpersisted_compaction_projections` (so reconnect
-                // commits or blocks atomically).
+                // Clear transient transport / partial initial-sync state, but retain
+                // `pending_compaction_request_id` (outcome is unconfirmed) and
+                // `unpersisted_compaction_projections` (so reconnect commits or blocks atomically).
                 self.compaction_in_flight = None;
                 self.deferred_daemon_status.clear();
+                self.pending_initial_daemon_sync.clear();
                 self.push_toast(ToastLevel::Warning, "Harness Disconnected", Some(reason));
             }
         }

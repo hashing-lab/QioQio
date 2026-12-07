@@ -30,6 +30,28 @@ impl Drop for ChildGuard {
     }
 }
 
+fn require_workspace_harness_bin() -> Option<PathBuf> {
+    let found = find_workspace_harness_bin();
+    if let Some(ref bin) = found {
+        let canonical = fs::canonicalize(bin).unwrap_or_else(|_| bin.clone());
+        eprintln!(
+            "[persistence_regressions] using qioqio-harness binary: {}",
+            canonical.display()
+        );
+        return Some(canonical);
+    }
+    let strict = std::env::var_os("CI").is_some()
+        || std::env::var("QIOQIO_REQUIRE_REAL_HARNESS_E2E")
+            .ok()
+            .is_some_and(|v| v != "0" && !v.is_empty());
+    assert!(
+        !strict,
+        "qioqio-harness binary is REQUIRED in CI / formal verification (QIOQIO_REQUIRE_REAL_HARNESS_E2E=1); build `cargo build --locked -p qioqio-cli --bin qioqio-harness` or set QIOQIO_HARNESS_BIN"
+    );
+    eprintln!("[persistence_regressions] SKIPPED (dev-only): qioqio-harness binary not built yet");
+    None
+}
+
 fn find_workspace_harness_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("QIOQIO_HARNESS_BIN") {
         let p = PathBuf::from(explicit.trim());
@@ -184,8 +206,7 @@ fn pump_for(ui: &UiDriver, cx: &mut TestAppContext, dur: Duration) {
 fn real_desktop_lost_response_compaction_retry_and_reopen_reconciles_without_duplicates(
     cx: &mut TestAppContext,
 ) {
-    let Some(real_harness) = find_workspace_harness_bin() else {
-        eprintln!("skipping: qioqio-harness binary not built yet");
+    let Some(real_harness) = require_workspace_harness_bin() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -494,6 +515,9 @@ fn real_desktop_lost_response_compaction_retry_and_reopen_reconciles_without_dup
         logged_reqs[3], req_3_pending,
         "retry must forward the EXACT same pending request_id"
     );
+    eprintln!(
+        "[persistence_regressions] PASS real_desktop_lost_response_compaction_retry_and_reopen: checkpoints=3, logged_reqs={logged_reqs:?}"
+    );
 
     srv_handle.abort();
 }
@@ -502,8 +526,7 @@ fn real_desktop_lost_response_compaction_retry_and_reopen_reconciles_without_dup
 fn real_daemon_sqlite_fault_blocks_status_bypass_and_reconnect_replay_preserves_newer_estimate(
     cx: &mut TestAppContext,
 ) {
-    let Some(real_harness) = find_workspace_harness_bin() else {
-        eprintln!("skipping: qioqio-harness binary not built yet");
+    let Some(real_harness) = require_workspace_harness_bin() else {
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -766,6 +789,358 @@ fn real_daemon_sqlite_fault_blocks_status_bypass_and_reconnect_replay_preserves_
         db_after_replay,
         Some(newer_est),
         "historical EventDelta(CompactionCheckpoint) replay MUST NOT rewind SQLite estimate"
+    );
+    eprintln!(
+        "[persistence_regressions] PASS real_daemon_sqlite_fault_and_replay: before={before}, compacted={compacted_est}, newer={newer_est}, fault_saved={db_est_during_fault:?}/{db_cards_during_fault}cards, after_replay={db_after_replay:?}/{db_cards_after_replay}cards"
+    );
+
+    srv_handle.abort();
+}
+
+#[gpui_kit::test]
+fn real_external_daemon_cold_start_atomic_projection_under_persistent_sqlite_fault(
+    cx: &mut TestAppContext,
+) {
+    let Some(real_harness) = require_workspace_harness_bin() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("workspace");
+    // External daemon session directory is completely separate from Desktop's local `sessions/` dir
+    let external_daemon_sess = tmp.path().join("external_daemon_sess");
+    let qioqio_home = tmp.path().join("daemon_home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&external_daemon_sess).unwrap();
+    fs::create_dir_all(&qioqio_home).unwrap();
+    let overlay = write_openai_overlay(tmp.path());
+    let sock = tmp.path().join("cold-start-daemon.sock");
+    let daemon_log = external_daemon_sess.join("events.jsonl");
+
+    let db_path = tmp.path().join("cold-desktop.db");
+    let cfg_path = tmp.path().join("cold-desktop.toml");
+    DesktopConfig {
+        auto_start_daemon: false,
+        use_in_memory_db: false,
+        ..DesktopConfig::default()
+    }
+    .save(&cfg_path)
+    .unwrap();
+
+    // Launch original DesktopStore #1 + local OpenAI HTTP server + external Daemon
+    let ui1 = UiDriver::launch(cx);
+    let rt = ui1.store_read(cx, |s| s.runtime.clone());
+    let (base_url, srv_handle) = spawn_local_openai_server(&rt);
+
+    let _daemon_guard = ChildGuard(Some(
+        Command::new(&real_harness)
+            .args([
+                "daemon",
+                "--workdir",
+                &workspace.to_string_lossy(),
+                "--session-id",
+                "cold-ext-daemon-session",
+                "--session-dir",
+                &external_daemon_sess.to_string_lossy(),
+                "--ipc-path",
+                &sock.to_string_lossy(),
+                "--profiles-dir",
+                &workspace_profiles_dir().to_string_lossy(),
+                "--profile-overlay",
+                &overlay.to_string_lossy(),
+            ])
+            .env("QIOQIO_ALLOW_LOCAL_NETWORK", "1")
+            .env("QIOQIO_HOME", &qioqio_home)
+            .env("OPENAI_BASE_URL", &base_url)
+            .env("OPENAI_API_KEY", "test-cold-daemon-key")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn external qioqio-harness daemon"),
+    ));
+
+    let sock_deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            Instant::now() < sock_deadline,
+            "timed out waiting for external daemon socket"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    ui1.store_update(cx, |s| {
+        *s = DesktopStore::bootstrap(
+            s.runtime.clone(),
+            cfg_path.clone(),
+            db_path.clone(),
+            false,
+            TracingRingBuffer::new(),
+        );
+        s.disable_auto_acp_probe = true;
+        s.add_project_from_path(&workspace);
+    });
+    cx.update(|cx| {
+        ui1.app_state.update(cx, |s, cx| {
+            s.attach_discovered_session(
+                "cold-ext-daemon-session".into(),
+                sock.to_string_lossy().into_owned(),
+                cx,
+            );
+        });
+    });
+    assert!(ui1.wait_until(cx, Duration::from_secs(8), |s| {
+        s.active_harness_bridge.is_some()
+    }));
+    let tid = ui1.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    let turns = |n: usize| {
+        fs::read_to_string(&daemon_log)
+            .unwrap_or_default()
+            .matches("\"type\":\"model_response\"")
+            .count()
+            >= n
+    };
+
+    // 1. Seed 2 real turns via Daemon -> record pre-compaction SQLite estimate `before`
+    ui1.set_composer_text(
+        cx,
+        format!("COLD_TURN_1 {}", "pre-compaction payload ".repeat(180)),
+    );
+    ui1.click(cx, "cmp-send-circle");
+    assert!(ui1.wait_until(cx, Duration::from_secs(12), |s| {
+        turns(1) && s.active_thread().unwrap().active_context_tokens_est.unwrap_or(0) > 100
+    }));
+    let after_one = ui1.store_read(cx, |s| s.active_thread().unwrap().active_context_tokens_est);
+    ui1.set_composer_text(cx, "COLD_TURN_2");
+    ui1.click(cx, "cmp-send-circle");
+    assert!(ui1.wait_until(cx, Duration::from_secs(12), |s| {
+        turns(2) && s.active_thread().unwrap().active_context_tokens_est > after_one
+    }));
+    let before = ui1
+        .store_read(cx, |s| s.active_thread().unwrap().active_context_tokens_est)
+        .expect("before estimate");
+
+    // 2. Install persistent SQLite write fault, then compact in Runtime -> SQLite fails & stays at `before`
+    let conn = rusqlite::Connection::open(&db_path).expect("open db");
+    conn.execute_batch(
+        "CREATE TRIGGER reject_cold_card BEFORE INSERT ON timeline_items \
+         WHEN NEW.payload_json LIKE '%context_compaction%' \
+         BEGIN SELECT RAISE(ABORT, 'persistent cold-start sqlite write fault'); END;",
+    )
+    .expect("install trigger");
+
+    ui1.set_composer_text(cx, "/compact 100");
+    ui1.click(cx, "cmp-send-circle");
+    assert!(
+        ui1.wait_until(cx, Duration::from_secs(12), |s| {
+            s.compaction_in_flight.is_none()
+                && s.toasts.iter().any(|t| t.level == ToastLevel::Error)
+                && fs::read_to_string(&daemon_log)
+                    .unwrap_or_default()
+                    .matches("\"type\":\"compaction_checkpoint\"")
+                    .count()
+                    == 1
+        }),
+        "runtime compaction must commit while Desktop #1 records SQLite write error"
+    );
+    pump_for(&ui1, cx, Duration::from_millis(300));
+
+    // 3. Completely exit original DesktopStore #1 (destroying all in-memory state!)
+    cx.update(|cx| {
+        ui1.app_state
+            .update(cx, qioqio_desktop::state::AppState::disconnect_harness_session);
+    });
+    assert!(ui1.wait_until(cx, Duration::from_secs(8), |s| {
+        s.active_harness_bridge.is_none()
+    }));
+    drop(ui1);
+
+    // While Desktop is completely shut down, advance the external Daemon with a long 3rd turn
+    // so Daemon Welcome now advertises `newer_owner_est` strictly higher than both compacted and before
+    let newer_owner_est = rt.block_on(async {
+        let mut client = qioqio_daemon::attach_session(
+            qioqio_daemon::AttachTarget::Ipc(qioqio_daemon::IpcEndpoint::from_target_string(
+                &sock.to_string_lossy(),
+            )),
+            qioqio_daemon::AttachOptions::default(),
+        )
+        .await
+        .expect("attach auxiliary client");
+        let compacted_owner_est = client
+            .welcome
+            .status_snapshot
+            .active_context_tokens_est
+            .expect("compacted owner est");
+        assert!(compacted_owner_est < before);
+        client
+            .send(&qioqio_daemon::ClientFrame::FollowUp {
+                prompt: format!(
+                    "COLD_TURN_3_EXTERNAL {}",
+                    "post-compaction external growth ".repeat(280)
+                ),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send external turn 3");
+        let target_est = loop {
+            match tokio::time::timeout(Duration::from_secs(15), client.recv())
+                .await
+                .expect("wait external turn 3")
+                .expect("recv")
+                .expect("frame")
+            {
+                qioqio_daemon::ServerFrame::StatusUpdate { status_snapshot }
+                    if status_snapshot
+                        .active_context_tokens_est
+                        .is_some_and(|e| e > before + 200) =>
+                {
+                    break status_snapshot.active_context_tokens_est.unwrap();
+                }
+                _ => continue,
+            }
+        };
+        let _ = client.detach().await;
+        target_est
+    });
+    assert!(newer_owner_est > before + 200);
+
+    // 4. Cold-start a BRAND-NEW UiDriver / DesktopStore #2 while SQLite fault is STILL active!
+    let ui2 = UiDriver::launch(cx);
+    ui2.store_update(cx, |s| {
+        *s = DesktopStore::bootstrap(
+            s.runtime.clone(),
+            cfg_path.clone(),
+            db_path.clone(),
+            false,
+            TracingRingBuffer::new(),
+        );
+        s.disable_auto_acp_probe = true;
+    });
+    // Confirm brand-new cold store has empty in-memory projection tracking & DB still at `before`
+    assert_eq!(
+        ui2.store_read(cx, |s| {
+            s.threads
+                .iter()
+                .find(|t| t.id == tid)
+                .unwrap()
+                .active_context_tokens_est
+        }),
+        Some(before)
+    );
+
+    // 5. Cold-started DesktopStore #2 attaches -> receives Welcome (newer_owner_est) + catch-up EventDeltas
+    cx.update(|cx| {
+        ui2.app_state.update(cx, |s, cx| {
+            s.attach_discovered_session(
+                "cold-ext-daemon-session".into(),
+                sock.to_string_lossy().into_owned(),
+                cx,
+            );
+        });
+    });
+    assert!(
+        ui2.wait_until(cx, Duration::from_secs(10), |s| {
+            s.active_harness_bridge.is_some()
+                && s.toasts.iter().any(|t| t.level == ToastLevel::Error)
+        }),
+        "cold-started DesktopStore #2 must surface atomic initial-sync SQLite failure"
+    );
+    pump_for(&ui2, cx, Duration::from_millis(400));
+
+    // 6. Verify SQLite did NOT persist `newer_owner_est` without the paired compaction card!
+    let (cold_mem_est, cold_db_est, cold_db_cards) = ui2.store_read(cx, |s| {
+        let snap = s.db.load_workspace().unwrap().unwrap();
+        let db_th = snap.threads.iter().find(|t| t.id == tid).unwrap();
+        let cards = snap.timelines[&tid]
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+            .count();
+        (
+            s.active_thread().unwrap().active_context_tokens_est,
+            db_th.active_context_tokens_est,
+            cards,
+        )
+    });
+    assert_eq!(cold_db_cards, 0);
+    assert_eq!(
+        cold_mem_est,
+        Some(before),
+        "cold-start UI must stay rolled back to {before} while card insert fails"
+    );
+    assert_eq!(
+        cold_db_est,
+        Some(before),
+        "cold-start Welcome MUST NOT overwrite SQLite active_context_tokens_est ({before} -> {newer_owner_est}) when compaction card fails"
+    );
+
+    // 7. Clear SQLite fault -> reconnect -> verify full atomic projection recovery with 0 duplicates
+    //    AND latest authoritative owner usage (`newer_owner_est`) preserved (never rewound)!
+    conn.execute_batch("DROP TRIGGER reject_cold_card;")
+        .expect("drop trigger");
+    cx.update(|cx| {
+        ui2.app_state
+            .update(cx, qioqio_desktop::state::AppState::disconnect_harness_session);
+    });
+    assert!(ui2.wait_until(cx, Duration::from_secs(8), |s| {
+        s.active_harness_bridge.is_none()
+    }));
+    cx.update(|cx| {
+        ui2.app_state.update(cx, |s, cx| {
+            s.attach_discovered_session(
+                "cold-ext-daemon-session".into(),
+                sock.to_string_lossy().into_owned(),
+                cx,
+            );
+        });
+    });
+    assert!(
+        ui2.wait_until(cx, Duration::from_secs(10), |s| {
+            s.active_timeline()
+                .iter()
+                .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+                .count()
+                == 1
+                && s.active_thread().unwrap().active_context_tokens_est == Some(newer_owner_est)
+        }),
+        "after clearing SQLite fault, cold-start client must atomically sync 1 card and newer owner usage {newer_owner_est}"
+    );
+    pump_for(&ui2, cx, Duration::from_millis(400));
+
+    let (recovered_mem_est, recovered_db_est, recovered_db_cards, recovered_user_msgs) = ui2
+        .store_read(cx, |s| {
+            let snap = s.db.load_workspace().unwrap().unwrap();
+            let db_th = snap.threads.iter().find(|t| t.id == tid).unwrap();
+            let cards = snap.timelines[&tid]
+                .iter()
+                .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+                .count();
+            let users = snap.timelines[&tid]
+                .iter()
+                .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
+                .count();
+            (
+                s.active_thread().unwrap().active_context_tokens_est,
+                db_th.active_context_tokens_est,
+                cards,
+                users,
+            )
+        });
+    assert_eq!(recovered_db_cards, 1, "exact 1 compaction card (zero duplicates)");
+    assert_eq!(recovered_user_msgs, 2, "original Desktop UserMessages preserved");
+    assert_eq!(
+        recovered_mem_est,
+        Some(newer_owner_est),
+        "latest owner usage must not be rewound by historical compaction checkpoint"
+    );
+    assert_eq!(recovered_db_est, Some(newer_owner_est));
+    assert_eq!(
+        fs::read_to_string(&daemon_log)
+            .unwrap()
+            .matches("\"type\":\"compaction_checkpoint\"")
+            .count(),
+        1,
+        "runtime event log remained intact with 1 checkpoint"
+    );
+    eprintln!(
+        "[persistence_regressions] PASS real_external_daemon_cold_start_atomic_projection: before={before}, cold_fault_db={cold_db_est:?}/{cold_db_cards}cards, recovered_db={recovered_db_est:?}/{recovered_db_cards}cards, newer_owner={newer_owner_est}"
     );
 
     srv_handle.abort();
