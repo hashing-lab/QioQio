@@ -39,10 +39,10 @@ use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
-    AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, HarnessCompactOutcome,
-    HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, SessionEventSummary,
-    append_workspace_blackboard_entry, find_qioqio_harness_bin, load_thread_session_events,
-    load_workspace_blackboard_entries, read_session_lineage_projection,
+    AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, CompactionInvokeError,
+    HarnessCompactOutcome, HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle, LiveTurnRequest,
+    SessionEventSummary, append_workspace_blackboard_entry, find_qioqio_harness_bin,
+    load_thread_session_events, load_workspace_blackboard_entries, read_session_lineage_projection,
     rollback_thread_session_to, run_harness_compact_blocking, run_harness_doctor_blocking,
     spawn_live_harness_turn,
 };
@@ -83,6 +83,14 @@ pub struct PendingOAuthFlow {
     pub state: String,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeferredDaemonStatus {
+    pub active_context_tokens_est: Option<u64>,
+    pub last_input_tokens: Option<u64>,
+    pub last_turn_input_tokens: Option<u64>,
+    pub context_limit_tokens: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,6 +552,13 @@ pub struct DesktopStore {
     pub active_harness_bridge: Option<HarnessSessionBridge>,
     pub active_live_turn: Option<LiveTurnHandle>,
     pub compaction_in_flight: Option<ThreadId>,
+    /// Compaction timeline cards that succeeded in runtime/daemon but failed SQLite persistence.
+    /// Held so subsequent standalone `StatusUpdate` frames cannot persist post-compaction usage
+    /// without atomically committing the paired compaction card in `commit_thread_and_timeline`.
+    pub(crate) unpersisted_compaction_projections: HashMap<ThreadId, TimelineItem>,
+    /// Daemon `StatusUpdate` usage snapshots received while compaction is still in-flight for a
+    /// thread; flushed only once compaction settles transactionally.
+    pub(crate) deferred_daemon_status: HashMap<ThreadId, DeferredDaemonStatus>,
     /// Optional per-store environment overrides forwarded to spawned `qioqio-harness` turns
     /// (e.g. safe zero-unsafe test credential injection without mutating process globals).
     pub live_turn_env_overrides: Vec<(String, String)>,

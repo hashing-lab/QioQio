@@ -384,6 +384,7 @@ impl DesktopStore {
             last_input_tokens: None,
             last_turn_input_tokens: None,
             active_context_tokens_est: None,
+            pending_compaction_request_id: None,
             diff_added: 0,
             diff_removed: 0,
             updated_at: "just now".to_string(),

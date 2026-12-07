@@ -13,7 +13,7 @@ use crate::domain::{
 };
 use crate::infra::service::AgentBackend;
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +90,7 @@ impl DesktopDb {
             let mut has_last_input_col = false;
             let mut has_last_turn_input_col = false;
             let mut has_active_est_col = false;
+            let mut has_pending_compact_req_col = false;
             {
                 let mut stmt = conn.prepare("PRAGMA table_info(threads);")?;
                 let mut rows = stmt.query([])?;
@@ -102,6 +103,7 @@ impl DesktopDb {
                         "last_input_tokens" => has_last_input_col = true,
                         "last_turn_input_tokens" => has_last_turn_input_col = true,
                         "active_context_tokens_est" => has_active_est_col = true,
+                        "pending_compaction_request_id" => has_pending_compact_req_col = true,
                         _ => {}
                     }
                 }
@@ -142,23 +144,63 @@ impl DesktopDb {
                 )
                 .context("failed adding active_context_tokens_est column to threads")?;
             }
-            // Legacy v1..v4 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
-            // and hardcoded `context_limit_tokens` (e.g. 200_000) without runtime telemetry. Clear
-            // those unverified placeholders so reopened sessions report truthful Unknown/runtime
-            // metrics while preserving every `timeline_items` row byte-for-byte.
-            if version > 0 && version < 5 {
+            if !has_pending_compact_req_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN pending_compaction_request_id TEXT;",
+                )
+                .context("failed adding pending_compaction_request_id column to threads")?;
+            }
+            // Legacy v1..v5 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
+            // and hardcoded `context_limit_tokens = 200_000`.
+            // - Clear unverified usage/window placeholders when no runtime telemetry exists.
+            // - Also clear legacy hardcoded `200_000` window placeholders on unlisted models even
+            //   when partial telemetry already exists, while preserving verified catalog windows,
+            //   non-placeholder windows, real usage counters, and every `timeline_items` row.
+            if version > 0 && version < 6 {
                 conn.execute_batch(
                     "UPDATE threads
                      SET context_used_tokens = 0, context_limit_tokens = 0
                      WHERE last_input_tokens IS NULL AND active_context_tokens_est IS NULL;",
                 )
-                .context("failed clearing unverified legacy context placeholders during v5 migration")?;
+                .context("failed clearing unverified legacy context placeholders during v6 migration")?;
+
+                let stale_rows: Vec<(String, String)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, model_id FROM threads WHERE context_limit_tokens = 200000",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                let catalog = crate::domain::catalog_models();
+                for (tid, model_id) in stale_rows {
+                    let catalog_limit = catalog
+                        .iter()
+                        .find(|m| m.id == model_id)
+                        .map(|m| m.context_limit);
+                    match catalog_limit {
+                        Some(200_000) => {}
+                        Some(verified_limit) => {
+                            conn.execute(
+                                "UPDATE threads SET context_limit_tokens = ?1 WHERE id = ?2",
+                                params![verified_limit as i64, tid],
+                            )?;
+                        }
+                        None => {
+                            conn.execute(
+                                "UPDATE threads SET context_limit_tokens = 0 WHERE id = ?1",
+                                params![tid],
+                            )?;
+                        }
+                    }
+                }
             }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated threads schema to v5 (last_turn_input_tokens + legacy placeholder cleanup)",
+                "Migrated threads schema to v6 (pending_compaction_request_id + legacy 200k window cleanup)",
             );
         }
         Ok(())
@@ -214,8 +256,9 @@ impl DesktopDb {
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                     updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
-                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
+                    pending_compaction_request_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -239,6 +282,7 @@ impl DesktopDb {
                     thread.last_input_tokens.map(|v| v as i64),
                     thread.last_turn_input_tokens.map(|v| v as i64),
                     thread.active_context_tokens_est.map(|v| v as i64),
+                    thread.pending_compaction_request_id,
                 ],
             )?;
         }
@@ -314,7 +358,8 @@ impl DesktopDb {
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                     updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms,
-                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est
+                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
+                    pending_compaction_request_id
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
@@ -344,6 +389,7 @@ impl DesktopDb {
                     row.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
                     row.get::<_, Option<i64>>(19)?.map(|v| v.max(0) as u64),
                     row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
+                    row.get::<_, Option<String>>(21)?,
                 ),
             ))
         })?;
@@ -374,6 +420,7 @@ impl DesktopDb {
                     last_input_tokens,
                     last_turn_input_tokens,
                     active_context_tokens_est,
+                    pending_compaction_request_id,
                 ),
             ) = row?;
             let agent_backend =
@@ -394,6 +441,7 @@ impl DesktopDb {
                 last_input_tokens,
                 last_turn_input_tokens,
                 active_context_tokens_est,
+                pending_compaction_request_id,
                 diff_added,
                 diff_removed,
                 updated_at,
@@ -485,8 +533,9 @@ impl DesktopDb {
                 workspace_strategy_json, model_id, reasoning_effort_json,
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
-                last_input_tokens, last_turn_input_tokens, active_context_tokens_est
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21)
+                last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
+                pending_compaction_request_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -506,7 +555,8 @@ impl DesktopDb {
                 pinned_at_ms = excluded.pinned_at_ms,
                 last_input_tokens = excluded.last_input_tokens,
                 last_turn_input_tokens = excluded.last_turn_input_tokens,
-                active_context_tokens_est = excluded.active_context_tokens_est",
+                active_context_tokens_est = excluded.active_context_tokens_est,
+                pending_compaction_request_id = excluded.pending_compaction_request_id",
             params![
                 thread.id,
                 thread.project_id,
@@ -529,6 +579,7 @@ impl DesktopDb {
                 thread.last_input_tokens.map(|v| v as i64),
                 thread.last_turn_input_tokens.map(|v| v as i64),
                 thread.active_context_tokens_est.map(|v| v as i64),
+                thread.pending_compaction_request_id,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
@@ -578,8 +629,9 @@ impl DesktopDb {
                 workspace_strategy_json, model_id, reasoning_effort_json,
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
-                last_input_tokens, last_turn_input_tokens, active_context_tokens_est
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21)
+                last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
+                pending_compaction_request_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -599,7 +651,8 @@ impl DesktopDb {
                 pinned_at_ms = excluded.pinned_at_ms,
                 last_input_tokens = excluded.last_input_tokens,
                 last_turn_input_tokens = excluded.last_turn_input_tokens,
-                active_context_tokens_est = excluded.active_context_tokens_est",
+                active_context_tokens_est = excluded.active_context_tokens_est,
+                pending_compaction_request_id = excluded.pending_compaction_request_id",
             params![
                 thread.id,
                 thread.project_id,
@@ -622,6 +675,7 @@ impl DesktopDb {
                 thread.last_input_tokens.map(|v| v as i64),
                 thread.last_turn_input_tokens.map(|v| v as i64),
                 thread.active_context_tokens_est.map(|v| v as i64),
+                thread.pending_compaction_request_id,
             ],
         )?;
         tx.execute(

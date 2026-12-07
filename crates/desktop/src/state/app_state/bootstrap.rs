@@ -278,6 +278,8 @@ impl DesktopStore {
             active_harness_bridge: None,
             active_live_turn: None,
             compaction_in_flight: None,
+            unpersisted_compaction_projections: HashMap::new(),
+            deferred_daemon_status: HashMap::new(),
             live_turn_env_overrides: Vec::new(),
             live_providers: Vec::new(),
             live_providers_error: None,

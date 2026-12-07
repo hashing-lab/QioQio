@@ -474,6 +474,8 @@ pub struct Thread {
     pub last_turn_input_tokens: Option<u64>,
     #[serde(default)]
     pub active_context_tokens_est: Option<u64>,
+    #[serde(default)]
+    pub pending_compaction_request_id: Option<String>,
     pub diff_added: usize,
     pub diff_removed: usize,
     pub updated_at: String,

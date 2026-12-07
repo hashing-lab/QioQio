@@ -697,6 +697,7 @@ impl AppState {
                 last_input_tokens: None,
                 last_turn_input_tokens: None,
                 active_context_tokens_est: None,
+                pending_compaction_request_id: None,
                 updated_at: now.clone(),
                 last_activity_ms: Utc::now().timestamp_millis(),
                 pinned_at_ms: 0,

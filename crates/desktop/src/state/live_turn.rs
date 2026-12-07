@@ -1172,6 +1172,24 @@ pub struct HarnessCompactOutcome {
     pub idempotent_replay: bool,
 }
 
+/// Classifies a local `qioqio-harness compact` invocation error so Desktop can distinguish
+/// definitive pre-commit rejection from an unconfirmed/unknown outcome (e.g. lost stdout JSON or
+/// signal termination) and retain the original `request_id` for idempotent retry/reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompactionInvokeError {
+    DefinitiveRejection(String),
+    UnknownOutcome(String),
+}
+
+impl CompactionInvokeError {
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::DefinitiveRejection(m) | Self::UnknownOutcome(m) => m.as_str(),
+        }
+    }
+}
+
 /// Runs authoritative `qioqio-harness compact --session-dir <dir> --json` against the active
 /// session event log without mutating historical records.
 pub fn run_harness_compact_blocking(
@@ -1180,10 +1198,14 @@ pub fn run_harness_compact_blocking(
     workdir: &Path,
     target_tokens: Option<usize>,
     request_id: Option<&str>,
-) -> Result<HarnessCompactOutcome, String> {
+    extra_env: &[(String, String)],
+) -> Result<HarnessCompactOutcome, CompactionInvokeError> {
     let mut cmd = std::process::Command::new(harness_bin);
-    cmd.env("PATH", enriched_gui_path())
-        .arg("compact")
+    cmd.env("PATH", enriched_gui_path());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.arg("compact")
         .arg("--session-dir")
         .arg(session_dir)
         .arg("--workdir")
@@ -1195,25 +1217,40 @@ pub fn run_harness_compact_blocking(
     if let Some(req_id) = request_id {
         cmd.arg("--request-id").arg(req_id);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed launching {}: {e}", harness_bin.display()))?;
+    let out = cmd.output().map_err(|e| {
+        CompactionInvokeError::DefinitiveRejection(format!(
+            "failed launching {}: {e}",
+            harness_bin.display()
+        ))
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("qioqio-harness compact exited with status {:?}", out.status.code())
-        } else {
-            stderr
-        });
+        // Signal termination (no exit code) or silent exit cannot guarantee whether runtime
+        // committed before exit -> treat as unknown outcome so retry reuses `request_id`.
+        if out.status.code().is_none() || stderr.is_empty() {
+            return Err(CompactionInvokeError::UnknownOutcome(if stderr.is_empty() {
+                format!(
+                    "qioqio-harness compact terminated without diagnostic (status {:?})",
+                    out.status.code()
+                )
+            } else {
+                stderr
+            }));
+        }
+        return Err(CompactionInvokeError::DefinitiveRejection(stderr));
     }
-    serde_json::from_slice::<HarnessCompactOutcome>(&out.stdout)
-        .map_err(|e| format!("invalid compact JSON output: {e}"))
+    serde_json::from_slice::<HarnessCompactOutcome>(&out.stdout).map_err(|e| {
+        CompactionInvokeError::UnknownOutcome(format!(
+            "compaction response could not be parsed (outcome unconfirmed): {e}"
+        ))
+    })
 }
 
 /// Authoritative compaction checkpoint record projected from `<session_dir>/events.jsonl` active lineage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionCompactionRecord {
     pub checkpoint_event_id: String,
+    pub request_id: Option<String>,
     pub summary: String,
     pub before_messages: usize,
     pub after_messages: usize,
@@ -1260,6 +1297,7 @@ pub fn read_session_lineage_projection(
                 summary,
                 pruned_up_to,
                 kept_messages,
+                request_id,
                 ..
             } => {
                 let before_messages = active.len();
@@ -1281,6 +1319,7 @@ pub fn read_session_lineage_projection(
                     .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
                 compactions.push(SessionCompactionRecord {
                     checkpoint_event_id: env.id.as_str().to_owned(),
+                    request_id: request_id.clone(),
                     summary: summary.clone(),
                     before_messages,
                     after_messages,

@@ -763,9 +763,11 @@ fn daemon_compaction_replay_is_idempotent_in_memory_and_sqlite_and_preserves_ful
         store.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
             thread_id: tid.clone(),
             checkpoint_event_id: full_id_a.clone(),
+            request_id: None,
             summary: "First daemon compaction".to_owned(),
             kept_messages_count: 2,
             active_context_tokens_est: 420,
+            is_historical: false,
         });
     }
     let ui_count_after_replay = store
@@ -793,9 +795,11 @@ fn daemon_compaction_replay_is_idempotent_in_memory_and_sqlite_and_preserves_ful
     store.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
         thread_id: tid.clone(),
         checkpoint_event_id: full_id_b.clone(),
+        request_id: None,
         summary: "Second daemon compaction".to_owned(),
         kept_messages_count: 2,
         active_context_tokens_est: 310,
+        is_historical: false,
     });
     let ids: Vec<String> = store
         .timelines

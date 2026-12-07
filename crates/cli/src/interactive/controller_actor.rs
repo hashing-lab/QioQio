@@ -680,6 +680,9 @@ async fn handle_actor_msg(
                     .await
             };
             state.drain_observed(obs_rx).await;
+            if matches!(&res, Ok(out) if out.compacted) {
+                state.emit(ControllerEvent::StatusChanged(RunUiState::Idle));
+            }
             let _ = reply.send(res);
             false
         }

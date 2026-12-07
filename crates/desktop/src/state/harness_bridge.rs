@@ -67,13 +67,16 @@ pub enum HarnessUiDelta {
         thread_id: String,
         turn_id: String,
         tokens_in: u64,
+        is_historical: bool,
     },
     CompactionRecorded {
         thread_id: String,
         checkpoint_event_id: String,
+        request_id: Option<String>,
         summary: String,
         kept_messages_count: usize,
         active_context_tokens_est: u64,
+        is_historical: bool,
     },
     Disconnected {
         reason: String,
@@ -153,7 +156,12 @@ impl HarnessSessionBridge {
                                 {
                                     *g = status_snapshot.compaction_capability;
                                 }
-                                for delta in translate_server_frame(frame, &thread_id, &turn_id) {
+                                for delta in translate_server_frame_with_baseline(
+                                    frame,
+                                    &thread_id,
+                                    &turn_id,
+                                    head_seq,
+                                ) {
                                     if delta_tx.send(delta).is_err() {
                                         return;
                                     }
@@ -264,11 +272,25 @@ fn classify_tool_kind(tool_name: &str) -> ToolKind {
     }
 }
 
-/// Pure translation from daemon [`ServerFrame`] to GPUI [`HarnessUiDelta`]s.
+/// Pure translation from daemon [`ServerFrame`] to GPUI [`HarnessUiDelta`]s (treating all
+/// `EventDelta` frames as live).
 pub fn translate_server_frame(
     frame: ServerFrame,
     thread_id: &str,
     turn_id: &str,
+) -> Vec<HarnessUiDelta> {
+    translate_server_frame_with_baseline(frame, thread_id, turn_id, 0)
+}
+
+/// Pure translation from daemon [`ServerFrame`] to GPUI [`HarnessUiDelta`]s, marking catch-up
+/// `EventDelta` records with `seq <= welcome_head_seq` as historical replay so replayed events
+/// populate timeline cards without overwriting newer authoritative `Welcome` / `StatusUpdate`
+/// context metrics.
+pub fn translate_server_frame_with_baseline(
+    frame: ServerFrame,
+    thread_id: &str,
+    turn_id: &str,
+    welcome_head_seq: u64,
 ) -> Vec<HarnessUiDelta> {
     match frame {
         ServerFrame::Welcome {
@@ -285,158 +307,166 @@ pub fn translate_server_frame(
             last_turn_input_tokens: status_snapshot.last_turn_input_tokens,
             context_limit_tokens: status_snapshot.context_limit_tokens,
         }],
-        ServerFrame::EventDelta { event, .. } => match event.payload {
-            EventPayload::ModelResponse {
-                content, usage, ..
-            } => {
-                let mut out = Vec::new();
-                if !content.is_empty() {
-                    out.push(HarnessUiDelta::MarkdownChunk {
-                        thread_id: thread_id.to_owned(),
-                        turn_id: turn_id.to_owned(),
-                        chunk: content,
-                        tokens_out: usage.output_tokens,
-                    });
-                }
-                out.push(HarnessUiDelta::TurnComplete {
-                    thread_id: thread_id.to_owned(),
-                    turn_id: turn_id.to_owned(),
-                    tokens_in: usage.input_tokens,
-                });
-                out
-            }
-            EventPayload::ExternalAgentOutput {
-                executor_id,
-                stream,
-                content,
-                is_final,
-                ..
-            } => {
-                let mut out = Vec::new();
-                if stream == "stdout" && !content.is_empty() {
-                    out.push(HarnessUiDelta::MarkdownChunk {
-                        thread_id: thread_id.to_owned(),
-                        turn_id: turn_id.to_owned(),
-                        chunk: content,
-                        tokens_out: 0,
-                    });
-                } else if stream == "capability"
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
-                {
-                    let options = parse_acp_config_options(&val);
-                    if !options.is_empty() {
-                        out.push(HarnessUiDelta::AcpCapabilities {
-                            executor_id,
-                            options,
+        ServerFrame::EventDelta { seq, event } => {
+            let is_historical = welcome_head_seq > 0 && seq <= welcome_head_seq;
+            match event.payload {
+                EventPayload::ModelResponse {
+                    content, usage, ..
+                } => {
+                    let mut out = Vec::new();
+                    if !content.is_empty() {
+                        out.push(HarnessUiDelta::MarkdownChunk {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            chunk: content,
+                            tokens_out: usage.output_tokens,
                         });
                     }
-                }
-                if stream == "stdout" && is_final {
                     out.push(HarnessUiDelta::TurnComplete {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
-                        tokens_in: 0,
+                        tokens_in: usage.input_tokens,
+                        is_historical,
                     });
+                    out
                 }
-                out
-            }
-            EventPayload::CompactionCheckpoint {
-                summary,
-                kept_messages,
-                ..
-            } => {
-                let mut msgs = Vec::with_capacity(1 + kept_messages.len());
-                msgs.push(ChatMessage::system(format!("Compaction summary:\n{summary}")));
-                msgs.extend(kept_messages.iter().cloned());
-                let active_context_tokens_est =
-                    estimate_input_tokens("", &msgs, std::iter::empty());
-                vec![HarnessUiDelta::CompactionRecorded {
+                EventPayload::ExternalAgentOutput {
+                    executor_id,
+                    stream,
+                    content,
+                    is_final,
+                    ..
+                } => {
+                    let mut out = Vec::new();
+                    if stream == "stdout" && !content.is_empty() {
+                        out.push(HarnessUiDelta::MarkdownChunk {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            chunk: content,
+                            tokens_out: 0,
+                        });
+                    } else if stream == "capability"
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
+                    {
+                        let options = parse_acp_config_options(&val);
+                        if !options.is_empty() {
+                            out.push(HarnessUiDelta::AcpCapabilities {
+                                executor_id,
+                                options,
+                            });
+                        }
+                    }
+                    if stream == "stdout" && is_final {
+                        out.push(HarnessUiDelta::TurnComplete {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            tokens_in: 0,
+                            is_historical,
+                        });
+                    }
+                    out
+                }
+                EventPayload::CompactionCheckpoint {
+                    summary,
+                    kept_messages,
+                    request_id,
+                    ..
+                } => {
+                    let mut msgs = Vec::with_capacity(1 + kept_messages.len());
+                    msgs.push(ChatMessage::system(format!("Compaction summary:\n{summary}")));
+                    msgs.extend(kept_messages.iter().cloned());
+                    let active_context_tokens_est =
+                        estimate_input_tokens("", &msgs, std::iter::empty());
+                    vec![HarnessUiDelta::CompactionRecorded {
+                        thread_id: thread_id.to_owned(),
+                        checkpoint_event_id: event.id.as_str().to_owned(),
+                        request_id,
+                        summary,
+                        kept_messages_count: kept_messages.len(),
+                        active_context_tokens_est,
+                        is_historical,
+                    }]
+                }
+                EventPayload::ToolCall {
+                    call_id,
+                    tool_name,
+                    arguments,
+                } => vec![HarnessUiDelta::ToolUpdate {
                     thread_id: thread_id.to_owned(),
-                    checkpoint_event_id: event.id.as_str().to_owned(),
-                    summary,
-                    kept_messages_count: kept_messages.len(),
-                    active_context_tokens_est,
-                }]
-            }
-            EventPayload::ToolCall {
-                call_id,
-                tool_name,
-                arguments,
-            } => vec![HarnessUiDelta::ToolUpdate {
-                thread_id: thread_id.to_owned(),
-                turn_id: turn_id.to_owned(),
-                entry: WorkLogEntry {
-                    id: call_id.as_str().to_owned(),
-                    kind: classify_tool_kind(&tool_name),
-                    title: tool_name.clone(),
-                    target: arguments.to_string(),
-                    status: ToolStatus::Running,
-                    duration_ms: 0,
-                    summary: format!("Running {tool_name}..."),
-                    detail_output: arguments.to_string(),
-                    expanded: false,
-                    diff_stats: None,
-                    delegated_agent: None,
-                },
-            }],
-            EventPayload::ToolResult {
-                call_id,
-                tool_name,
-                output,
-                duration_ms,
-            } => vec![HarnessUiDelta::ToolUpdate {
-                thread_id: thread_id.to_owned(),
-                turn_id: turn_id.to_owned(),
-                entry: WorkLogEntry {
-                    id: call_id.as_str().to_owned(),
-                    kind: classify_tool_kind(&tool_name),
-                    title: tool_name.clone(),
-                    target: tool_name,
-                    status: if output.is_error {
-                        ToolStatus::Failed
-                    } else {
-                        ToolStatus::Success
+                    turn_id: turn_id.to_owned(),
+                    entry: WorkLogEntry {
+                        id: call_id.as_str().to_owned(),
+                        kind: classify_tool_kind(&tool_name),
+                        title: tool_name.clone(),
+                        target: arguments.to_string(),
+                        status: ToolStatus::Running,
+                        duration_ms: 0,
+                        summary: format!("Running {tool_name}..."),
+                        detail_output: arguments.to_string(),
+                        expanded: false,
+                        diff_stats: None,
+                        delegated_agent: None,
                     },
+                }],
+                EventPayload::ToolResult {
+                    call_id,
+                    tool_name,
+                    output,
                     duration_ms,
-                    summary: if output.is_error {
-                        "Tool returned error".to_owned()
-                    } else {
-                        "Completed".to_owned()
+                } => vec![HarnessUiDelta::ToolUpdate {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    entry: WorkLogEntry {
+                        id: call_id.as_str().to_owned(),
+                        kind: classify_tool_kind(&tool_name),
+                        title: tool_name.clone(),
+                        target: tool_name,
+                        status: if output.is_error {
+                            ToolStatus::Failed
+                        } else {
+                            ToolStatus::Success
+                        },
+                        duration_ms,
+                        summary: if output.is_error {
+                            "Tool returned error".to_owned()
+                        } else {
+                            "Completed".to_owned()
+                        },
+                        detail_output: output.content,
+                        expanded: false,
+                        diff_stats: None,
+                        delegated_agent: None,
                     },
-                    detail_output: output.content,
-                    expanded: false,
-                    diff_stats: None,
-                    delegated_agent: None,
-                },
-            }],
-            EventPayload::VerificationResult {
-                verifier,
-                passed,
-                summary,
-                diagnostics,
-            } => vec![HarnessUiDelta::ToolUpdate {
-                thread_id: thread_id.to_owned(),
-                turn_id: turn_id.to_owned(),
-                entry: WorkLogEntry {
-                    id: format!("verify-{verifier}"),
-                    kind: ToolKind::Bash,
-                    title: format!("Verify ({verifier})"),
-                    target: verifier,
-                    status: if passed {
-                        ToolStatus::Success
-                    } else {
-                        ToolStatus::Failed
-                    },
-                    duration_ms: 0,
+                }],
+                EventPayload::VerificationResult {
+                    verifier,
+                    passed,
                     summary,
-                    detail_output: diagnostics.join("\n"),
-                    expanded: false,
-                    diff_stats: None,
-                    delegated_agent: None,
-                },
-            }],
-            _ => Vec::new(),
-        },
+                    diagnostics,
+                } => vec![HarnessUiDelta::ToolUpdate {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    entry: WorkLogEntry {
+                        id: format!("verify-{verifier}"),
+                        kind: ToolKind::Bash,
+                        title: format!("Verify ({verifier})"),
+                        target: verifier,
+                        status: if passed {
+                            ToolStatus::Success
+                        } else {
+                            ToolStatus::Failed
+                        },
+                        duration_ms: 0,
+                        summary,
+                        detail_output: diagnostics.join("\n"),
+                        expanded: false,
+                        diff_stats: None,
+                        delegated_agent: None,
+                    },
+                }],
+                _ => Vec::new(),
+            }
+        }
         ServerFrame::PendingHitl {
             request_id,
             prompt,
@@ -475,6 +505,7 @@ pub fn translate_server_frame(
                     vec![HarnessUiDelta::CompactionRecorded {
                         thread_id: thread_id.to_owned(),
                         checkpoint_event_id: ckpt_id,
+                        request_id: None,
                         summary: outcome.summary.unwrap_or_else(|| {
                             format!(
                                 "Compacted active context from {} to {} messages.",
@@ -483,6 +514,7 @@ pub fn translate_server_frame(
                         }),
                         kept_messages_count: outcome.kept_messages_count,
                         active_context_tokens_est: outcome.after_estimated_tokens,
+                        is_historical: false,
                     }]
                 } else {
                     Vec::new()

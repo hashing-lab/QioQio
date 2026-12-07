@@ -509,7 +509,12 @@ impl DesktopStore {
 
         let live_mode_allowed = !self.config.use_in_memory_db
             || std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_ok();
-        if !live_mode_allowed || find_qioqio_harness_bin().is_none() {
+        let has_harness_bin = self
+            .live_turn_env_overrides
+            .iter()
+            .any(|(k, v)| k == "QIOQIO_HARNESS_BIN" && std::path::Path::new(v.trim()).is_file())
+            || find_qioqio_harness_bin().is_some();
+        if !live_mode_allowed || !has_harness_bin {
             return SessionCompactionCapability {
                 support: CompactionSupport::Unsupported,
                 reason: tr(
@@ -1441,6 +1446,71 @@ impl DesktopStore {
         }
     }
 
+    /// Persists a daemon status update (`Welcome` or `StatusUpdate`) for `thread_id`.
+    ///
+    /// If a paired `ContextCompaction` card previously failed SQLite persistence for `thread_id`,
+    /// this attempts an atomic `commit_thread_and_timeline` containing BOTH the card and the new
+    /// usage snapshot — never allowing a standalone `StatusUpdate` to overwrite `threads` usage
+    /// in SQLite without its paired compaction card.
+    fn apply_daemon_status_update(&mut self, thread_id: &str, update: DeferredDaemonStatus) {
+        let Some(prev_thread) = self.threads.iter().find(|t| t.id == thread_id).cloned() else {
+            return;
+        };
+        let mut next_thread = prev_thread;
+        if let Some(est) = update.active_context_tokens_est {
+            next_thread.active_context_tokens_est = Some(est);
+        }
+        if let Some(lin) = update.last_input_tokens {
+            next_thread.last_input_tokens = Some(lin);
+        }
+        if let Some(ltin) = update.last_turn_input_tokens {
+            next_thread.last_turn_input_tokens = Some(ltin);
+        }
+        if let Some(lim) = update.context_limit_tokens {
+            next_thread.context_limit_tokens = lim;
+        }
+
+        if let Some(pending_card) = self.unpersisted_compaction_projections.get(thread_id).cloned()
+        {
+            let mut next_timeline = self.timelines.get(thread_id).cloned().unwrap_or_default();
+            Self::upsert_compaction_card_in_slice(&mut next_timeline, pending_card);
+            next_thread.pending_compaction_request_id = None;
+            match self
+                .db
+                .commit_thread_and_timeline(&next_thread, &next_timeline)
+            {
+                Ok(()) => {
+                    self.unpersisted_compaction_projections.remove(thread_id);
+                    self.timelines.insert(thread_id.to_owned(), next_timeline);
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        *t = next_thread;
+                    }
+                    self.refresh_db_stats();
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        thread_id,
+                        error = %err,
+                        "holding daemon status update because paired compaction projection failed SQLite commit"
+                    );
+                }
+            }
+            return;
+        }
+
+        if let Err(err) = self.db.upsert_thread(&next_thread) {
+            tracing::warn!(
+                thread_id,
+                error = %err,
+                "failed persisting daemon status update to SQLite"
+            );
+            return;
+        }
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            *t = next_thread;
+        }
+    }
+
     /// Applies a live [`HarnessUiDelta`] received from a real `qioqio-daemon` / `qioqiod` session.
     pub fn apply_harness_delta(&mut self, delta: HarnessUiDelta) {
         match delta {
@@ -1454,22 +1524,15 @@ impl DesktopStore {
                 context_limit_tokens,
             } => {
                 if let Some(tid) = self.active_thread_id.clone() {
-                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
-                        if let Some(est) = active_context_tokens_est {
-                            t.active_context_tokens_est = Some(est);
-                        }
-                        if let Some(lin) = last_input_tokens {
-                            t.last_input_tokens = Some(lin);
-                        }
-                        if let Some(ltin) = last_turn_input_tokens {
-                            t.last_turn_input_tokens = Some(ltin);
-                        }
-                        if let Some(lim) = context_limit_tokens {
-                            t.context_limit_tokens = lim;
-                        }
-                        let clone = t.clone();
-                        let _ = self.db.upsert_thread(&clone);
-                    }
+                    self.apply_daemon_status_update(
+                        &tid,
+                        DeferredDaemonStatus {
+                            active_context_tokens_est,
+                            last_input_tokens,
+                            last_turn_input_tokens,
+                            context_limit_tokens,
+                        },
+                    );
                     if !self.config.use_in_memory_db {
                         self.reconcile_thread_projection_from_runtime(&tid);
                     }
@@ -1488,21 +1551,30 @@ impl DesktopStore {
                 last_turn_input_tokens,
                 context_limit_tokens,
             } => {
-                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                    if let Some(est) = active_context_tokens_est {
-                        t.active_context_tokens_est = Some(est);
+                if self.compaction_in_flight.as_deref() == Some(thread_id.as_str()) {
+                    let entry = self.deferred_daemon_status.entry(thread_id).or_default();
+                    if active_context_tokens_est.is_some() {
+                        entry.active_context_tokens_est = active_context_tokens_est;
                     }
-                    if let Some(lin) = last_input_tokens {
-                        t.last_input_tokens = Some(lin);
+                    if last_input_tokens.is_some() {
+                        entry.last_input_tokens = last_input_tokens;
                     }
-                    if let Some(ltin) = last_turn_input_tokens {
-                        t.last_turn_input_tokens = Some(ltin);
+                    if last_turn_input_tokens.is_some() {
+                        entry.last_turn_input_tokens = last_turn_input_tokens;
                     }
-                    if let Some(lim) = context_limit_tokens {
-                        t.context_limit_tokens = lim;
+                    if context_limit_tokens.is_some() {
+                        entry.context_limit_tokens = context_limit_tokens;
                     }
-                    let clone = t.clone();
-                    let _ = self.db.upsert_thread(&clone);
+                } else {
+                    self.apply_daemon_status_update(
+                        &thread_id,
+                        DeferredDaemonStatus {
+                            active_context_tokens_est,
+                            last_input_tokens,
+                            last_turn_input_tokens,
+                            context_limit_tokens,
+                        },
+                    );
                 }
             }
             HarnessUiDelta::MarkdownChunk {
@@ -1582,8 +1654,19 @@ impl DesktopStore {
                 });
             }
             HarnessUiDelta::Notice { kind, message } => {
-                if kind == "compact_noop" || kind == "error:compact_failed" {
-                    self.compaction_in_flight = None;
+                if (kind == "compact_noop" || kind == "error:compact_failed")
+                    && let Some(tid) = self.compaction_in_flight.take()
+                {
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+                        && t.pending_compaction_request_id.is_some()
+                    {
+                        t.pending_compaction_request_id = None;
+                        let clone = t.clone();
+                        let _ = self.db.upsert_thread(&clone);
+                    }
+                    if let Some(deferred) = self.deferred_daemon_status.remove(&tid) {
+                        self.apply_daemon_status_update(&tid, deferred);
+                    }
                 }
                 let level = if kind.starts_with("error") {
                     ToastLevel::Error
@@ -1602,7 +1685,9 @@ impl DesktopStore {
                 thread_id,
                 turn_id,
                 tokens_in,
+                is_historical,
             } => {
+                let mut matched_turn = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -1614,6 +1699,7 @@ impl DesktopStore {
                         } = item
                             && *id == turn_id
                         {
+                            matched_turn = true;
                             *is_streaming = false;
                             if tokens_in > 0 {
                                 *t_in = tokens_in;
@@ -1633,38 +1719,55 @@ impl DesktopStore {
                     }
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                    t.status = SessionStatus::Completed;
-                    t.last_activity_ms = Utc::now().timestamp_millis();
-                    if tokens_in > 0 {
+                    let mut changed = !is_historical || matched_turn;
+                    if !is_historical {
+                        t.status = SessionStatus::Completed;
+                        t.last_activity_ms = Utc::now().timestamp_millis();
+                        if tokens_in > 0 {
+                            t.last_input_tokens = Some(tokens_in);
+                        }
+                    } else if tokens_in > 0 && t.last_input_tokens.is_none() {
                         t.last_input_tokens = Some(tokens_in);
+                        changed = true;
                     }
-                    let thread_clone = t.clone();
-                    let items_slice = self
-                        .timelines
-                        .get(&thread_id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let _ = self.db.commit_thread_and_timeline(&thread_clone, items_slice);
-                } else if let Some(items) = self.timelines.get(&thread_id) {
+                    if changed {
+                        let thread_clone = t.clone();
+                        let items_slice = self
+                            .timelines
+                            .get(&thread_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let _ = self.db.commit_thread_and_timeline(&thread_clone, items_slice);
+                    }
+                } else if !is_historical
+                    && let Some(items) = self.timelines.get(&thread_id)
+                {
                     let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
             }
             HarnessUiDelta::CompactionRecorded {
                 thread_id,
                 checkpoint_event_id,
+                request_id,
                 summary,
                 kept_messages_count,
                 active_context_tokens_est,
+                is_historical,
             } => {
-                if self.compaction_in_flight.as_deref() == Some(thread_id.as_str()) {
+                if !is_historical
+                    && self.compaction_in_flight.as_deref() == Some(thread_id.as_str())
+                {
                     self.compaction_in_flight = None;
                 }
                 let locale = self.active_locale();
-                let before_est = self
-                    .threads
-                    .iter()
-                    .find(|t| t.id == thread_id)
-                    .and_then(|t| t.active_context_tokens_est);
+                let before_est = if is_historical {
+                    None
+                } else {
+                    self.threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .and_then(|t| t.active_context_tokens_est)
+                };
                 let prev_thread = self.threads.iter().find(|t| t.id == thread_id).cloned();
                 let prev_timeline = self.timelines.get(&thread_id).cloned();
                 let card = TimelineItem::ContextCompaction {
@@ -1678,14 +1781,27 @@ impl DesktopStore {
                     timestamp: Utc::now().format("%H:%M").to_string(),
                     expanded: false,
                 };
+                let card_for_retry = card.clone();
                 let items = self.timelines.entry(thread_id.clone()).or_default();
                 let inserted_new = Self::upsert_compaction_card_in_slice(items, card);
                 let persist_res = if let Some(t) =
                     self.threads.iter_mut().find(|t| t.id == thread_id)
                 {
-                    t.active_context_tokens_est = Some(active_context_tokens_est);
-                    t.updated_at = "just now".to_string();
-                    t.last_activity_ms = Utc::now().timestamp_millis();
+                    // Historical replay populates missing timeline cards without rewinding newer
+                    // authoritative Welcome / StatusUpdate context token estimates.
+                    if !is_historical || t.active_context_tokens_est.is_none() {
+                        t.active_context_tokens_est = Some(active_context_tokens_est);
+                    }
+                    if !is_historical {
+                        if request_id.is_none() || t.pending_compaction_request_id == request_id {
+                            t.pending_compaction_request_id = None;
+                        }
+                        t.updated_at = "just now".to_string();
+                        t.last_activity_ms = Utc::now().timestamp_millis();
+                    } else if request_id.is_some() && t.pending_compaction_request_id == request_id
+                    {
+                        t.pending_compaction_request_id = None;
+                    }
                     let clone = t.clone();
                     let items_slice = self
                         .timelines
@@ -1713,6 +1829,9 @@ impl DesktopStore {
                     ) {
                         *t = prev;
                     }
+                    self.unpersisted_compaction_projections
+                        .insert(thread_id.clone(), card_for_retry);
+                    self.deferred_daemon_status.remove(&thread_id);
                     self.push_toast(
                         ToastLevel::Error,
                         tr(
@@ -1723,7 +1842,11 @@ impl DesktopStore {
                         Some(err.to_string()),
                     );
                 } else {
-                    if inserted_new {
+                    self.unpersisted_compaction_projections.remove(&thread_id);
+                    if let Some(deferred) = self.deferred_daemon_status.remove(&thread_id) {
+                        self.apply_daemon_status_update(&thread_id, deferred);
+                    }
+                    if !is_historical && inserted_new {
                         self.push_toast(
                             ToastLevel::Success,
                             tr(
@@ -1741,7 +1864,11 @@ impl DesktopStore {
                 }
             }
             HarnessUiDelta::Disconnected { reason } => {
+                // Clear transient transport state but retain `pending_compaction_request_id`
+                // (outcome is unconfirmed) and `unpersisted_compaction_projections` (so reconnect
+                // commits or blocks atomically).
                 self.compaction_in_flight = None;
+                self.deferred_daemon_status.clear();
                 self.push_toast(ToastLevel::Warning, "Harness Disconnected", Some(reason));
             }
         }
@@ -2173,10 +2300,19 @@ impl DesktopStore {
         if let Some(turn_in) = proj.last_turn_input_tokens {
             next_thread.last_turn_input_tokens = Some(turn_in);
         }
+        if let Some(ref pending_req) = next_thread.pending_compaction_request_id
+            && proj
+                .compactions
+                .iter()
+                .any(|c| c.request_id.as_deref() == Some(pending_req.as_str()))
+        {
+            next_thread.pending_compaction_request_id = None;
+        }
 
         let timeline_changed = next_timeline != prev_timeline;
         let thread_changed = next_thread != prev_thread;
         if !timeline_changed && !thread_changed {
+            self.unpersisted_compaction_projections.remove(thread_id);
             return false;
         }
 
@@ -2188,6 +2324,7 @@ impl DesktopStore {
             );
             return false;
         }
+        self.unpersisted_compaction_projections.remove(thread_id);
         self.timelines.insert(thread_id.to_owned(), next_timeline);
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             *t = next_thread;
@@ -2231,7 +2368,7 @@ impl DesktopStore {
     pub(crate) fn apply_compaction_outcome(
         &mut self,
         tid: &str,
-        res: Result<HarnessCompactOutcome, String>,
+        res: Result<HarnessCompactOutcome, CompactionInvokeError>,
     ) {
         self.compaction_in_flight = None;
         let locale = self.active_locale();
@@ -2263,6 +2400,7 @@ impl DesktopStore {
                 let inserted_new = Self::upsert_compaction_card_in_slice(items, card);
                 let persist_res = if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
                     t.active_context_tokens_est = Some(out.after_estimated_tokens);
+                    t.pending_compaction_request_id = None;
                     t.updated_at = "just now".to_string();
                     t.last_activity_ms = Utc::now().timestamp_millis();
                     let clone = t.clone();
@@ -2297,6 +2435,7 @@ impl DesktopStore {
                         Some(err.to_string()),
                     );
                 } else {
+                    self.unpersisted_compaction_projections.remove(tid);
                     if inserted_new {
                         self.push_toast(
                             ToastLevel::Success,
@@ -2323,6 +2462,13 @@ impl DesktopStore {
                 }
             }
             Ok(out) => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+                    && t.pending_compaction_request_id.is_some()
+                {
+                    t.pending_compaction_request_id = None;
+                    let clone = t.clone();
+                    let _ = self.db.upsert_thread(&clone);
+                }
                 self.push_toast(
                     ToastLevel::Warning,
                     out.reason.unwrap_or_else(|| {
@@ -2332,10 +2478,56 @@ impl DesktopStore {
                     None,
                 );
             }
-            Err(err) => {
+            Err(CompactionInvokeError::DefinitiveRejection(err)) => {
+                let pending_req = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .and_then(|t| t.pending_compaction_request_id.clone());
+                let session_dir = self.thread_session_dir(tid);
+                if let Some(ref req) = pending_req
+                    && let Some(proj) =
+                        read_session_lineage_projection(&self.runtime, &session_dir)
+                    && proj
+                        .compactions
+                        .iter()
+                        .any(|c| c.request_id.as_deref() == Some(req.as_str()))
+                {
+                    self.reconcile_thread_projection_from_session_dir(tid, &session_dir);
+                    self.push_toast(
+                        ToastLevel::Info,
+                        tr(
+                            locale,
+                            "Recovered committed compaction from runtime log",
+                            "已从运行时日志同步此前提交的上下文压缩",
+                        ),
+                        None,
+                    );
+                    return;
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+                    && t.pending_compaction_request_id.is_some()
+                {
+                    t.pending_compaction_request_id = None;
+                    let clone = t.clone();
+                    let _ = self.db.upsert_thread(&clone);
+                }
                 self.push_toast(
                     ToastLevel::Error,
                     tr(locale, "Context compaction failed", "上下文压缩失败"),
+                    Some(err),
+                );
+            }
+            Err(CompactionInvokeError::UnknownOutcome(err)) => {
+                // Outcome could not be confirmed (e.g. lost stdout, signal kill, channel drop);
+                // retain `pending_compaction_request_id` so retry/reopen reconciles idempotently.
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Context compaction outcome unconfirmed; retry /compact to reconcile safely",
+                        "上下文压缩结果未确认，重试 /compact 将复用请求 ID 安全对账",
+                    ),
                     Some(err),
                 );
             }
@@ -2365,14 +2557,35 @@ impl AppState {
             return;
         }
 
-        let request_id = format!("compact-req-{}", Uuid::new_v4());
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let existing_pending = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.pending_compaction_request_id.clone());
+
         if let Some(bridge) = self.store.active_harness_bridge.clone() {
-            let active_tid = self.store.active_thread_id.clone();
-            if let Some(tid) = active_tid.clone() {
-                self.store.compaction_in_flight = Some(tid);
+            let request_id = existing_pending
+                .clone()
+                .unwrap_or_else(|| format!("compact-req-{}", Uuid::new_v4()));
+            if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid) {
+                t.pending_compaction_request_id = Some(request_id.clone());
+                let clone = t.clone();
+                let _ = self.store.db.upsert_thread(&clone);
             }
+            self.store.compaction_in_flight = Some(tid.clone());
             if let Err(err) = bridge.compact(target_tokens, Some(request_id)) {
                 self.store.compaction_in_flight = None;
+                if existing_pending.is_none()
+                    && let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid)
+                {
+                    t.pending_compaction_request_id = None;
+                    let clone = t.clone();
+                    let _ = self.store.db.upsert_thread(&clone);
+                }
                 self.store.push_toast(
                     ToastLevel::Error,
                     tr(
@@ -2387,13 +2600,60 @@ impl AppState {
             return;
         }
 
-        let Some(tid) = self.store.active_thread_id.clone() else {
-            return;
-        };
         let Some(session_dir) = self.store.active_thread_session_dir() else {
             return;
         };
-        let Some(harness_bin) = find_qioqio_harness_bin() else {
+        if let Some(ref pending_req) = existing_pending
+            && let Some(proj) =
+                read_session_lineage_projection(&self.store.runtime, &session_dir)
+            && proj
+                .compactions
+                .iter()
+                .any(|c| c.request_id.as_deref() == Some(pending_req.as_str()))
+        {
+            self.store
+                .reconcile_thread_projection_from_session_dir(&tid, &session_dir);
+            let cleared = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .is_some_and(|t| t.pending_compaction_request_id.is_none());
+            if cleared {
+                self.store.push_toast(
+                    ToastLevel::Success,
+                    tr(
+                        locale,
+                        "Synced previously committed compaction without duplicating checkpoint",
+                        "已同步此前提交的上下文压缩，未重复追加检查点",
+                    ),
+                    None,
+                );
+            } else {
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Runtime compaction committed, but saving Desktop view failed; reopen or retry to resync",
+                        "运行时压缩已提交，但保存桌面视图失败；重开会话或重试后将自动同步",
+                    ),
+                    None,
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let harness_bin = self
+            .store
+            .live_turn_env_overrides
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "QIOQIO_HARNESS_BIN")
+            .map(|(_, v)| std::path::PathBuf::from(v.trim()))
+            .filter(|p| p.is_file())
+            .or_else(find_qioqio_harness_bin);
+        let Some(harness_bin) = harness_bin else {
             self.store.push_toast(
                 ToastLevel::Warning,
                 tr(
@@ -2412,6 +2672,15 @@ impl AppState {
             scratch
         });
 
+        let request_id =
+            existing_pending.unwrap_or_else(|| format!("compact-req-{}", Uuid::new_v4()));
+        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid) {
+            t.pending_compaction_request_id = Some(request_id.clone());
+            let clone = t.clone();
+            let _ = self.store.db.upsert_thread(&clone);
+        }
+
+        let extra_env = self.store.live_turn_env_overrides.clone();
         self.store.compaction_in_flight = Some(tid.clone());
         let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2422,23 +2691,17 @@ impl AppState {
                 &workdir,
                 target_tokens,
                 Some(request_id.as_str()),
+                &extra_env,
             ));
         });
 
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let Ok(res) = rx.await else {
-                let _ = weak.update(cx, |this, cx| {
-                    this.store.compaction_in_flight = None;
-                    if this.store.active_thread_id.as_deref() == Some(tid.as_str())
-                        && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
-                    {
-                        this.submit_prompt_and_stream(next_prompt, cx);
-                        return;
-                    }
-                    cx.notify();
-                });
-                return;
+            let res = match rx.await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(CompactionInvokeError::UnknownOutcome(
+                    "compaction worker dropped before reporting result".to_owned(),
+                )),
             };
             let _ = weak.update(cx, |this, cx| {
                 this.store.apply_compaction_outcome(&tid, res);
