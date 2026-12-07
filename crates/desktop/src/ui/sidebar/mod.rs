@@ -764,7 +764,7 @@ pub fn render_sidebar(
                         v_flex()
                             .id("sb-group-pinned")
                             .pt_1()
-                            .gap_0p5()
+                            .gap_1()
                             .child(render_collapsible_group_header(
                                 "sb-pinned-toggle",
                                 t(locale, UiText::SidebarGroupPinned),
@@ -789,27 +789,34 @@ pub fn render_sidebar(
                                             .child(t(locale, UiText::SidebarPinHint)),
                                     )
                                 })
-                                .children(pinned_threads.iter().map(|thread| {
-                                    render_orca_thread_row(
-                                        app_state,
-                                        thread,
-                                        store.thread_agent_backend(&thread.id),
-                                        find_project(&projects, &thread.project_id),
-                                        active_thread_id.as_deref() == Some(thread.id.as_str()),
-                                        show_project_subtitle,
-                                        "pinned",
-                                        density,
-                                        locale,
-                                        palette,
+                                .when(!pinned_threads.is_empty(), |g| {
+                                    g.child(
+                                        v_flex()
+                                            .gap_2()
+                                            .children(pinned_threads.iter().map(|thread| {
+                                                render_orca_thread_row(
+                                                    app_state,
+                                                    thread,
+                                                    store.thread_agent_backend(&thread.id),
+                                                    find_project(&projects, &thread.project_id),
+                                                    active_thread_id.as_deref()
+                                                        == Some(thread.id.as_str()),
+                                                    show_project_subtitle,
+                                                    "pinned",
+                                                    density,
+                                                    locale,
+                                                    palette,
+                                                )
+                                            })),
                                     )
-                                }))
+                                })
                             }),
                     )
                     .child(
                         v_flex()
                             .id("sb-group-recent")
-                            .pt_2()
-                            .gap_0p5()
+                            .pt_3()
+                            .gap_1()
                             .child(render_collapsible_group_header(
                                 "sb-recent-toggle",
                                 t(locale, UiText::SidebarGroupRecent),
@@ -834,20 +841,27 @@ pub fn render_sidebar(
                                             .child(t(locale, UiText::SidebarNoThreads)),
                                     )
                                 })
-                                .children(recent_threads.iter().map(|thread| {
-                                    render_orca_thread_row(
-                                        app_state,
-                                        thread,
-                                        store.thread_agent_backend(&thread.id),
-                                        find_project(&projects, &thread.project_id),
-                                        active_thread_id.as_deref() == Some(thread.id.as_str()),
-                                        show_project_subtitle,
-                                        "recent",
-                                        density,
-                                        locale,
-                                        palette,
+                                .when(!recent_threads.is_empty(), |g| {
+                                    g.child(
+                                        v_flex()
+                                            .gap_2()
+                                            .children(recent_threads.iter().map(|thread| {
+                                                render_orca_thread_row(
+                                                    app_state,
+                                                    thread,
+                                                    store.thread_agent_backend(&thread.id),
+                                                    find_project(&projects, &thread.project_id),
+                                                    active_thread_id.as_deref()
+                                                        == Some(thread.id.as_str()),
+                                                    show_project_subtitle,
+                                                    "recent",
+                                                    density,
+                                                    locale,
+                                                    palette,
+                                                )
+                                            })),
                                     )
-                                }))
+                                })
                             }),
                     )
                 }),

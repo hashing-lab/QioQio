@@ -138,10 +138,10 @@ pub(super) fn render_orca_thread_row(
     let prefix_owned = prefix.to_string();
 
     let base_row_h = match (density, show_project_subtitle) {
-        (UiDensity::Comfortable, true) => 42.0,
-        (UiDensity::Compact, true) => 36.0,
-        (UiDensity::Comfortable, false) => 34.0,
-        (UiDensity::Compact, false) => 30.0,
+        (UiDensity::Comfortable, true) => 46.0,
+        (UiDensity::Compact, true) => 38.0,
+        (UiDensity::Comfortable, false) => 36.0,
+        (UiDensity::Compact, false) => 32.0,
     };
     let row_scale = 1.0 + (palette.ui_scale - (16.0 / 14.0)).max(0.0) * 0.95;
     let row_h = (base_row_h * row_scale).round();
@@ -335,7 +335,7 @@ pub(super) fn render_orca_thread_row(
         .h(px(row_h))
         .overflow_hidden()
         .px(px(8.0))
-        .py(px(3.0))
+        .py(px(5.0))
         .gap_1p5()
         .items_center()
         .rounded(px(6.0))
@@ -372,6 +372,7 @@ pub(super) fn render_orca_thread_row(
                 .min_w_0()
                 .overflow_hidden()
                 .justify_center()
+                .gap(px(2.0))
                 .child(
                     div()
                         .w_full()
