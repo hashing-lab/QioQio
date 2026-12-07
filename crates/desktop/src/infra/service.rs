@@ -690,14 +690,37 @@ pub fn find_tool_binary(bin: &str) -> Option<PathBuf> {
     ];
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home);
-        extra_dirs.push(home_path.join(".local/bin"));
-        extra_dirs.push(home_path.join(".cargo/bin"));
+        if let Some(preferred_nvm) = crate::state::live_turn::resolve_preferred_nvm_bin(&home_path) {
+            extra_dirs.push(preferred_nvm);
+        }
         let nvm_versions = home_path.join(".nvm/versions/node");
         if let Ok(entries) = std::fs::read_dir(nvm_versions) {
-            for entry in entries.flatten() {
-                extra_dirs.push(entry.path().join("bin"));
+            struct NvmCandidate {
+                ver: Option<(u64, u64, u64)>,
+                name: String,
+                bin_dir: PathBuf,
+            }
+            let mut nvm_bins: Vec<NvmCandidate> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let bin_dir = entry.path().join("bin");
+                    if !bin_dir.is_dir() {
+                        return None;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let ver = crate::state::live_turn::parse_node_semver(&name);
+                    Some(NvmCandidate { ver, name, bin_dir })
+                })
+                .collect();
+            nvm_bins.sort_by(|a, b| b.ver.cmp(&a.ver).then_with(|| b.name.cmp(&a.name)));
+            for candidate in nvm_bins {
+                if !extra_dirs.contains(&candidate.bin_dir) {
+                    extra_dirs.push(candidate.bin_dir);
+                }
             }
         }
+        extra_dirs.push(home_path.join(".local/bin"));
+        extra_dirs.push(home_path.join(".cargo/bin"));
     }
     extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
     extra_dirs.push(PathBuf::from("/usr/local/bin"));

@@ -262,7 +262,7 @@ pub fn render_sidebar(
                             .child(
                                 icon_button(
                                     "sb-collapse",
-                                    LucideIcon::PanelLeftClose,
+                                    LucideIcon::PanelLeft,
                                     ControlSize::Compact,
                                     palette,
                                 )

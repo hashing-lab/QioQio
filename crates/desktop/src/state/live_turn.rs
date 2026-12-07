@@ -409,43 +409,102 @@ impl LiveTurnHandle {
     }
 }
 
-/// Builds a macOS/Linux GUI-safe `PATH` that preserves the existing `PATH` while appending
-/// standard user/Homebrew/Cargo/nvm binary locations that macOS Finder/Dock launches omit.
+/// Parses a Node.js version directory/alias string like `"v24.22.2"` or `"24.22.2"` into `(major, minor, patch)`.
 #[must_use]
-pub fn enriched_gui_path() -> String {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        dirs.push(parent.to_path_buf());
+pub fn parse_node_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts
+        .next()
+        .unwrap_or("0")
+        .split(['-', '+'])
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    Some((major, minor, patch))
+}
+
+/// Resolves the preferred nvm `bin` directory under `home/.nvm`:
+/// 1. Honors `home/.nvm/alias/default` when it points to an installed `versions/node/<ver>/bin`.
+/// 2. Falls back to the highest semver under `home/.nvm/versions/node/*/bin`.
+#[must_use]
+pub fn resolve_preferred_nvm_bin(home: &Path) -> Option<PathBuf> {
+    let nvm_nodes = home.join(".nvm/versions/node");
+    if let Ok(default_raw) = std::fs::read_to_string(home.join(".nvm/alias/default")) {
+        let alias = default_raw.trim();
+        if !alias.is_empty() {
+            let normalized = if alias.starts_with('v') {
+                alias.to_owned()
+            } else if alias.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                format!("v{alias}")
+            } else {
+                alias.to_owned()
+            };
+            for candidate_name in [alias, normalized.as_str()] {
+                let candidate_bin = nvm_nodes.join(candidate_name).join("bin");
+                if candidate_bin.is_dir() {
+                    return Some(candidate_bin);
+                }
+            }
+        }
     }
-    if let Ok(existing) = std::env::var("PATH") {
-        for p in std::env::split_paths(&existing) {
+    let entries = std::fs::read_dir(&nvm_nodes).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let bin_dir = entry.path().join("bin");
+            if !bin_dir.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ver = parse_node_semver(&name);
+            Some((ver, name, bin_dir))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, _, bin_dir)| bin_dir)
+}
+
+/// Pure helper constructing a GUI-safe `PATH` where an active/preferred nvm Node `bin` directory
+/// is placed ahead of `~/.local/bin` so stale user-local `node` binaries do not shadow nvm.
+#[must_use]
+pub fn build_enriched_gui_path(
+    exe_dir: Option<PathBuf>,
+    existing_path: Option<&str>,
+    home: Option<&Path>,
+) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = exe_dir {
+        dirs.push(parent);
+    }
+    if let Some(existing) = existing_path {
+        for p in std::env::split_paths(existing) {
             if !p.as_os_str().is_empty() && !dirs.contains(&p) {
                 dirs.push(p);
             }
         }
     }
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
-    if let Some(ref h) = home {
+    let has_nvm_in_path = dirs
+        .iter()
+        .any(|p| p.to_string_lossy().contains(".nvm/versions/node/"));
+    let nvm_bin = home.and_then(resolve_preferred_nvm_bin);
+    if !has_nvm_in_path && let Some(nvm) = nvm_bin {
+        if let Some(local_bin) = home.map(|h| h.join(".local/bin"))
+            && let Some(idx) = dirs.iter().position(|p| *p == local_bin)
+        {
+            if !dirs.contains(&nvm) {
+                dirs.insert(idx, nvm);
+            }
+        } else if !dirs.contains(&nvm) {
+            dirs.push(nvm);
+        }
+    }
+    if let Some(h) = home {
         for rel in [".cargo/bin", ".local/bin", ".npm-global/bin"] {
             let p = h.join(rel);
             if p.is_dir() && !dirs.contains(&p) {
                 dirs.push(p);
-            }
-        }
-        let nvm_dir = h.join(".nvm/versions/node");
-        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
-            let mut node_bins: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("bin"))
-                .filter(|p| p.is_dir())
-                .collect();
-            node_bins.sort();
-            if let Some(latest) = node_bins.pop()
-                && !dirs.contains(&latest)
-            {
-                dirs.push(latest);
             }
         }
     }
@@ -457,7 +516,19 @@ pub fn enriched_gui_path() -> String {
     }
     std::env::join_paths(dirs)
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_default())
+        .unwrap_or_else(|_| existing_path.unwrap_or_default().to_owned())
+}
+
+/// Builds a macOS/Linux GUI-safe `PATH` that preserves the existing `PATH` while appending
+/// standard user/Homebrew/Cargo/nvm binary locations that macOS Finder/Dock launches omit.
+#[must_use]
+pub fn enriched_gui_path() -> String {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let existing = std::env::var("PATH").ok();
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    build_enriched_gui_path(exe_dir, existing.as_deref(), home.as_deref())
 }
 
 /// Locates the `qioqio-harness` CLI binary (`QIOQIO_HARNESS_BIN` > sibling of current exe >

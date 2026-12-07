@@ -156,11 +156,11 @@ impl DesktopStore {
             .and_then(|files| files.first())
             .map(|f| f.id.clone());
 
-        let right_dock_open = config.dev_panel_open_on_start || snapshot.open_diff_panel;
-        let right_dock_tab = if snapshot.open_diff_panel {
-            RightDockTab::Diff
-        } else {
+        let right_dock_open = config.dev_panel_open_on_start;
+        let right_dock_tab = if config.dev_panel_open_on_start {
             RightDockTab::DevPanel
+        } else {
+            RightDockTab::Files
         };
 
         tracing::info!(

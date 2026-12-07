@@ -9,7 +9,9 @@ mod ui_harness;
 
 use gpui_kit::{ElementId, TestAppContext, px, size};
 
-use qioqio_desktop::domain::{PresetId, ReasoningEffort, TimelineItem, ToastLevel, WorkMode};
+use qioqio_desktop::domain::{
+    PresetId, ReasoningEffort, RightDockTab, TimelineItem, ToastLevel, WorkMode,
+};
 use qioqio_desktop::i18n::{LanguagePreference, Locale};
 use qioqio_desktop::infra::config::{CODE_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT};
 use qioqio_desktop::infra::env_check::{DetectedCredentialKind, DetectedLocalCredential};
@@ -466,7 +468,7 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
 /// 3. Sidebar search toggle reveals search input and unified font size presets (`14 / 16 / 18 / 20`) apply cleanly
 #[gpui_kit::test]
 fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
-    use qioqio_desktop::domain::{RightDockTab, ThemePreference};
+    use qioqio_desktop::domain::ThemePreference;
     use qioqio_desktop::i18n::Locale;
 
     let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
@@ -2136,12 +2138,15 @@ fn ui_code_font_reset_tooltip_matches_default_13_5(cx: &mut TestAppContext) {
 }
 
 /// Verifies mode-aware Toast placement:
-/// - In `Workspace`, `toast-stack` sits top-right above `cmp-card` (zero Composer occlusion).
+/// - In `Workspace` (even with `right_dock_open = true`), `toast-stack` sits top-center of the
+///   chat pane: clear of `title-bar`, clear of right-dock header tabs, and strictly above `cmp-card`.
 /// - In `Settings`, `toast-stack` anchors bottom-right completely clear of top subtabs & header.
 #[gpui_kit::test]
 fn ui_toast_placement_non_occlusion_workspace_and_settings(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
     ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
         s.clear_toasts();
         s.push_toast(
             ToastLevel::Info,
@@ -2151,11 +2156,25 @@ fn ui_toast_placement_non_occlusion_workspace_and_settings(cx: &mut TestAppConte
     });
     let ws_toast = ui.bounds(cx, "toast-stack");
     let card = ui.bounds(cx, "cmp-card");
-    let ws_toast_bottom = f32::from(ws_toast.origin.y) + f32::from(ws_toast.size.height);
+    let title_bar = ui.bounds(cx, "title-bar");
+    let dock_files_tab = ui.bounds(cx, "dock-tab-files");
+    let ws_toast_top = f32::from(ws_toast.origin.y);
+    let ws_toast_bottom = ws_toast_top + f32::from(ws_toast.size.height);
+    let ws_toast_right = f32::from(ws_toast.origin.x) + f32::from(ws_toast.size.width);
     let card_top = f32::from(card.origin.y);
+    let title_bar_bottom = f32::from(title_bar.origin.y) + f32::from(title_bar.size.height);
+    let dock_files_tab_left = f32::from(dock_files_tab.origin.x);
     assert!(
         ws_toast_bottom <= card_top + 1.0,
         "workspace toast bottom ({ws_toast_bottom}) must not overlap cmp-card top ({card_top})"
+    );
+    assert!(
+        ws_toast_top >= title_bar_bottom,
+        "workspace toast top ({ws_toast_top}) must sit below title-bar bottom ({title_bar_bottom})"
+    );
+    assert!(
+        ws_toast_right <= dock_files_tab_left + 1.0,
+        "workspace toast right ({ws_toast_right}) must stay left of right-dock tabs ({dock_files_tab_left})"
     );
 
     ui.navigate_rail(cx, PrimaryMode::Settings);
@@ -2170,7 +2189,8 @@ fn ui_toast_placement_non_occlusion_workspace_and_settings(cx: &mut TestAppConte
 }
 
 /// Regression: 4 long multi-line toasts in compact `1024×680` Workspace at `20px` font must stay
-/// strictly above `cmp-card` (never overlapping Stop / Model / Send) while keeping Error visible.
+/// strictly above `cmp-card` (never overlapping Stop / Model / Send) and below `title-bar` while
+/// keeping Error visible.
 #[gpui_kit::test]
 fn ui_four_long_toasts_1024x680_20px_never_overlap_composer_and_keep_errors_visible(
     cx: &mut TestAppContext,
@@ -2194,11 +2214,18 @@ fn ui_four_long_toasts_1024x680_20px_never_overlap_composer_and_keep_errors_visi
 
     let toast_bounds = ui.bounds(cx, "toast-stack");
     let card_bounds = ui.bounds(cx, "cmp-card");
-    let toast_bottom = f32::from(toast_bounds.origin.y) + f32::from(toast_bounds.size.height);
+    let title_bar = ui.bounds(cx, "title-bar");
+    let toast_top = f32::from(toast_bounds.origin.y);
+    let toast_bottom = toast_top + f32::from(toast_bounds.size.height);
     let card_top = f32::from(card_bounds.origin.y);
+    let title_bar_bottom = f32::from(title_bar.origin.y) + f32::from(title_bar.size.height);
     assert!(
         toast_bottom <= card_top + 1.0,
         "4 long toasts at 1024x680/20px must not overlap cmp-card: toast_bottom={toast_bottom}, card_top={card_top}"
+    );
+    assert!(
+        toast_top >= title_bar_bottom,
+        "4 long toasts at 1024x680/20px must sit below title bar: toast_top={toast_top}, title_bar_bottom={title_bar_bottom}"
     );
 }
 
@@ -2298,6 +2325,13 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
                 assert!(
                     term_right <= min_left + 0.5,
                     "{vw}x{vh} sb={sidebar_open}: hdr-term right ({term_right}) overlapped minimize left ({min_left})"
+                );
+                let right_dock_btn = ui.bounds(cx, "hdr-toggle-right-dock");
+                let right_dock_right =
+                    f32::from(right_dock_btn.origin.x) + f32::from(right_dock_btn.size.width);
+                assert!(
+                    right_dock_right <= min_left + 0.5,
+                    "{vw}x{vh} sb={sidebar_open}: hdr-toggle-right-dock right ({right_dock_right}) overlapped minimize left ({min_left})"
                 );
             }
         }
@@ -2423,5 +2457,48 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
                 "{mode:?} 2200px sb={sidebar_open}: close right ({close_right}) exceeded bar ({bar_right})"
             );
         }
+    }
+}
+
+/// Verifies that the right sidebar is closed by default on startup (with `Files` as default tab)
+/// and that both the right-sidebar (`PanelRight`) and left-sidebar (`PanelLeft`) toggles work cleanly.
+#[gpui_kit::test]
+fn ui_right_sidebar_closed_by_default_and_panel_toggles_work(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+
+    assert_eq!(
+        ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab, s.sidebar_open)),
+        (false, RightDockTab::Files, true)
+    );
+    ui.assert_absent(cx, "dock-tab-files");
+    ui.assert_visible(cx, "hdr-toggle-right-dock");
+
+    // Toggle right sidebar open via PanelRight button
+    ui.click(cx, "hdr-toggle-right-dock");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab)),
+        (true, RightDockTab::Files)
+    );
+    ui.assert_visible(cx, "dock-tab-files");
+
+    // Toggle right sidebar closed via PanelRight button
+    ui.click(cx, "hdr-toggle-right-dock");
+    assert!(!ui.store_read(cx, |s| s.right_dock_open));
+    ui.assert_absent(cx, "dock-tab-files");
+
+    // Toggle left sidebar closed & open via PanelLeft buttons
+    if cfg!(target_os = "macos") {
+        ui.assert_visible(cx, "hdr-toggle-sb");
+        ui.click(cx, "hdr-toggle-sb");
+        assert!(!ui.store_read(cx, |s| s.sidebar_open));
+        ui.click(cx, "hdr-toggle-sb");
+        assert!(ui.store_read(cx, |s| s.sidebar_open));
+    } else {
+        ui.assert_visible(cx, "sb-collapse");
+        ui.click(cx, "sb-collapse");
+        assert!(!ui.store_read(cx, |s| s.sidebar_open));
+        ui.assert_visible(cx, "hdr-open-sb");
+        ui.click(cx, "hdr-open-sb");
+        assert!(ui.store_read(cx, |s| s.sidebar_open));
     }
 }

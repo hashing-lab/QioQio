@@ -53,6 +53,22 @@ pub(super) struct RunResultSlot {
     pub(super) cancelled: bool,
     pub(super) error: Option<String>,
     pub(super) prompt_usage: Option<TokenUsage>,
+    pub(super) stderr_tail: Vec<String>,
+}
+
+impl RunResultSlot {
+    const MAX_STDERR_LINES: usize = 12;
+
+    pub(super) fn push_stderr_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.stderr_tail.len() >= Self::MAX_STDERR_LINES {
+            self.stderr_tail.remove(0);
+        }
+        self.stderr_tail.push(trimmed.to_owned());
+    }
 }
 
 pub(super) fn parse_acp_meta_usage(meta: Option<&serde_json::Map<String, Value>>) -> Option<TokenUsage> {

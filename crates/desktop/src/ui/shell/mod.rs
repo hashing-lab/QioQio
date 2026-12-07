@@ -1431,12 +1431,31 @@ impl Render for DesktopShell {
                     cx,
                 ))
             })
-            // Mode-aware Floating Toast Stack (top-right in Workspace, bottom-right on Settings/Secondary views)
+            // Mode-aware Floating Toast Stack (top-center of chat pane in Workspace, bottom-right on Secondary views)
             .when(!toasts.is_empty(), |this| {
+                let win_insets = gpui_kit::component::window_paddings(window);
+                let content_w = f32::from(window.viewport_size().width)
+                    - f32::from(win_insets.left)
+                    - f32::from(win_insets.right);
+                let left_chrome_w = if sidebar_open { 264.0 } else { 0.0 };
+                let right_chrome_w = if primary_mode == PrimaryMode::Workspace {
+                    if approvals_drawer_open {
+                        380.0
+                    } else if right_dock_open {
+                        410.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let chat_w = (content_w - left_chrome_w - right_chrome_w).max(320.0);
+                let ws_toast_left = left_chrome_w + ((chat_w - 320.0) * 0.5).max(8.0);
                 this.child(render_toast_stack(
                     &self.app_state,
                     toasts,
                     primary_mode,
+                    Some(ws_toast_left),
                     &palette,
                     cx,
                 ))

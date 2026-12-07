@@ -20,7 +20,7 @@ use crate::ui::window_drag::use_unified_top_titlebar;
 
 /// Minimalist 44px Orca-inspired top TitleBar:
 /// Left: `[Folder] Project / Thread` + muted branch badge
-/// Right: 3 quiet engineering panel toggles (`Files`, `Diff`, `Terminal`) + conditional pending HITL indicator
+/// Right: 4 quiet engineering panel toggles (`Files`, `Diff`, `Terminal`, `Right Sidebar`) + conditional pending HITL indicator
 pub fn render_chat_header(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
@@ -73,6 +73,11 @@ pub fn render_chat_header(
     let term_tip = format!("{} ({mod_key}J)", t(locale, UiText::HeaderTerminal));
 
     let right_dock_open = store.right_dock_open;
+    let right_dock_tip = if right_dock_open {
+        tr(locale, "Hide Right Sidebar", "隐藏右侧栏")
+    } else {
+        tr(locale, "Show Right Sidebar", "显示右侧栏")
+    };
     let files_open = right_dock_open && store.right_dock_tab == RightDockTab::Files;
     let diff_open = right_dock_open && store.right_dock_tab == RightDockTab::Diff;
     let terminal_open = store.terminal_open;
@@ -118,6 +123,7 @@ pub fn render_chat_header(
     let st_files = app_state.clone();
     let st_diff = app_state.clone();
     let st_term = app_state.clone();
+    let st_right_dock = app_state.clone();
     let logo_path = brand_logo_path();
 
     TitleBar::new()
@@ -191,14 +197,11 @@ pub fn render_chat_header(
                                             });
                                         })
                                         .child(
-                                            Icon::new(if sidebar_open {
-                                                LucideIcon::PanelLeftClose
-                                            } else {
-                                                LucideIcon::PanelLeftOpen
-                                            })
-                                            .size(palette.icon(15.0))
-                                            .text_color(palette.text_secondary),
-                                        ),
+                                            Icon::new(LucideIcon::PanelLeft)
+                                                .size(palette.icon(15.0))
+                                                .text_color(palette.text_secondary),
+                                        )
+                                        .test_support(),
                                 )
                                 .child(
                                     h_flex()
@@ -272,7 +275,7 @@ pub fn render_chat_header(
                                 this.child(
                                     icon_button(
                                         "hdr-open-sb",
-                                        LucideIcon::PanelLeftOpen,
+                                        LucideIcon::PanelLeft,
                                         ControlSize::Compact,
                                         palette,
                                     )
@@ -627,9 +630,59 @@ pub fn render_chat_header(
                                                 palette.text_muted
                                             }),
                                     )
-                                            .test_support(),
+                                    .test_support(),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("hdr-toggle-right-dock")
+                                    .cursor_pointer()
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if right_dock_open {
+                                        palette.bg_row_active
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(right_dock_tip).build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_right_dock.update(cx, |s, cx| {
+                                            s.store.right_dock_open = !s.store.right_dock_open;
+                                            if s.store.right_dock_open {
+                                                if s.store.right_dock_tab == RightDockTab::DevPanel
+                                                    && !s.store.is_dev_mode()
+                                                {
+                                                    s.store.right_dock_tab = RightDockTab::Files;
+                                                }
+                                                if matches!(
+                                                    s.store.right_dock_tab,
+                                                    RightDockTab::Files | RightDockTab::Diff
+                                                ) {
+                                                    s.refresh_live_git_diff(cx);
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::PanelRight)
+                                            .size(palette.icon(14.5))
+                                            .text_color(if right_dock_open {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_muted
+                                            }),
                                     )
-                                }),
+                                    .test_support(),
+                            )
+                        }),
                         ),
                 ),
         )

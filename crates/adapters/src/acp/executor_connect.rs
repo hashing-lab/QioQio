@@ -55,6 +55,66 @@ pub(super) fn format_acp_error(stage: &str, err: &agent_client_protocol::Error) 
     format!("{stage}: {err}")
 }
 
+/// Appends a bounded diagnostic excerpt from child `stderr` when an opaque ACP RPC
+/// error fails outside `AUTH_REQUIRED` (for example a crashed subprocess masking a
+/// missing Node built-in module or CLI panic behind `"Internal error"`).
+pub(super) fn format_acp_error_with_stderr(
+    stage: &str,
+    err: &agent_client_protocol::Error,
+    stderr_tail: &[String],
+) -> String {
+    let base = format_acp_error(stage, err);
+    if err.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED || stderr_tail.is_empty() {
+        return base;
+    }
+
+    let is_diagnostic = |line: &str| {
+        line.contains("ERR_")
+            || line.contains("Error")
+            || line.contains("Exception")
+            || line.contains("No such")
+            || line.contains("failed")
+            || line.contains("exited")
+    };
+
+    let mut picked: Vec<&str> = Vec::new();
+    for line in stderr_tail {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !is_diagnostic(trimmed) {
+            continue;
+        }
+        if !picked.contains(&trimmed) {
+            picked.push(trimmed);
+        }
+    }
+    if picked.is_empty() {
+        for line in stderr_tail.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !picked.contains(&trimmed) {
+                picked.push(trimmed);
+            }
+        }
+    }
+    if picked.is_empty() {
+        return base;
+    }
+    if picked.len() > 2 {
+        picked = picked[picked.len() - 2..].to_vec();
+    }
+
+    let mut excerpt = picked.join(" | ");
+    const MAX_EXCERPT_CHARS: usize = 260;
+    if excerpt.chars().count() > MAX_EXCERPT_CHARS {
+        let keep = MAX_EXCERPT_CHARS.saturating_sub(1);
+        excerpt = excerpt.chars().take(keep).collect();
+        excerpt.push('…');
+    }
+    if base.contains(&excerpt) {
+        return base;
+    }
+    format!("{base} (stderr: {excerpt})")
+}
+
 /// Extracts a concrete terminal-login command from `authRequired` error data:
 /// the first `type: "terminal"` auth method, preferring the agent-provided
 /// `_meta.terminal-auth` launch spec (`pi-acp --terminal-login` etc.).
@@ -490,7 +550,12 @@ pub(super) async fn run_prompt_turn(
                 }
                 Err(err) => {
                     if let Ok(mut guard) = inner_slot.lock() {
-                        guard.error = Some(format_acp_error("ACP prompt failed", &err));
+                        let stderr_tail = guard.stderr_tail.clone();
+                        guard.error = Some(format_acp_error_with_stderr(
+                            "ACP prompt failed",
+                            &err,
+                            &stderr_tail,
+                        ));
                     }
                 }
             }
@@ -518,6 +583,7 @@ impl AcpAgentAdapter {
     ) -> impl Future<Output = Result<(), agent_client_protocol::Error>> {
         let stderr_tx = stream_tx.clone();
         let stderr_exec_id = executor_id.clone();
+        let stderr_slot = Arc::clone(&result_slot);
         let agent = AcpAgent::new(
             AcpAgentConfig::new(&self.config.command)
                 .args(self.config.args.clone())
@@ -525,6 +591,9 @@ impl AcpAgentAdapter {
         )
         .with_debug(move |line, dir| {
             if matches!(dir, LineDirection::Stderr) {
+                if let Ok(mut guard) = stderr_slot.lock() {
+                    guard.push_stderr_line(line);
+                }
                 let _ = stderr_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
                     executor_id: stderr_exec_id.clone(),
                     stream: "stderr".to_owned(),
@@ -721,7 +790,7 @@ mod auth_error_tests {
     use agent_client_protocol::ErrorCode;
     use serde_json::json;
 
-    use super::format_acp_error;
+    use super::{format_acp_error, format_acp_error_with_stderr};
 
     fn pi_style_auth_required() -> agent_client_protocol::Error {
         let mut err = agent_client_protocol::Error::auth_required();
@@ -782,5 +851,36 @@ mod auth_error_tests {
             "ACP connection failed: boom"
         );
         assert_eq!(ErrorCode::AUTH_REQUIRED.value(), -32000);
+    }
+
+    #[test]
+    fn format_acp_error_with_stderr_appends_diagnostic_excerpt_for_opaque_errors() {
+        let mut err = agent_client_protocol::Error::internal_error();
+        err.message = "Internal error: {\"details\":\"backend generation changed during create\"}"
+            .to_owned();
+
+        // Empty stderr preserves exact base message
+        assert_eq!(
+            format_acp_error_with_stderr("ACP prompt failed", &err, &[]),
+            format_acp_error("ACP prompt failed", &err)
+        );
+
+        // Diagnostic stderr lines are surfaced
+        let stderr = vec![
+            "[zcode-acp] backend: stderr| Error [ERR_UNKNOWN_BUILTIN_MODULE]: No such built-in module: node:sqlite".to_owned(),
+            "[zcode-acp] backend: stderr|     at Module._load (node:internal/modules/cjs/loader:978:13)".to_owned(),
+            "[zcode-acp] backend: zcode exited code=1 signal=null".to_owned(),
+        ];
+        let enriched = format_acp_error_with_stderr("ACP prompt failed", &err, &stderr);
+        assert!(enriched.contains("node:sqlite"), "enriched={enriched}");
+        assert!(enriched.contains("zcode exited code=1"), "enriched={enriched}");
+        assert!(enriched.contains("(stderr: "), "enriched={enriched}");
+
+        // AUTH_REQUIRED stays clean and does not dump raw stderr
+        let auth_err = pi_style_auth_required();
+        assert_eq!(
+            format_acp_error_with_stderr("ACP prompt failed", &auth_err, &stderr),
+            format_acp_error("ACP prompt failed", &auth_err)
+        );
     }
 }

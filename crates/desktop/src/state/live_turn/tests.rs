@@ -181,3 +181,64 @@ fn parse_acp_config_options_supports_config_options_and_models_fallback() {
     assert_eq!(fallback[0].choices.len(), 2);
     assert_eq!(fallback[0].choices[1].value, "claude-opus-5-5");
 }
+
+#[test]
+fn parse_node_semver_orders_versions_numerically() {
+    let v9 = parse_node_semver("v9.0.0").expect("v9");
+    let v24_14 = parse_node_semver("v24.14.0").expect("v24.14");
+    let v24_22 = parse_node_semver("24.22.2").expect("24.22.2");
+    assert!(v24_22 > v24_14);
+    assert!(v24_14 > v9);
+}
+
+#[test]
+fn resolve_preferred_nvm_bin_honors_default_alias_and_falls_back_to_highest_semver() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let v20 = home.join(".nvm/versions/node/v20.11.0/bin");
+    let v24_14 = home.join(".nvm/versions/node/v24.14.0/bin");
+    let v24_22 = home.join(".nvm/versions/node/v24.22.2/bin");
+    let v9 = home.join(".nvm/versions/node/v9.9.0/bin");
+    for dir in [&v20, &v24_14, &v24_22, &v9] {
+        std::fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    // Without alias/default, picks highest semver (v24.22.2, not lexicographic v9.9.0)
+    assert_eq!(resolve_preferred_nvm_bin(home), Some(v24_22.clone()));
+
+    // With alias/default = "24.14.0" (without leading 'v'), honors default alias
+    std::fs::create_dir_all(home.join(".nvm/alias")).expect("mkdir alias");
+    std::fs::write(home.join(".nvm/alias/default"), "24.14.0\n").expect("write alias");
+    assert_eq!(resolve_preferred_nvm_bin(home), Some(v24_14));
+}
+
+#[test]
+fn build_enriched_gui_path_places_nvm_before_local_bin() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let local_bin = home.join(".local/bin");
+    let nvm_bin = home.join(".nvm/versions/node/v24.22.2/bin");
+    std::fs::create_dir_all(&local_bin).expect("mkdir local/bin");
+    std::fs::create_dir_all(&nvm_bin).expect("mkdir nvm");
+
+    // Case 1: ~/.local/bin already present in inherited PATH -> nvm is inserted right before it
+    let inherited_with_local = format!("{}:/usr/bin:/bin", local_bin.display());
+    let path1 = build_enriched_gui_path(None, Some(&inherited_with_local), Some(home));
+    let parts1: Vec<PathBuf> = std::env::split_paths(&path1).collect();
+    let nvm_idx1 = parts1.iter().position(|p| *p == nvm_bin).expect("nvm in path1");
+    let local_idx1 = parts1.iter().position(|p| *p == local_bin).expect("local in path1");
+    assert!(
+        nvm_idx1 < local_idx1,
+        "nvm ({nvm_idx1}) must precede ~/.local/bin ({local_idx1}) in {parts1:?}"
+    );
+
+    // Case 2: minimal GUI PATH without ~/.local/bin -> nvm is pushed before ~/.local/bin
+    let path2 = build_enriched_gui_path(None, Some("/usr/bin:/bin"), Some(home));
+    let parts2: Vec<PathBuf> = std::env::split_paths(&path2).collect();
+    let nvm_idx2 = parts2.iter().position(|p| *p == nvm_bin).expect("nvm in path2");
+    let local_idx2 = parts2.iter().position(|p| *p == local_bin).expect("local in path2");
+    assert!(
+        nvm_idx2 < local_idx2,
+        "nvm ({nvm_idx2}) must precede ~/.local/bin ({local_idx2}) in {parts2:?}"
+    );
+}

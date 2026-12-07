@@ -53,6 +53,7 @@ struct ActiveTurnSink {
     stream_tx: mpsc::UnboundedSender<StreamItem>,
     executor_id: String,
     active_tools: ActiveToolMap,
+    result_slot: Arc<Mutex<RunResultSlot>>,
 }
 
 struct PersistentTurnRequest {
@@ -139,6 +140,9 @@ impl AcpAgentAdapter {
                 && let Ok(guard) = stderr_sink.lock()
                 && let Some(sink) = guard.as_ref()
             {
+                if let Ok(mut slot) = sink.result_slot.lock() {
+                    slot.push_stderr_line(line);
+                }
                 let _ = sink.stream_tx.send(StreamItem::Event(
                     EventPayload::ExternalAgentOutput {
                         executor_id: sink.executor_id.clone(),
@@ -405,6 +409,7 @@ impl AcpAgentAdapter {
                 stream_tx: st.stream_tx.clone(),
                 executor_id: st.executor_id.clone(),
                 active_tools: Arc::new(Mutex::new(HashMap::new())),
+                result_slot: Arc::clone(&st.result_slot),
             },
             task_token: st.task_token.clone(),
             budget_rx: st.budget_rx.clone(),

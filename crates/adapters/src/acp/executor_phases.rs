@@ -250,6 +250,7 @@ impl AcpAgentAdapter {
                 cancelled: g.cancelled,
                 error: g.error.clone(),
                 prompt_usage: g.prompt_usage,
+                stderr_tail: g.stderr_tail.clone(),
             })
             .map_err(|_| CoreError::InvalidState("ACP result slot lock poisoned".to_owned()))?;
 
@@ -366,10 +367,13 @@ impl AcpAgentAdapter {
 
         if let OuterConnectOutcome::Finished(Err(err)) = outer_outcome {
             let _ = ctx.session.set_status(SessionStatus::Failed).await;
-            return Err(CoreError::InvalidState(super::executor_connect::format_acp_error(
-                "ACP connection failed",
-                &err,
-            )));
+            return Err(CoreError::InvalidState(
+                super::executor_connect::format_acp_error_with_stderr(
+                    "ACP connection failed",
+                    &err,
+                    &slot.stderr_tail,
+                ),
+            ));
         }
 
         if let Some(err_msg) = slot.error {

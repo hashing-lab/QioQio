@@ -73,13 +73,15 @@ pub fn truncate_toast_detail(text: &str, max_chars: usize) -> String {
 }
 
 /// Elevated floating notification stack positioned cleanly per `PrimaryMode`:
-/// - `Workspace`: anchored top-right below the 48px TitleBar (clear of Composer & Context Ring).
+/// - `Workspace`: anchored top-center of the active chat pane below the 48px TitleBar
+///   (never occludes right-dock tabs at top-right or Composer Send/Model controls at bottom-right).
 /// - Secondary pages (`Settings` / `Resources` / `Integrations`): anchored bottom-right above
 ///   the 29px StatusBar so top page headers and flat underline subtabs are never occluded.
 pub fn render_toast_stack(
     app_state: &Entity<AppState>,
     toasts: Vec<ToastMessage>,
     primary_mode: PrimaryMode,
+    workspace_center_left: Option<f32>,
     palette: &T3Palette,
     cx: &App,
 ) -> impl IntoElement {
@@ -92,15 +94,17 @@ pub fn render_toast_stack(
     let mut stack = v_flex()
         .id("toast-stack")
         .absolute()
-        .right_4()
         .w(px(320.0))
-        .gap_1p5()
-        .items_end();
+        .gap_1p5();
     stack = match primary_mode {
-        PrimaryMode::Workspace => stack.top(px(56.0)),
-        PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations => {
-            stack.bottom(px(36.0))
-        }
+        PrimaryMode::Workspace => stack
+            .top(px(56.0))
+            .left(px(workspace_center_left.unwrap_or(16.0)))
+            .items_center(),
+        PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations => stack
+            .right_4()
+            .bottom(px(36.0))
+            .items_end(),
     };
     stack
         .when(count >= 2, |stack| {

@@ -30,7 +30,7 @@ pub const CODE_FONT_SIZE_PRESETS: &[(&str, f32)] = &[
     ("15", 15.0),
     ("16", 16.0),
 ];
-pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 4;
+pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 5;
 
 /// Controls what happens when the user closes the main Desktop window.
 /// Closing the UI window NEVER terminates `qioqiod`.
@@ -272,15 +272,20 @@ impl DesktopConfig {
             .with_context(|| format!("failed reading TOML config at {}", path.display()))?;
         let mut cfg = Self::from_toml_str(&raw)?;
         if cfg.config_schema_version < CURRENT_DESKTOP_CONFIG_VERSION {
-            if (cfg.font_size_ui - 13.0).abs() < 0.01
-                || (cfg.font_size_ui - 14.0).abs() < 0.01
-                || (cfg.font_size_ui - 15.0).abs() < 0.01
-            {
-                cfg.font_size_ui = UI_FONT_SIZE_DEFAULT;
-                cfg.font_size_code = 14.5;
+            if cfg.config_schema_version < 4 {
+                if (cfg.font_size_ui - 13.0).abs() < 0.01
+                    || (cfg.font_size_ui - 14.0).abs() < 0.01
+                    || (cfg.font_size_ui - 15.0).abs() < 0.01
+                {
+                    cfg.font_size_ui = UI_FONT_SIZE_DEFAULT;
+                    cfg.font_size_code = 14.5;
+                }
+                if (cfg.sidebar_width - 280.0).abs() < 0.5 {
+                    cfg.sidebar_width = 268.0;
+                }
             }
-            if (cfg.sidebar_width - 280.0).abs() < 0.5 {
-                cfg.sidebar_width = 268.0;
+            if cfg.config_schema_version < 5 {
+                cfg.dev_panel_open_on_start = false;
             }
             cfg.config_schema_version = CURRENT_DESKTOP_CONFIG_VERSION;
             let _ = cfg.save(path);
@@ -411,5 +416,27 @@ mod tests {
             loaded.favorite_model_ids,
             vec!["claude-sonnet-4-5".to_string(), "gpt-5.4".to_string()]
         );
+    }
+
+    #[test]
+    fn v4_config_migrates_dev_panel_open_on_start_to_false_while_preserving_font_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v4.toml");
+        fs::write(
+            &path,
+            "config_schema_version = 4\nfont_size_ui = 14.0\ndev_panel_open_on_start = true\n",
+        )
+        .expect("write v4");
+
+        let migrated = DesktopConfig::load_or_default(&path).expect("migrate v4");
+        assert_eq!(migrated.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
+        assert!(!migrated.dev_panel_open_on_start);
+        assert_eq!(migrated.font_size_ui, 14.0);
+
+        let mut explicit_open = migrated;
+        explicit_open.dev_panel_open_on_start = true;
+        explicit_open.save(&path).expect("save v5");
+        let reloaded = DesktopConfig::load_or_default(&path).expect("reload v5");
+        assert!(reloaded.dev_panel_open_on_start);
     }
 }
