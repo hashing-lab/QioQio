@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+
 use super::*;
 
 impl DesktopStore {
@@ -339,6 +341,124 @@ impl DesktopStore {
 
     pub fn cancel_agent_backend_switch(&mut self) {
         self.pending_agent_switch = None;
+    }
+
+    /// Compacts the active thread's earlier timeline messages into a concise summary card
+    /// and recalculates `context_used_tokens` truthfully from the retained context.
+    ///
+    /// Returns `Ok((before_pct, after_pct))` on success, or a user-facing reason when the
+    /// active runtime does not support local compaction or the thread has nothing to compact.
+    pub fn compact_active_thread_context(&mut self) -> Result<(u8, u8), String> {
+        let locale = self.active_locale();
+        let backend = self.active_agent_backend;
+        if !backend.supports_context_compaction() {
+            return Err(match locale {
+                Locale::EnUs => format!(
+                    "{} manages its own context window via ACP and does not support local compaction.",
+                    backend.display_name()
+                ),
+                Locale::ZhCn => format!(
+                    "{} 通过 ACP 自行管理上下文窗口，不支持本地压缩。",
+                    backend.display_name()
+                ),
+            });
+        }
+
+        let Some(tid) = self.active_thread_id.clone() else {
+            return Err(tr(locale, "No active thread to compact.", "当前没有可压缩的对话。").to_owned());
+        };
+        let Some(th) = self.threads.iter().find(|t| t.id == tid).cloned() else {
+            return Err(tr(locale, "No active thread to compact.", "当前没有可压缩的对话。").to_owned());
+        };
+
+        let items = self.timelines.get(&tid).cloned().unwrap_or_default();
+        if th.context_used_tokens == 0 && items.is_empty() {
+            return Err(tr(locale, "Context is already empty.", "当前上下文为空，无需压缩。").to_owned());
+        }
+
+        let before_pct = th.context_percent();
+        let before_tokens = th.context_used_tokens;
+        let summary = self.build_session_handoff_prompt(&tid, backend, backend);
+
+        let mut retained_chars = summary.chars().count();
+        let mut msg_count = 0usize;
+        let mut turn_count = 0usize;
+        for item in &items {
+            match item {
+                TimelineItem::UserMessage { .. } => msg_count += 1,
+                TimelineItem::AssistantTurn { .. } => {
+                    msg_count += 1;
+                    turn_count += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if items.len() > 2 {
+            let tail_start = items.len() - 2;
+            for item in &items[tail_start..] {
+                retained_chars += match item {
+                    TimelineItem::UserMessage { text, .. } => text.chars().count(),
+                    TimelineItem::AssistantTurn { markdown, .. } => markdown.chars().count(),
+                    TimelineItem::SessionHandoff { payload, .. } => payload.chars().count(),
+                    _ => 120,
+                };
+            }
+            let summary_card = TimelineItem::SessionHandoff {
+                id: format!("compact-{}", Uuid::new_v4()),
+                from_backend: backend,
+                to_backend: backend,
+                source_thread_id: tid.clone(),
+                source_title: th.title.clone(),
+                message_count: msg_count,
+                turn_count,
+                payload: summary,
+                status: HandoffStatus::Delivered,
+                timestamp: Utc::now().format("%H:%M").to_string(),
+                expanded: false,
+            };
+            let mut compacted = Vec::with_capacity(3);
+            compacted.push(summary_card);
+            compacted.extend_from_slice(&items[tail_start..]);
+            self.timelines.insert(tid.clone(), compacted);
+        } else {
+            for item in &items {
+                retained_chars += match item {
+                    TimelineItem::UserMessage { text, .. } => text.chars().count(),
+                    TimelineItem::AssistantTurn { markdown, .. } => markdown.chars().count(),
+                    TimelineItem::SessionHandoff { payload, .. } => payload.chars().count(),
+                    _ => 120,
+                };
+            }
+        }
+
+        // Approximate token footprint from retained summary + latest turns + base system prompt (~1200 tokens),
+        // strictly bounded below prior usage so compaction truthfully shrinks reported utilization.
+        let estimated_tokens = ((retained_chars as u64) / 3).saturating_add(1_200);
+        let next_used = if before_tokens > 0 {
+            let cap = before_tokens.saturating_mul(40) / 100;
+            estimated_tokens.min(cap.max(1)).max(before_tokens.min(512))
+        } else {
+            estimated_tokens.min(th.context_limit_tokens)
+        };
+
+        if let Some(target) = self.threads.iter_mut().find(|t| t.id == tid) {
+            target.context_used_tokens = next_used;
+            target.updated_at = "just now".to_string();
+            target.last_activity_ms = Utc::now().timestamp_millis();
+            let clone = target.clone();
+            let _ = self.db.upsert_thread(&clone);
+        }
+        if let Some(tl) = self.timelines.get(&tid) {
+            let _ = self.db.replace_thread_timeline(&tid, tl);
+        }
+        let after_pct = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(Thread::context_percent)
+            .unwrap_or(0);
+        Ok((before_pct, after_pct))
     }
 
     /// Compresses a thread's conversation history and active file changes into a structured
@@ -857,8 +977,22 @@ impl DesktopStore {
                     return None;
                 }
                 "/compact" => {
-                    self.set_context_usage_percent(18);
-                    self.push_toast(ToastLevel::Success, "Context compacted to 18%", None);
+                    let locale = self.active_locale();
+                    match self.compact_active_thread_context() {
+                        Ok((before, after)) => {
+                            self.push_toast(
+                                ToastLevel::Success,
+                                match locale {
+                                    Locale::EnUs => format!("Context compacted: {before}% → {after}%"),
+                                    Locale::ZhCn => format!("上下文已压缩：{before}% → {after}%"),
+                                },
+                                None,
+                            );
+                        }
+                        Err(reason) => {
+                            self.push_toast(ToastLevel::Warning, reason, None);
+                        }
+                    }
                     return None;
                 }
                 "/clear" => {

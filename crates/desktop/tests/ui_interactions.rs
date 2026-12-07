@@ -1875,8 +1875,8 @@ fn ui_control_system_sizing_stepper_context_popover_and_segmented(cx: &mut TestA
         (s.toasts.len(), pct)
     });
     assert!(
-        next_toasts > prev_toasts || next_ctx_pct == 18,
-        "clicking ctx-compact-btn must compact context to 18% or emit toast"
+        next_toasts > prev_toasts && next_ctx_pct < 72,
+        "clicking ctx-compact-btn must truthfully compact context below 72% (got {next_ctx_pct}%) and emit toast"
     );
 
     // 3. Segmented controls in File Tree and Diff Panel

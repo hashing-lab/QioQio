@@ -140,6 +140,8 @@ pub struct DesktopShell {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
     terminal_focus: FocusHandle,
+    font_stepper_focus: FocusHandle,
+    code_font_stepper_focus: FocusHandle,
     timeline_scroll: ScrollHandle,
     sidebar_search_input: Entity<InputState>,
     composer_input: Entity<TextareaState>,
@@ -313,6 +315,8 @@ impl DesktopShell {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let terminal_focus = cx.focus_handle();
+        let font_stepper_focus = cx.focus_handle();
+        let code_font_stepper_focus = cx.focus_handle();
 
         let initial_locale = app_state.read(cx).store.active_locale();
         let sidebar_search_input = cx.new(|cx| {
@@ -615,6 +619,8 @@ impl DesktopShell {
             app_state,
             focus_handle,
             terminal_focus,
+            font_stepper_focus,
+            code_font_stepper_focus,
             timeline_scroll: ScrollHandle::new(),
             sidebar_search_input,
             composer_input,
@@ -1060,6 +1066,8 @@ impl Render for DesktopShell {
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,
                     remote_ws_token: &self.remote_ws_token_input,
+                    font_stepper_focus: None,
+                    code_font_stepper_focus: None,
                 },
                 &palette,
                 window,
@@ -1081,6 +1089,8 @@ impl Render for DesktopShell {
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,
                     remote_ws_token: &self.remote_ws_token_input,
+                    font_stepper_focus: Some(&self.font_stepper_focus),
+                    code_font_stepper_focus: Some(&self.code_font_stepper_focus),
                 },
                 &palette,
                 system_is_dark,

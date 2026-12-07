@@ -13,7 +13,9 @@ use crate::i18n::{Locale, tr};
 use crate::infra::http_client::CreateGatewayProviderRequest;
 use crate::state::{AppState, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme};
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, numeric_stepper};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, icon_button, numeric_stepper_with_reset,
+};
 
 pub fn render_settings_modal(
     app_state: &Entity<AppState>,
@@ -326,13 +328,20 @@ fn render_settings_tab_body(
                         .child({
                             let can_dec = current_font > crate::infra::config::UI_FONT_SIZE_MIN + 0.01;
                             let can_inc = current_font < crate::infra::config::UI_FONT_SIZE_MAX - 0.01;
+                            let can_reset =
+                                (current_font - crate::infra::config::UI_FONT_SIZE_DEFAULT).abs()
+                                    > 0.01;
                             let st_dec = app_state.clone();
                             let st_inc = app_state.clone();
-                            numeric_stepper(
+                            let st_rst = app_state.clone();
+                            numeric_stepper_with_reset(
                                 "modal-font",
                                 format!("{current_font:.0} px"),
                                 can_dec,
                                 can_inc,
+                                can_reset,
+                                tr(locale, "Reset to default (16 px)", "恢复默认 (16 px)"),
+                                None,
                                 palette,
                                 move |_, cx| {
                                     st_dec.update(cx, |s, cx| {
@@ -355,6 +364,13 @@ fn render_settings_tab_body(
                                                 crate::infra::config::UI_FONT_SIZE_MAX,
                                             );
                                         s.store.set_ui_font_size(next);
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    st_rst.update(cx, |s, cx| {
+                                        s.store
+                                            .set_ui_font_size(crate::infra::config::UI_FONT_SIZE_DEFAULT);
                                         cx.notify();
                                     });
                                 },

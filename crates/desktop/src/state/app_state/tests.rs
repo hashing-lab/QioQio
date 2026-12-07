@@ -48,9 +48,15 @@ fn presets_injectors_approvals_and_slash_commands() {
     store.resolve_plan(&plan_id, true);
     assert_eq!(store.active_thread().expect("thread").work_mode, WorkMode::Act);
 
-    // Slash command handling
+    // Slash command handling: real context compaction shrinks non-zero context usage truthfully
+    store.set_context_usage_percent(72);
+    let before_pct = store.active_thread().expect("thread").context_percent();
     assert!(store.submit_composer_text("/compact").is_none());
-    assert_eq!(store.active_thread().expect("thread").context_percent(), 18);
+    let after_pct = store.active_thread().expect("thread").context_percent();
+    assert!(
+        after_pct < before_pct,
+        "expected /compact to reduce context usage below {before_pct}%, got {after_pct}%"
+    );
 
     // Prompt submit triggers stream job and queues follow-ups while streaming
     let job = store.submit_composer_text("Refactor worktree merge queue");

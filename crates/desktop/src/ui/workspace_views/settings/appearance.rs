@@ -2,6 +2,8 @@ use super::super::*;
 
 pub(super) fn render_settings_appearance_tab(
     app_state: &Entity<AppState>,
+    font_stepper_focus: Option<&FocusHandle>,
+    code_font_stepper_focus: Option<&FocusHandle>,
     palette: &T3Palette,
     system_is_dark: bool,
     cx: &App,
@@ -294,8 +296,10 @@ pub(super) fn render_settings_appearance_tab(
                         let current_font = cfg.clamped_ui_font_size();
                         let can_dec = current_font > UI_FONT_SIZE_MIN + 0.01;
                         let can_inc = current_font < UI_FONT_SIZE_MAX - 0.01;
+                        let can_reset = (current_font - UI_FONT_SIZE_DEFAULT).abs() > 0.01;
                         let st_dec = app_state.clone();
                         let st_inc = app_state.clone();
+                        let st_rst = app_state.clone();
                         h_flex()
                             .py_3p5()
                             .gap_4()
@@ -320,11 +324,14 @@ pub(super) fn render_settings_appearance_tab(
                                             .child(t(locale, UiText::SettingsFontSizeDesc)),
                                     ),
                             )
-                            .child(numeric_stepper(
+                            .child(numeric_stepper_with_reset(
                                 "set-font",
                                 format!("{current_font:.0} px"),
                                 can_dec,
                                 can_inc,
+                                can_reset,
+                                tr(locale, "Reset to default (16 px)", "恢复默认 (16 px)"),
+                                font_stepper_focus,
                                 palette,
                                 move |_, cx| {
                                     st_dec.update(cx, |s, cx| {
@@ -341,6 +348,12 @@ pub(super) fn render_settings_appearance_tab(
                                             .round()
                                             .clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX);
                                         s.store.set_ui_font_size(next);
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    st_rst.update(cx, |s, cx| {
+                                        s.store.set_ui_font_size(UI_FONT_SIZE_DEFAULT);
                                         cx.notify();
                                     });
                                 },
@@ -588,8 +601,15 @@ pub(super) fn render_settings_appearance_tab(
                     .child({
                         let st_cdec = app_state.clone();
                         let st_cinc = app_state.clone();
+                        let st_crst = app_state.clone();
                         let can_dec = current_code_size > CODE_FONT_SIZE_MIN + 0.01;
                         let can_inc = current_code_size < CODE_FONT_SIZE_MAX - 0.01;
+                        let can_reset = (current_code_size - CODE_FONT_SIZE_DEFAULT).abs() > 0.05;
+                        let code_size_label = if (current_code_size - current_code_size.round()).abs() < 0.05 {
+                            format!("{current_code_size:.0} px")
+                        } else {
+                            format!("{current_code_size:.1} px")
+                        };
                         h_flex()
                             .w_full()
                             .min_w_0()
@@ -622,11 +642,14 @@ pub(super) fn render_settings_appearance_tab(
                                             )),
                                     ),
                             )
-                            .child(numeric_stepper(
+                            .child(numeric_stepper_with_reset(
                                 "set-code-size",
-                                format!("{current_code_size:.0} px"),
+                                code_size_label,
                                 can_dec,
                                 can_inc,
+                                can_reset,
+                                tr(locale, "Reset to default (14.5 px)", "恢复默认 (14.5 px)"),
+                                code_font_stepper_focus,
                                 palette,
                                 move |_, cx| {
                                     st_cdec.update(cx, |s, cx| {
@@ -643,6 +666,12 @@ pub(super) fn render_settings_appearance_tab(
                                             .round()
                                             .clamp(CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX);
                                         s.store.set_code_font_size(next);
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    st_crst.update(cx, |s, cx| {
+                                        s.store.set_code_font_size(CODE_FONT_SIZE_DEFAULT);
                                         cx.notify();
                                     });
                                 },

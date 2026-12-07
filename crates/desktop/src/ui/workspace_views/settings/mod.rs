@@ -74,7 +74,14 @@ pub fn render_settings_view(
                 ))
                 .child(match active_tab {
                     SettingsTab::General | SettingsTab::Appearance => {
-                        render_settings_appearance_tab(app_state, palette, system_is_dark, cx)
+                        render_settings_appearance_tab(
+                            app_state,
+                            inputs.font_stepper_focus,
+                            inputs.code_font_stepper_focus,
+                            palette,
+                            system_is_dark,
+                            cx,
+                        )
                     }
                     SettingsTab::Environment => {
                         render_settings_environment_tab(app_state, palette, cx)

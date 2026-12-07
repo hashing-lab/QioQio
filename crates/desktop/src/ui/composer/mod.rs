@@ -252,8 +252,16 @@ pub fn render_composer(
         locale,
         cx,
     );
-    let ctx_ring_popover =
-        build_context_ring_popover(app_state, ctx_pct, ctx_used, ctx_limit, locale, *palette);
+    let ctx_ring_popover = build_context_ring_popover(
+        app_state,
+        composer_input,
+        active_backend,
+        ctx_pct,
+        ctx_used,
+        ctx_limit,
+        locale,
+        *palette,
+    );
 
     v_flex()
         .w_full()

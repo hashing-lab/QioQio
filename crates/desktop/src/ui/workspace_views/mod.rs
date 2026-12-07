@@ -9,15 +9,16 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
+    Anchor, AnyElement, App, ClipboardItem, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px, rgb,
 };
 
 use crate::domain::{ContextChipKind, ThemeFamily, ThemePreference, ToastLevel, UiDensity};
 use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::infra::config::{
-    CODE_FONT_SIZE_MAX, CODE_FONT_SIZE_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN,
-    WindowCloseBehavior,
+    CODE_FONT_SIZE_DEFAULT, CODE_FONT_SIZE_MAX, CODE_FONT_SIZE_MIN, UI_FONT_SIZE_DEFAULT,
+    UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowCloseBehavior,
 };
 use crate::infra::env_check::{EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::GatewayProviderSummary;
@@ -34,7 +35,7 @@ use crate::theme::{
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
 use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, code_theme_mini_swatch,
-    icon_button, numeric_stepper, segmented_control, select_menu_row, select_trigger,
+    icon_button, numeric_stepper_with_reset, segmented_control, select_menu_row, select_trigger,
 };
 use crate::ui::messages_timeline::render_treesitter_code_card;
 use crate::ui::provider_modal::{ANTI_ABUSE_TOOLTIP, BLOCKED_ABUSE_CHANNELS, PROVIDER_TEMPLATES};
@@ -59,6 +60,8 @@ pub struct WorkspaceViewInputs<'a> {
     pub dry_run_model: &'a Entity<InputState>,
     pub remote_ws_url: &'a Entity<InputState>,
     pub remote_ws_token: &'a Entity<InputState>,
+    pub font_stepper_focus: Option<&'a FocusHandle>,
+    pub code_font_stepper_focus: Option<&'a FocusHandle>,
 }
 
 fn friendly_protocol(proto: &str, locale: Locale) -> &'static str {
