@@ -1,0 +1,293 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
+};
+
+use crate::domain::{ToastLevel, ToastMessage};
+use crate::i18n::{UiText, t};
+use crate::state::AppState;
+use crate::theme::T3Palette;
+use crate::ui::motion;
+
+/// UTF-8 character-safe clamping for multi-line toast descriptions.
+#[must_use]
+pub fn truncate_toast_detail(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars || max_chars == 0 {
+        return trimmed.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Elevated floating notification stack anchored bottom-right above the 29px global status bar.
+pub fn render_toast_stack(
+    app_state: &Entity<AppState>,
+    toasts: Vec<ToastMessage>,
+    palette: &T3Palette,
+    cx: &App,
+) -> impl IntoElement {
+    let locale = app_state.read(cx).store.active_locale();
+    let count = toasts.len();
+    let st_clear = app_state.clone();
+    let card_bg = palette.bg_surface_elevated;
+
+    v_flex()
+        .id("toast-stack")
+        .absolute()
+        .bottom(px(40.0))
+        .right_4()
+        .w(px(344.0))
+        .gap_1p5()
+        .items_end()
+        .when(count >= 2, |stack| {
+            stack.child(
+                h_flex()
+                    .id("toast-clear-all")
+                    .cursor_pointer()
+                    .h(px(24.0))
+                    .px_2p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .when(!palette.is_dark, gpui_kit::Styled::shadow_sm)
+                    .text_size(palette.fonts.micro)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .hover(|s| {
+                        s.bg(palette.bg_row_hover)
+                            .text_color(palette.text_primary)
+                    })
+                    .on_click(move |_, _, cx| {
+                        st_clear.update(cx, |s, cx| {
+                            s.store.clear_toasts();
+                            cx.notify();
+                        });
+                    })
+                    .child(format!("{} ({count})", t(locale, UiText::ToastClearAll)))
+                    .test_support(),
+            )
+        })
+        .children(toasts.into_iter().map(|toast| {
+            let (accent, accent_soft, icon) = match toast.level {
+                ToastLevel::Info => (palette.accent, palette.accent_soft, LucideIcon::Info),
+                ToastLevel::Success => (
+                    palette.success,
+                    palette.success_soft,
+                    LucideIcon::CircleCheck,
+                ),
+                ToastLevel::Warning => (
+                    palette.warning,
+                    palette.warning_soft,
+                    LucideIcon::TriangleAlert,
+                ),
+                ToastLevel::Error => (palette.danger, palette.danger_soft, LucideIcon::CircleX),
+            };
+            let tid_dismiss = toast.id.clone();
+            let tid_anim = toast.id.clone();
+            let tid_prog = toast.id.clone();
+            let st_dismiss = app_state.clone();
+            let copy_tip = t(locale, UiText::ToastCopyDetail);
+            let dismiss_tip = t(locale, UiText::ToastDismiss);
+            let detail_clamped = toast
+                .detail
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| truncate_toast_detail(d, 160));
+            let copy_payload = toast
+                .detail
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| format!("{}: {}", toast.title, d));
+            let auto_ms = toast.level.auto_dismiss_ms();
+
+            motion::animate_toast_enter(
+                v_flex()
+                    .id(ElementId::Name(format!("toast-{}", toast.id).into()))
+                    .w_full()
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .when(!palette.is_dark, gpui_kit::Styled::shadow_lg)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_stretch()
+                            // Subtle 3px left semantic accent bar (no harsh full-outline saturation)
+                            .child(div().w(px(3.0)).flex_shrink_0().bg(accent))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2p5()
+                                    .py_2()
+                                    .gap_2()
+                                    .items_start()
+                                    .child(
+                                        h_flex()
+                                            .size(px(28.0))
+                                            .flex_shrink_0()
+                                            .rounded_lg()
+                                            .bg(accent_soft)
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(icon)
+                                                    .size(palette.icon(15.0))
+                                                    .text_color(accent),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .text_size(palette.fonts.sm)
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text_primary)
+                                                            .truncate()
+                                                            .child(toast.title),
+                                                    )
+                                                    .when(toast.repeat_count > 1, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(palette.fonts.micro)
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!("×{}", toast.repeat_count)),
+                                                        )
+                                                    }),
+                                            )
+                                            .when_some(detail_clamped, |col, detail| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(palette.fonts.xs)
+                                                        .text_color(palette.text_secondary)
+                                                        .child(detail),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .flex_shrink_0()
+                                            .when_some(copy_payload, |row, payload| {
+                                                let tid_copy = toast.id.clone();
+                                                row.child(
+                                                    h_flex()
+                                                        .id(ElementId::Name(
+                                                            format!("toast-copy-{tid_copy}").into(),
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .size(px(24.0))
+                                                        .rounded_md()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(copy_tip).build(window, cx)
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    payload.clone(),
+                                                                ),
+                                                            );
+                                                        })
+                                                        .child(
+                                                            Icon::new(LucideIcon::Copy)
+                                                                .size(palette.icon(12.5))
+                                                                .text_color(palette.text_muted),
+                                                        )
+                                                        .test_support(),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .id(ElementId::Name(
+                                                        format!("toast-x-{}", toast.id).into(),
+                                                    ))
+                                                    .cursor_pointer()
+                                                    .size(px(24.0))
+                                                    .rounded_md()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(dismiss_tip).build(window, cx)
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        let id = tid_dismiss.clone();
+                                                        st_dismiss.update(cx, |s, cx| {
+                                                            s.store.dismiss_toast(&id);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(
+                                                        Icon::new(LucideIcon::X)
+                                                            .size(palette.icon(13.0))
+                                                            .text_color(palette.text_muted),
+                                                    )
+                                                    .test_support(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .when_some(auto_ms, |card, ms| {
+                        card.child(motion::animate_toast_progress(
+                            accent,
+                            ms,
+                            ElementId::Name(format!("anim-toast-prog-{tid_prog}").into()),
+                        ))
+                    })
+                    .test_support(),
+                ElementId::Name(format!("anim-toast-{tid_anim}").into()),
+            )
+        }))
+        .test_support()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_toast_detail_is_utf8_and_cjk_safe() {
+        assert_eq!(truncate_toast_detail("  short  ", 160), "short");
+        let cjk = "这是一个包含中文与 English 混排的长错误提示文本";
+        let clamped = truncate_toast_detail(cjk, 12);
+        assert_eq!(clamped.chars().count(), 12);
+        assert!(clamped.ends_with('…'));
+    }
+
+    #[test]
+    fn toast_level_auto_dismiss_timings_keep_errors_sticky() {
+        assert_eq!(ToastLevel::Info.auto_dismiss_ms(), Some(4_500));
+        assert_eq!(ToastLevel::Success.auto_dismiss_ms(), Some(4_500));
+        assert_eq!(ToastLevel::Warning.auto_dismiss_ms(), Some(6_500));
+        assert_eq!(ToastLevel::Error.auto_dismiss_ms(), None);
+    }
+}

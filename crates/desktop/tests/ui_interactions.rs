@@ -9,62 +9,90 @@ mod ui_harness;
 
 use gpui_kit::{ElementId, TestAppContext};
 
-use qioqio_desktop::domain::{PresetId, ReasoningEffort, SidebarViewMode, TimelineItem, WorkMode};
+use qioqio_desktop::domain::{PresetId, ReasoningEffort, TimelineItem, WorkMode};
 use qioqio_desktop::infra::env_check::{DetectedCredentialKind, DetectedLocalCredential};
+use qioqio_desktop::infra::http_client::GatewayProviderSummary;
 use qioqio_desktop::infra::service::AgentBackend;
 use qioqio_desktop::state::{LiveTurnEvent, PrimaryMode, ResourcesTab, SettingsTab};
+use qioqio_desktop::theme::CodeThemePreference;
 
 use ui_harness::UiDriver;
 
-/// Verifies the redesigned unified Model + Reasoning + Routing popover:
-/// - Clicking Provider rail filter keeps popover open
-/// - Clicking a Model selects it live AND keeps popover open (does not kick user out)
-/// - Clicking Reasoning effort selects it live AND keeps popover open
-/// - Clicking Routing (`Adaptive`) toggles M6 routing AND keeps popover open
-/// - Clicking `Done` dismisses the popover cleanly
+/// Verifies the 2-column Model Switch, independent Thinking Effort popover, and Native Routing toggle:
+/// - Clicking Provider rail icon filters list and keeps popover open without mutating active model
+/// - Clicking star favorite button bookmarks model and populates `Favorites` category
+/// - Clicking a Model row commits immediately and closes popover (no Done button)
+/// - Independent Thinking Effort (`cmp-effort-btn`) & Native Routing (`cmp-mode-btn`) update state cleanly
 #[gpui_kit::test]
-fn ui_model_picker_stays_open_across_model_effort_routing_and_closes_on_done(
+fn ui_model_picker_browses_commits_on_select_and_independent_effort_routing(
     cx: &mut TestAppContext,
 ) {
     let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.live_providers.push(GatewayProviderSummary {
+            id: "anthropic".to_owned(),
+            name: "Anthropic".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            protocol: "anthropic".to_owned(),
+            key_stored: true,
+            local: Some(false),
+            enabled: true,
+            health: "healthy".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec![
+                "claude-sonnet-4-5".to_owned(),
+                "claude-opus-4-5".to_owned(),
+            ]),
+            auth_type: Some("api_key".to_owned()),
+        });
+    });
 
     ui.open_model_picker(cx);
     ui.assert_visible(cx, "mdl-rail-all");
+    ui.assert_visible(cx, "mdl-rail-favorites");
     ui.assert_visible(cx, "mdl-rail-claude");
-    ui.assert_visible(cx, "pop-eff-Max");
-    ui.assert_visible(cx, "mdl-route-adaptive");
 
-    // 1. Filter by Anthropic / Claude on left brand rail -> stays open
+    // 1. Browse Anthropic / Claude on left brand rail -> keeps popover open without mutating model
+    let initial_model = ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone());
     ui.click(cx, "mdl-rail-claude");
-    ui.assert_visible(cx, "mdl-picker-done");
+    ui.assert_visible(cx, "cmp-model-panel");
     assert_eq!(
         ui.store_read(cx, |s| s.model_picker_provider.clone()).as_deref(),
         Some("claude")
     );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        initial_model
+    );
 
-    // 2. Click second Claude model (Claude Opus 4.5) -> selects model AND stays open
+    // 2. Favorite `claude-opus-4-5` -> check persisted favorites -> browse Favorites rail
+    ui.click(cx, "mdl-fav-pop-cat-mdl-1");
+    assert!(ui.store_read(cx, |s| s.is_favorite_model("claude-opus-4-5")));
+
+    // 3. Click Claude Opus 4.5 -> commits selection AND closes popover immediately
     ui.click(cx, "pop-cat-mdl-1");
-    ui.assert_visible(cx, "mdl-picker-done");
+    ui.assert_absent(cx, "cmp-model-panel");
     assert_eq!(
         ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
         "claude-opus-4-5"
     );
 
-    // 3. Click Reasoning effort Max -> updates effort AND stays open
+    // 4. Independent Thinking Effort selector outside Model Switch
+    ui.click(cx, "cmp-effort-btn");
+    ui.assert_visible(cx, "pop-eff-Max");
     ui.click(cx, "pop-eff-Max");
-    ui.assert_visible(cx, "mdl-picker-done");
     assert_eq!(
         ui.store_read(cx, |s| s.active_thread().unwrap().reasoning_effort),
         ReasoningEffort::Max
     );
 
-    // 4. Toggle M6 Adaptive Routing -> updates config AND stays open
+    // 5. M6 Adaptive Routing inside Permission Mode popover on Native runtime
+    ui.open_permission_picker(cx);
+    ui.assert_visible(cx, "mdl-route-adaptive");
     ui.click(cx, "mdl-route-adaptive");
-    ui.assert_visible(cx, "mdl-picker-done");
     assert!(ui.store_read(cx, |s| s.config.adaptive_plugin_routing));
-
-    // 5. Explicit Done button dismisses popover cleanly
-    ui.close_model_picker(cx);
 }
 
 /// Verifies single-agent session isolation and secondary confirmation modal:
@@ -115,7 +143,7 @@ fn ui_agent_switch_direct_when_empty_and_handoff_modal_when_active(cx: &mut Test
         orig_tid
     );
 
-    // 5. Trigger switch again and Confirm -> opens brand-new Codex session with compressed handoff
+    // 5. Trigger switch again and Confirm -> opens brand-new Codex session with structured SessionHandoff event
     ui.open_agent_picker(cx);
     ui.click(cx, "pop-backend-AcpCodex");
     ui.assert_visible(cx, "agent-switch-dialog");
@@ -129,23 +157,69 @@ fn ui_agent_switch_direct_when_empty_and_handoff_modal_when_active(cx: &mut Test
         AgentBackend::AcpCodex
     );
 
-    let first_prompt_in_new_session = ui.store_read(cx, |s| {
-        s.active_timeline()
-            .iter()
-            .find_map(|item| match item {
-                TimelineItem::UserMessage { text, .. } => Some(text.clone()),
+    // Must be recorded as TimelineItem::SessionHandoff (NOT UserMessage) and must NOT pollute prompt_history.
+    let (handoff_id, handoff_payload, has_user_msg, turn_backend, turn_model) =
+        ui.store_read(cx, |s| {
+            let items = s.active_timeline();
+            let handoff = items.iter().find_map(|item| match item {
+                TimelineItem::SessionHandoff {
+                    id,
+                    from_backend,
+                    to_backend,
+                    payload,
+                    expanded,
+                    ..
+                } => {
+                    assert_eq!(*from_backend, AgentBackend::AcpClaudeCode);
+                    assert_eq!(*to_backend, AgentBackend::AcpCodex);
+                    assert!(!*expanded, "handoff internal payload must be collapsed by default");
+                    Some((id.clone(), payload.clone()))
+                }
                 _ => None,
-            })
-            .unwrap_or_default()
-    });
+            });
+            let (hid, hpayload) = handoff.expect("expected TimelineItem::SessionHandoff");
+            let has_user = items
+                .iter()
+                .any(|item| matches!(item, TimelineItem::UserMessage { .. }));
+            let turn = items.iter().find_map(|item| match item {
+                TimelineItem::AssistantTurn {
+                    agent_backend,
+                    model_id,
+                    ..
+                } => Some((*agent_backend, model_id.clone())),
+                _ => None,
+            });
+            let (tb, tm) = turn.expect("expected AssistantTurn");
+            (hid, hpayload, has_user, tb, tm)
+        });
     assert!(
-        first_prompt_in_new_session.contains("Claude Code → Codex"),
-        "expected handoff header in new session, got: {first_prompt_in_new_session}"
+        !has_user_msg,
+        "system handoff must NOT be stored/rendered as a UserMessage"
     );
+    assert_eq!(turn_backend, Some(AgentBackend::AcpCodex));
+    assert_ne!(
+        turn_model, "claude-sonnet-4-5",
+        "Codex ACP session without probed Codex models must not inherit Native's default Claude model"
+    );
+    assert!(handoff_payload.contains("Claude Code → Codex"));
+    assert!(handoff_payload.contains("Inspect the rate limiter middleware"));
     assert!(
-        first_prompt_in_new_session.contains("Inspect the rate limiter middleware"),
-        "expected compressed prior user goal in new session"
+        ui.store_read(cx, |s| !s.prompt_history.iter().any(|p| p.contains("[Session Handoff"))),
+        "internal handoff payload must not enter user composer prompt_history"
     );
+
+    // Handoff header & status badge are visible while internal summary stays collapsed by default;
+    // clicking the toggle expands and re-collapses the detail body.
+    let toggle_id = ElementId::Name(format!("handoff-toggle-{handoff_id}").into());
+    let body_id = ElementId::Name(format!("handoff-body-{handoff_id}").into());
+    ui.assert_visible(cx, toggle_id.clone());
+    ui.assert_visible(cx, ElementId::Name(format!("handoff-status-{handoff_id}").into()));
+    ui.assert_absent(cx, body_id.clone());
+
+    ui.click(cx, toggle_id.clone());
+    ui.assert_visible(cx, body_id.clone());
+    ui.click(cx, toggle_id);
+    ui.assert_absent(cx, body_id);
 }
 
 /// Verifies Codex-style permission switcher beside `+` on the composer action row.
@@ -181,14 +255,58 @@ fn ui_permission_mode_picker_switches_modes_cleanly(cx: &mut TestAppContext) {
 
 /// Verifies message action bars:
 /// - Assistant `[Fork]` button creates a real branched thread truncated to that reply
-/// - User `[Revert]` button truncates timeline before that message and restores prompt to composer
+/// - User `[Revert]` button opens `Confirm Undo` modal (`undo-confirm-modal`), allows toggling
+///   `Revert file changes`, cancels cleanly without mutating, and on confirm truncates timeline
+///   before that message AND restores both prompt text and sent attachments (`composer_chips`)
 #[gpui_kit::test]
 fn ui_message_actions_fork_and_revert_restore_composer(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{ContextChipKind, DiffFile, FileChangeStatus};
+
     let ui = UiDriver::launch_empty_thread(cx);
     let orig_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
 
     let (_u1, t1) = ui.seed_completed_turn(cx, "Step one prompt", "Step one response");
+
+    // Seed pre-turn checkpoint + attachments on turn 2 + changed file diff on thread
+    ui.store_update(cx, |s| {
+        s.add_composer_chip(ContextChipKind::File, "sidebar.rs", "crates/desktop/src/ui/sidebar.rs");
+        s.add_composer_chip(ContextChipKind::Skill, "$audit", "skills/audit/SKILL.md");
+    });
     let (u2, _t2) = ui.seed_completed_turn(cx, "Step two editable prompt", "Step two response");
+    ui.store_update(cx, |s| {
+        if let Some(items) = s.timelines.get_mut(&orig_tid)
+            && let Some(pos) = items
+                .iter()
+                .position(|i| matches!(i, TimelineItem::UserMessage { id, .. } if id == &u2))
+        {
+            items.insert(
+                pos,
+                TimelineItem::CheckpointMarker {
+                    id: "cp-before-u2".into(),
+                    turn_index: 2,
+                    git_ref: "abc1234deadb".into(),
+                    files_changed: 1,
+                    added: 20,
+                    removed: 5,
+                    summary: "Pre-turn checkpoint".into(),
+                },
+            );
+        }
+        s.diffs.insert(
+            orig_tid.clone(),
+            vec![DiffFile {
+                id: "diff-sidebar".into(),
+                path: "crates/desktop/src/ui/sidebar.rs".into(),
+                status: FileChangeStatus::Modified,
+                staged: false,
+                language: "rust".into(),
+                added: 20,
+                removed: 67,
+                hunks: Vec::new(),
+                checkpoint_turn: Some(2),
+            }],
+        );
+    });
 
     // 1. Click Fork on the first assistant turn
     let fork_id = ElementId::Name(format!("fork-turn-{t1}").into());
@@ -199,14 +317,54 @@ fn ui_message_actions_fork_and_revert_restore_composer(cx: &mut TestAppContext) 
     assert_ne!(forked_tid, orig_tid);
     assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 2);
 
-    // 2. Return to original thread and click Revert on second user message
+    // 2. Return to original thread and click Undo on second user message -> opens Confirm Undo modal
     ui.store_update(cx, |s| s.select_thread(&orig_tid));
     let revert_id = ElementId::Name(format!("usr-revert-btn-{u2}").into());
     ui.assert_visible(cx, revert_id.clone());
-    ui.click(cx, revert_id);
+    ui.click(cx, revert_id.clone());
+    ui.assert_visible(cx, "undo-confirm-modal");
+    ui.assert_visible(cx, "undo-revert-files-checkbox");
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 5);
 
-    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 2);
+    // 3. Cancel keeps modal closed and timeline intact
+    ui.click(cx, "undo-confirm-cancel");
+    ui.assert_absent(cx, "undo-confirm-modal");
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 5);
+
+    // 4. Re-open, toggle Revert file changes checkbox twice (leave unchecked), then confirm
+    ui.click(cx, revert_id);
+    ui.assert_visible(cx, "undo-confirm-modal");
+    ui.click(cx, "undo-revert-files-checkbox");
+    assert!(ui.store_read(cx, |s| {
+        s.pending_undo_confirm
+            .as_ref()
+            .is_some_and(|p| p.revert_files)
+    }));
+    ui.click(cx, "undo-revert-files-checkbox");
+    assert!(!ui.store_read(cx, |s| {
+        s.pending_undo_confirm
+            .as_ref()
+            .is_some_and(|p| p.revert_files)
+    }));
+    ui.click(cx, "undo-confirm-ok");
+    ui.assert_absent(cx, "undo-confirm-modal");
+
+    // Timeline is truncated before u2 (plus pre-u2 checkpoint) and BOTH text + attachments return
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 3);
     assert_eq!(ui.composer_text(cx), "Step two editable prompt");
+    let restored_chips: Vec<(ContextChipKind, String)> = ui.store_read(cx, |s| {
+        s.composer_chips
+            .iter()
+            .map(|c| (c.kind.clone(), c.label.clone()))
+            .collect()
+    });
+    assert_eq!(
+        restored_chips,
+        vec![
+            (ContextChipKind::File, "sidebar.rs".to_owned()),
+            (ContextChipKind::Skill, "$audit".to_owned()),
+        ]
+    );
 }
 
 /// Verifies auth error banner displays real actionable buttons (`Add API Key`, `Self-Check`, `Retry`, `Dismiss`)
@@ -298,10 +456,10 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "res-prov-start-daemon");
 }
 
-/// Verifies Phase 1 Orca layout, bottom status bar alignment & typography invariants:
-/// 1. 28px StatusBar controls (`rail-mode-Settings`, `sb-status-gw`, `sb-status-lang`, `sb-status-theme`, `sb-status-dev`)
-///    align horizontally and stay inside the status bar
-/// 2. Bottom bar quick toggles switch locale, Obsidian/Studio theme, and unlock the Dev Drawer
+/// Verifies Orca/Visual-Reference layout, bottom status bar alignment, theme menu, silent EN/ZH toggle & typography invariants:
+/// 1. 29px StatusBar controls (`sb-status-gw`, `sb-status-theme`, `sb-status-lang`, `sb-status-dev`) align horizontally
+///    and `rail-mode-Settings` lives in the persistent Sidebar footer
+/// 2. Bottom bar quick toggles switch locale & 4 palettes silently (without spamming toasts) and unlock Dev Drawer
 /// 3. Sidebar search toggle reveals search input and unified font size presets (`14 / 16 / 18 / 20`) apply cleanly
 #[gpui_kit::test]
 fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
@@ -309,44 +467,73 @@ fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
     use qioqio_desktop::i18n::Locale;
 
     let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
+    ui.store_update(cx, qioqio_desktop::state::DesktopStore::clear_toasts);
 
-    // 1. 28px Global Bottom Status Bar horizontal alignment & containment
+    // 1. 29px Global Bottom Status Bar + Sidebar footer Settings (Dev control hidden by default)
     ui.assert_visible(cx, "global-status-bar");
     ui.assert_visible(cx, "rail-mode-Settings");
     ui.assert_visible(cx, "sb-status-gw");
-    ui.assert_visible(cx, "sb-status-lang");
     ui.assert_visible(cx, "sb-status-theme");
-    ui.assert_visible(cx, "sb-status-dev");
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-gw", 2.0);
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-lang", 2.0);
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-theme", 2.0);
-    ui.assert_horizontally_aligned(cx, "rail-mode-Settings", "sb-status-dev", 2.0);
+    ui.assert_visible(cx, "sb-status-lang");
+    ui.assert_absent(cx, "sb-status-dev");
+    ui.assert_horizontally_aligned(cx, "sb-status-gw", "sb-status-theme", 3.0);
+    ui.assert_horizontally_aligned(cx, "sb-status-gw", "sb-status-lang", 3.0);
 
-    // 2. Quick Theme & Language toggles in StatusBar
+    // 2. Quick Language & 4-Palette Theme Popover toggles stay silent (zero repetitive toasts)
     let before_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
     ui.click(cx, "sb-status-lang");
     let after_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
     assert_ne!(before_loc, after_loc, "sb-status-lang must toggle EN <-> ZH live");
+    assert!(
+        ui.store_read(cx, |s| s.toasts.is_empty()),
+        "toggling language must not emit repetitive desktop.toml toasts"
+    );
     ui.click(cx, "sb-status-lang");
     assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale), before_loc);
 
     assert_eq!(
         ui.store_read(cx, |s| s.config.theme_mode),
-        ThemePreference::Dark
+        ThemePreference::QioQioCream
     );
     ui.click(cx, "sb-status-theme");
+    ui.assert_visible(cx, "theme-menu-light");
+    ui.assert_visible(cx, "theme-menu-night");
+    ui.assert_visible(cx, "theme-menu-cream");
+    ui.assert_visible(cx, "theme-menu-midnight");
+    ui.assert_visible(cx, "theme-menu-system");
+    let bar_top = ui.bounds(cx, "global-status-bar").origin.y;
+    let menu_bottom = ui.bounds(cx, "theme-menu").bottom();
+    assert!(
+        menu_bottom <= bar_top + gpui_kit::px(2.0),
+        "theme menu ({menu_bottom:?}) must open upward above status bar ({bar_top:?})"
+    );
+    ui.click(cx, "theme-menu-midnight");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::QioQioMidnight
+    );
+    ui.click(cx, "sb-status-theme");
+    ui.click(cx, "theme-menu-light");
     assert_eq!(
         ui.store_read(cx, |s| s.config.theme_mode),
         ThemePreference::Light
     );
     ui.click(cx, "sb-status-theme");
+    ui.click(cx, "theme-menu-cream");
     assert_eq!(
         ui.store_read(cx, |s| s.config.theme_mode),
-        ThemePreference::Dark
+        ThemePreference::QioQioCream
+    );
+    assert!(
+        ui.store_read(cx, |s| s.toasts.is_empty()),
+        "switching themes must not emit repetitive toasts"
     );
     let _ = Locale::EnUs;
 
-    // 3. Clicking bottom-bar Dev toggles DevPanel and unlocks mock presets cleanly
+    // 3. Production hides Dev control until developer tools/shortcut is enabled; once enabled it opens DevPanel
+    ui.store_update(cx, |s| s.set_show_developer_tools(true));
+    ui.assert_visible(cx, "sb-status-dev");
+    ui.assert_horizontally_aligned(cx, "sb-status-gw", "sb-status-dev", 3.0);
     ui.click(cx, "sb-status-dev");
     assert_eq!(
         ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab, s.dev_mock_mode)),
@@ -359,18 +546,60 @@ fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
     ui.click(cx, "sb-search-toggle");
     assert!(ui.store_read(cx, |s| s.sidebar_search_open));
 
-    // 5. Navigate to Settings -> General via StatusBar and test font size presets (14 -> 20 -> 16)
+    // 5. Navigate to Settings -> General via Sidebar footer and test UI & Code font size steppers
     ui.navigate_rail(cx, PrimaryMode::Settings);
-    ui.store_update(cx, |s| s.settings_tab = SettingsTab::General);
+    ui.store_update(cx, |s| {
+        s.settings_tab = SettingsTab::General;
+        s.set_ui_font_size(16.0);
+        s.set_code_font_size(13.0);
+    });
 
-    ui.click(cx, "set-font-preset-14");
+    ui.assert_visible(cx, "set-font-stepper");
+    ui.assert_visible(cx, "set-font-dec");
+    ui.assert_visible(cx, "set-font-inc");
+    ui.assert_horizontally_aligned(cx, "set-font-dec", "set-font-inc", 3.0);
+
+    // 16 -> 14 via 2 dec clicks
+    for _ in 0..2 {
+        ui.click(cx, "set-font-dec");
+    }
     assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 14.0).abs() < 0.01);
 
-    ui.click(cx, "set-font-preset-20");
+    // 14 -> 20 via 6 inc clicks
+    for _ in 0..6 {
+        ui.click(cx, "set-font-inc");
+    }
     assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 20.0).abs() < 0.01);
 
-    ui.click(cx, "set-font-preset-16");
+    // 20 -> 16 via 4 dec clicks
+    for _ in 0..4 {
+        ui.click(cx, "set-font-dec");
+    }
     assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 16.0).abs() < 0.01);
+
+    // Scroll down to Code Font Size stepper and test 13 -> 12 -> 13
+    {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.scroll(
+                ElementId::Name("set-code-theme-btn".into()),
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::Point::new(
+                    gpui_kit::px(0.0),
+                    gpui_kit::px(-500.0),
+                )),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("scroll settings down");
+    }
+    ui.assert_visible(cx, "set-code-size-stepper");
+    ui.assert_horizontally_aligned(cx, "set-code-size-dec", "set-code-size-inc", 3.0);
+    ui.click(cx, "set-code-size-dec");
+    assert!((ui.store_read(cx, |s| s.config.font_size_code) - 12.0).abs() < 0.01);
+    ui.click(cx, "set-code-size-inc");
+    assert!((ui.store_read(cx, |s| s.config.font_size_code) - 13.0).abs() < 0.01);
 }
 
 /// Verifies Command Palette opens via Sidebar `Add Project` button and dismisses cleanly via back button.
@@ -379,7 +608,8 @@ fn ui_command_palette_opens_and_closes_cleanly(cx: &mut TestAppContext) {
     let ui = UiDriver::launch(cx);
     ui.assert_absent(cx, "cmd-palette-card");
 
-    ui.click(cx, "sb-open-project");
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-add");
     ui.assert_visible(cx, "cmd-palette-card");
     ui.assert_visible(cx, "cmd-pal-back");
 
@@ -387,21 +617,28 @@ fn ui_command_palette_opens_and_closes_cleanly(cx: &mut TestAppContext) {
     ui.assert_absent(cx, "cmd-palette-card");
 }
 
-/// Verifies Sidebar `Threads / Projects` segmented view switcher and `New Thread` button.
+/// Verifies Sidebar Project Filter dropdown (`All Projects` / per-project) and `New Thread` button.
 #[gpui_kit::test]
 fn ui_sidebar_view_switcher_and_new_thread_flow(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
 
-    ui.click(cx, "sb-tab-projects");
+    let first_proj_id = ui.store_read(cx, |s| s.projects.first().map(|p| p.id.clone()).unwrap());
+    ui.click(cx, "sb-project-filter");
+    ui.assert_visible(cx, "sb-proj-opt-all");
+    ui.click(
+        cx,
+        ElementId::Name(format!("sb-proj-opt-{first_proj_id}").into()),
+    );
     assert_eq!(
-        ui.store_read(cx, |s| s.sidebar_view_mode),
-        SidebarViewMode::Projects
+        ui.store_read(cx, |s| s.sidebar_project_filter.clone()),
+        Some(first_proj_id)
     );
 
-    ui.click(cx, "sb-tab-threads");
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-all");
     assert_eq!(
-        ui.store_read(cx, |s| s.sidebar_view_mode),
-        SidebarViewMode::Workbench
+        ui.store_read(cx, |s| s.sidebar_project_filter.clone()),
+        None
     );
 
     let prev_tid = ui.store_read(cx, |s| s.active_thread_id.clone());
@@ -777,20 +1014,23 @@ fn ui_language_switcher_toggles_between_en_zh_and_system_and_persists(cx: &mut T
     ui.store_update(cx, |s| s.settings_tab = SettingsTab::General);
 
     ui.assert_visible(cx, "set-language-row");
-    ui.assert_visible(cx, "set-lang-system");
-    ui.assert_visible(cx, "set-lang-en");
-    ui.assert_visible(cx, "set-lang-zh");
+    ui.assert_visible(cx, "set-lang-btn");
 
     let row_bounds = ui.find(cx, "set-language-row").bounds();
-    for btn_id in ["set-lang-system", "set-lang-en", "set-lang-zh"] {
-        let b = ui.find(cx, btn_id).bounds();
-        assert!(
-            b.left() >= row_bounds.left() && b.right() <= row_bounds.right(),
-            "language button '{btn_id}' ({b:?}) overflowed language row ({row_bounds:?})"
-        );
-    }
+    let btn_bounds = ui.find(cx, "set-lang-btn").bounds();
+    assert!(
+        btn_bounds.left() >= row_bounds.left() && btn_bounds.right() <= row_bounds.right(),
+        "language select '{btn_bounds:?}' overflowed language row ({row_bounds:?})"
+    );
+    assert!(
+        f32::from(btn_bounds.size.height) >= 29.0,
+        "set-lang-btn height must match ControlSize::Default (>= 29px), got {:?}",
+        btn_bounds.size.height
+    );
 
-    // Switch to Simplified Chinese
+    // Switch to Simplified Chinese via Select dropdown
+    ui.click(cx, "set-lang-btn");
+    ui.assert_visible(cx, "set-lang-zh");
     ui.click(cx, "set-lang-zh");
     assert_eq!(
         ui.store_read(cx, |s| (s.config.language, s.active_locale())),
@@ -803,7 +1043,9 @@ fn ui_language_switcher_toggles_between_en_zh_and_system_and_persists(cx: &mut T
         "expected persisted zh-CN in desktop.toml, got:\n{toml_zh}"
     );
 
-    // Switch to English
+    // Switch to English via Select dropdown
+    ui.click(cx, "set-lang-btn");
+    ui.assert_visible(cx, "set-lang-en");
     ui.click(cx, "set-lang-en");
     assert_eq!(
         ui.store_read(cx, |s| (s.config.language, s.active_locale())),
@@ -815,7 +1057,9 @@ fn ui_language_switcher_toggles_between_en_zh_and_system_and_persists(cx: &mut T
         "expected persisted en in desktop.toml, got:\n{toml_en}"
     );
 
-    // Switch back to Follow System
+    // Switch back to Follow System via Select dropdown
+    ui.click(cx, "set-lang-btn");
+    ui.assert_visible(cx, "set-lang-system");
     ui.click(cx, "set-lang-system");
     assert_eq!(
         ui.store_read(cx, |s| s.config.language),
@@ -921,9 +1165,66 @@ fn ui_hybrid_markdown_treesitter_code_copy_and_empty_hero_chips(cx: &mut TestApp
     let code_copy_id = ElementId::Name(format!("copy-code-{turn_id}-1").into());
     ui.assert_visible(cx, code_copy_id.clone());
     ui.click(cx, code_copy_id);
+    let expected_toast = match ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale) {
+        qioqio_desktop::i18n::Locale::ZhCn => "已复制代码",
+        qioqio_desktop::i18n::Locale::EnUs => "Copied code",
+    };
     assert!(
-        ui.store_read(cx, |s| s.toasts.iter().any(|t| t.title.contains("Copied code"))),
-        "clicking copy-code button must push info toast"
+        ui.store_read(cx, |s| s.toasts.iter().any(|t| t.title.contains(expected_toast))),
+        "clicking copy-code button must push localized info toast ({expected_toast})"
+    );
+
+    // Selectable code body (`code-sel-wrap-*`): Ctrl/Cmd+A -> Ctrl/Cmd+C copies clean code without line numbers
+    let code_sel_wrap = ElementId::Name(format!("code-sel-wrap-{turn_id}-1").into());
+    ui.assert_visible(cx, code_sel_wrap.clone());
+    ui.click(cx, code_sel_wrap);
+    let (sel_all_key, copy_key) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-c")
+    } else {
+        ("ctrl-a", "ctrl-c")
+    };
+    ui.press(cx, sel_all_key);
+    ui.press(cx, copy_key);
+    let copied_sel = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .unwrap_or_default();
+    assert_eq!(
+        copied_sel.trim(),
+        "fn answer() -> usize { 42 }",
+        "selecting code body must copy raw code without line numbers, got: {copied_sel:?}"
+    );
+
+    // 3. Long code line soft-wraps within the card container instead of overflowing horizontally
+    let long_line = "pub async fn dispatch_turn(&mut self, turn: TurnInput, budget_tokens: usize, checkpoint_ref: Option<&str>) -> anyhow::Result<TurnOutput> { self.run_agent_loop_with_full_telemetry(turn, budget_tokens, checkpoint_ref).await }";
+    let long_md = format!("```rust\n{long_line}\n```\n");
+    let (_u2, long_turn_id) = ui.seed_completed_turn(cx, "Show long line", &long_md);
+    let long_scroll_id = ElementId::Name(format!("code-scroll-{long_turn_id}-0").into());
+    let long_wrap_id = ElementId::Name(format!("code-sel-wrap-{long_turn_id}-0").into());
+    ui.assert_visible(cx, long_scroll_id.clone());
+    ui.assert_visible(cx, long_wrap_id.clone());
+    let scroll_bounds = ui.bounds(cx, long_scroll_id);
+    let wrap_bounds = ui.bounds(cx, long_wrap_id);
+    assert!(
+        wrap_bounds.right() <= scroll_bounds.right() + gpui_kit::px(1.0),
+        "long code line must wrap inside card bounds: wrap={wrap_bounds:?}, scroll={scroll_bounds:?}"
+    );
+    assert!(
+        wrap_bounds.size.height > gpui_kit::px(36.0),
+        "single long line should wrap across multiple visual rows, got height={:?}",
+        wrap_bounds.size.height
+    );
+
+    // GFM table renders via selectable `TextView::markdown` with `copy-table-btn` action
+    ui.assert_visible(cx, "copy-table-btn");
+    ui.click(cx, "copy-table-btn");
+    let copied_table = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .unwrap_or_default();
+    assert!(
+        copied_table.contains("| Key | Val |") && copied_table.contains("| ok | yes |"),
+        "expected Markdown table in clipboard, got: {copied_table:?}"
     );
 }
 
@@ -995,6 +1296,8 @@ fn ui_diff_panel_empty_state_and_dev_mock_toggle(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "diff-filter-row");
     ui.assert_visible(cx, "diff-empty-state");
 
+    ui.assert_absent(cx, "sb-status-dev");
+    ui.store_update(cx, |s| s.set_show_developer_tools(true));
     ui.click(cx, "sb-status-dev");
     ui.assert_visible(cx, "dev-load-mock-showcase");
     ui.assert_visible(cx, "dev-reset-clean");
@@ -1048,21 +1351,585 @@ fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut 
     ui.assert_visible(cx, "int-acp-models-AcpCodex");
     ui.assert_visible(cx, "int-acp-reprobe-AcpCodex");
 
-    // Toggle locale via global bottom status bar & inspect Settings Theme cards
+    // Toggle locale via global bottom status bar & inspect Settings 3-family Theme grid + QioQio variants
     ui.click(cx, "sb-status-lang");
     let loc1 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
     ui.navigate_rail(cx, PrimaryMode::Settings);
-    ui.assert_visible(cx, "set-theme-system");
     ui.assert_visible(cx, "set-theme-light");
-    ui.assert_visible(cx, "set-theme-dark");
+    ui.assert_visible(cx, "set-theme-night");
+    ui.assert_visible(cx, "set-theme-qioqio");
+    ui.assert_visible(cx, "set-theme-variant-cream");
+    ui.assert_visible(cx, "set-theme-variant-midnight");
+    ui.assert_visible(cx, "set-theme-variant-system");
 
+    ui.click(cx, "set-theme-variant-midnight");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::QioQioMidnight
+    );
     ui.click(cx, "set-theme-light");
     assert_eq!(
         ui.store_read(cx, |s| s.config.theme_mode),
         ThemePreference::Light
     );
+    ui.assert_absent(cx, "set-theme-variant-cream");
+    ui.click(cx, "set-theme-qioqio");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::QioQioCream
+    );
+    ui.click(cx, "set-theme-variant-midnight");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::QioQioMidnight
+    );
+    ui.click(cx, "set-theme-variant-cream");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::QioQioCream
+    );
     ui.click(cx, "sb-status-lang");
     let loc2 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
     assert_ne!(loc1, loc2, "sb-status-lang must toggle EN<->ZH cleanly");
     assert!(matches!(loc2, Locale::EnUs | Locale::ZhCn));
+}
+
+/// Verifies the beautified floating Toast stack:
+/// - Renders Info, Success, Warning, and Error cards cleanly with copy & dismiss buttons
+/// - Renders Clear All pill when >= 2 toasts exist
+/// - Copy action executes cleanly, single dismiss removes 1 toast, Clear All clears remaining stack
+#[gpui_kit::test]
+fn ui_toast_beautified_stack_dismiss_copy_and_clear_all(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ToastLevel;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.clear_toasts();
+        s.push_toast(
+            ToastLevel::Info,
+            "Indexing workspace symbols",
+            Some("Scanned 11 crates under crates/".to_owned()),
+        );
+        s.push_toast(
+            ToastLevel::Success,
+            "Saved desktop.toml",
+            Some("/home/hunter/.qioqio/desktop/desktop.toml".to_owned()),
+        );
+        s.push_toast(
+            ToastLevel::Warning,
+            "Rate limit approaching",
+            Some("84% quota used in current window".to_owned()),
+        );
+        s.push_toast(
+            ToastLevel::Error,
+            "Provider request failed",
+            Some("HTTP 401 Unauthorized from configured upstream".to_owned()),
+        );
+    });
+
+    let ids: Vec<String> = ui.store_read(cx, |s| s.toasts.iter().map(|t| t.id.clone()).collect());
+    assert_eq!(ids.len(), 4);
+    ui.assert_visible(cx, "toast-stack");
+    ui.assert_visible(cx, "toast-clear-all");
+    for id in &ids {
+        ui.assert_visible(cx, ElementId::Name(format!("toast-{id}").into()));
+        ui.assert_visible(cx, ElementId::Name(format!("toast-copy-{id}").into()));
+        ui.assert_visible(cx, ElementId::Name(format!("toast-x-{id}").into()));
+    }
+
+    // Copy detail does not error or dismiss toast
+    ui.click(cx, ElementId::Name(format!("toast-copy-{}", ids[1]).into()));
+    assert_eq!(ui.store_read(cx, |s| s.toasts.len()), 4);
+
+    // Dismiss single toast (Success) -> 3 left
+    ui.click(cx, ElementId::Name(format!("toast-x-{}", ids[1]).into()));
+    assert_eq!(ui.store_read(cx, |s| s.toasts.len()), 3);
+    ui.assert_absent(cx, ElementId::Name(format!("toast-{}", ids[1]).into()));
+    ui.assert_visible(cx, "toast-clear-all");
+
+    // Clear all -> stack disappears cleanly
+    ui.click(cx, "toast-clear-all");
+    assert!(ui.store_read(cx, |s| s.toasts.is_empty()));
+    ui.assert_absent(cx, "toast-stack");
+}
+
+/// Verifies that Native mode NEVER exposes unconfigured static `catalog_models()` unless
+/// Developer Mode is active, hides unconfigured provider rail icons, offers an empty-state CTA to
+/// Providers, and clearly highlights static mock entries + active pill badge in Developer Mode.
+#[gpui_kit::test]
+fn ui_model_picker_hides_static_catalog_by_default_and_highlights_mock_in_dev_mode(
+    cx: &mut TestAppContext,
+) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // 1. Default normal mode, zero configured providers: no static catalog, no rail, shows CTA
+    ui.open_model_picker(cx);
+    ui.assert_absent(cx, "pop-cat-mdl-0");
+    ui.assert_absent(cx, "pop-mock-mdl-0");
+    ui.assert_absent(cx, "mdl-mock-section-header");
+    ui.assert_absent(cx, "mdl-rail-gemini");
+    ui.assert_absent(cx, "mdl-rail-claude");
+    ui.assert_visible(cx, "mdl-rail-all");
+    ui.assert_visible(cx, "mdl-rail-favorites");
+    ui.assert_visible(cx, "mdl-empty-open-providers");
+    ui.click(cx, "mdl-empty-open-providers");
+    ui.assert_absent(cx, "cmp-model-panel");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.resources_tab)),
+        (PrimaryMode::Resources, ResourcesTab::Providers)
+    );
+    // Page Back returns to active Workspace and reopens Model Picker automatically
+    ui.assert_visible(cx, "hdr-page-back");
+    ui.click(cx, "hdr-page-back");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    ui.assert_visible(cx, "cmp-model-panel");
+    ui.close_model_picker(cx);
+
+    // 2. Normal mode with Anthropic configured (key_stored=true) + unkeyed Gemini provider & catalog entry
+    ui.store_update(cx, |s| {
+        s.primary_mode = PrimaryMode::Workspace;
+        s.live_providers.push(GatewayProviderSummary {
+            id: "anthropic".to_owned(),
+            name: "Anthropic".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            protocol: "anthropic".to_owned(),
+            key_stored: true,
+            local: Some(false),
+            enabled: true,
+            health: "healthy".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec!["claude-sonnet-4-5".to_owned()]),
+            auth_type: Some("api_key".to_owned()),
+        });
+        s.live_providers.push(GatewayProviderSummary {
+            id: "google".to_owned(),
+            name: "Google Gemini".to_owned(),
+            base_url: "https://generativelanguage.googleapis.com".to_owned(),
+            protocol: "gemini".to_owned(),
+            key_stored: false,
+            local: Some(false),
+            enabled: true,
+            health: "unknown".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec!["gemini-2.5-pro".to_owned()]),
+            auth_type: Some("api_key".to_owned()),
+        });
+        s.live_model_catalog.push(qioqio_contract::api::Model {
+            id: "gemini-2.5-pro".to_owned(),
+            label: "Gemini 2.5 Pro".to_owned(),
+            alias: None,
+            context: "1M".to_owned(),
+            providers: vec!["google".to_owned()],
+            enabled: true,
+            api_family: None,
+            default_route: None,
+            provider_entries: None,
+        });
+    });
+    ui.open_model_picker(cx);
+    ui.assert_visible(cx, "mdl-rail-claude");
+    ui.assert_visible(cx, "pop-cat-mdl-0");
+    ui.assert_absent(cx, "mdl-rail-gemini");
+    ui.assert_absent(cx, "pop-mock-mdl-0");
+    ui.assert_absent(cx, "mdl-mock-section-header");
+
+    // 3. Developer Mode enabled: reveals static mock section + highlighted mock rows + Gemini rail filter
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = true;
+    });
+    ui.assert_visible(cx, "mdl-mock-section-header");
+    ui.assert_visible(cx, "pop-mock-mdl-0");
+    ui.assert_visible(cx, "mdl-rail-gemini");
+    ui.click(cx, "mdl-rail-gemini");
+    ui.click(cx, "pop-mock-mdl-0");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        "gemini-3-1-pro"
+    );
+    ui.close_model_picker(cx);
+    ui.assert_visible(cx, "cmp-model-mock-badge");
+
+    // 4. Turn Developer Mode back off: mock section disappears and stale gemini filter recovers
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = false;
+        s.config.show_developer_tools = false;
+    });
+    ui.assert_absent(cx, "cmp-model-mock-badge");
+    ui.open_model_picker(cx);
+    ui.assert_absent(cx, "mdl-mock-section-header");
+    ui.assert_absent(cx, "pop-mock-mdl-0");
+    ui.assert_absent(cx, "mdl-rail-gemini");
+    ui.assert_visible(cx, "pop-cat-mdl-0");
+    ui.close_model_picker(cx);
+}
+
+/// Verifies keyboard Up/Down prompt history cycling in the Composer and Escape/Enter shortcuts
+/// on the `Confirm Undo` dialog (including multi-line cursor awareness and attachment restoration).
+#[gpui_kit::test]
+fn ui_composer_keyboard_up_down_history_and_undo_enter_escape(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ContextChipKind;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let (_u1, _t1) = ui.seed_completed_turn(cx, "First sent prompt", "First reply");
+    ui.store_update(cx, |s| {
+        s.add_composer_chip(ContextChipKind::File, "main.rs", "src/main.rs");
+    });
+    let (u2, _t2) = ui.seed_completed_turn(cx, "Second sent prompt", "Second reply");
+
+    // 1. Up/Down arrow cycling preserves unsent draft and clamps at oldest/newest
+    ui.set_composer_text(cx, "Draft in progress");
+    ui.focus_composer(cx);
+    ui.press(cx, "up");
+    assert_eq!(ui.composer_text(cx), "Second sent prompt");
+    ui.press(cx, "up");
+    assert_eq!(ui.composer_text(cx), "First sent prompt");
+    ui.press(cx, "up");
+    assert_eq!(ui.composer_text(cx), "First sent prompt");
+
+    ui.press(cx, "down");
+    assert_eq!(ui.composer_text(cx), "Second sent prompt");
+    ui.press(cx, "down");
+    assert_eq!(ui.composer_text(cx), "Draft in progress");
+
+    // 2. Multi-line cursor awareness: Up from line 1 moves cursor to line 0 first without replacing text;
+    //    Up again on line 0 recalls latest sent prompt
+    ui.store_update(
+        cx,
+        qioqio_desktop::state::DesktopStore::reset_prompt_history_navigation,
+    );
+    ui.set_composer_text(cx, "Line A\nLine B");
+    ui.set_composer_cursor(cx, 1, 3);
+    ui.press(cx, "up");
+    assert_eq!(ui.composer_text(cx), "Line A\nLine B");
+    ui.press(cx, "up");
+    assert_eq!(ui.composer_text(cx), "Second sent prompt");
+
+    // 3. Escape cancels Confirm Undo modal; Enter confirms it and restores text + attachment
+    let revert_id = ElementId::Name(format!("usr-revert-btn-{u2}").into());
+    ui.click(cx, revert_id.clone());
+    ui.assert_visible(cx, "undo-confirm-modal");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "undo-confirm-modal");
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 4);
+
+    ui.click(cx, revert_id);
+    ui.assert_visible(cx, "undo-confirm-modal");
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "undo-confirm-modal");
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 2);
+    assert_eq!(ui.composer_text(cx), "Second sent prompt");
+    assert_eq!(
+        ui.store_read(cx, |s| s
+            .composer_chips
+            .iter()
+            .map(|c| c.label.clone())
+            .collect::<Vec<_>>()),
+        vec!["main.rs".to_owned()]
+    );
+}
+
+/// Verifies redesigned session list rows:
+/// - Shared `.tail` slot shows animated/static status dots for running/waiting/error threads
+///   and relative timestamps (no dot) for ordinary Idle/Completed history threads
+/// - Right-side Agent Runtime icon aligns vertically across rows and stays decoupled from `model_id`
+/// - Long session titles truncate without overflowing row bounds
+/// - Search filtering matches Agent Runtime names, and all 4 themes + both densities +
+///   Workbench/Projects views + `App::reduce_motion(true)` render cleanly
+#[gpui_kit::test]
+fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::{ThemePreference, UiDensity};
+
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+
+    // Give one running thread an extra-long mixed CJK+ASCII title to test single-line truncation.
+    ui.store_update(cx, |s| {
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == "th-daemon-ws") {
+            t.title = "优化 GPUI 原生流式输出与超长标题单行截断对齐效果验证 Long Title Truncation Check 1234567890".to_owned();
+        }
+    });
+    ui.render(cx);
+
+    // 1. Running, waiting, error rows in Recent group use `wb-status-recent-*` and NOT `wb-age-*`
+    for tid in ["th-daemon-ws", "th-hitl-guard", "th-t3-term", "th-acme-stripe"] {
+        ui.assert_visible(cx, ElementId::Name(format!("wb-card-recent-{tid}").into()));
+        ui.assert_visible(cx, ElementId::Name(format!("wb-agent-recent-{tid}").into()));
+        ui.assert_visible(cx, ElementId::Name(format!("wb-status-recent-{tid}").into()));
+        ui.assert_absent(cx, ElementId::Name(format!("wb-age-recent-{tid}").into()));
+    }
+
+    // 2. Pinned history rows (`th-merge-queue`, `th-desktop-ui`) use `wb-age-pinned-*` and NOT `wb-status-*`
+    ui.assert_visible(cx, "wb-card-pinned-th-merge-queue");
+    ui.assert_visible(cx, "wb-agent-pinned-th-merge-queue");
+    ui.assert_visible(cx, "wb-age-pinned-th-merge-queue");
+    ui.assert_absent(cx, "wb-status-pinned-th-merge-queue");
+
+    // 3. Pinned and Recent groups are independently collapsible via `sb-pinned-toggle` / `sb-recent-toggle`
+    ui.assert_visible(cx, "wb-card-pinned-th-desktop-ui");
+    ui.assert_visible(cx, "wb-agent-pinned-th-desktop-ui");
+    ui.assert_visible(cx, "wb-age-pinned-th-desktop-ui");
+    ui.assert_absent(cx, "wb-status-pinned-th-desktop-ui");
+    ui.click(cx, "sb-pinned-toggle");
+    ui.assert_absent(cx, "wb-card-pinned-th-desktop-ui");
+    ui.click(cx, "sb-pinned-toggle");
+    ui.assert_visible(cx, "wb-card-pinned-th-desktop-ui");
+
+    // 4. Verify right-side Agent icon alignment & long-title truncation containment
+    let run_row = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
+    let run_agent = ui.bounds(cx, "wb-agent-recent-th-daemon-ws");
+    let run_status = ui.bounds(cx, "wb-status-recent-th-daemon-ws");
+    let _idle_row = ui.bounds(cx, "wb-card-pinned-th-merge-queue");
+    let idle_agent = ui.bounds(cx, "wb-agent-pinned-th-merge-queue");
+    let idle_age = ui.bounds(cx, "wb-age-pinned-th-merge-queue");
+
+    assert!(f32::from(run_row.size.height) >= 36.0 && f32::from(run_row.size.height) <= 48.0);
+    assert!(f32::from(run_agent.left()) > f32::from(run_row.left()));
+    assert!(f32::from(run_agent.right()) <= f32::from(run_status.left()) + 2.0);
+    assert!(f32::from(run_status.right()) <= f32::from(run_row.right()) + 1.0);
+    assert!(f32::from(idle_agent.right()) <= f32::from(idle_age.left()) + 2.0);
+    assert!(
+        (f32::from(run_agent.origin.x) - f32::from(idle_agent.origin.x)).abs() <= 2.0,
+        "agent icons should align vertically across running and idle rows"
+    );
+
+    // 5. Clicking a Codex-bound thread with historical `claude-sonnet-4-5` turn keeps Agent Runtime as Codex
+    ui.store_update(cx, |s| {
+        if let Some(items) = s.timelines.get_mut("th-acme-stripe") {
+            items.push(TimelineItem::AssistantTurn {
+                id: "hist-claude-turn".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                agent_backend: Some(AgentBackend::AcpCodex),
+                thinking: None,
+                work_log: vec![],
+                work_log_collapsed: false,
+                markdown: "Legitimate historical model reply".into(),
+                is_streaming: false,
+                duration_ms: 150,
+                tokens_in: 10,
+                tokens_out: 10,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            });
+        }
+    });
+    ui.click(cx, "wb-card-recent-th-acme-stripe");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
+        Some("th-acme-stripe")
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::AcpCodex
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.thread_agent_backend("th-acme-stripe")),
+        AgentBackend::AcpCodex
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        "gpt-5.3-codex"
+    );
+
+    // 6. Search filters by Agent Runtime name even if not in title
+    ui.store_update(cx, |s| {
+        s.sidebar_search_open = true;
+        s.sidebar_search = "Antigravity".to_owned();
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "wb-card-recent-th-hitl-guard");
+    ui.assert_absent(cx, "wb-card-pinned-th-merge-queue");
+    ui.store_update(cx, |s| {
+        s.sidebar_search.clear();
+        s.sidebar_search_open = false;
+    });
+
+    // 7. Project filter + all 4 themes + compact density + reduced motion
+    let first_proj_id = ui.store_read(cx, |s| s.projects.first().unwrap().id.clone());
+    ui.click(cx, "sb-project-filter");
+    ui.click(
+        cx,
+        ElementId::Name(format!("sb-proj-opt-{first_proj_id}").into()),
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.sidebar_project_filter.clone()),
+        Some(first_proj_id)
+    );
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-all");
+    assert_eq!(ui.store_read(cx, |s| s.sidebar_project_filter.clone()), None);
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for theme in [
+        ThemePreference::QioQioCream,
+        ThemePreference::QioQioMidnight,
+        ThemePreference::Light,
+        ThemePreference::Dark,
+    ] {
+        ui.store_update(cx, |s| {
+            s.config.theme_mode = theme;
+            s.config.density = UiDensity::Compact;
+        });
+        ui.render(cx);
+        let compact_row = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
+        assert!(
+            (f32::from(compact_row.size.height) - 38.0).abs() <= 4.0,
+            "compact row height with project subtitle expected ~36-40px, got {:?}",
+            compact_row.size.height
+        );
+        ui.assert_visible(cx, "wb-status-recent-th-daemon-ws");
+    }
+    cx.update(|cx| cx.set_reduce_motion(false));
+}
+
+/// Verifies Settings independent Code Theme switcher (`set-code-theme-btn`) and live theme selection,
+/// plus unified `hdr-page-back` returning cleanly from Settings to the active workspace thread.
+#[gpui_kit::test]
+fn ui_settings_code_theme_switcher_and_page_back(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let initial_tid = ui.store_read(cx, |s| s.active_thread_id.clone());
+
+    ui.click(cx, "rail-mode-Settings");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    ui.assert_visible(cx, "hdr-page-back");
+    ui.assert_visible(cx, "set-code-theme-btn");
+
+    ui.click(cx, "set-code-theme-btn");
+    ui.assert_visible(cx, "set-code-theme-dracula");
+    ui.click(cx, "set-code-theme-dracula");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.code_theme),
+        CodeThemePreference::Dracula
+    );
+
+    ui.click(cx, "hdr-page-back");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), initial_tid);
+}
+
+/// Verifies the unified Control System geometry, alignment, context popover, font-scaled control sizing,
+/// and SegmentedControl switches across Composer, Settings, File Tree, and Diff Panel.
+#[gpui_kit::test]
+fn ui_control_system_sizing_stepper_context_popover_and_segmented(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{DiffViewMode, ThemePreference};
+    use qioqio_desktop::state::FileTreeSearchMode;
+
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.store_update(cx, |s| {
+        s.set_active_work_mode(WorkMode::Auto);
+        s.set_context_usage_percent(72);
+    });
+
+    // 1. Composer toolbar controls align along the same vertical center without squishing
+    for id in [
+        "cmp-attach-btn",
+        "cmp-backend-btn",
+        "cmp-mode-btn",
+        "cmp-model-btn",
+        "cmp-effort-btn",
+        "cmp-ctx-ring-btn",
+        "cmp-send-circle",
+    ] {
+        ui.assert_visible(cx, id);
+    }
+    for id in [
+        "cmp-backend-btn",
+        "cmp-mode-btn",
+        "cmp-model-btn",
+        "cmp-effort-btn",
+        "cmp-ctx-ring-btn",
+        "cmp-send-circle",
+    ] {
+        ui.assert_horizontally_aligned(cx, "cmp-attach-btn", id, 4.0);
+    }
+
+    // 2. Context ring button must be square (no oval background pill) and open interactive Popover
+    let ring_bounds = ui.bounds(cx, "cmp-ctx-ring-btn");
+    let ring_w = f32::from(ring_bounds.size.width);
+    let ring_h = f32::from(ring_bounds.size.height);
+    assert!(
+        (ring_w - ring_h).abs() <= 2.0,
+        "cmp-ctx-ring-btn must be square, got {ring_w}x{ring_h}"
+    );
+
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    ui.assert_visible(cx, "ctx-compact-btn");
+    let compact_bounds = ui.bounds(cx, "ctx-compact-btn");
+    assert!(
+        f32::from(compact_bounds.size.height) >= 29.0,
+        "ctx-compact-btn must use Default height (>= 29px), got {:?}",
+        compact_bounds.size.height
+    );
+    let prev_toasts = ui.store_read(cx, |s| s.toasts.len());
+    ui.click(cx, "ctx-compact-btn");
+    let (next_toasts, next_ctx_pct) = ui.store_read(cx, |s| {
+        let pct = s
+            .active_thread()
+            .map(qioqio_desktop::domain::Thread::context_percent)
+            .unwrap_or(0);
+        (s.toasts.len(), pct)
+    });
+    assert!(
+        next_toasts > prev_toasts || next_ctx_pct == 18,
+        "clicking ctx-compact-btn must compact context to 18% or emit toast"
+    );
+
+    // 3. Segmented controls in File Tree and Diff Panel
+    ui.click(cx, "hdr-toggle-files");
+    ui.assert_visible(cx, "ft-mode-seg");
+    ui.click(cx, "ft-mode-content");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_search_mode),
+        FileTreeSearchMode::Content
+    );
+    ui.click(cx, "ft-mode-name");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_search_mode),
+        FileTreeSearchMode::Name
+    );
+
+    ui.click(cx, "dock-tab-diff");
+    ui.assert_visible(cx, "diff-mode-seg");
+    ui.click(cx, "diff-mode-split");
+    assert_eq!(
+        ui.store_read(cx, |s| s.diff_view_mode),
+        DiffViewMode::Split
+    );
+    ui.click(cx, "diff-mode-unified");
+    assert_eq!(
+        ui.store_read(cx, |s| s.diff_view_mode),
+        DiffViewMode::Unified
+    );
+
+    // 4. Settings Brand Variant SegmentedControl + proportional control height scaling (14px -> 20px)
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.store_update(cx, |s| {
+        s.settings_tab = SettingsTab::General;
+        s.set_theme_mode(ThemePreference::QioQioCream);
+        s.set_ui_font_size(14.0);
+    });
+    ui.assert_visible(cx, "set-theme-variant-seg");
+    ui.click(cx, "set-theme-variant-midnight");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::QioQioMidnight
+    );
+    ui.click(cx, "set-theme-variant-cream");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.theme_mode),
+        ThemePreference::QioQioCream
+    );
+
+    let h_14 = f32::from(ui.bounds(cx, "set-lang-btn").size.height);
+    ui.store_update(cx, |s| s.set_ui_font_size(20.0));
+    let h_20 = f32::from(ui.bounds(cx, "set-lang-btn").size.height);
+    assert!(
+        h_20 > h_14,
+        "set-lang-btn height must scale up from 14px ({h_14}) to 20px ({h_20})"
+    );
 }

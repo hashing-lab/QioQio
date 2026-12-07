@@ -9,18 +9,21 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, AssetSource, Hsla, IntoElement as _, Pixels, Result, SharedString, Styled as _,
-    img, rgb, svg,
+    rgb, svg,
 };
 
 use crate::infra::service::AgentBackend;
 use crate::theme::T3Palette;
-use crate::ui::rail::brand_logo_path;
 
 /// Composite `AssetSource` serving embedded LobeHub brand SVGs under `brands/*.svg`
 /// while delegating all standard Lucide/gpui-kit assets to `gpui_kit::assets::AllAssets`.
 pub struct QioQioAssets;
 
 const BRAND_ASSETS: &[(&str, &[u8])] = &[
+    (
+        "brands/qioqio-cat-q.svg",
+        include_bytes!("../../assets/icons/qioqio-agent-icon.svg"),
+    ),
     (
         "brands/claude.svg",
         include_bytes!("../../assets/icons/lobehub/claude.svg"),
@@ -167,6 +170,7 @@ impl BrandIcon {
     #[must_use]
     pub fn svg_path(self) -> Option<&'static str> {
         match self {
+            Self::QioQio => Some("brands/qioqio-cat-q.svg"),
             Self::Claude => Some("brands/claude.svg"),
             Self::Anthropic => Some("brands/anthropic.svg"),
             Self::OpenAi => Some("brands/openai.svg"),
@@ -180,7 +184,7 @@ impl BrandIcon {
             Self::Ollama => Some("brands/ollama.svg"),
             Self::LmStudio => Some("brands/lmstudio.svg"),
             Self::Antigravity => Some("brands/antigravity.svg"),
-            Self::QioQio | Self::Pi => None,
+            Self::Pi => None,
         }
     }
 
@@ -194,24 +198,19 @@ impl BrandIcon {
             Self::MiniMax => if palette.is_dark { rgb(0xFB7185) } else { rgb(0xE11D48) }.into(),
             Self::LmStudio => if palette.is_dark { rgb(0xA78BFA) } else { rgb(0x6D28D9) }.into(),
             Self::Antigravity => palette.accent,
-            Self::OpenAi | Self::Kimi | Self::Moonshot | Self::OpenRouter | Self::Ollama => {
-                palette.text_primary
-            }
+            Self::QioQio
+            | Self::OpenAi
+            | Self::Kimi
+            | Self::Moonshot
+            | Self::OpenRouter
+            | Self::Ollama => palette.text_primary,
             Self::Pi => palette.accent,
-            Self::QioQio => palette.accent,
         }
     }
 }
 
-/// Renders an authentic LobeHub SVG brand icon (or the QioQio brand mark) at `size_px`.
+/// Renders an authentic LobeHub SVG brand icon (or the monochrome QioQio Cat-Q SVG) at `size_px`.
 pub fn render_brand_icon(brand: BrandIcon, size_px: Pixels, palette: &T3Palette) -> AnyElement {
-    if brand == BrandIcon::QioQio {
-        return img(brand_logo_path())
-            .size(size_px)
-            .flex_shrink_0()
-            .rounded_xs()
-            .into_any_element();
-    }
     if let Some(path) = brand.svg_path() {
         return svg()
             .path(path)
@@ -224,6 +223,18 @@ pub fn render_brand_icon(brand: BrandIcon, size_px: Pixels, palette: &T3Palette)
         .size(size_px)
         .text_color(brand.tint(palette))
         .into_any_element()
+}
+
+/// Renders a compact (14–16px) Agent Runtime icon strictly by `AgentBackend`.
+/// For `AgentBackend::Native`, uses the monochrome Cat-Q silhouette SVG
+/// (`brands/qioqio-cat-q.svg`) tinted with `palette.text_primary` (crisp black on light
+/// themes, crisp white on dark themes) matching OpenAI/Codex monochrome agent styling.
+pub fn render_agent_runtime_icon(
+    backend: AgentBackend,
+    size_px: Pixels,
+    palette: &T3Palette,
+) -> AnyElement {
+    render_brand_icon(BrandIcon::for_agent_backend(backend), size_px, palette)
 }
 
 #[cfg(test)]
@@ -251,5 +262,14 @@ mod tests {
             BrandIcon::for_agent_backend(AgentBackend::AcpAntigravity),
             BrandIcon::Antigravity
         );
+        assert_eq!(
+            BrandIcon::for_agent_backend(AgentBackend::Native),
+            BrandIcon::QioQio
+        );
+        assert_eq!(BrandIcon::QioQio.svg_path(), Some("brands/qioqio-cat-q.svg"));
+        let cream = T3Palette::qioqio_cream();
+        let midnight = T3Palette::qioqio_midnight();
+        assert_eq!(BrandIcon::QioQio.tint(&cream), cream.text_primary);
+        assert_eq!(BrandIcon::QioQio.tint(&midnight), midnight.text_primary);
     }
 }

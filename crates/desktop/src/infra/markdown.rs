@@ -115,6 +115,16 @@ fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
 /// Splits raw Markdown into selectable prose segments, fenced code blocks (including in-progress
 /// streaming code fences), and GFM pipe tables.
 pub fn split_markdown_segments(input: &str) -> Vec<MarkdownSegment> {
+    split_markdown_inner(input, true)
+}
+
+/// Splits raw Markdown at fenced code blocks while keeping GFM pipe tables inside
+/// `MarkdownSegment::Prose` so `TextView::markdown` renders prose and tables as one selectable surface.
+pub fn split_markdown_preserving_tables(input: &str) -> Vec<MarkdownSegment> {
+    split_markdown_inner(input, false)
+}
+
+fn split_markdown_inner(input: &str, split_tables: bool) -> Vec<MarkdownSegment> {
     let lines: Vec<&str> = input.split('\n').collect();
     let mut segments = Vec::new();
     let mut prose_lines: Vec<&str> = Vec::new();
@@ -155,7 +165,11 @@ pub fn split_markdown_segments(input: &str) -> Vec<MarkdownSegment> {
             continue;
         }
 
-        if line.contains('|') && i + 1 < lines.len() && is_gfm_table_separator(lines[i + 1]) {
+        if split_tables
+            && line.contains('|')
+            && i + 1 < lines.len()
+            && is_gfm_table_separator(lines[i + 1])
+        {
             let headers = parse_pipe_row(line);
             if !headers.is_empty() {
                 flush_prose(&mut prose_lines, &mut segments);
@@ -455,5 +469,12 @@ fn main() { println!("hi"); }
         assert!(matches!(&segs[1], MarkdownSegment::CodeBlock { language, code } if language == "rust" && code == "let x = 42;"));
         assert!(matches!(&segs[2], MarkdownSegment::Table { headers, rows } if headers == &vec!["Col", "Val"] && rows.len() == 1));
         assert!(matches!(&segs[3], MarkdownSegment::CodeBlock { language, code } if language == "python" && code.contains("streaming")));
+
+        let merged = split_markdown_preserving_tables(md);
+        assert_eq!(merged.len(), 4);
+        assert!(matches!(&merged[0], MarkdownSegment::Prose(p) if p.contains("Intro **text**.")));
+        assert!(matches!(&merged[1], MarkdownSegment::CodeBlock { language, .. } if language == "rust"));
+        assert!(matches!(&merged[2], MarkdownSegment::Prose(p) if p.contains("| Col | Val |")));
+        assert!(matches!(&merged[3], MarkdownSegment::CodeBlock { language, .. } if language == "python"));
     }
 }

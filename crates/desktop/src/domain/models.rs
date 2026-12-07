@@ -2,41 +2,128 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{Locale, tr};
+
 pub type ProjectId = String;
 pub type ThreadId = String;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ThemePreference {
-    System,
+pub enum ThemeFamily {
     Light,
+    Night,
     #[default]
+    QioQio,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedTheme {
+    Light,
+    Night,
+    #[default]
+    QioQioCream,
+    QioQioMidnight,
+}
+
+impl ResolvedTheme {
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Night | Self::QioQioMidnight)
+    }
+
+    #[must_use]
+    pub const fn family(self) -> ThemeFamily {
+        match self {
+            Self::Light => ThemeFamily::Light,
+            Self::Night => ThemeFamily::Night,
+            Self::QioQioCream | Self::QioQioMidnight => ThemeFamily::QioQio,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Light => tr(locale, "Light", "经典白色"),
+            Self::Night => tr(locale, "Night", "经典黑色"),
+            Self::QioQioCream => "QioQio Cream",
+            Self::QioQioMidnight => "QioQio Midnight",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[serde(alias = "white")]
+    Light,
+    #[serde(alias = "night", alias = "black")]
     Dark,
+    #[default]
+    #[serde(rename = "cream", alias = "qioqio_cream")]
+    QioQioCream,
+    #[serde(rename = "midnight", alias = "qioqio_midnight")]
+    QioQioMidnight,
+    #[serde(alias = "qioqio_system")]
+    System,
 }
 
 impl ThemePreference {
-    /// Resolves whether the dark (Obsidian Dark) palette should be rendered given OS appearance.
-    pub fn resolve_dark(self, system_is_dark: bool) -> bool {
+    /// Resolves to one of the 4 concrete theme palettes (`Light`, `Night`, `QioQioCream`, `QioQioMidnight`).
+    #[must_use]
+    pub const fn resolve(self, system_is_dark: bool) -> ResolvedTheme {
         match self {
-            Self::System => system_is_dark,
-            Self::Light => false,
-            Self::Dark => true,
+            Self::Light => ResolvedTheme::Light,
+            Self::Dark => ResolvedTheme::Night,
+            Self::QioQioCream => ResolvedTheme::QioQioCream,
+            Self::QioQioMidnight => ResolvedTheme::QioQioMidnight,
+            Self::System => {
+                if system_is_dark {
+                    ResolvedTheme::QioQioMidnight
+                } else {
+                    ResolvedTheme::QioQioCream
+                }
+            }
+        }
+    }
+
+    /// Resolves whether a dark palette should be rendered given OS appearance.
+    #[must_use]
+    pub const fn resolve_dark(self, system_is_dark: bool) -> bool {
+        self.resolve(system_is_dark).is_dark()
+    }
+
+    #[must_use]
+    pub const fn family(self) -> ThemeFamily {
+        match self {
+            Self::Light => ThemeFamily::Light,
+            Self::Dark => ThemeFamily::Night,
+            Self::QioQioCream | Self::QioQioMidnight | Self::System => ThemeFamily::QioQio,
         }
     }
 
     pub fn toggle(self) -> Self {
         match self {
+            Self::QioQioCream | Self::System => Self::QioQioMidnight,
+            Self::QioQioMidnight => Self::QioQioCream,
             Self::Dark => Self::Light,
             Self::Light => Self::Dark,
-            Self::System => Self::Light,
         }
     }
 
-    pub fn label(self) -> &'static str {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::System => "System",
-            Self::Light => "Studio Light",
-            Self::Dark => "Obsidian Dark",
+            Self::Light => "Light",
+            Self::Dark => "Night",
+            Self::QioQioCream => "QioQio Cream",
+            Self::QioQioMidnight => "QioQio Midnight",
+            Self::System => "QioQio (System)",
         }
     }
 }
@@ -93,10 +180,17 @@ pub enum DiffScope {
 
 impl DiffScope {
     pub fn label(&self) -> String {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub fn label_for(&self, locale: Locale) -> String {
         match self {
-            Self::Uncommitted => "All Uncommitted".to_string(),
-            Self::Checkpoint(n) => format!("Checkpoint #{n}"),
-            Self::BranchVsMain => "Branch vs main".to_string(),
+            Self::Uncommitted => tr(locale, "All Uncommitted", "全部未提交").to_owned(),
+            Self::Checkpoint(n) => match locale {
+                Locale::EnUs => format!("Checkpoint #{n}"),
+                Locale::ZhCn => format!("检查点 #{n}"),
+            },
+            Self::BranchVsMain => tr(locale, "Branch vs main", "分支与 main 差异").to_owned(),
         }
     }
 }
@@ -130,16 +224,20 @@ impl SessionStatus {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Idle => "Idle",
-            Self::Thinking => "Thinking",
-            Self::Streaming => "Streaming",
-            Self::RunningTools => "Running Tools",
-            Self::PendingApproval => "Needs Approval",
-            Self::WaitingUserInput => "Needs Input",
-            Self::PlanReview => "Plan Review",
-            Self::Error => "Error",
-            Self::Completed => "Completed",
+            Self::Idle => tr(locale, "Idle", "空闲"),
+            Self::Thinking => tr(locale, "Thinking", "思考中"),
+            Self::Streaming => tr(locale, "Streaming", "生成中"),
+            Self::RunningTools => tr(locale, "Running Tools", "执行工具中"),
+            Self::PendingApproval => tr(locale, "Needs Approval", "待审批"),
+            Self::WaitingUserInput => tr(locale, "Needs Input", "待回复"),
+            Self::PlanReview => tr(locale, "Plan Review", "方案评审"),
+            Self::Error => tr(locale, "Error", "执行失败"),
+            Self::Completed => tr(locale, "Completed", "已完成"),
         }
     }
 
@@ -209,10 +307,14 @@ impl WorkMode {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Act => "Act",
-            Self::Plan => "Plan",
-            Self::Auto => "Auto",
+            Self::Act => tr(locale, "Act", "执行前确认"),
+            Self::Plan => tr(locale, "Plan", "仅规划"),
+            Self::Auto => tr(locale, "Auto", "全自动"),
         }
     }
 
@@ -248,11 +350,25 @@ impl ReasoningEffort {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-            Self::Max => "Max",
+            Self::Low => tr(locale, "Low", "低"),
+            Self::Medium => tr(locale, "Medium", "中"),
+            Self::High => tr(locale, "High", "高"),
+            Self::Max => tr(locale, "Max", "最高"),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_cli_arg(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
         }
     }
 }
@@ -266,8 +382,12 @@ pub enum WorkspaceStrategy {
 
 impl WorkspaceStrategy {
     pub fn short_badge(&self) -> String {
+        self.short_badge_for(Locale::EnUs)
+    }
+
+    pub fn short_badge_for(&self, locale: Locale) -> String {
         match self {
-            Self::Local => "local".to_string(),
+            Self::Local => tr(locale, "local", "本地").to_owned(),
             Self::Worktree { branch, .. } => format!("wt:{branch}"),
         }
     }
@@ -319,12 +439,18 @@ pub struct Thread {
     pub work_mode: WorkMode,
     pub workspace_strategy: WorkspaceStrategy,
     pub model_id: String,
+    #[serde(default)]
+    pub agent_backend: crate::infra::service::AgentBackend,
     pub reasoning_effort: ReasoningEffort,
     pub context_used_tokens: u64,
     pub context_limit_tokens: u64,
     pub diff_added: usize,
     pub diff_removed: usize,
     pub updated_at: String,
+    #[serde(default)]
+    pub last_activity_ms: i64,
+    #[serde(default)]
+    pub pinned_at_ms: i64,
     pub unread: bool,
 }
 
@@ -383,14 +509,18 @@ impl ToolKind {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Read => "Read",
-            Self::Search => "Search",
-            Self::Edit => "Edit",
-            Self::Write => "Write",
-            Self::Bash => "Terminal",
-            Self::SubAgent => "Sub-Agent",
-            Self::Mcp => "MCP Tool",
+            Self::Read => tr(locale, "Read", "读取"),
+            Self::Search => tr(locale, "Search", "搜索"),
+            Self::Edit => tr(locale, "Edit", "编辑"),
+            Self::Write => tr(locale, "Write", "写入"),
+            Self::Bash => tr(locale, "Terminal", "终端"),
+            Self::SubAgent => tr(locale, "Sub-Agent", "子智能体"),
+            Self::Mcp => tr(locale, "MCP Tool", "MCP 工具"),
         }
     }
 }
@@ -405,10 +535,14 @@ pub enum ToolStatus {
 
 impl ToolStatus {
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Running => "Running",
-            Self::Success => "Done",
-            Self::Failed => "Failed",
+            Self::Running => tr(locale, "Running", "运行中"),
+            Self::Success => tr(locale, "Done", "已完成"),
+            Self::Failed => tr(locale, "Failed", "失败"),
         }
     }
 }
@@ -425,6 +559,9 @@ pub struct WorkLogEntry {
     pub detail_output: String,
     pub expanded: bool,
     pub diff_stats: Option<(usize, usize)>,
+    /// Execution Agent Runtime when this step delegates work (strictly separated from model name).
+    #[serde(default)]
+    pub delegated_agent: Option<crate::infra::service::AgentBackend>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,10 +589,14 @@ pub enum ApprovalDecision {
 
 impl ApprovalDecision {
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::AllowOnce => "Allowed Once",
-            Self::AllowSession => "Allowed for Session",
-            Self::Deny => "Denied",
+            Self::AllowOnce => tr(locale, "Allowed Once", "已允许本次"),
+            Self::AllowSession => tr(locale, "Allowed for Session", "本会话已允许"),
+            Self::Deny => tr(locale, "Denied", "已拒绝"),
         }
     }
 }
@@ -485,11 +626,15 @@ pub enum PlanStatus {
 
 impl PlanStatus {
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Pending => "Awaiting Review",
-            Self::Approved => "Approved",
-            Self::Implementing => "Implementing",
-            Self::Rejected => "Revision Requested",
+            Self::Pending => tr(locale, "Awaiting Review", "待审核"),
+            Self::Approved => tr(locale, "Approved", "已批准"),
+            Self::Implementing => tr(locale, "Implementing", "执行中"),
+            Self::Rejected => tr(locale, "Revision Requested", "已要求修改"),
         }
     }
 }
@@ -505,11 +650,35 @@ pub enum ErrorKind {
 
 impl ErrorKind {
     pub fn badge(self) -> &'static str {
+        self.badge_for(Locale::EnUs)
+    }
+
+    pub const fn badge_for(self, locale: Locale) -> &'static str {
         match self {
             Self::RateLimit429 => "HTTP 429",
-            Self::ContextOverflow => "CONTEXT LIMIT",
-            Self::SandboxTimeout => "SANDBOX TIMEOUT",
-            Self::AuthExpired => "AUTH EXPIRED",
+            Self::ContextOverflow => tr(locale, "CONTEXT LIMIT", "上下文超限"),
+            Self::SandboxTimeout => tr(locale, "SANDBOX TIMEOUT", "沙箱超时"),
+            Self::AuthExpired => tr(locale, "AUTH EXPIRED", "认证失效"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffStatus {
+    #[default]
+    Pending,
+    Delivered,
+    Failed,
+}
+
+impl HandoffStatus {
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Pending => tr(locale, "Handing off", "交接中"),
+            Self::Delivered => tr(locale, "Delivered", "已交接"),
+            Self::Failed => tr(locale, "Failed", "交接失败"),
         }
     }
 }
@@ -523,9 +692,30 @@ pub enum TimelineItem {
         chips: Vec<ContextChip>,
         timestamp: String,
     },
+    /// Structured system-generated session handoff event emitted when switching Agent Runtimes
+    /// mid-conversation (kept separate from authentic user messages; payload is collapsed by default).
+    SessionHandoff {
+        id: String,
+        from_backend: crate::infra::service::AgentBackend,
+        to_backend: crate::infra::service::AgentBackend,
+        source_thread_id: ThreadId,
+        source_title: String,
+        #[serde(default)]
+        message_count: usize,
+        #[serde(default)]
+        turn_count: usize,
+        payload: String,
+        #[serde(default)]
+        status: HandoffStatus,
+        timestamp: String,
+        #[serde(default)]
+        expanded: bool,
+    },
     AssistantTurn {
         id: String,
         model_id: String,
+        #[serde(default)]
+        agent_backend: Option<crate::infra::service::AgentBackend>,
         thinking: Option<ThinkingBlock>,
         work_log: Vec<WorkLogEntry>,
         work_log_collapsed: bool,
@@ -585,6 +775,7 @@ impl TimelineItem {
     pub fn id(&self) -> &str {
         match self {
             Self::UserMessage { id, .. }
+            | Self::SessionHandoff { id, .. }
             | Self::AssistantTurn { id, .. }
             | Self::CheckpointMarker { id, .. }
             | Self::ApprovalCard { id, .. }
@@ -685,12 +876,30 @@ pub enum ToastLevel {
     Error,
 }
 
+impl ToastLevel {
+    /// Auto-dismiss duration for floating toasts; errors stay sticky until manually dismissed.
+    #[must_use]
+    pub const fn auto_dismiss_ms(self) -> Option<u64> {
+        match self {
+            Self::Info | Self::Success => Some(4_500),
+            Self::Warning => Some(6_500),
+            Self::Error => None,
+        }
+    }
+}
+
+fn default_toast_repeat_count() -> usize {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToastMessage {
     pub id: String,
     pub level: ToastLevel,
     pub title: String,
     pub detail: Option<String>,
+    #[serde(default = "default_toast_repeat_count")]
+    pub repeat_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,12 +951,16 @@ impl DevPanelTab {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Presets => "Presets",
-            Self::State => "State",
-            Self::Inject => "Inject",
-            Self::Layout => "Layout",
-            Self::Inspectors => "Inspect",
+            Self::Presets => tr(locale, "Presets", "预设"),
+            Self::State => tr(locale, "State", "状态"),
+            Self::Inject => tr(locale, "Inject", "注入"),
+            Self::Layout => tr(locale, "Layout", "布局"),
+            Self::Inspectors => tr(locale, "Inspect", "检查器"),
         }
     }
 }
@@ -783,32 +996,88 @@ impl PresetId {
     ];
 
     pub fn title(self) -> &'static str {
+        self.title_for(Locale::EnUs)
+    }
+
+    pub const fn title_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::IdleWorkspace => "Idle Workspace",
-            Self::ActiveStreamingTurn => "Active Streaming Turn",
-            Self::ToolExecutionStorm => "Tool Execution Storm",
-            Self::PendingStandardApproval => "Pending Standard Approval",
-            Self::PendingHighRiskApproval => "Pending High-Risk Approval",
-            Self::ClarifyingQuestion => "Clarifying Question (AskUser)",
-            Self::PlanModeReview => "Plan Mode Review",
-            Self::MultiFileDiffAndCheckpoints => "Multi-File Diff & Checkpoints",
-            Self::ErrorRateLimitRecovery => "Error & Rate-Limit Recovery",
-            Self::EmptyFirstRun => "Empty / First-Run Onboarding",
+            Self::IdleWorkspace => tr(locale, "Idle Workspace", "空闲工作区"),
+            Self::ActiveStreamingTurn => tr(locale, "Active Streaming Turn", "实时流式响应"),
+            Self::ToolExecutionStorm => tr(locale, "Tool Execution Storm", "并发工具调用"),
+            Self::PendingStandardApproval => {
+                tr(locale, "Pending Standard Approval", "待确认标准审批")
+            }
+            Self::PendingHighRiskApproval => {
+                tr(locale, "Pending High-Risk Approval", "待确认高危审批")
+            }
+            Self::ClarifyingQuestion => tr(locale, "Clarifying Question (AskUser)", "澄清提问卡片"),
+            Self::PlanModeReview => tr(locale, "Plan Mode Review", "规划方案评审"),
+            Self::MultiFileDiffAndCheckpoints => {
+                tr(locale, "Multi-File Diff & Checkpoints", "多文件变更与检查点")
+            }
+            Self::ErrorRateLimitRecovery => {
+                tr(locale, "Error & Rate-Limit Recovery", "限流与错误恢复")
+            }
+            Self::EmptyFirstRun => tr(locale, "Empty / First-Run Onboarding", "空白首次启动引导"),
         }
     }
 
     pub fn description(self) -> &'static str {
+        self.description_for(Locale::EnUs)
+    }
+
+    pub const fn description_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::IdleWorkspace => "3 projects, 7 multi-status threads, worktree badges & history",
-            Self::ActiveStreamingTurn => "Live token-by-token markdown, code fence & thinking stream",
-            Self::ToolExecutionStorm => "Parallel Read/Search/Edit/Bash/Sub-Agent work-log execution",
-            Self::PendingStandardApproval => "Amber supervised approval banner awaiting Allow/Deny",
-            Self::PendingHighRiskApproval => "Red high-risk danger banner with explicit confirmation",
-            Self::ClarifyingQuestion => "Interactive multi-option AskUser clarification card",
-            Self::PlanModeReview => "Read-only Plan mode with checklist & Approve/Implement CTA",
-            Self::MultiFileDiffAndCheckpoints => "Opens DiffPanel with Rust/TS/TOML hunks + 3 checkpoints",
-            Self::ErrorRateLimitRecovery => "HTTP 429 & context warning banners with retry controls",
-            Self::EmptyFirstRun => "Zero-thread welcome hero with starter prompt cards",
+            Self::IdleWorkspace => tr(
+                locale,
+                "3 projects, 7 multi-status threads, worktree badges & history",
+                "3 个项目、7 条多状态对话、Worktree 徽标与历史记录",
+            ),
+            Self::ActiveStreamingTurn => tr(
+                locale,
+                "Live token-by-token markdown, code fence & thinking stream",
+                "实时逐字 Markdown、代码块及思考过程流式输出",
+            ),
+            Self::ToolExecutionStorm => tr(
+                locale,
+                "Parallel Read/Search/Edit/Bash/Sub-Agent work-log execution",
+                "并行执行读取 / 搜索 / 编辑 / 终端 / 子智能体工作日志",
+            ),
+            Self::PendingStandardApproval => tr(
+                locale,
+                "Amber supervised approval banner awaiting Allow/Deny",
+                "琥珀色标准审批拦截卡片，等待允许或拒绝",
+            ),
+            Self::PendingHighRiskApproval => tr(
+                locale,
+                "Red high-risk danger banner with explicit confirmation",
+                "红色高危操作警告横幅，需要显式二次确认",
+            ),
+            Self::ClarifyingQuestion => tr(
+                locale,
+                "Interactive multi-option AskUser clarification card",
+                "可交互多选项 AskUser 澄清提问卡片",
+            ),
+            Self::PlanModeReview => tr(
+                locale,
+                "Read-only Plan mode with checklist & Approve/Implement CTA",
+                "只读规划模式，附带步骤清单与批准执行操作",
+            ),
+            Self::MultiFileDiffAndCheckpoints => tr(
+                locale,
+                "Opens DiffPanel with Rust/TS/TOML hunks + 3 checkpoints",
+                "打开 Diff 面板展示 Rust/TS/TOML 变更区块与 3 个检查点",
+            ),
+            Self::ErrorRateLimitRecovery => tr(
+                locale,
+                "HTTP 429 & context warning banners with retry controls",
+                "HTTP 429 限流与上下文超限告警横幅及重试操作",
+            ),
+            Self::EmptyFirstRun => tr(
+                locale,
+                "Zero-thread welcome hero with starter prompt cards",
+                "零对话欢迎页与快捷引导提示词卡片",
+            ),
         }
     }
 }

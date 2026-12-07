@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -8,10 +8,11 @@ use gpui_kit::{
 };
 
 use crate::domain::ToastLevel;
-use crate::i18n::{UiText, t};
+use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::AppState;
 use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
+use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 /// T3 Code-inspired Welcome & Setup view (Image 1): clean left-label / right-content
 /// onboarding flow for Agents (incl. ACP Registry), Project Import, and Remote Daemon/Phone.
@@ -132,7 +133,7 @@ pub fn render_welcome_view(
                                                         .text_size(palette.fonts.xs)
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(palette.success)
-                                                        .child("Ready"),
+                                                        .child(tr(locale, "Ready", "已就绪")),
                                                 ),
                                         ),
                                 )
@@ -163,7 +164,7 @@ pub fn render_welcome_view(
                                                     div()
                                                         .text_size(palette.fonts.xs)
                                                         .text_color(palette.text_muted)
-                                                        .child("Add more agents"),
+                                                        .child(tr(locale, "Add more agents", "添加更多 Agent")),
                                                 ),
                                         )
                                         .child(
@@ -186,12 +187,14 @@ pub fn render_welcome_view(
                                                     app_state,
                                                     left,
                                                     enabled_agents.iter().any(|a| a == left),
+                                                    locale,
                                                     palette,
                                                 ))
                                                 .child(render_agent_toggle_cell(
                                                     app_state,
                                                     right,
                                                     enabled_agents.iter().any(|a| a == right),
+                                                    locale,
                                                     palette,
                                                 ))
                                         },
@@ -216,25 +219,32 @@ pub fn render_welcome_view(
                                                     div()
                                                         .text_size(palette.fonts.xs)
                                                         .text_color(palette.text_muted)
-                                                        .child("More agents in the ACP Registry"),
+                                                        .child(tr(
+                                                            locale,
+                                                            "More agents in the ACP Registry",
+                                                            "在 ACP Registry 中查看更多 Agent",
+                                                        )),
                                                 ),
                                         )
                                         .child(
-                                            Button::new("welcome-acp-browse")
-                                                .outline()
-                                                .xsmall()
-                                                .label("Open Agents")
-                                                .on_click(move |_, _, cx| {
-                                                    st_browse_acp.update(cx, |s, cx| {
-                                                        s.store.onboarding_open = false;
-                                                        s.store.primary_mode =
-                                                            crate::state::PrimaryMode::Integrations;
-                                                        s.store.integrations_tab =
-                                                            crate::state::IntegrationsTab::Agents;
-                                                        s.refresh_local_acp_backends(cx);
-                                                        cx.notify();
-                                                    });
-                                                }),
+                                            action_button(
+                                                "welcome-acp-browse",
+                                                tr(locale, "Open Agents", "打开 Agent 列表"),
+                                                ControlTone::Secondary,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                st_browse_acp.update(cx, |s, cx| {
+                                                    s.store.onboarding_open = false;
+                                                    s.store.primary_mode =
+                                                        crate::state::PrimaryMode::Integrations;
+                                                    s.store.integrations_tab =
+                                                        crate::state::IntegrationsTab::Agents;
+                                                    s.refresh_local_acp_backends(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
                                         ),
                                 ),
                         ),
@@ -254,7 +264,7 @@ pub fn render_welcome_view(
                                 .flex_shrink_0()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
-                                .child("Projects"),
+                                .child(tr(locale, "Projects", "项目")),
                         )
                         .child(
                             h_flex()
@@ -309,15 +319,24 @@ pub fn render_welcome_view(
                                                         .text_size(palette.fonts.xs)
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(palette.text_primary)
-                                                        .child(format!(
-                                                            "Import {project_count} projects and their threads"
-                                                        )),
+                                                        .child(match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "导入 {project_count} 个项目及其历史对话"
+                                                            ),
+                                                            Locale::EnUs => format!(
+                                                                "Import {project_count} projects and their threads"
+                                                            ),
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(palette.fs(11.0))
                                                         .text_color(palette.text_muted)
-                                                        .child("From your qioqio-harness, Claude Code, and Codex history"),
+                                                        .child(tr(
+                                                            locale,
+                                                            "From your qioqio-harness, Claude Code, and Codex history",
+                                                            "来自本地 qioqio-harness、Claude Code 与 Codex 历史记录",
+                                                        )),
                                                 ),
                                         ),
                                 )
@@ -325,7 +344,10 @@ pub fn render_welcome_view(
                                     div()
                                         .text_size(palette.fonts.xs)
                                         .text_color(palette.text_muted)
-                                        .child(format!("Review all {thread_count} ⌄")),
+                                        .child(match locale {
+                                            Locale::ZhCn => format!("查看全部 {thread_count} 条 ⌄"),
+                                            Locale::EnUs => format!("Review all {thread_count} ⌄"),
+                                        }),
                                 ),
                         ),
                 )
@@ -344,7 +366,7 @@ pub fn render_welcome_view(
                                 .flex_shrink_0()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
-                                .child("Remote"),
+                                .child(tr(locale, "Remote", "远程服务")),
                         )
                         .child(
                             h_flex()
@@ -365,20 +387,27 @@ pub fn render_welcome_view(
                                                 .text_size(palette.fonts.xs)
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_primary)
-                                                .child("Connect local `qioqiod` background service"),
+                                                .child(tr(
+                                                    locale,
+                                                    "Connect local `qioqiod` background service",
+                                                    "连接本地 `qioqiod` 后台守护服务",
+                                                )),
                                         ),
                                 )
                                 .child(
-                                    Button::new("welcome-phone-setup")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Connect")
-                                        .on_click(move |_, _, cx| {
-                                            st_phone.update(cx, |s, cx| {
-                                                s.start_or_connect_qioqiod(cx);
-                                                cx.notify();
-                                            });
-                                        }),
+                                    action_button(
+                                        "welcome-phone-setup",
+                                        tr(locale, "Connect", "连接"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_phone.update(cx, |s, cx| {
+                                            s.start_or_connect_qioqiod(cx);
+                                            cx.notify();
+                                        });
+                                    }),
                                 ),
                         ),
                 )
@@ -391,34 +420,52 @@ pub fn render_welcome_view(
                         .justify_end()
                         .gap_2()
                         .child(
-                            Button::new("welcome-skip")
-                                .ghost()
-                                .small()
-                                .label("Skip")
-                                .on_click(move |_, _, cx| {
-                                    st_skip.update(cx, |s, cx| {
-                                        s.store.onboarding_open = false;
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "welcome-skip",
+                                tr(locale, "Skip", "跳过"),
+                                ControlTone::Ghost,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_skip.update(cx, |s, cx| {
+                                    s.store.onboarding_open = false;
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("welcome-start")
-                                .primary()
-                                .small()
-                                .label(if import_checked {
-                                    format!("Import {project_count} projects and start")
+                            action_button(
+                                "welcome-start",
+                                if import_checked {
+                                    match locale {
+                                        Locale::ZhCn => format!("导入 {project_count} 个项目并开始"),
+                                        Locale::EnUs => {
+                                            format!("Import {project_count} projects and start")
+                                        }
+                                    }
                                 } else {
-                                    "Start fresh workspace".to_string()
-                                })
-                                .on_click(move |_, _, cx| {
+                                    tr(locale, "Start fresh workspace", "创建空白工作区").to_string()
+                                },
+                                ControlTone::Primary,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
                                     st_start.update(cx, |s, cx| {
                                         s.store.onboarding_open = false;
                                         s.refresh_local_acp_backends(cx);
                                         s.store.push_toast(
                                             ToastLevel::Success,
-                                            "Workbench Ready",
-                                            Some("Add a local folder or start a thread to begin.".into()),
+                                            tr(locale, "Workbench Ready", "工作台已就绪"),
+                                            Some(
+                                                tr(
+                                                    locale,
+                                                    "Add a local folder or start a thread to begin.",
+                                                    "添加本地目录或新建对话即可开始。",
+                                                )
+                                                .into(),
+                                            ),
                                         );
                                         cx.notify();
                                     });
@@ -432,9 +479,15 @@ fn render_agent_toggle_cell(
     app_state: &Entity<AppState>,
     name: &'static str,
     enabled: bool,
+    locale: Locale,
     palette: &T3Palette,
 ) -> impl IntoElement {
     let st = app_state.clone();
+    let display_name = if name == "QioQio Native" {
+        tr(locale, "QioQio Native", "QioQio 原生")
+    } else {
+        name
+    };
     h_flex()
         .flex_1()
         .items_center()
@@ -453,18 +506,28 @@ fn render_agent_toggle_cell(
                     div()
                         .text_size(palette.fonts.xs)
                         .text_color(palette.text_primary)
-                        .child(name),
+                        .child(display_name),
                 ),
         )
         .child({
-            let btn = Button::new(ElementId::Name(format!("welcome-ag-{name}").into())).xsmall();
-            let btn = if enabled { btn.success() } else { btn.outline() };
-            btn.label(if enabled { "Enabled" } else { "Turn on" })
-                .on_click(move |_, _, cx| {
-                    st.update(cx, |s, cx| {
-                        s.store.toggle_onboarding_agent(name);
-                        cx.notify();
-                    });
-                })
+            let label = if enabled {
+                tr(locale, "Enabled", "已启用")
+            } else {
+                tr(locale, "Turn on", "启用")
+            };
+            let btn = action_button(
+                ElementId::Name(format!("welcome-ag-{name}").into()),
+                label,
+                ControlTone::Secondary,
+                ControlSize::Compact,
+                palette,
+            );
+            let btn = if enabled { btn.success() } else { btn };
+            btn.on_click(move |_, _, cx| {
+                st.update(cx, |s, cx| {
+                    s.store.toggle_onboarding_agent(name);
+                    cx.notify();
+                });
+            })
         })
 }

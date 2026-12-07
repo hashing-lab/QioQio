@@ -5,7 +5,9 @@ pub mod mock_engine;
 
 pub use app_state::{
     AppState, ComposerPopupKind, DeleteConfirmTarget, DesktopStore, FileTreeSearchMode,
-    IntegrationsTab, PendingAgentSwitch, PrimaryMode, ProviderModalTab, ResourcesTab, SettingsTab,
+    IntegrationsTab, NavSnapshot, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode,
+    ProviderModalTab, ReasoningEffortSupport, ResourcesTab, RevertedPrompt, SettingsTab,
+    UndoChangedFile, supported_reasoning_efforts,
 };
 pub use harness_bridge::{HarnessSessionBridge, HarnessUiDelta, translate_server_frame};
 pub use live_turn::{

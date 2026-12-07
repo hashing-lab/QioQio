@@ -1,5 +1,4 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -12,9 +11,11 @@ use gpui_kit::{
 };
 
 use crate::domain::ToastLevel;
+use crate::i18n::tr;
 use crate::infra::terminal::{TerminalColor, encode_keystroke_to_pty};
 use crate::state::AppState;
 use crate::theme::T3Palette;
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 /// Minimalist Mac T3 Code `ThreadTerminalDrawer` (Images 5, 6, 7):
 /// clean top hairline divider, flat 28px header (`tabs | PTY status | ^C | restart | clear | + | close`),
@@ -28,6 +29,7 @@ pub fn render_terminal_drawer(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let active_idx = store.active_terminal_idx;
     let pty_shell = store
         .terminals
@@ -67,9 +69,9 @@ pub fn render_terminal_drawer(
     let inp_paste_ctx = terminal_input.clone();
     let focus_click = terminal_focus.clone();
     let hide_tip = if cfg!(target_os = "macos") {
-        "Hide Terminal (⌘J)"
+        tr(locale, "Hide Terminal (⌘J)", "隐藏终端 (⌘J)")
     } else {
-        "Hide Terminal (Ctrl+J)"
+        tr(locale, "Hide Terminal (Ctrl+J)", "隐藏终端 (Ctrl+J)")
     };
 
     v_flex()
@@ -134,7 +136,11 @@ pub fn render_terminal_drawer(
                                     let st_clr = st_tab_ctx.clone();
                                     let st_cls = st_tab_ctx.clone();
                                     menu.item(
-                                        PopupMenuItem::new("New terminal tab")
+                                        PopupMenuItem::new(tr(
+                                            locale,
+                                            "New terminal tab",
+                                            "新建终端标签页",
+                                        ))
                                             .icon(Icon::new(LucideIcon::Plus))
                                             .on_click(move |_, _, cx| {
                                                 st_new.update(cx, |s, cx| {
@@ -143,7 +149,11 @@ pub fn render_terminal_drawer(
                                             }),
                                     )
                                     .item(
-                                        PopupMenuItem::new("Clear terminal")
+                                        PopupMenuItem::new(tr(
+                                            locale,
+                                            "Clear terminal",
+                                            "清空终端",
+                                        ))
                                             .icon(Icon::new(LucideIcon::RefreshCw))
                                             .on_click(move |_, _, cx| {
                                                 st_clr.update(cx, |s, cx| {
@@ -153,7 +163,11 @@ pub fn render_terminal_drawer(
                                     )
                                     .separator()
                                     .item(
-                                        PopupMenuItem::new("Close tab")
+                                        PopupMenuItem::new(tr(
+                                            locale,
+                                            "Close tab",
+                                            "关闭标签页",
+                                        ))
                                             .icon(Icon::new(LucideIcon::X))
                                             .disabled(tab_count <= 1)
                                             .on_click(move |_, _, cx| {
@@ -195,72 +209,93 @@ pub fn render_terminal_drawer(
                                         .child(
                                             pty_shell
                                                 .map(|s| format!("PTY · {s}"))
-                                                .unwrap_or_else(|| "Demo".to_string()),
+                                                .unwrap_or_else(|| {
+                                                    tr(locale, "Demo", "演示").to_string()
+                                                }),
                                         ),
                                 ),
                         )
                         .when(is_live_pty, |row| {
                             row.child(
-                                Button::new("term-ctrl-c")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("^C")
-                                    .tooltip("Interrupt foreground process (Ctrl+C)")
-                                    .on_click(move |_, _, cx| {
-                                        st_ctrl_c.update(cx, |s, cx| {
-                                            s.send_terminal_ctrl_c(cx);
-                                        });
-                                    }),
+                                action_button(
+                                    "term-ctrl-c",
+                                    "^C",
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .tooltip(tr(
+                                    locale,
+                                    "Interrupt foreground process (Ctrl+C)",
+                                    "中断前台进程 (Ctrl+C)",
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    st_ctrl_c.update(cx, |s, cx| {
+                                        s.send_terminal_ctrl_c(cx);
+                                    });
+                                }),
                             )
                         })
                         .child(
-                            Button::new("term-restart-pty")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::RotateCcw))
-                                .tooltip("Restart interactive PTY shell")
-                                .on_click(move |_, _, cx| {
-                                    st_restart.update(cx, |s, cx| {
-                                        s.restart_active_terminal_pty(cx);
-                                    });
-                                }),
+                            icon_button(
+                                "term-restart-pty",
+                                LucideIcon::RotateCcw,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(
+                                locale,
+                                "Restart interactive PTY shell",
+                                "重启交互式 PTY Shell",
+                            ))
+                            .on_click(move |_, _, cx| {
+                                st_restart.update(cx, |s, cx| {
+                                    s.restart_active_terminal_pty(cx);
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("term-add-tab")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::Plus))
-                                .tooltip("New Terminal Tab")
-                                .on_click(move |_, _, cx| {
-                                    st_add.update(cx, |s, cx| {
-                                        s.add_terminal_tab_live(cx);
-                                    });
-                                }),
+                            icon_button(
+                                "term-add-tab",
+                                LucideIcon::Plus,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "New Terminal Tab", "新建终端标签页"))
+                            .on_click(move |_, _, cx| {
+                                st_add.update(cx, |s, cx| {
+                                    s.add_terminal_tab_live(cx);
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("term-clear")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::RefreshCw))
-                                .tooltip("Clear Terminal")
-                                .on_click(move |_, _, cx| {
-                                    st_clear.update(cx, |s, cx| {
-                                        s.run_terminal_command_live("clear".into(), cx);
-                                    });
-                                }),
+                            icon_button(
+                                "term-clear",
+                                LucideIcon::RefreshCw,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "Clear Terminal", "清空终端"))
+                            .on_click(move |_, _, cx| {
+                                st_clear.update(cx, |s, cx| {
+                                    s.run_terminal_command_live("clear".into(), cx);
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("term-drawer-hide")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::X))
-                                .tooltip(hide_tip)
-                                .on_click(move |_, _, cx| {
-                                    st_close.update(cx, |s, cx| {
-                                        s.store.terminal_open = false;
-                                        cx.notify();
-                                    });
-                                }),
+                            icon_button(
+                                "term-drawer-hide",
+                                LucideIcon::X,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(hide_tip)
+                            .on_click(move |_, _, cx| {
+                                st_close.update(cx, |s, cx| {
+                                    s.store.terminal_open = false;
+                                    cx.notify();
+                                });
+                            }),
                         ),
                 ),
         )
@@ -346,14 +381,22 @@ pub fn render_terminal_drawer(
                     let st_clr = st_term_ctx.clone();
                     let inp_p = inp_paste_ctx.clone();
                     menu.item(
-                        PopupMenuItem::new("Copy terminal output")
+                        PopupMenuItem::new(tr(
+                            locale,
+                            "Copy terminal output",
+                            "复制终端输出",
+                        ))
                             .icon(Icon::new(LucideIcon::Copy))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(out_txt.clone()));
                                 st_cp.update(cx, |s, cx| {
                                     s.store.push_toast(
                                         ToastLevel::Info,
-                                        "Copied terminal output",
+                                        tr(
+                                            locale,
+                                            "Copied terminal output",
+                                            "已复制终端输出",
+                                        ),
                                         None,
                                     );
                                     cx.notify();
@@ -361,7 +404,7 @@ pub fn render_terminal_drawer(
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("Paste into prompt")
+                        PopupMenuItem::new(tr(locale, "Paste into prompt", "粘贴到输入框"))
                             .icon(Icon::new(LucideIcon::ClipboardPaste))
                             .on_click(move |_, window, cx| {
                                 // read_from_primary 仅存在于 Linux/FreeBSD（X11 主选择区），macOS 直接读剪贴板
@@ -384,7 +427,7 @@ pub fn render_terminal_drawer(
                     )
                     .separator()
                     .item(
-                        PopupMenuItem::new("Clear terminal")
+                        PopupMenuItem::new(tr(locale, "Clear terminal", "清空终端"))
                             .icon(Icon::new(LucideIcon::RefreshCw))
                             .on_click(move |_, _, cx| {
                                 st_clr.update(cx, |s, cx| {
@@ -402,6 +445,7 @@ pub fn render_terminal_drawer(
                         .pt_2p5()
                         .pb_1()
                         .gap_0p5()
+                        .font_family(palette.mono_font_family)
                         .overflow_y_scrollbar()
                         .id("alacritty-grid-scroll")
                         .children(lines.into_iter().map(|line| {
@@ -442,17 +486,20 @@ pub fn render_terminal_drawer(
                         .child(Input::new(terminal_input).small().appearance(false)),
                 )
                 .child(
-                    Button::new("term-run-btn")
-                        .ghost()
-                        .xsmall()
-                        .label("↵")
-                        .on_click(move |_, window, cx| {
-                            let cmd = inp_run.read(cx).value().to_string();
-                            inp_run.update(cx, |i, cx| i.set_value("", window, cx));
-                            st_run.update(cx, |s, cx| {
-                                s.run_terminal_command_live(cmd, cx);
-                            });
-                        }),
+                    action_button(
+                        "term-run-btn",
+                        "↵",
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, window, cx| {
+                        let cmd = inp_run.read(cx).value().to_string();
+                        inp_run.update(cx, |i, cx| i.set_value("", window, cx));
+                        st_run.update(cx, |s, cx| {
+                            s.run_terminal_command_live(cmd, cx);
+                        });
+                    }),
                 ),
         )
 }

@@ -149,6 +149,41 @@ impl UiDriver {
         .expect("set composer text");
     }
 
+    /// Focuses the workspace composer `TextareaState` and renders a frame.
+    pub fn focus_composer(&self, cx: &mut TestAppContext) {
+        let shell = self.shell.clone();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            let inp = shell.read(cx).composer_input();
+            inp.update(cx, |i, cx| {
+                i.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("focus composer");
+    }
+
+    /// Sets the cursor position inside the workspace composer `TextareaState` and renders a frame.
+    pub fn set_composer_cursor(
+        &self,
+        cx: &mut TestAppContext,
+        line: u32,
+        character: u32,
+    ) {
+        let shell = self.shell.clone();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            let inp = shell.read(cx).composer_input();
+            inp.update(cx, |i, cx| {
+                i.set_cursor_position(
+                    gpui_kit::base::input::Position::new(line, character),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .expect("set composer cursor");
+    }
+
     /// Pumps GPUI's foreground executor while real Tokio background tasks (like `qioqio-harness`
     /// streaming from a live LLM) run until `predicate` returns true or `timeout` elapses.
     pub fn wait_until(
@@ -392,16 +427,16 @@ impl UiDriver {
         (uid, tid)
     }
 
-    /// Opens the unified Model & Reasoning popover from the composer trigger.
+    /// Opens the 2-column Model Switch popover from the composer trigger.
     pub fn open_model_picker(&self, cx: &mut TestAppContext) {
         self.click(cx, "cmp-model-btn");
-        self.assert_visible(cx, "mdl-picker-done");
+        self.assert_visible(cx, "cmp-model-panel");
     }
 
-    /// Closes the unified Model & Reasoning popover via its explicit `Done` button.
+    /// Closes the 2-column Model Switch popover via Escape.
     pub fn close_model_picker(&self, cx: &mut TestAppContext) {
-        self.click(cx, "mdl-picker-done");
-        self.assert_absent(cx, "mdl-picker-done");
+        self.press(cx, "escape");
+        self.assert_absent(cx, "cmp-model-panel");
     }
 
     /// Opens the Agent selector popover below the composer.

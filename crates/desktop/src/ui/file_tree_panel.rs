@@ -3,20 +3,23 @@ use std::path::Path;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{ContextChipKind, ToastLevel};
-use crate::i18n::{UiText, t};
+use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, FileTreeSearchMode};
 use crate::theme::T3Palette;
+use crate::ui::controls::{
+    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
+};
+use crate::ui::messages_timeline::render_selectable_code_body;
 
 #[derive(Clone, Debug)]
 enum TreeEntry {
@@ -209,7 +212,6 @@ pub fn render_file_tree_panel(
     let expanded = store.file_tree_expanded_dirs.clone();
     let preview_path = store.file_tree_preview_path.clone();
     let preview_content = store.file_tree_preview_content.clone();
-    let highlighter = store.highlighter.clone();
     let all_paths = collect_workspace_paths(app_ref);
     let workdir = store.active_workdir();
 
@@ -238,8 +240,7 @@ pub fn render_file_tree_panel(
             .collect()
     };
 
-    let st_name_mode = app_state.clone();
-    let st_content_mode = app_state.clone();
+    let st_mode_seg = app_state.clone();
     let st_refresh = app_state.clone();
 
     let mut dir_seq = 0usize;
@@ -261,45 +262,35 @@ pub fn render_file_tree_panel(
                 .justify_between()
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .p_0p5()
-                        .rounded_md()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .child(
-                            Button::new("ft-mode-name")
-                                .ghost()
-                                .xsmall()
-                                .label(t(locale, UiText::FileTreeModeName))
-                                .when(mode == FileTreeSearchMode::Name, |b| {
-                                    b.bg(palette.bg_row_active)
-                                })
-                                .on_click(move |_, _, cx| {
-                                    st_name_mode.update(cx, |s, cx| {
-                                        s.store.file_tree_search_mode = FileTreeSearchMode::Name;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("ft-mode-content")
-                                .ghost()
-                                .xsmall()
-                                .label(t(locale, UiText::FileTreeModeContent))
-                                .when(mode == FileTreeSearchMode::Content, |b| {
-                                    b.bg(palette.bg_row_active)
-                                })
-                                .on_click(move |_, _, cx| {
-                                    st_content_mode.update(cx, |s, cx| {
-                                        s.store.file_tree_search_mode = FileTreeSearchMode::Content;
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                )
+                .child(segmented_control(
+                    "ft-mode-seg",
+                    vec![
+                        SegmentedOption {
+                            id: ElementId::Name("ft-mode-name".into()),
+                            label: t(locale, UiText::FileTreeModeName).into(),
+                            icon: None,
+                        },
+                        SegmentedOption {
+                            id: ElementId::Name("ft-mode-content".into()),
+                            label: t(locale, UiText::FileTreeModeContent).into(),
+                            icon: None,
+                        },
+                    ],
+                    usize::from(mode == FileTreeSearchMode::Content),
+                    ControlSize::Compact,
+                    palette,
+                    move |idx, _, cx| {
+                        let next_mode = if idx == 0 {
+                            FileTreeSearchMode::Name
+                        } else {
+                            FileTreeSearchMode::Content
+                        };
+                        st_mode_seg.update(cx, |s, cx| {
+                            s.store.file_tree_search_mode = next_mode;
+                            cx.notify();
+                        });
+                    },
+                ))
                 .child(
                     h_flex()
                         .gap_1()
@@ -311,16 +302,18 @@ pub fn render_file_tree_panel(
                                 .child(format!("{}", all_paths.len())),
                         )
                         .child(
-                            Button::new("ft-refresh")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::RefreshCw))
-                                .tooltip(t(locale, UiText::ProvidersRefresh))
-                                .on_click(move |_, _, cx| {
-                                    st_refresh.update(cx, |s, cx| {
-                                        s.refresh_live_git_diff(cx);
-                                    });
-                                }),
+                            icon_button(
+                                "ft-refresh",
+                                LucideIcon::RefreshCw,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(t(locale, UiText::ProvidersRefresh))
+                            .on_click(move |_, _, cx| {
+                                st_refresh.update(cx, |s, cx| {
+                                    s.refresh_live_git_diff(cx);
+                                });
+                            }),
                         ),
                 ),
         )
@@ -514,9 +507,12 @@ pub fn render_file_tree_panel(
             let ext = Path::new(&path)
                 .extension()
                 .and_then(|e| e.to_str())
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_owned();
             let code_str = preview_content.unwrap_or_default();
-            let highlighted = highlighter.highlight(ext, &code_str);
+            let preview_snippet: String = code_str.lines().take(200).collect::<Vec<_>>().join("\n");
+            let copy_file_code = code_str;
+            let st_copy_file = app_state.clone();
             let st_close = app_state.clone();
             let st_mention = app_state.clone();
             let cmp_mention = composer_input.clone();
@@ -557,55 +553,83 @@ pub fn render_file_tree_panel(
                                     .gap_1()
                                     .flex_shrink_0()
                                     .child(
-                                        Button::new("ft-mention-file")
-                                            .primary()
-                                            .xsmall()
-                                            .label(t(locale, UiText::FileTreeMentionBtn))
-                                            .on_click(move |_, window, cx| {
-                                                let existing = cmp_mention.read(cx).value().to_string();
-                                                let next = if existing.trim().is_empty() {
-                                                    format!("@{} ", mention_path)
-                                                } else if existing.ends_with(char::is_whitespace) {
-                                                    format!("{existing}@{} ", mention_path)
-                                                } else {
-                                                    format!("{existing} @{} ", mention_path)
-                                                };
-                                                cmp_mention.update(cx, |i, cx| {
-                                                    i.set_value(next, window, cx);
-                                                });
-                                                let basename = Path::new(&mention_path)
-                                                    .file_name()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or(&mention_path)
-                                                    .to_owned();
-                                                let detail = mention_path.clone();
-                                                st_mention.update(cx, |s, cx| {
-                                                    s.store.add_composer_chip(
-                                                        ContextChipKind::File,
-                                                        &basename,
-                                                        &detail,
-                                                    );
-                                                    s.store.push_toast(
-                                                        ToastLevel::Info,
-                                                        t(s.store.active_locale(), UiText::FileTreeMentionBtn),
-                                                        Some(detail),
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        action_button(
+                                            "ft-mention-file",
+                                            t(locale, UiText::FileTreeMentionBtn),
+                                            ControlTone::Primary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            let existing = cmp_mention.read(cx).value().to_string();
+                                            let next = if existing.trim().is_empty() {
+                                                format!("@{} ", mention_path)
+                                            } else if existing.ends_with(char::is_whitespace) {
+                                                format!("{existing}@{} ", mention_path)
+                                            } else {
+                                                format!("{existing} @{} ", mention_path)
+                                            };
+                                            cmp_mention.update(cx, |i, cx| {
+                                                i.set_value(next, window, cx);
+                                            });
+                                            let basename = Path::new(&mention_path)
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or(&mention_path)
+                                                .to_owned();
+                                            let detail = mention_path.clone();
+                                            st_mention.update(cx, |s, cx| {
+                                                s.store.add_composer_chip(
+                                                    ContextChipKind::File,
+                                                    &basename,
+                                                    &detail,
+                                                );
+                                                s.store.push_toast(
+                                                    ToastLevel::Info,
+                                                    t(s.store.active_locale(), UiText::FileTreeMentionBtn),
+                                                    Some(detail),
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
                                     )
                                     .child(
-                                        Button::new("ft-preview-close")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::X))
-                                            .on_click(move |_, _, cx| {
-                                                st_close.update(cx, |s, cx| {
-                                                    s.store.file_tree_preview_path = None;
-                                                    s.store.file_tree_preview_content = None;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        action_button(
+                                            "ft-preview-copy",
+                                            t(locale, UiText::ActionCopy),
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .icon(Icon::new(LucideIcon::Copy))
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_file_code.clone(),
+                                            ));
+                                            st_copy_file.update(cx, |s, cx| {
+                                                s.store.push_toast(
+                                                    ToastLevel::Info,
+                                                    tr(locale, "Copied file content", "已复制文件内容"),
+                                                    None,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "ft-preview-close",
+                                            LucideIcon::X,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_close.update(cx, |s, cx| {
+                                                s.store.file_tree_preview_path = None;
+                                                s.store.file_tree_preview_content = None;
+                                                cx.notify();
+                                            });
+                                        }),
                                     ),
                             ),
                     )
@@ -617,45 +641,20 @@ pub fn render_file_tree_panel(
                             .w_full()
                             .px_2p5()
                             .py_2()
-                            .bg(palette.bg_code)
+                            .bg(palette.code_theme.bg)
                             .overflow_y_scrollbar()
-                            .children(code_str.lines().take(120).enumerate().map(|(idx, line)| {
-                                let tokens = highlighted
-                                    .get(idx)
-                                    .map(|l| l.tokens.clone())
-                                    .unwrap_or_default();
-                                h_flex()
-                                    .gap_2()
-                                    .text_size(palette.fonts.micro)
-                                    .child(
-                                        div()
-                                            .w(px(26.0))
-                                            .flex_shrink_0()
-                                            .text_right()
-                                            .text_color(palette.text_muted)
-                                            .child(format!("{}", idx + 1)),
-                                    )
-                                    .child(if tokens.is_empty() {
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(line.to_owned())
-                                            .into_any_element()
-                                    } else {
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .children(tokens.into_iter().map(|tok| {
-                                                div()
-                                                    .text_color(palette.syntax_color(tok.scope))
-                                                    .child(tok.text)
-                                            }))
-                                            .into_any_element()
-                                    })
-                            })),
+                            .child(
+                                div()
+                                    .id("ft-preview-x-scroll")
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(render_selectable_code_body(
+                                        "ft-preview",
+                                        &ext,
+                                        &preview_snippet,
+                                        palette,
+                                    )),
+                            ),
                     )
                     .test_support(),
             )

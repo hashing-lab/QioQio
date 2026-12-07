@@ -11,8 +11,9 @@ use crate::domain::{
     DiffFile, Project, ReasoningEffort, SessionStatus, Thread, ThreadId, TimelineItem, WorkMode,
     WorkspaceSnapshot, WorkspaceStrategy,
 };
+use crate::infra::service::AgentBackend;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 3;
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,11 +78,52 @@ impl DesktopDb {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
         }
         let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-        if version < SCHEMA_VERSION {
+        if version < 1 {
             conn.execute_batch(MIGRATION_0001)
                 .context("failed applying 0001_init.sql migration")?;
-            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Self::record_audit(&conn, "MIGRATE", "Applied 0001_init.sql (schema v1)");
+        }
+        if version < SCHEMA_VERSION {
+            let mut has_agent_col = false;
+            let mut has_activity_col = false;
+            let mut has_pinned_at_col = false;
+            {
+                let mut stmt = conn.prepare("PRAGMA table_info(threads);")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(1)?;
+                    match name.as_str() {
+                        "agent_backend_json" => has_agent_col = true,
+                        "last_activity_ms" => has_activity_col = true,
+                        "pinned_at_ms" => has_pinned_at_col = true,
+                        _ => {}
+                    }
+                }
+            }
+            if !has_agent_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN agent_backend_json TEXT NOT NULL DEFAULT '\"Native\"';",
+                )
+                .context("failed adding agent_backend_json column to threads")?;
+            }
+            if !has_activity_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding last_activity_ms column to threads")?;
+            }
+            if !has_pinned_at_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN pinned_at_ms INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding pinned_at_ms column to threads")?;
+            }
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            Self::record_audit(
+                &conn,
+                "MIGRATE",
+                "Migrated threads schema to v3 (agent_backend_json, last_activity_ms, pinned_at_ms)",
+            );
         }
         Ok(())
     }
@@ -135,8 +177,8 @@ impl DesktopDb {
                     id, project_id, title, pinned, status_json, work_mode_json,
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
-                    updated_at, unread, sort_order
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -154,6 +196,9 @@ impl DesktopDb {
                     thread.updated_at,
                     i32::from(thread.unread),
                     idx as i64,
+                    serde_json::to_string(&thread.agent_backend)?,
+                    thread.last_activity_ms,
+                    thread.pinned_at_ms,
                 ],
             )?;
         }
@@ -228,7 +273,7 @@ impl DesktopDb {
             "SELECT id, project_id, title, pinned, status_json, work_mode_json,
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
-                    updated_at, unread
+                    updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
@@ -249,6 +294,9 @@ impl DesktopDb {
                 row.get::<_, i64>(12)? as usize,
                 row.get::<_, String>(13)?,
                 row.get::<_, i32>(14)? != 0,
+                row.get::<_, String>(15)?,
+                row.get::<_, i64>(16)?,
+                row.get::<_, i64>(17)?,
             ))
         })?;
 
@@ -269,7 +317,12 @@ impl DesktopDb {
                 diff_removed,
                 updated_at,
                 unread,
+                agent_backend_json,
+                last_activity_ms,
+                pinned_at_ms,
             ) = row?;
+            let agent_backend =
+                serde_json::from_str::<AgentBackend>(&agent_backend_json).unwrap_or_default();
             threads.push(Thread {
                 id,
                 project_id,
@@ -279,12 +332,15 @@ impl DesktopDb {
                 work_mode: serde_json::from_str::<WorkMode>(&work_mode_json)?,
                 workspace_strategy: serde_json::from_str::<WorkspaceStrategy>(&strategy_json)?,
                 model_id,
+                agent_backend,
                 reasoning_effort: serde_json::from_str::<ReasoningEffort>(&effort_json)?,
                 context_used_tokens,
                 context_limit_tokens,
                 diff_added,
                 diff_removed,
                 updated_at,
+                last_activity_ms,
+                pinned_at_ms,
                 unread,
             });
         }
@@ -332,6 +388,37 @@ impl DesktopDb {
         }))
     }
 
+    pub fn upsert_project(&self, project: &Project) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE((SELECT MAX(sort_order) + 1 FROM projects), 0))
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                root_path = excluded.root_path,
+                default_branch = excluded.default_branch,
+                git_remote = excluded.git_remote,
+                collapsed = excluded.collapsed",
+            params![
+                project.id,
+                project.name,
+                project.root_path,
+                project.default_branch,
+                project.git_remote,
+                i32::from(project.collapsed),
+            ],
+        )?;
+        Self::record_audit(&conn, "UPSERT_PROJECT", &project.id);
+        Ok(())
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        Self::record_audit(&conn, "DELETE_PROJECT", project_id);
+        Ok(())
+    }
+
     pub fn upsert_thread(&self, thread: &Thread) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -339,8 +426,8 @@ impl DesktopDb {
                 id, project_id, title, pinned, status_json, work_mode_json,
                 workspace_strategy_json, model_id, reasoning_effort_json,
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
-                updated_at, unread, sort_order
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0)
+                updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -354,7 +441,10 @@ impl DesktopDb {
                 diff_added = excluded.diff_added,
                 diff_removed = excluded.diff_removed,
                 updated_at = excluded.updated_at,
-                unread = excluded.unread",
+                unread = excluded.unread,
+                agent_backend_json = excluded.agent_backend_json,
+                last_activity_ms = excluded.last_activity_ms,
+                pinned_at_ms = excluded.pinned_at_ms",
             params![
                 thread.id,
                 thread.project_id,
@@ -371,6 +461,9 @@ impl DesktopDb {
                 thread.diff_removed as i64,
                 thread.updated_at,
                 i32::from(thread.unread),
+                serde_json::to_string(&thread.agent_backend)?,
+                thread.last_activity_ms,
+                thread.pinned_at_ms,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
@@ -381,6 +474,30 @@ impl DesktopDb {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
         Self::record_audit(&conn, "DELETE_THREAD", thread_id);
+        Ok(())
+    }
+
+    pub fn replace_thread_timeline(&self, thread_id: &str, items: &[TimelineItem]) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM timeline_items WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        for (pos, item) in items.iter().enumerate() {
+            tx.execute(
+                "INSERT OR REPLACE INTO timeline_items (id, thread_id, position, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    format!("{thread_id}::{}", item.id()),
+                    thread_id,
+                    pos as i64,
+                    serde_json::to_string(item)?,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Self::record_audit(&conn, "SYNC_TIMELINE", thread_id);
         Ok(())
     }
 
@@ -473,6 +590,23 @@ mod tests {
         let loaded = db.load_workspace().expect("load").expect("non-empty");
         assert_eq!(loaded.projects.len(), snap.projects.len());
         assert_eq!(loaded.threads.len(), snap.threads.len());
+        for (orig, got) in snap.threads.iter().zip(loaded.threads.iter()) {
+            assert_eq!(got.agent_backend, orig.agent_backend);
+        }
+
+        let mut updated = loaded.threads[0].clone();
+        updated.agent_backend = AgentBackend::AcpClaudeCode;
+        db.upsert_thread(&updated).expect("upsert updated backend");
+        let reloaded = db.load_workspace().expect("reload").expect("non-empty");
+        assert_eq!(
+            reloaded
+                .threads
+                .iter()
+                .find(|t| t.id == updated.id)
+                .expect("updated thread")
+                .agent_backend,
+            AgentBackend::AcpClaudeCode
+        );
 
         let first_id = loaded.threads[0].id.clone();
         db.delete_thread(&first_id).expect("delete thread");
@@ -494,5 +628,120 @@ mod tests {
             assert_eq!(stats.projects, snap.projects.len());
             assert_eq!(stats.threads, snap.threads.len());
         }
+    }
+
+    #[test]
+    fn v1_sqlite_database_upgrades_cleanly_to_v2_with_native_agent_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v1.db");
+        {
+            let conn = Connection::open(&db_path).expect("open v1 db");
+            conn.execute_batch(MIGRATION_0001).expect("seed v1 schema");
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .expect("set v1 user_version");
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+                 VALUES ('p1', 'Proj', '/tmp/p', 'main', '', 0, 0)",
+                [],
+            )
+            .expect("insert project");
+            let strategy_json =
+                serde_json::to_string(&WorkspaceStrategy::Local).expect("serialize strategy");
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order
+                 ) VALUES ('t1', 'p1', 'Legacy v1 thread', 0, '\"idle\"', '\"act\"',
+                           ?1, 'claude-sonnet-4-5', '\"medium\"',
+                           0, 200000, 0, 0, '1d', 0, 0)",
+                params![strategy_json],
+            )
+            .expect("insert v1 thread");
+        }
+        let db = DesktopDb::open_file(&db_path).expect("upgrade v1 -> v2");
+        let loaded = db
+            .load_workspace()
+            .expect("load upgraded")
+            .expect("non-empty");
+        assert_eq!(loaded.threads.len(), 1);
+        assert_eq!(loaded.threads[0].agent_backend, AgentBackend::Native);
+    }
+
+    #[test]
+    fn timeline_handoff_and_legacy_assistant_turn_roundtrip() {
+        use crate::domain::HandoffStatus;
+
+        let db = DesktopDb::open_in_memory().expect("in-memory db");
+        let snap = build_preset_snapshot(PresetId::IdleWorkspace);
+        db.seed_snapshot(&snap).expect("seed");
+        let tid = snap.threads[0].id.clone();
+
+        let items = vec![
+            TimelineItem::SessionHandoff {
+                id: "handoff-1".into(),
+                from_backend: AgentBackend::AcpClaudeCode,
+                to_backend: AgentBackend::AcpCodex,
+                source_thread_id: "src-1".into(),
+                source_title: "Rate limiter review".into(),
+                message_count: 2,
+                turn_count: 1,
+                payload: "Internal compressed context".into(),
+                status: HandoffStatus::Delivered,
+                timestamp: "10:30".into(),
+                expanded: false,
+            },
+            TimelineItem::AssistantTurn {
+                id: "turn-codex-1".into(),
+                model_id: "gpt-5.3-codex".into(),
+                agent_backend: Some(AgentBackend::AcpCodex),
+                thinking: None,
+                work_log: vec![],
+                work_log_collapsed: false,
+                markdown: "Done".into(),
+                is_streaming: false,
+                duration_ms: 420,
+                tokens_in: 12,
+                tokens_out: 6,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            },
+        ];
+        db.replace_thread_timeline(&tid, &items)
+            .expect("replace timeline");
+
+        // Legacy AssistantTurn without `agent_backend` field deserializes cleanly with `None`.
+        let legacy_json = r#"{"kind":"assistant_turn","id":"turn-old","model_id":"claude-sonnet-4-5","thinking":null,"work_log":[],"work_log_collapsed":false,"markdown":"legacy","is_streaming":false,"duration_ms":10,"tokens_in":1,"tokens_out":1,"cached_tokens":0,"cost_usd":0.0}"#;
+        let legacy_item: TimelineItem =
+            serde_json::from_str(legacy_json).expect("legacy assistant turn parses");
+        assert!(matches!(
+            legacy_item,
+            TimelineItem::AssistantTurn {
+                agent_backend: None,
+                ..
+            }
+        ));
+
+        let loaded = db.load_workspace().expect("load").expect("non-empty");
+        let reloaded = loaded.timelines.get(&tid).expect("reloaded timeline");
+        assert_eq!(reloaded.len(), 2);
+        assert!(matches!(
+            &reloaded[0],
+            TimelineItem::SessionHandoff {
+                from_backend: AgentBackend::AcpClaudeCode,
+                to_backend: AgentBackend::AcpCodex,
+                status: HandoffStatus::Delivered,
+                expanded: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &reloaded[1],
+            TimelineItem::AssistantTurn {
+                agent_backend: Some(AgentBackend::AcpCodex),
+                ..
+            }
+        ));
     }
 }

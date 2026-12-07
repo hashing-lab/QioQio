@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 
 use crate::domain::RightDockTab;
+use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, IntegrationsTab, PrimaryMode};
 use crate::theme::T3Palette;
 
@@ -15,17 +16,53 @@ pub fn render_surface_picker(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
     _window: &mut Window,
-    _cx: &App,
+    cx: &App,
 ) -> impl IntoElement {
+    let locale = app_state.read(cx).store.active_locale();
     let entries: [(&str, LucideIcon, &str, &str); 8] = [
-        ("diff", LucideIcon::Diff, "Diff", "D"),
-        ("tree", LucideIcon::GitBranch, "Event Tree & Blackboard", "E"),
-        ("terminal", LucideIcon::Terminal, "Terminal", "T"),
-        ("pr", LucideIcon::GitPullRequest, "Pull request", "P"),
-        ("dev", LucideIcon::Bug, "Developer panel", "V"),
-        ("welcome", LucideIcon::Sparkles, "Welcome setup", "W"),
-        ("browser", LucideIcon::Globe, "Browser preview", "B"),
-        ("settings", LucideIcon::Settings, "Settings", ","),
+        ("diff", LucideIcon::Diff, t(locale, UiText::HeaderDiff), "D"),
+        (
+            "tree",
+            LucideIcon::GitBranch,
+            tr(locale, "Event Tree & Blackboard", "事件树与共享黑板"),
+            "E",
+        ),
+        (
+            "terminal",
+            LucideIcon::Terminal,
+            t(locale, UiText::HeaderTerminal),
+            "T",
+        ),
+        (
+            "pr",
+            LucideIcon::GitPullRequest,
+            tr(locale, "Pull request", "拉取请求 / Git"),
+            "P",
+        ),
+        (
+            "dev",
+            LucideIcon::Bug,
+            tr(locale, "Developer panel", "开发者面板"),
+            "V",
+        ),
+        (
+            "welcome",
+            LucideIcon::Sparkles,
+            tr(locale, "Welcome setup", "欢迎与引导"),
+            "W",
+        ),
+        (
+            "browser",
+            LucideIcon::Globe,
+            tr(locale, "Browser preview", "浏览器扩展"),
+            "B",
+        ),
+        (
+            "settings",
+            LucideIcon::Settings,
+            t(locale, UiText::ModeSettings),
+            ",",
+        ),
     ];
 
     v_flex()
@@ -44,7 +81,7 @@ pub fn render_surface_picker(
                         .text_size(palette.fonts.xs)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
-                        .child("Open a surface"),
+                        .child(tr(locale, "Open a surface", "打开工作面板")),
                 )
                 .child(v_flex().gap_1().children(entries.into_iter().map(
                     |(action, icon, label, key)| {

@@ -1,0 +1,489 @@
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+
+use crate::theme::{CodeThemePalette, T3Palette};
+
+/// Unified sizing tiers for QioQio desktop controls, scaled gently with `palette.controls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlSize {
+    Compact,
+    Default,
+    Large,
+}
+
+/// Semantic visual hierarchy for buttons without ad-hoc outline box noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlTone {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+}
+
+/// Returns a unified label + tone `Button` built atop `gpui-kit` without `.outline()` or `.xsmall()` squishing.
+#[must_use]
+pub fn action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: ControlTone,
+    size: ControlSize,
+    palette: &T3Palette,
+) -> Button {
+    let label_str: SharedString = label.into();
+    let m = palette.controls;
+    let mut btn = Button::new(id);
+    btn = match tone {
+        ControlTone::Primary => btn.primary(),
+        ControlTone::Secondary => btn.secondary(),
+        ControlTone::Ghost => btn.ghost(),
+        ControlTone::Danger => btn.danger(),
+    };
+    let (h, radius, font_sz, kit_size) = match size {
+        ControlSize::Compact => (m.compact_h, m.radius_sm, palette.fonts.xs, gpui_kit::component::Size::Small),
+        ControlSize::Default => (m.default_h, m.radius_md, palette.fonts.sm, gpui_kit::component::Size::Medium),
+        ControlSize::Large => (m.large_h, m.radius_md, palette.fonts.sm, gpui_kit::component::Size::Large),
+    };
+    let styled = btn
+        .with_size(kit_size)
+        .rounded(ButtonRounded::Size(radius))
+        .h(h)
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(font_sz)
+                .child(label_str),
+        );
+    match size {
+        ControlSize::Compact => styled.px_2p5(),
+        ControlSize::Default => styled.px_3(),
+        ControlSize::Large => styled.px_4(),
+    }
+}
+
+/// Returns an icon-only `Ghost` button with balanced square hit area (`compact_h` or `default_h`).
+#[must_use]
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon: LucideIcon,
+    size: ControlSize,
+    palette: &T3Palette,
+) -> Button {
+    let m = palette.controls;
+    let (box_sz, icon_sz, radius, kit_size) = match size {
+        ControlSize::Compact => (
+            m.compact_h,
+            m.icon_sm,
+            m.radius_sm,
+            gpui_kit::component::Size::Small,
+        ),
+        ControlSize::Default => (
+            m.default_h,
+            m.icon_md,
+            m.radius_md,
+            gpui_kit::component::Size::Medium,
+        ),
+        ControlSize::Large => (
+            m.large_h,
+            m.icon_md,
+            m.radius_md,
+            gpui_kit::component::Size::Large,
+        ),
+    };
+    Button::new(id)
+        .ghost()
+        .with_size(kit_size)
+        .rounded(ButtonRounded::Size(radius))
+        .p_0()
+        .size(box_sz)
+        .icon(Icon::new(icon).size(icon_sz))
+}
+
+/// Native desktop form/settings Select trigger (`default_h`, subtle border, trailing chevron).
+/// Uses `gpui-kit` Default + `.outline()` so native hover, active, open/selected, disabled, and
+/// focus ring states flow cleanly from `Theme` tokens.
+#[must_use]
+pub fn select_trigger(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    min_w: Pixels,
+    palette: &T3Palette,
+) -> Button {
+    let m = palette.controls;
+    let pal = *palette;
+    let label_str: SharedString = label.into();
+    Button::new(id)
+        .outline()
+        .rounded(ButtonRounded::Size(m.radius_md))
+        .h(m.default_h)
+        .min_w(min_w)
+        .px_3()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .when_some(leading, gpui_kit::ParentElement::child)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(pal.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(pal.text_primary)
+                                .child(label_str),
+                        ),
+                )
+                .child(
+                    Icon::new(LucideIcon::ChevronDown)
+                        .size(m.chevron_sz)
+                        .text_color(pal.text_muted),
+                ),
+        )
+}
+
+/// Borderless Ghost toolbar Select trigger for Composer & Sidebar toolbars (`compact_h`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn toolbar_select_trigger(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    tint_bg: Option<Hsla>,
+    text_color: Hsla,
+    max_w: Option<Pixels>,
+    palette: &T3Palette,
+) -> Button {
+    let m = palette.controls;
+    let label_str: SharedString = label.into();
+    let inner = h_flex()
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .when_some(max_w, gpui_kit::Styled::max_w)
+        .when_some(leading, gpui_kit::ParentElement::child)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(palette.fonts.xs)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(text_color)
+                .child(label_str),
+        )
+        .when_some(trailing, gpui_kit::ParentElement::child)
+        .child(
+            Icon::new(LucideIcon::ChevronDown)
+                .size(m.chevron_sz)
+                .text_color(palette.text_muted),
+        );
+
+    Button::new(id)
+        .ghost()
+        .with_size(gpui_kit::component::Size::Small)
+        .rounded(ButtonRounded::Size(m.radius_sm))
+        .h(m.compact_h)
+        .px_2()
+        .when_some(tint_bg, gpui_kit::Styled::bg)
+        .child(inner)
+}
+
+/// Consistent interactive option row inside Select / Popover dropdown menus.
+#[allow(clippy::too_many_arguments)]
+pub fn select_menu_row(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    trailing_meta: Option<SharedString>,
+    selected: bool,
+    mono_font: Option<&'static str>,
+    palette: &T3Palette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let pal = *palette;
+    let label_str: SharedString = label.into();
+    h_flex()
+        .id(id)
+        .cursor_pointer()
+        .w_full()
+        .min_h(pal.controls.compact_h)
+        .px_2p5()
+        .py_1()
+        .gap_2()
+        .items_center()
+        .rounded(pal.controls.radius_sm)
+        .bg(if selected {
+            pal.bg_row_active
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(move |s| s.bg(pal.bg_row_hover))
+        .active(move |s| s.bg(pal.bg_row_active))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .when_some(leading, gpui_kit::ParentElement::child)
+        .child({
+            let mut txt = div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(pal.fonts.xs)
+                .font_weight(if selected {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(pal.text_primary)
+                .child(label_str);
+            if let Some(font) = mono_font {
+                txt = txt.font_family(font);
+            }
+            txt
+        })
+        .when_some(trailing_meta, |row, meta| {
+            row.child(
+                div()
+                    .text_size(pal.fonts.micro)
+                    .text_color(pal.text_muted)
+                    .child(meta),
+            )
+        })
+        .when(selected, |row| {
+            row.child(
+                Icon::new(LucideIcon::Check)
+                    .size(pal.controls.icon_sm)
+                    .text_color(pal.accent),
+            )
+        })
+        .test_support()
+        .into_any_element()
+}
+
+/// Option descriptor for [`segmented_control`].
+pub struct SegmentedOption {
+    pub id: ElementId,
+    pub label: SharedString,
+    pub icon: Option<LucideIcon>,
+}
+
+/// Recessed single-track SegmentedControl for mutually exclusive choices.
+pub fn segmented_control(
+    track_id: impl Into<ElementId>,
+    options: Vec<SegmentedOption>,
+    selected_index: usize,
+    size: ControlSize,
+    palette: &T3Palette,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let pal = *palette;
+    let m = pal.controls;
+    let h = match size {
+        ControlSize::Compact => m.compact_h,
+        ControlSize::Default => m.default_h,
+        ControlSize::Large => m.large_h,
+    };
+    let on_select = std::rc::Rc::new(on_select);
+    let active_bg = if pal.is_dark {
+        pal.bg_surface_elevated
+    } else {
+        pal.bg_canvas
+    };
+    let item_radius = (f32::from(m.radius_sm) - 1.0).max(4.0);
+
+    h_flex()
+        .id(track_id)
+        .h(h)
+        .p(px(2.0))
+        .gap(px(2.0))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(m.radius_md)
+        .bg(pal.bg_row_hover)
+        .border_1()
+        .border_color(pal.border_subtle)
+        .children(options.into_iter().enumerate().map(|(idx, opt)| {
+            let active = idx == selected_index;
+            let cb = on_select.clone();
+            let fg = if active {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            h_flex()
+                .id(opt.id)
+                .cursor_pointer()
+                .h_full()
+                .px_2p5()
+                .gap_1p5()
+                .items_center()
+                .justify_center()
+                .rounded(px(item_radius))
+                .when(active, |s| {
+                    s.bg(active_bg).border_1().border_color(pal.border_subtle)
+                })
+                .when(!active, |s| {
+                    s.hover(move |h| h.text_color(pal.text_primary).bg(pal.bg_surface.opacity(0.45)))
+                })
+                .on_click(move |_, window, cx| cb(idx, window, cx))
+                .when_some(opt.icon, |s, ic| {
+                    s.child(Icon::new(ic).size(m.icon_sm).text_color(fg))
+                })
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(pal.fonts.xs)
+                        .font_weight(if active {
+                            gpui_kit::FontWeight::MEDIUM
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(fg)
+                        .child(opt.label),
+                )
+                .test_support()
+        }))
+        .test_support()
+        .into_any_element()
+}
+
+/// Joined `[ − | value | + ]` numeric stepper aligned to `palette.controls.default_h`.
+pub fn numeric_stepper(
+    id_prefix: &str,
+    value_label: impl Into<SharedString>,
+    can_dec: bool,
+    can_inc: bool,
+    palette: &T3Palette,
+    on_dec: impl Fn(&mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let pal = *palette;
+    let m = pal.controls;
+    let val: SharedString = value_label.into();
+
+    h_flex()
+        .id(ElementId::Name(format!("{id_prefix}-stepper").into()))
+        .h(m.default_h)
+        .items_center()
+        .flex_shrink_0()
+        .rounded(m.radius_md)
+        .bg(pal.bg_surface)
+        .border_1()
+        .border_color(pal.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(ElementId::Name(format!("{id_prefix}-dec").into()))
+                .w(m.default_h)
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_r_1()
+                .border_color(pal.border_subtle)
+                .when(can_dec, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(pal.bg_row_hover))
+                        .active(move |s| s.bg(pal.bg_row_active))
+                        .on_click(move |_, window, cx| on_dec(window, cx))
+                })
+                .when(!can_dec, |d| d.cursor_not_allowed().opacity(0.38))
+                .child(
+                    Icon::new(LucideIcon::Minus)
+                        .size(m.icon_sm)
+                        .text_color(pal.text_primary),
+                )
+                .test_support(),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(format!("{id_prefix}-val").into()))
+                .min_w(px(64.0))
+                .px_2p5()
+                .text_center()
+                .whitespace_nowrap()
+                .text_size(pal.fonts.xs)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(pal.text_primary)
+                .child(val),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(format!("{id_prefix}-inc").into()))
+                .w(m.default_h)
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_l_1()
+                .border_color(pal.border_subtle)
+                .when(can_inc, |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(pal.bg_row_hover))
+                        .active(move |s| s.bg(pal.bg_row_active))
+                        .on_click(move |_, window, cx| on_inc(window, cx))
+                })
+                .when(!can_inc, |d| d.cursor_not_allowed().opacity(0.38))
+                .child(
+                    Icon::new(LucideIcon::Plus)
+                        .size(m.icon_sm)
+                        .text_color(pal.text_primary),
+                )
+                .test_support(),
+        )
+        .test_support()
+        .into_any_element()
+}
+
+/// Miniature `24x16px` code-editor syntax swatch (`bg` + tiny `keyword/function/string/type` bars)
+/// so theme pickers read as code palettes rather than circular status indicator dots.
+#[must_use]
+pub fn code_theme_mini_swatch(theme_pal: CodeThemePalette, border_color: Hsla) -> AnyElement {
+    v_flex()
+        .w(px(24.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .bg(theme_pal.bg)
+        .border_1()
+        .border_color(border_color)
+        .p(px(2.5))
+        .justify_between()
+        .child(
+            h_flex()
+                .gap(px(2.0))
+                .child(div().w(px(6.0)).h(px(2.0)).rounded_full().bg(theme_pal.keyword))
+                .child(div().w(px(8.0)).h(px(2.0)).rounded_full().bg(theme_pal.function)),
+        )
+        .child(
+            h_flex()
+                .pl(px(3.0))
+                .gap(px(2.0))
+                .child(div().w(px(9.0)).h(px(2.0)).rounded_full().bg(theme_pal.string))
+                .child(div().w(px(4.0)).h(px(2.0)).rounded_full().bg(theme_pal.fg.opacity(0.55))),
+        )
+        .child(
+            h_flex()
+                .gap(px(2.0))
+                .child(div().w(px(7.0)).h(px(2.0)).rounded_full().bg(theme_pal.ty))
+                .child(div().w(px(5.0)).h(px(2.0)).rounded_full().bg(theme_pal.number)),
+        )
+        .into_any_element()
+}

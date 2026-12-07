@@ -9,20 +9,22 @@ use uuid::Uuid;
 use crate::domain::*;
 use crate::i18n::{LanguagePreference, Locale, UiText, t};
 use crate::infra::config::{
-    DesktopConfig, RemoteDaemonProfile, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, WindowCloseBehavior,
+    CODE_FONT_SIZE_MAX, CODE_FONT_SIZE_MIN, DesktopConfig, RemoteDaemonProfile, UI_FONT_SIZE_MAX,
+    UI_FONT_SIZE_MIN, WindowCloseBehavior,
 };
 use crate::infra::db::{DbStats, DesktopDb};
+use crate::theme::CodeThemePreference;
 use crate::infra::env_check::{
     DetectedCredentialKind, DetectedLocalCredential, EnvCheckReport, EnvFixAction,
     run_env_self_check_blocking, run_migrate_legacy_credentials_blocking,
     run_npm_global_install_blocking, scan_local_compliant_credentials,
 };
 use crate::infra::git::{
-    WorkspaceGitSnapshot, detect_git_branch, git_checkout_branch, git_clone_repo,
-    git_commit_staged, git_create_checkpoint, git_init_new_project, git_list_branches,
-    git_push_and_smart_pr, git_recent_commits, git_restore_checkpoint, git_stage_file,
-    git_stage_hunk, git_worktree_add, git_worktree_merge_into_base, git_worktree_remove,
-    inspect_workspace_git, list_workspace_files, resolve_existing_dir,
+    WorkspaceGitSnapshot, detect_git_branch, git_changed_files_since_ref, git_checkout_branch,
+    git_clone_repo, git_commit_staged, git_create_checkpoint, git_init_new_project,
+    git_list_branches, git_push_and_smart_pr, git_recent_commits, git_restore_checkpoint,
+    git_stage_file, git_stage_hunk, git_worktree_add, git_worktree_merge_into_base,
+    git_worktree_remove, inspect_workspace_git, list_workspace_files, resolve_existing_dir,
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
@@ -91,6 +93,31 @@ pub struct PendingAgentSwitch {
     pub message_count: usize,
     pub turn_count: usize,
     pub preview_summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoChangedFile {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingUndoConfirm {
+    pub thread_id: String,
+    pub msg_id: String,
+    pub prompt_preview: String,
+    pub attachment_count: usize,
+    pub checkpoint_turn: Option<usize>,
+    pub checkpoint_git_ref: Option<String>,
+    pub changed_files: Vec<UndoChangedFile>,
+    pub revert_files: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevertedPrompt {
+    pub text: String,
+    pub chips: Vec<ContextChip>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,12 +243,172 @@ impl SettingsTab {
             (Self::Gateway, Locale::EnUs) => "Security & Approvals",
             (Self::Models, Locale::ZhCn) => "网络与服务",
             (Self::Models, Locale::EnUs) => "Network & Service",
-            (Self::GitWorktrees, Locale::ZhCn) => "工作区与 Git",
-            (Self::GitWorktrees, Locale::EnUs) => "Workspace & Git",
+            (Self::GitWorktrees, Locale::ZhCn) => "项目与 Worktree",
+            (Self::GitWorktrees, Locale::EnUs) => "Projects & Worktrees",
             (Self::StorageToml, Locale::ZhCn) => "诊断与高级",
             (Self::StorageToml, Locale::EnUs) => "Diagnostics & Advanced",
         }
     }
+}
+
+/// Snapshot of workspace/UI state captured before navigating to a secondary page
+/// (`Resources`, `Integrations`, `Settings`), enabling faithful Back navigation without
+/// cancelling active runs or losing drafts, model filters, or scroll positions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavSnapshot {
+    pub primary_mode: PrimaryMode,
+    pub resources_tab: ResourcesTab,
+    pub integrations_tab: IntegrationsTab,
+    pub settings_tab: SettingsTab,
+    pub active_thread_id: Option<ThreadId>,
+    pub timeline_scroll_offset_y: f32,
+    pub restore_model_picker: bool,
+    pub model_picker_provider: Option<String>,
+    pub model_picker_query: String,
+}
+
+/// Supported reasoning effort levels for a concrete `(AgentBackend, model_id, acp_options)` pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReasoningEffortSupport {
+    pub levels: Vec<ReasoningEffort>,
+    pub default: ReasoningEffort,
+}
+
+/// Computes supported reasoning effort levels strictly from actual ACP `configOptions` or real
+/// Native model family capabilities (`None` = the model/runtime does not expose thinking effort).
+#[must_use]
+pub fn supported_reasoning_efforts(
+    backend: AgentBackend,
+    model_id: &str,
+    acp_options: &[AcpDynamicConfigOption],
+) -> Option<ReasoningEffortSupport> {
+    if backend != AgentBackend::Native {
+        let opt = acp_options.iter().find(|o| {
+            o.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("thought_level"))
+                || {
+                    let id = o.id.to_ascii_lowercase();
+                    id.contains("effort") || id.contains("reasoning") || id.contains("thinking")
+                }
+        })?;
+        let mut levels = Vec::new();
+        for ch in &opt.choices {
+            let v = ch.value.trim().to_ascii_lowercase();
+            let mapped = if v == "low" || v.contains("low") {
+                Some(ReasoningEffort::Low)
+            } else if v == "medium" || v.contains("med") {
+                Some(ReasoningEffort::Medium)
+            } else if v == "max" || v == "xhigh" || v.contains("max") || v.contains("extra") {
+                Some(ReasoningEffort::Max)
+            } else if v == "high" || v.contains("high") {
+                Some(ReasoningEffort::High)
+            } else {
+                None
+            };
+            if let Some(m) = mapped
+                && !levels.contains(&m)
+            {
+                levels.push(m);
+            }
+        }
+        if levels.is_empty() {
+            return None;
+        }
+        let default = opt
+            .current_value
+            .as_deref()
+            .and_then(|raw| {
+                let v = raw.trim().to_ascii_lowercase();
+                if v.contains("low") {
+                    Some(ReasoningEffort::Low)
+                } else if v.contains("med") {
+                    Some(ReasoningEffort::Medium)
+                } else if v.contains("max") || v.contains("xhigh") {
+                    Some(ReasoningEffort::Max)
+                } else if v.contains("high") {
+                    Some(ReasoningEffort::High)
+                } else {
+                    None
+                }
+            })
+            .filter(|d| levels.contains(d))
+            .unwrap_or_else(|| {
+                if levels.contains(&ReasoningEffort::High) {
+                    ReasoningEffort::High
+                } else {
+                    levels[0]
+                }
+            });
+        return Some(ReasoningEffortSupport { levels, default });
+    }
+
+    let s = model_id.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("haiku")
+        || s == "openrouter/free"
+        || s.contains("deepseek-chat")
+        || s.contains("gpt-4o")
+        || s.contains("gpt-4.1")
+        || s.contains("qwen")
+        || s.contains("llama")
+        || s.contains("mistral")
+    {
+        return None;
+    }
+    if s.contains("claude-sonnet-4")
+        || s.contains("claude-opus-4")
+        || s.contains("claude-3-7")
+        || s.contains("sonnet")
+        || s.contains("opus")
+        || s.contains("gpt-5")
+        || s.contains("codex")
+        || s.starts_with("o1")
+        || s.starts_with("o3")
+        || s.starts_with("o4")
+        || s.contains("/o1")
+        || s.contains("/o3")
+        || s.contains("/o4")
+    {
+        return Some(ReasoningEffortSupport {
+            levels: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ],
+            default: ReasoningEffort::High,
+        });
+    }
+    if s.contains("gemini-2.5") || s.contains("gemini-3") {
+        return Some(ReasoningEffortSupport {
+            levels: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            default: ReasoningEffort::Medium,
+        });
+    }
+    if s.contains("glm-5") || s.contains("glm-4.5") || s.contains("thinking") {
+        return Some(ReasoningEffortSupport {
+            levels: vec![ReasoningEffort::Low, ReasoningEffort::High],
+            default: ReasoningEffort::High,
+        });
+    }
+    if s.contains("deepseek-r1") || s.contains("deepseek-reasoner") {
+        return Some(ReasoningEffortSupport {
+            levels: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            default: ReasoningEffort::High,
+        });
+    }
+    None
 }
 
 /// Pure, headless-testable desktop application store containing all workspace data,
@@ -258,11 +445,15 @@ pub struct DesktopStore {
     pub sidebar_search_open: bool,
     pub dev_mock_mode: bool,
     pub sidebar_view_mode: SidebarViewMode,
+    pub sidebar_project_filter: Option<ProjectId>,
+    pub pinned_group_open: bool,
+    pub recent_group_open: bool,
     pub sidebar_search: String,
     pub sidebar_filter: SidebarFilter,
     pub settled_shelf_open: bool,
     pub nav_history: Vec<ThreadId>,
     pub nav_index: usize,
+    pub page_nav_stack: Vec<NavSnapshot>,
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
     pub dev_panel_tab: DevPanelTab,
@@ -271,6 +462,10 @@ pub struct DesktopStore {
     pub diff_scope: DiffScope,
     pub selected_diff_file_id: Option<String>,
     pub focused_timeline_item_id: Option<String>,
+    pub timeline_scrolled_up: bool,
+    pub pending_scroll_to_bottom: bool,
+    pub pending_restore_scroll_y: Option<f32>,
+    pub model_picker_focus_index: Option<usize>,
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub settings_open: bool,
@@ -285,6 +480,7 @@ pub struct DesktopStore {
     pub model_picker_provider: Option<String>,
     pub composer_popup: Option<ComposerPopupKind>,
     pub composer_popup_query: String,
+    pub provider_search_query: String,
     pub workspace_files: Vec<String>,
     pub file_tree_search: String,
     pub file_tree_search_mode: FileTreeSearchMode,
@@ -297,11 +493,14 @@ pub struct DesktopStore {
     pub recent_git_commits: Vec<(String, String)>,
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
+    pub prompt_history_draft: Option<String>,
     pub active_agent_backend: AgentBackend,
     /// Per-thread bound execution agent (a live session cannot switch agents mid-thread).
     pub thread_backends: HashMap<ThreadId, AgentBackend>,
     /// Secondary confirmation state when the user requests switching agents inside a non-empty session.
     pub pending_agent_switch: Option<PendingAgentSwitch>,
+    /// Secondary confirmation state when the user clicks "Undo to this point" on a user prompt.
+    pub pending_undo_confirm: Option<PendingUndoConfirm>,
     pub local_acp_backends: Vec<AcpBackendStatus>,
     /// Dynamically discovered ACP `session/new` `configOptions` keyed by backend.
     pub acp_config_options: HashMap<AgentBackend, Vec<AcpDynamicConfigOption>>,
@@ -393,9 +592,17 @@ impl DesktopStore {
         let mut config = DesktopConfig::load_or_default(&config_path).unwrap_or_default();
         if let Ok(raw_theme) = std::env::var("QIOQIO_DESKTOP_THEME") {
             match raw_theme.trim().to_ascii_lowercase().as_str() {
-                "cream" | "light" => config.theme_mode = ThemePreference::Light,
-                "midnight" | "dark" => config.theme_mode = ThemePreference::Dark,
-                "system" => config.theme_mode = ThemePreference::System,
+                "cream" | "qioqio-cream" | "qioqio_cream" => {
+                    config.theme_mode = ThemePreference::QioQioCream;
+                }
+                "midnight" | "qioqio-midnight" | "qioqio_midnight" => {
+                    config.theme_mode = ThemePreference::QioQioMidnight;
+                }
+                "system" | "qioqio" | "qioqio-system" | "qioqio_system" => {
+                    config.theme_mode = ThemePreference::System;
+                }
+                "light" | "white" => config.theme_mode = ThemePreference::Light,
+                "night" | "black" | "dark" => config.theme_mode = ThemePreference::Dark,
                 _ => {}
             }
         }
@@ -458,6 +665,7 @@ impl DesktopStore {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let mut preset_handoff_demo = false;
         if let Ok(preset) = std::env::var("QIOQIO_DESKTOP_PRESET") {
             match preset.trim().to_ascii_lowercase().as_str() {
                 "pending_approval" | "approval" => {
@@ -466,6 +674,12 @@ impl DesktopStore {
                 }
                 "idle" => {
                     config.default_preset = PresetId::IdleWorkspace;
+                    config.use_in_memory_db = true;
+                }
+                "handoff" => {
+                    config.default_preset = PresetId::IdleWorkspace;
+                    config.use_in_memory_db = true;
+                    preset_handoff_demo = true;
                 }
                 _ => {}
             }
@@ -537,6 +751,16 @@ impl DesktopStore {
         );
 
         let initial_history: Vec<ThreadId> = snapshot.active_thread_id.iter().cloned().collect();
+        let initial_thread_backends: HashMap<ThreadId, AgentBackend> = snapshot
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), t.agent_backend))
+            .collect();
+        let initial_active_backend = snapshot
+            .active_thread_id
+            .as_ref()
+            .and_then(|tid| initial_thread_backends.get(tid).copied())
+            .unwrap_or_default();
 
         let mut store = Self {
             runtime,
@@ -566,11 +790,15 @@ impl DesktopStore {
             sidebar_search_open: false,
             dev_mock_mode: DesktopConfig::dev_mock_enabled(),
             sidebar_view_mode: SidebarViewMode::Workbench,
+            sidebar_project_filter: None,
+            pinned_group_open: true,
+            recent_group_open: true,
             sidebar_search: String::new(),
             sidebar_filter: SidebarFilter::All,
-            settled_shelf_open: false,
+            settled_shelf_open: true,
             nav_history: initial_history,
             nav_index: 0,
+            page_nav_stack: Vec::new(),
             right_dock_open,
             right_dock_tab,
             dev_panel_tab: DevPanelTab::Presets,
@@ -578,6 +806,10 @@ impl DesktopStore {
             diff_scope: DiffScope::Uncommitted,
             selected_diff_file_id,
             focused_timeline_item_id: None,
+            timeline_scrolled_up: false,
+            pending_scroll_to_bottom: false,
+            pending_restore_scroll_y: None,
+            model_picker_focus_index: None,
             command_palette_open: false,
             command_palette_query: String::new(),
             settings_open: false,
@@ -592,6 +824,7 @@ impl DesktopStore {
             model_picker_provider: None,
             composer_popup: None,
             composer_popup_query: String::new(),
+            provider_search_query: String::new(),
             workspace_files: Vec::new(),
             file_tree_search: String::new(),
             file_tree_search_mode: FileTreeSearchMode::Name,
@@ -604,9 +837,11 @@ impl DesktopStore {
             recent_git_commits: Vec::new(),
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
-            active_agent_backend: AgentBackend::Native,
-            thread_backends: HashMap::new(),
+            prompt_history_draft: None,
+            active_agent_backend: initial_active_backend,
+            thread_backends: initial_thread_backends,
             pending_agent_switch: None,
+            pending_undo_confirm: None,
             local_acp_backends: probe_local_acp_backends(),
             acp_config_options: HashMap::new(),
             acp_probe_in_flight: std::collections::HashSet::new(),
@@ -697,6 +932,133 @@ impl DesktopStore {
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         {
             store.terminal_open = true;
+        }
+        if std::env::var("QIOQIO_DESKTOP_EMPTY")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        {
+            store.primary_mode = PrimaryMode::Workspace;
+            store.create_thread(None, Some("新建对话".to_owned()));
+        }
+        if std::env::var("QIOQIO_DESKTOP_DEMO_TOASTS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        {
+            store.push_toast(
+                ToastLevel::Success,
+                "Saved desktop.toml",
+                Some("/home/hunter/.qioqio/desktop/desktop.toml".to_owned()),
+            );
+            store.push_toast(
+                ToastLevel::Warning,
+                "Rate limit approaching",
+                Some("Upstream quota at 84% for this window".to_owned()),
+            );
+            store.push_toast(
+                ToastLevel::Error,
+                "Provider connection failed",
+                Some("HTTP 401 from configured endpoint; inspect Keychain".to_owned()),
+            );
+        }
+        if preset_handoff_demo {
+            let src_tid = store
+                .threads
+                .iter()
+                .find(|t| t.id == "th-t3-term")
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| "th-desktop-ui".to_owned());
+            let payload = store.build_session_handoff_prompt(
+                &src_tid,
+                AgentBackend::AcpClaudeCode,
+                AgentBackend::AcpCodex,
+            );
+            let req = PendingAgentSwitch {
+                from_backend: AgentBackend::AcpClaudeCode,
+                to_backend: AgentBackend::AcpCodex,
+                source_thread_id: src_tid,
+                source_title: "Rate limiter middleware audit".to_owned(),
+                message_count: 2,
+                turn_count: 1,
+                preview_summary: payload.clone(),
+            };
+            store.active_agent_backend = AgentBackend::AcpCodex;
+            let new_tid = store.create_thread(
+                Some("proj-qioqio".to_owned()),
+                Some("Rate limiter middleware audit · Codex".to_owned()),
+            );
+            store.set_thread_agent_backend(&new_tid, AgentBackend::AcpCodex);
+            let _ = store.submit_session_handoff(&req, &payload);
+            if let Some(items) = store.timelines.get_mut(&new_tid) {
+                for item in items.iter_mut() {
+                    if let TimelineItem::SessionHandoff { status, .. } = item {
+                        *status = HandoffStatus::Delivered;
+                    }
+                    if let TimelineItem::AssistantTurn {
+                        thinking,
+                        work_log,
+                        markdown,
+                        is_streaming,
+                        duration_ms,
+                        tokens_in,
+                        tokens_out,
+                        ..
+                    } = item
+                    {
+                        if let Some(tb) = thinking {
+                            tb.is_active = false;
+                            tb.expanded = false;
+                            tb.duration_ms = 1_120;
+                            tb.text = "Reviewed compressed context from Claude Code and inspected middleware checks.".into();
+                        }
+                        work_log.push(WorkLogEntry {
+                            id: "wl-handoff-sub-1".into(),
+                            kind: ToolKind::SubAgent,
+                            title: "Delegate boundary check to Claude Code".into(),
+                            target: "spawn_subagent(agent=\"claude_code\", role=\"Audit Reviewer\")".into(),
+                            status: ToolStatus::Success,
+                            duration_ms: 840,
+                            summary: "Verified sliding window lock ordering".into(),
+                            detail_output: "Checked src/rate_limit.rs".into(),
+                            expanded: false,
+                            diff_stats: None,
+                            delegated_agent: Some(AgentBackend::AcpClaudeCode),
+                        });
+                        *markdown = "已接续上一会话的压缩上下文，核对了限流中间件与核心分支测试。\n\n```rust\npub fn check_window(tokens: usize, limit: usize) -> bool {\n    tokens <= limit\n}\n```".into();
+                        *is_streaming = false;
+                        *duration_ms = 1_960;
+                        *tokens_in = 4_200;
+                        *tokens_out = 185;
+                    }
+                }
+            }
+            if let Some(t) = store.threads.iter_mut().find(|t| t.id == new_tid) {
+                t.status = SessionStatus::Completed;
+                t.updated_at = "刚刚".into();
+                t.last_activity_ms = Utc::now().timestamp_millis() - 5_000;
+            }
+            store.timelines.entry(new_tid.clone()).or_default().push(
+                TimelineItem::UserMessage {
+                    id: "u-handoff-followup".into(),
+                    text: "继续补充集成测试覆盖。".into(),
+                    chips: Vec::new(),
+                    timestamp: "10:31".into(),
+                },
+            );
+            store.timelines.entry(new_tid).or_default().push(
+                TimelineItem::AssistantTurn {
+                    id: "a-handoff-followup".into(),
+                    model_id: "gpt-5.3-codex".into(),
+                    agent_backend: Some(AgentBackend::AcpCodex),
+                    thinking: None,
+                    work_log: Vec::new(),
+                    work_log_collapsed: false,
+                    markdown: "已补充针对并发窗口边界的回归测试用例并验证通过。".into(),
+                    is_streaming: false,
+                    duration_ms: 680,
+                    tokens_in: 1_840,
+                    tokens_out: 96,
+                    cached_tokens: 1_200,
+                    cost_usd: 0.0,
+                },
+            );
         }
         store.refresh_local_skills();
         store.refresh_discovered_sessions();
@@ -886,11 +1248,23 @@ impl DesktopStore {
         let id = Uuid::new_v4().to_string();
         let title_s = title.into();
         tracing::info!(?level, title = %title_s, "toast notification");
+        if let Some(pos) = self
+            .toasts
+            .iter()
+            .position(|t| t.level == level && t.title == title_s && t.detail == detail)
+        {
+            let mut existing = self.toasts.remove(pos);
+            existing.repeat_count = existing.repeat_count.saturating_add(1);
+            existing.id = id;
+            self.toasts.push(existing);
+            return;
+        }
         self.toasts.push(ToastMessage {
             id,
             level,
             title: title_s,
             detail,
+            repeat_count: 1,
         });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -899,6 +1273,10 @@ impl DesktopStore {
 
     pub fn dismiss_toast(&mut self, id: &str) {
         self.toasts.retain(|t| t.id != id);
+    }
+
+    pub fn clear_toasts(&mut self) {
+        self.toasts.clear();
     }
 
     pub fn apply_preset(&mut self, preset: PresetId) {
@@ -913,6 +1291,16 @@ impl DesktopStore {
         self.timelines = snap.timelines;
         self.diffs = snap.diffs;
         self.queued_messages = snap.queued_messages;
+        self.thread_backends = self
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), t.agent_backend))
+            .collect();
+        self.active_agent_backend = self
+            .active_thread_id
+            .as_deref()
+            .map(|tid| self.thread_agent_backend(tid))
+            .unwrap_or_default();
         if snap.open_diff_panel {
             self.right_dock_open = true;
             self.right_dock_tab = RightDockTab::Diff;
@@ -922,6 +1310,8 @@ impl DesktopStore {
         }
         self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
         self.focused_timeline_item_id = None;
+        self.timeline_scrolled_up = false;
+        self.pending_scroll_to_bottom = true;
         self.refresh_db_stats();
         tracing::info!(preset = preset.title(), "loaded mock preset");
         self.push_toast(
@@ -957,8 +1347,11 @@ impl DesktopStore {
         self.timelines.clear();
         self.diffs.clear();
         self.queued_messages.clear();
+        self.thread_backends.clear();
+        self.active_agent_backend = AgentBackend::Native;
         self.selected_diff_file_id = None;
         self.focused_timeline_item_id = None;
+        self.timeline_scrolled_up = false;
         self.nav_history.clear();
         self.nav_index = 0;
         self.refresh_db_stats();
@@ -995,6 +1388,7 @@ impl DesktopStore {
         self.acp_config_options.insert(backend, options);
         self.acp_probe_errors.remove(&backend);
         self.sync_active_thread_model_for_acp(backend);
+        self.reconcile_active_reasoning_effort();
     }
 
     /// Returns the number of live probed model choices for `backend` (`0` if unprobed).
@@ -1071,6 +1465,7 @@ impl DesktopStore {
             .map(|t| t.model_id.clone())
             .unwrap_or_default();
         if model_opt.choices.iter().any(|c| c.value == current_model) {
+            self.reconcile_active_reasoning_effort();
             return;
         }
         let preferred = model_opt
@@ -1079,7 +1474,49 @@ impl DesktopStore {
             .filter(|cv| model_opt.choices.iter().any(|c| c.value == *cv))
             .map(str::to_owned)
             .unwrap_or_else(|| model_opt.choices[0].value.clone());
-        self.set_active_model(&preferred);
+        self.set_active_model_with_close(&preferred, false);
+    }
+
+    /// Resolves the model ID recorded onto a newly dispatched turn for `(thread_id, backend)`.
+    /// For Native, returns the thread's configured model (or default).
+    /// For ACP backends, only returns a model advertised by that backend's live `configOptions`;
+    /// never leaks Native's default `claude-sonnet-4-5` onto a Codex/Antigravity/ZCode ACP turn.
+    #[must_use]
+    pub fn effective_turn_model_id(&self, thread_id: &str, backend: AgentBackend) -> String {
+        let raw = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.model_id.as_str())
+            .unwrap_or("")
+            .trim();
+        if backend == AgentBackend::Native {
+            if raw.is_empty() {
+                return self.config.default_model_id.clone();
+            }
+            return raw.to_owned();
+        }
+        let live_opts = self.acp_config_options.get(&backend).and_then(|opts| {
+            opts.iter().find(|o| {
+                o.category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                    || o.id.eq_ignore_ascii_case("model")
+            })
+        });
+        let Some(model_opt) = live_opts else {
+            return String::new();
+        };
+        if !raw.is_empty() && model_opt.choices.iter().any(|c| c.value == raw) {
+            return raw.to_owned();
+        }
+        model_opt
+            .current_value
+            .as_deref()
+            .filter(|cv| model_opt.choices.iter().any(|c| c.value == *cv))
+            .map(str::to_owned)
+            .or_else(|| model_opt.choices.first().map(|c| c.value.clone()))
+            .unwrap_or_default()
     }
 
     /// Returns the currently resolved active UI locale (`QIOQIO_LANG` / OS locale when `System`).
@@ -1088,27 +1525,13 @@ impl DesktopStore {
         self.config.language.resolve()
     }
 
-    /// Switches UI language preference immediately and persists it to `desktop.toml`.
+    /// Switches UI language preference immediately and persists it silently to `desktop.toml`.
     pub fn set_language(&mut self, pref: LanguagePreference) {
         self.config.language = pref;
         let _ = self.config.save(&self.config_path);
-        let loc = pref.resolve();
-        let detail = match pref {
-            LanguagePreference::System => format!(
-                "{} ({})",
-                t(loc, UiText::SettingsLanguageSystem),
-                loc.native_name()
-            ),
-            LanguagePreference::EnUs | LanguagePreference::ZhCn => loc.native_name().to_owned(),
-        };
-        self.push_toast(
-            ToastLevel::Info,
-            t(loc, UiText::ToastLangSwitched),
-            Some(detail),
-        );
     }
 
-    /// Persists the interface font size (`14.0..=20.0`, default `16.0`) and keeps code font size proportional.
+    /// Persists the interface font size (`14.0..=20.0`, default `16.0`).
     pub fn set_ui_font_size(&mut self, size: f32) {
         let clamped = if size.is_finite() {
             (size.clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX) * 2.0).round() / 2.0
@@ -1116,8 +1539,94 @@ impl DesktopStore {
             crate::infra::config::UI_FONT_SIZE_DEFAULT
         };
         self.config.font_size_ui = clamped;
-        self.config.font_size_code = (clamped - 1.5).max(12.0);
         let _ = self.config.save(&self.config_path);
+    }
+
+    /// Persists the independent code syntax highlighting theme (`Auto` or explicit `tm-themes` entry).
+    pub fn set_code_theme(&mut self, pref: CodeThemePreference) {
+        self.config.code_theme = pref;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Persists the preferred monospace font family (`None` = auto-detect installed font).
+    pub fn set_code_font_family(&mut self, family: Option<String>) {
+        self.config.code_font_family = family
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Persists the independent code font size (`11.0..=18.0`, default `13.5px`).
+    pub fn set_code_font_size(&mut self, size: f32) {
+        let clamped = if size.is_finite() {
+            (size.clamp(CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX) * 2.0).round() / 2.0
+        } else {
+            crate::infra::config::CODE_FONT_SIZE_DEFAULT
+        };
+        self.config.font_size_code = clamped;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Returns whether `model_id` is pinned in the user's favorite models list.
+    #[must_use]
+    pub fn is_favorite_model(&self, model_id: &str) -> bool {
+        self.config
+            .favorite_model_ids
+            .iter()
+            .any(|id| id == model_id)
+    }
+
+    /// Toggles `model_id` inside `config.favorite_model_ids` and persists silently.
+    pub fn toggle_favorite_model(&mut self, model_id: &str) -> bool {
+        let now_fav = if let Some(pos) = self
+            .config
+            .favorite_model_ids
+            .iter()
+            .position(|id| id == model_id)
+        {
+            self.config.favorite_model_ids.remove(pos);
+            false
+        } else {
+            self.config.favorite_model_ids.push(model_id.to_owned());
+            true
+        };
+        let _ = self.config.save(&self.config_path);
+        now_fav
+    }
+
+    /// Returns real supported reasoning effort levels for the active thread's `(AgentBackend, model_id)`.
+    #[must_use]
+    pub fn active_supported_reasoning_efforts(&self) -> Option<ReasoningEffortSupport> {
+        let backend = self.active_agent_backend;
+        let model_id = self
+            .active_thread()
+            .map(|t| t.model_id.as_str())
+            .unwrap_or_else(|| {
+                if backend == AgentBackend::Native {
+                    self.config.default_model_id.as_str()
+                } else {
+                    ""
+                }
+            });
+        let opts = self
+            .acp_config_options
+            .get(&backend)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        supported_reasoning_efforts(backend, model_id, opts)
+    }
+
+    /// Re-validates the active thread's `reasoning_effort` against the currently selected
+    /// `(AgentBackend, model_id)` so unsupported efforts are never sent or shown as active.
+    pub fn reconcile_active_reasoning_effort(&mut self) {
+        let Some(support) = self.active_supported_reasoning_efforts() else {
+            return;
+        };
+        self.update_active_thread(|t| {
+            if !support.levels.contains(&t.reasoning_effort) {
+                t.reasoning_effort = support.default;
+            }
+        });
     }
 
     /// Persists the window close behavior (`Quit` vs `HideToBackground`).
@@ -1406,6 +1915,8 @@ impl DesktopStore {
     pub fn select_thread(&mut self, thread_id: &str) {
         if self.threads.iter().any(|t| t.id == thread_id) {
             self.active_thread_id = Some(thread_id.to_string());
+            self.primary_mode = PrimaryMode::Workspace;
+            self.page_nav_stack.clear();
             if self.nav_history.get(self.nav_index).map(String::as_str) != Some(thread_id) {
                 if self.nav_index + 1 < self.nav_history.len() {
                     self.nav_history.truncate(self.nav_index + 1);
@@ -1417,15 +1928,72 @@ impl DesktopStore {
                 t.unread = false;
                 let _ = self.db.upsert_thread(t);
             }
-            if let Some(&bound) = self.thread_backends.get(thread_id) {
-                self.active_agent_backend = bound;
-            }
+            self.active_agent_backend = self.thread_agent_backend(thread_id);
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
+            self.timeline_scrolled_up = false;
+            self.pending_scroll_to_bottom = true;
+            self.pending_restore_scroll_y = None;
             self.sync_terminal_cwd_to_active_project();
             self.refresh_local_skills();
             self.refresh_db_stats();
         }
+    }
+
+    /// Pushes current UI location & ephemeral picker/scroll context before navigating to a
+    /// secondary page (`Resources`, `Integrations`, `Settings`) without interrupting live runs.
+    pub fn navigate_to_mode(
+        &mut self,
+        mode: PrimaryMode,
+        timeline_scroll_offset_y: f32,
+        restore_model_picker: bool,
+    ) {
+        let already_there = self.primary_mode == mode && !restore_model_picker;
+        if !already_there {
+            self.page_nav_stack.push(NavSnapshot {
+                primary_mode: self.primary_mode,
+                resources_tab: self.resources_tab,
+                integrations_tab: self.integrations_tab,
+                settings_tab: self.settings_tab,
+                active_thread_id: self.active_thread_id.clone(),
+                timeline_scroll_offset_y,
+                restore_model_picker,
+                model_picker_provider: self.model_picker_provider.clone(),
+                model_picker_query: self.model_picker_query.clone(),
+            });
+            if self.page_nav_stack.len() > 24 {
+                self.page_nav_stack.remove(0);
+            }
+        }
+        self.model_picker_open = false;
+        self.composer_popup = None;
+        self.primary_mode = mode;
+    }
+
+    /// Navigates back to the previous page snapshot, preserving draft, model filter, scroll position,
+    /// and active runtime/thread without mutating config or interrupting running tasks.
+    pub fn navigate_page_back(&mut self) -> Option<NavSnapshot> {
+        let snap = self.page_nav_stack.pop()?;
+        self.primary_mode = snap.primary_mode;
+        self.resources_tab = snap.resources_tab;
+        self.integrations_tab = snap.integrations_tab;
+        self.settings_tab = snap.settings_tab;
+        if let Some(ref tid) = snap.active_thread_id
+            && self.threads.iter().any(|t| t.id == *tid)
+        {
+            self.active_thread_id = Some(tid.clone());
+            self.active_agent_backend = self.thread_agent_backend(tid);
+        }
+        self.model_picker_provider = snap.model_picker_provider.clone();
+        self.model_picker_query = snap.model_picker_query.clone();
+        if snap.restore_model_picker && self.primary_mode == PrimaryMode::Workspace {
+            self.model_picker_open = true;
+            self.model_picker_focus_index = None;
+        }
+        if self.primary_mode == PrimaryMode::Workspace {
+            self.pending_restore_scroll_y = Some(snap.timeline_scroll_offset_y);
+        }
+        Some(snap)
     }
 
     /// Returns the effective on-disk working directory for the active thread:
@@ -1504,11 +2072,19 @@ impl DesktopStore {
     }
 
     pub fn navigate_back(&mut self) {
+        if !self.page_nav_stack.is_empty() {
+            self.navigate_page_back();
+            return;
+        }
         if self.nav_index > 0 {
             self.nav_index -= 1;
             if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
-                self.active_thread_id = Some(id);
+                self.primary_mode = PrimaryMode::Workspace;
+                self.active_thread_id = Some(id.clone());
+                self.active_agent_backend = self.thread_agent_backend(&id);
                 self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+                self.sync_terminal_cwd_to_active_project();
+                self.refresh_local_skills();
             }
         }
     }
@@ -1517,8 +2093,12 @@ impl DesktopStore {
         if self.nav_index + 1 < self.nav_history.len() {
             self.nav_index += 1;
             if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
-                self.active_thread_id = Some(id);
+                self.primary_mode = PrimaryMode::Workspace;
+                self.active_thread_id = Some(id.clone());
+                self.active_agent_backend = self.thread_agent_backend(&id);
                 self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+                self.sync_terminal_cwd_to_active_project();
+                self.refresh_local_skills();
             }
         }
     }
@@ -1667,6 +2247,7 @@ impl DesktopStore {
                 }
                 t.title = "New thread".to_string();
                 t.updated_at = "just now".to_string();
+                t.last_activity_ms = Utc::now().timestamp_millis();
                 let proj_to_expand = t.project_id.clone();
                 let _ = self.db.upsert_thread(t);
                 if let Some(proj) = self.projects.iter_mut().find(|p| p.id == proj_to_expand) {
@@ -1685,6 +2266,11 @@ impl DesktopStore {
 
         let id = format!("th-{}", &Uuid::new_v4().to_string()[..8]);
         let slug = &id[3..];
+        let initial_model_id = if self.active_agent_backend == AgentBackend::Native {
+            self.config.default_model_id.clone()
+        } else {
+            self.effective_turn_model_id(&id, self.active_agent_backend)
+        };
         let thread = Thread {
             id: id.clone(),
             project_id: proj_id,
@@ -1696,13 +2282,16 @@ impl DesktopStore {
                 branch: format!("{}{slug}", self.config.worktree_prefix),
                 path: format!(".worktrees/{slug}"),
             },
-            model_id: self.config.default_model_id.clone(),
+            model_id: initial_model_id,
+            agent_backend: self.active_agent_backend,
             reasoning_effort: self.config.default_reasoning_effort,
             context_used_tokens: 4_200,
             context_limit_tokens: 200_000,
             diff_added: 0,
             diff_removed: 0,
             updated_at: "just now".to_string(),
+            last_activity_ms: Utc::now().timestamp_millis(),
+            pinned_at_ms: 0,
             unread: false,
         };
         let _ = self.db.upsert_thread(&thread);
@@ -1722,8 +2311,37 @@ impl DesktopStore {
     pub fn toggle_pin_thread(&mut self, thread_id: &str) {
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             t.pinned = !t.pinned;
+            t.pinned_at_ms = if t.pinned {
+                Utc::now().timestamp_millis()
+            } else {
+                0
+            };
             let _ = self.db.upsert_thread(t);
             self.refresh_db_stats();
+        }
+    }
+
+    /// Returns the actual Agent Runtime bound to `thread_id` (never derived from `model_id`).
+    #[must_use]
+    pub fn thread_agent_backend(&self, thread_id: &str) -> AgentBackend {
+        if let Some(&backend) = self.thread_backends.get(thread_id) {
+            return backend;
+        }
+        self.threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.agent_backend)
+            .unwrap_or_default()
+    }
+
+    /// Binds `thread_id` to `backend` across in-memory map, `Thread`, and SQLite persistence.
+    pub fn set_thread_agent_backend(&mut self, thread_id: &str, backend: AgentBackend) {
+        self.thread_backends.insert(thread_id.to_owned(), backend);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
+            && t.agent_backend != backend
+        {
+            t.agent_backend = backend;
+            let _ = self.db.upsert_thread(t);
         }
     }
 
@@ -1732,9 +2350,22 @@ impl DesktopStore {
         self.timelines.remove(thread_id);
         self.diffs.remove(thread_id);
         self.queued_messages.remove(thread_id);
+        self.thread_backends.remove(thread_id);
+        self.nav_history.retain(|id| id != thread_id);
+        if self.nav_index >= self.nav_history.len() {
+            self.nav_index = self.nav_history.len().saturating_sub(1);
+        }
+        for snap in &mut self.page_nav_stack {
+            if snap.active_thread_id.as_deref() == Some(thread_id) {
+                snap.active_thread_id = None;
+            }
+        }
         let _ = self.db.delete_thread(thread_id);
         if self.active_thread_id.as_deref() == Some(thread_id) {
             self.active_thread_id = self.threads.first().map(|t| t.id.clone());
+            if let Some(ref next_id) = self.active_thread_id {
+                self.active_agent_backend = self.thread_agent_backend(next_id);
+            }
         }
         self.refresh_db_stats();
     }
@@ -1742,7 +2373,38 @@ impl DesktopStore {
     pub fn toggle_project_collapsed(&mut self, project_id: &str) {
         if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) {
             p.collapsed = !p.collapsed;
+            let _ = self.db.upsert_project(p);
         }
+    }
+
+    /// Removes a project and its sessions cleanly (refusing if any session in the project is active).
+    pub fn remove_project(&mut self, project_id: &str) -> Result<(), String> {
+        if self.projects.len() <= 1 {
+            return Err("At least one project must remain in the workspace".to_owned());
+        }
+        if self
+            .threads
+            .iter()
+            .any(|t| t.project_id == project_id && t.status.is_active_work())
+        {
+            return Err("Stop active sessions in this project before removing it".to_owned());
+        }
+        let removed_ids: Vec<ThreadId> = self
+            .threads
+            .iter()
+            .filter(|t| t.project_id == project_id)
+            .map(|t| t.id.clone())
+            .collect();
+        for tid in removed_ids {
+            self.delete_thread(&tid);
+        }
+        self.projects.retain(|p| p.id != project_id);
+        if self.sidebar_project_filter.as_deref() == Some(project_id) {
+            self.sidebar_project_filter = None;
+        }
+        let _ = self.db.delete_project(project_id);
+        self.refresh_db_stats();
+        Ok(())
     }
 
     pub fn add_mock_project(&mut self) {
@@ -1791,6 +2453,10 @@ impl DesktopStore {
     }
 
     pub fn set_active_model(&mut self, model_id: &str) {
+        self.set_active_model_with_close(model_id, true);
+    }
+
+    fn set_active_model_with_close(&mut self, model_id: &str, close_picker: bool) {
         let limit = catalog_models()
             .into_iter()
             .find(|m| m.id == model_id)
@@ -1801,7 +2467,11 @@ impl DesktopStore {
             t.model_id = model_owned;
             t.context_limit_tokens = limit;
         });
-        self.model_picker_open = false;
+        self.reconcile_active_reasoning_effort();
+        if close_picker {
+            self.model_picker_open = false;
+            self.model_picker_focus_index = None;
+        }
         self.refresh_db_stats();
     }
 
@@ -1861,6 +2531,15 @@ impl DesktopStore {
         let _ = self.config.save(&self.config_path);
     }
 
+    /// Returns `true` when developer / mock tools are explicitly enabled (Dev Panel mock toggle,
+    /// Settings → Advanced "Show Developer Panel controls", or `QIOQIO_DEV_MOCK=1`).
+    #[must_use]
+    pub fn is_dev_mode(&self) -> bool {
+        self.dev_mock_mode
+            || self.config.show_developer_tools
+            || DesktopConfig::dev_mock_enabled()
+    }
+
     pub fn toggle_right_dock(&mut self, tab: RightDockTab) {
         if self.right_dock_open && self.right_dock_tab == tab {
             self.right_dock_open = false;
@@ -1885,6 +2564,21 @@ impl DesktopStore {
                     tb.expanded = !tb.expanded;
                 }
             }
+        }
+    }
+
+    pub fn toggle_handoff_expanded(&mut self, item_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items.iter_mut() {
+                if let TimelineItem::SessionHandoff { id, expanded, .. } = item
+                    && id == item_id
+                {
+                    *expanded = !*expanded;
+                }
+            }
+            let _ = self.db.replace_thread_timeline(&tid, items);
         }
     }
 
@@ -2043,15 +2737,7 @@ impl DesktopStore {
         let src_tid = self.active_thread_id.clone()?;
         let src_thread = self.threads.iter().find(|t| t.id == src_tid)?.clone();
         let src_items = self.timelines.get(&src_tid)?.clone();
-        let cut_idx = src_items.iter().position(|item| match item {
-            TimelineItem::UserMessage { id, .. }
-            | TimelineItem::AssistantTurn { id, .. }
-            | TimelineItem::CheckpointMarker { id, .. }
-            | TimelineItem::ApprovalCard { id, .. }
-            | TimelineItem::AskUserCard { id, .. }
-            | TimelineItem::ProposedPlanCard { id, .. }
-            | TimelineItem::ErrorBanner { id, .. } => id == item_id,
-        })?;
+        let cut_idx = src_items.iter().position(|item| item.id() == item_id)?;
         let forked_items = src_items[..=cut_idx].to_vec();
         let new_tid = format!("th-fork-{}", &Uuid::new_v4().to_string()[..8]);
         let title = if src_thread.title.starts_with("Fork · ") {
@@ -2064,14 +2750,13 @@ impl DesktopStore {
         forked.title = title;
         forked.status = SessionStatus::Idle;
         forked.pinned = false;
+        forked.pinned_at_ms = 0;
         forked.unread = false;
         forked.updated_at = Utc::now().format("%H:%M").to_string();
+        forked.last_activity_ms = Utc::now().timestamp_millis();
 
-        let parent_backend = self
-            .thread_backends
-            .get(&src_tid)
-            .copied()
-            .unwrap_or(self.active_agent_backend);
+        let parent_backend = self.thread_agent_backend(&src_tid);
+        forked.agent_backend = parent_backend;
         let _ = self.db.upsert_thread(&forked);
         self.threads.insert(0, forked);
         self.timelines.insert(new_tid.clone(), forked_items);
@@ -2091,7 +2776,9 @@ impl DesktopStore {
         self.active_timeline().iter().any(|item| {
             matches!(
                 item,
-                TimelineItem::UserMessage { .. } | TimelineItem::AssistantTurn { .. }
+                TimelineItem::UserMessage { .. }
+                    | TimelineItem::SessionHandoff { .. }
+                    | TimelineItem::AssistantTurn { .. }
             )
         })
     }
@@ -2109,11 +2796,20 @@ impl DesktopStore {
         if !self.active_thread_has_messages() {
             self.active_agent_backend = target;
             if let Some(tid) = self.active_thread_id.clone() {
-                self.thread_backends.insert(tid, target);
+                self.set_thread_agent_backend(&tid, target);
+                let resolved_model = self.effective_turn_model_id(&tid, target);
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+                    && t.model_id != resolved_model
+                {
+                    t.model_id = resolved_model;
+                    let _ = self.db.upsert_thread(t);
+                }
             }
             if target != AgentBackend::Native {
                 self.model_picker_provider = None;
                 self.sync_active_thread_model_for_acp(target);
+            } else {
+                self.reconcile_active_reasoning_effort();
             }
             self.pending_agent_switch = None;
             self.push_toast(
@@ -2573,6 +3269,19 @@ impl DesktopStore {
                         entries.push(format!("- **User**: {trimmed}"));
                     }
                 }
+                TimelineItem::SessionHandoff {
+                    from_backend,
+                    to_backend,
+                    source_title,
+                    ..
+                } => {
+                    entries.push(format!(
+                        "- **Session Handoff**: {} → {} ({})",
+                        from_backend.display_name(),
+                        to_backend.display_name(),
+                        compact_text(source_title, 80)
+                    ));
+                }
                 TimelineItem::AssistantTurn {
                     markdown, work_log, ..
                 } => {
@@ -2645,30 +3354,140 @@ impl DesktopStore {
         out
     }
 
-    /// Reverts the active thread to just before the user message `msg_id`, returning its original
-    /// prompt text so the composer can repopulate it for quick edit & resend.
-    pub fn revert_thread_to_user_message(&mut self, msg_id: &str) -> Option<String> {
-        let tid = self.active_thread_id.clone()?;
-        let items = self.timelines.get_mut(&tid)?;
-        let idx = items.iter().position(|item| {
-            matches!(item, TimelineItem::UserMessage { id, .. } if id == msg_id)
-        })?;
-        let original_text = match &items[idx] {
-            TimelineItem::UserMessage { text, .. } => text.clone(),
-            _ => return None,
+    /// Opens the "Confirm Undo" secondary confirmation dialog targeting user message `msg_id`,
+    /// inspecting the nearest pre-turn checkpoint and any changed files since that point.
+    pub fn request_undo_to_user_message(&mut self, msg_id: &str) {
+        let Some(tid) = self.active_thread_id.clone() else {
+            return;
         };
-        items.truncate(idx);
+        let Some(items) = self.timelines.get(&tid) else {
+            return;
+        };
+        let Some(idx) = items.iter().position(|item| {
+            matches!(item, TimelineItem::UserMessage { id, .. } if id == msg_id)
+        }) else {
+            return;
+        };
+        let (prompt_preview, attachment_count) = match &items[idx] {
+            TimelineItem::UserMessage { text, chips, .. } => {
+                (text.chars().take(120).collect::<String>(), chips.len())
+            }
+            _ => return,
+        };
+        let (checkpoint_turn, checkpoint_git_ref) = items[..idx]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TimelineItem::CheckpointMarker {
+                    turn_index,
+                    git_ref,
+                    ..
+                } => Some((Some(*turn_index), Some(git_ref.clone()))),
+                _ => None,
+            })
+            .unwrap_or((None, None));
+
+        let changed_files = if let Some(ref gref) = checkpoint_git_ref {
+            let live = self
+                .active_workdir()
+                .map(|wd| git_changed_files_since_ref(&wd, gref))
+                .unwrap_or_default();
+            if !live.is_empty() {
+                live.into_iter()
+                    .map(|(path, added, removed)| UndoChangedFile {
+                        path,
+                        added,
+                        removed,
+                    })
+                    .collect()
+            } else {
+                self.diffs
+                    .get(&tid)
+                    .map(|files| {
+                        files
+                            .iter()
+                            .map(|f| UndoChangedFile {
+                                path: f.path.clone(),
+                                added: f.added,
+                                removed: f.removed,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
+
+        self.pending_undo_confirm = Some(PendingUndoConfirm {
+            thread_id: tid,
+            msg_id: msg_id.to_owned(),
+            prompt_preview,
+            attachment_count,
+            checkpoint_turn,
+            checkpoint_git_ref,
+            changed_files,
+            revert_files: false,
+        });
+    }
+
+    pub fn cancel_pending_undo(&mut self) {
+        self.pending_undo_confirm = None;
+    }
+
+    /// Reverts the active thread to just before the user message `msg_id`, returning its original
+    /// prompt text and attachments (`composer_chips`) so the composer can repopulate both.
+    pub fn revert_thread_to_user_message(&mut self, msg_id: &str) -> Option<RevertedPrompt> {
+        let tid = self.active_thread_id.clone()?;
+        let (original_text, original_chips, idx) = {
+            let items = self.timelines.get(&tid)?;
+            let idx = items.iter().position(|item| {
+                matches!(item, TimelineItem::UserMessage { id, .. } if id == msg_id)
+            })?;
+            match &items[idx] {
+                TimelineItem::UserMessage { text, chips, .. } => {
+                    (text.clone(), chips.clone(), idx)
+                }
+                _ => return None,
+            }
+        };
+
+        if self.active_thread().is_some_and(|t| t.status.is_active_work()) {
+            self.sim_generation += 1;
+            if let Some(handle) = self.active_live_turn.take() {
+                handle.cancel();
+            }
+            if let Some(bridge) = &self.active_harness_bridge {
+                let _ = bridge.cancel_current_turn(None);
+            }
+        }
+
+        if let Some(items) = self.timelines.get_mut(&tid) {
+            items.truncate(idx);
+        }
+        self.composer_chips = original_chips.clone();
+        self.prompt_history_cursor = None;
+        self.prompt_history_draft = None;
+
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
             t.status = SessionStatus::Idle;
             t.updated_at = Utc::now().format("%H:%M").to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
             let _ = self.db.upsert_thread(t);
         }
-        self.push_toast(
-            ToastLevel::Info,
-            "Reverted to message",
-            Some("Prompt restored to input box for editing".to_owned()),
-        );
-        Some(original_text)
+        let detail = if original_chips.is_empty() {
+            "Prompt restored to input box for editing".to_owned()
+        } else {
+            format!(
+                "Prompt and {} attachment(s) restored to input box",
+                original_chips.len()
+            )
+        };
+        self.push_toast(ToastLevel::Info, "Reverted to message", Some(detail));
+        Some(RevertedPrompt {
+            text: original_text,
+            chips: original_chips,
+        })
     }
 
     pub fn dismiss_error_banner(&mut self, banner_id: &str) {
@@ -2782,7 +3601,65 @@ impl DesktopStore {
         }
     }
 
+    fn ensure_prompt_history_seeded(&mut self) {
+        if !self.prompt_history.is_empty() {
+            return;
+        }
+        let Some(tid) = self.active_thread_id.as_ref() else {
+            return;
+        };
+        let Some(items) = self.timelines.get(tid) else {
+            return;
+        };
+        for item in items {
+            if let TimelineItem::UserMessage { text, .. } = item {
+                let trimmed = text.trim();
+                if !trimmed.is_empty()
+                    && self.prompt_history.last().map(String::as_str) != Some(trimmed)
+                {
+                    self.prompt_history.push(trimmed.to_owned());
+                    if self.prompt_history.len() > 50 {
+                        self.prompt_history.remove(0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn has_prompt_history(&self) -> bool {
+        if !self.prompt_history.is_empty() {
+            return true;
+        }
+        self.active_timeline()
+            .iter()
+            .any(|item| matches!(item, TimelineItem::UserMessage { text, .. } if !text.trim().is_empty()))
+    }
+
+    pub fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history_cursor = None;
+        self.prompt_history_draft = None;
+    }
+
+    pub fn prompt_history_prev_with_draft(&mut self, current_input: &str) -> Option<String> {
+        self.ensure_prompt_history_seeded();
+        if self.prompt_history.is_empty() {
+            return None;
+        }
+        let next_idx = match self.prompt_history_cursor {
+            None => {
+                self.prompt_history_draft = Some(current_input.to_owned());
+                self.prompt_history.len() - 1
+            }
+            Some(0) => return None,
+            Some(i) => i - 1,
+        };
+        self.prompt_history_cursor = Some(next_idx);
+        self.prompt_history.get(next_idx).cloned()
+    }
+
     pub fn prompt_history_prev(&mut self) -> Option<String> {
+        self.ensure_prompt_history_seeded();
         if self.prompt_history.is_empty() {
             return None;
         }
@@ -2799,7 +3676,7 @@ impl DesktopStore {
         let cur = self.prompt_history_cursor?;
         if cur + 1 >= self.prompt_history.len() {
             self.prompt_history_cursor = None;
-            return Some(String::new());
+            return Some(self.prompt_history_draft.take().unwrap_or_default());
         }
         let next_idx = cur + 1;
         self.prompt_history_cursor = Some(next_idx);
@@ -2814,6 +3691,7 @@ impl DesktopStore {
             return None;
         }
         self.prompt_history_cursor = None;
+        self.prompt_history_draft = None;
 
         // Handle slash commands directly
         if let Some(cmd) = text.split_whitespace().next()
@@ -2924,14 +3802,9 @@ impl DesktopStore {
             format!("[Attached context: {}]\n\n", refs.join(", "))
         };
         let prompt_for_agent = format!("{context_header}{text}");
-        let model_id = self
-            .active_thread()
-            .map(|t| t.model_id.clone())
-            .unwrap_or_else(|| self.config.default_model_id.clone());
-
-        self.thread_backends
-            .entry(thread_id.clone())
-            .or_insert(self.active_agent_backend);
+        let model_id = self.effective_turn_model_id(&thread_id, self.active_agent_backend);
+        let backend = self.active_agent_backend;
+        self.set_thread_agent_backend(&thread_id, backend);
         let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
         let timeline = self.timelines.entry(thread_id.clone()).or_default();
         timeline.push(TimelineItem::UserMessage {
@@ -2943,6 +3816,7 @@ impl DesktopStore {
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),
             model_id,
+            agent_backend: Some(backend),
             thinking: Some(ThinkingBlock {
                 text: String::new(),
                 duration_ms: 0,
@@ -2959,6 +3833,7 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
+        let _ = self.db.replace_thread_timeline(&thread_id, timeline);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             if Self::is_default_draft_title(&t.title) {
@@ -2966,11 +3841,74 @@ impl DesktopStore {
             }
             t.status = SessionStatus::Streaming;
             t.updated_at = "now".to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
             let _ = self.db.upsert_thread(t);
         }
 
+        self.pending_scroll_to_bottom = true;
+        self.timeline_scrolled_up = false;
         self.sim_generation += 1;
         Some((thread_id, turn_id, prompt_for_agent))
+    }
+
+    /// Starts an agent-switch handoff turn as a structured `TimelineItem::SessionHandoff`
+    /// system event (not a user chat message and not added to composer prompt history).
+    pub fn submit_session_handoff(
+        &mut self,
+        req: &PendingAgentSwitch,
+        handoff_prompt: &str,
+    ) -> Option<(String, String, String)> {
+        let thread_id = self.active_thread_id.clone()?;
+        self.set_thread_agent_backend(&thread_id, req.to_backend);
+        let model_id = self.effective_turn_model_id(&thread_id, req.to_backend);
+        let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+        let timeline = self.timelines.entry(thread_id.clone()).or_default();
+        timeline.push(TimelineItem::SessionHandoff {
+            id: format!("handoff-{}", &Uuid::new_v4().to_string()[..8]),
+            from_backend: req.from_backend,
+            to_backend: req.to_backend,
+            source_thread_id: req.source_thread_id.clone(),
+            source_title: req.source_title.clone(),
+            message_count: req.message_count,
+            turn_count: req.turn_count,
+            payload: handoff_prompt.to_owned(),
+            status: HandoffStatus::Pending,
+            timestamp: Utc::now().format("%H:%M").to_string(),
+            expanded: false,
+        });
+        timeline.push(TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id,
+            agent_backend: Some(req.to_backend),
+            thinking: Some(ThinkingBlock {
+                text: String::new(),
+                duration_ms: 0,
+                expanded: false,
+                is_active: true,
+            }),
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        let _ = self.db.replace_thread_timeline(&thread_id, timeline);
+
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.status = SessionStatus::Streaming;
+            t.updated_at = "now".to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            let _ = self.db.upsert_thread(t);
+        }
+
+        self.pending_scroll_to_bottom = true;
+        self.timeline_scrolled_up = false;
+        self.sim_generation += 1;
+        Some((thread_id, turn_id, handoff_prompt.to_owned()))
     }
 
     pub fn apply_stream_delta(&mut self, delta: MockStreamDelta) {
@@ -3098,9 +4036,18 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    for item in items.iter_mut() {
+                        if let TimelineItem::SessionHandoff { status, .. } = item
+                            && *status == HandoffStatus::Pending
+                        {
+                            *status = HandoffStatus::Delivered;
+                        }
+                    }
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
+                    t.last_activity_ms = Utc::now().timestamp_millis();
                     t.context_used_tokens = (t.context_used_tokens + 2_400).min(t.context_limit_tokens);
                     let _ = self.db.upsert_thread(t);
                 }
@@ -3227,9 +4174,19 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    for item in items.iter_mut() {
+                        if let TimelineItem::SessionHandoff { status, .. } = item
+                            && *status == HandoffStatus::Pending
+                        {
+                            *status = HandoffStatus::Delivered;
+                        }
+                    }
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
+                    t.last_activity_ms = Utc::now().timestamp_millis();
+                    let _ = self.db.upsert_thread(t);
                 }
             }
             HarnessUiDelta::Disconnected { reason } => {
@@ -3370,9 +4327,18 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    for item in items.iter_mut() {
+                        if let TimelineItem::SessionHandoff { status, .. } = item
+                            && *status == HandoffStatus::Pending
+                        {
+                            *status = HandoffStatus::Delivered;
+                        }
+                    }
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
+                    t.last_activity_ms = Utc::now().timestamp_millis();
                     let _ = self.db.upsert_thread(t);
                 }
                 self.refresh_db_stats();
@@ -3431,6 +4397,14 @@ impl DesktopStore {
                         recoverable: true,
                         dismissed: false,
                     });
+                    for item in items.iter_mut() {
+                        if let TimelineItem::SessionHandoff { status, .. } = item
+                            && *status == HandoffStatus::Pending
+                        {
+                            *status = HandoffStatus::Failed;
+                        }
+                    }
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Error;
@@ -3465,10 +4439,12 @@ impl DesktopStore {
             .active_thread()
             .map(|t| t.model_id.clone())
             .unwrap_or_else(|| "claude-sonnet-4-5".into());
+        let active_backend = self.active_agent_backend;
         self.timelines.entry(tid).or_default().push(
             TimelineItem::AssistantTurn {
                 id: format!("inj-md-{}", &Uuid::new_v4().to_string()[..6]),
                 model_id,
+                agent_backend: Some(active_backend),
                 thinking: Some(ThinkingBlock {
                     text: "Injected via Developer Panel: verifying pulldown-cmark GFM tables and Tree-sitter syntax tokens.".into(),
                     duration_ms: 1_240,
@@ -3510,8 +4486,10 @@ impl DesktopStore {
             detail_output: "Synthetic tool output payload for UI state inspection.".into(),
             expanded: true,
             diff_stats: matches!(kind, ToolKind::Edit | ToolKind::Write).then_some((16, 4)),
+            delegated_agent: (kind == ToolKind::SubAgent).then_some(AgentBackend::AcpClaudeCode),
         };
 
+        let active_backend = self.active_agent_backend;
         let timeline = self.timelines.entry(tid).or_default();
         if let Some(TimelineItem::AssistantTurn {
             work_log,
@@ -3525,6 +4503,7 @@ impl DesktopStore {
             timeline.push(TimelineItem::AssistantTurn {
                 id: format!("inj-wl-{}", &Uuid::new_v4().to_string()[..6]),
                 model_id: "claude-sonnet-4-5".into(),
+                agent_backend: Some(active_backend),
                 thinking: None,
                 work_log: vec![entry],
                 work_log_collapsed: false,
@@ -3868,6 +4847,24 @@ impl AppState {
         .detach();
     }
 
+    /// Confirms and executes the pending Undo operation, restoring the prompt + attachments to the
+    /// composer and optionally restoring tracked Git files back to the pre-turn checkpoint.
+    pub fn confirm_pending_undo(&mut self, cx: &mut Context<Self>) -> Option<RevertedPrompt> {
+        let pending = self.store.pending_undo_confirm.take()?;
+        if self.store.active_thread_id.as_deref() != Some(pending.thread_id.as_str()) {
+            self.store.select_thread(&pending.thread_id);
+        }
+        let reverted = self.store.revert_thread_to_user_message(&pending.msg_id);
+        if pending.revert_files
+            && let (Some(turn_idx), Some(git_ref)) =
+                (pending.checkpoint_turn, pending.checkpoint_git_ref)
+        {
+            self.restore_checkpoint_live(turn_idx, git_ref, cx);
+        }
+        cx.notify();
+        reverted
+    }
+
     pub fn confirm_agent_switch_handoff(&mut self, cx: &mut Context<Self>) {
         let Some(req) = self.store.pending_agent_switch.take() else {
             return;
@@ -3897,9 +4894,9 @@ impl AppState {
         }
         let new_tid = self.store.create_thread(proj_id, Some(new_title));
         self.store
-            .thread_backends
-            .insert(new_tid.clone(), req.to_backend);
+            .set_thread_agent_backend(&new_tid, req.to_backend);
         self.store.sync_active_thread_model_for_acp(req.to_backend);
+        self.store.reconcile_active_reasoning_effort();
         self.probe_acp_models_for_backend(req.to_backend, false, cx);
         if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == new_tid) {
             t.work_mode = carried_mode;
@@ -3909,9 +4906,13 @@ impl AppState {
         self.store.push_toast(
             ToastLevel::Success,
             format!("Switched to {} in new session", req.to_backend.display_name()),
-            Some("Previous session compressed and sent as handoff context".to_owned()),
+            Some("Session handoff event recorded with compressed context".to_owned()),
         );
-        self.submit_prompt_and_stream(handoff_prompt, cx);
+        let maybe_job = self.store.submit_session_handoff(&req, &handoff_prompt);
+        cx.notify();
+        if let Some(job) = maybe_job {
+            self.dispatch_turn_job(job, cx);
+        }
     }
 
     pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
@@ -4031,7 +5032,14 @@ impl AppState {
         }
         cx.notify();
 
-        if let Some((thread_id, turn_id, prompt)) = maybe_job {
+        if let Some(job) = maybe_job {
+            self.dispatch_turn_job(job, cx);
+        }
+    }
+
+    fn dispatch_turn_job(&mut self, job: (String, String, String), cx: &mut Context<Self>) {
+        let (thread_id, turn_id, prompt) = job;
+        {
             // Priority 1: Attached live `qioqiod` HarnessSessionBridge IPC
             if let Some(bridge) = self.store.active_harness_bridge.clone() {
                 if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
@@ -4057,35 +5065,48 @@ impl AppState {
                         scratch
                     });
                     let rt = self.store.runtime.clone();
-                    let (raw_model_id, work_mode) = self
+                    let (raw_model_id, work_mode, active_effort) = self
                         .store
                         .active_thread()
-                        .map(|t| (t.model_id.clone(), t.work_mode))
+                        .map(|t| (t.model_id.clone(), t.work_mode, t.reasoning_effort))
                         .unwrap_or_else(|| {
                             (
                                 self.store.config.default_model_id.clone(),
                                 self.store.config.default_work_mode,
+                                self.store.config.default_reasoning_effort,
                             )
                         });
-                    // Resolve provider & model for Native (`QioQio`) vs ACP turns:
+                    // Resolve provider, model, and supported reasoning effort for Native (`QioQio`) vs ACP turns:
                     // - Native: prefer the ready Gateway provider matching the chosen model (or any
-                    //   ready Keychain/local Gateway provider when on the untouched default), so a
-                    //   stale non-API CLI provider like `codex-cli` in `~/.qioqio/config.toml` does
-                    //   not hijack the turn.
+                    //   ready Keychain/local Gateway provider when on the untouched default), and only
+                    //   forward `--effort` when `supported_reasoning_efforts` confirms support.
                     // - ACP: only forward `--model` when it belongs to the active ACP adapter's live
-                    //   model list, and omit `--provider` so the ACP adapter uses its own auth.
+                    //   model list, and omit `--provider` / Native `--effort`.
                     let active_backend = self.store.active_agent_backend;
-                    let (provider, model_id, mut extra_env) =
+                    let (provider, model_id, effort, mut extra_env) =
                         if active_backend == AgentBackend::Native {
                             let route = self.store.resolve_native_harness_route(&raw_model_id);
-                            (route.provider, route.model_id, route.extra_env)
+                            let eff = supported_reasoning_efforts(
+                                active_backend,
+                                route.model_id.as_deref().unwrap_or(&raw_model_id),
+                                &[],
+                            )
+                            .map(|sup| {
+                                let chosen = if sup.levels.contains(&active_effort) {
+                                    active_effort
+                                } else {
+                                    sup.default
+                                };
+                                chosen.as_cli_arg().to_owned()
+                            });
+                            (route.provider, route.model_id, eff, route.extra_env)
                         } else {
                             let dynamic = self.store.dynamic_acp_models_for_active_backend();
                             let acp_model = dynamic
                                 .iter()
                                 .any(|c| c.value == raw_model_id)
                                 .then_some(raw_model_id);
-                            (None, acp_model, Vec::new())
+                            (None, acp_model, None, Vec::new())
                         };
                     extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
                     let effective_prompt = match work_mode {
@@ -4155,6 +5176,7 @@ impl AppState {
                             prompt: effective_prompt,
                             provider,
                             model_id,
+                            effort,
                             executor,
                             session_dir: Some(session_dir),
                             mock_script: None,
@@ -4417,7 +5439,8 @@ impl AppState {
                 title,
                 status: SessionStatus::Streaming,
                 work_mode: self.store.config.default_work_mode,
-                model_id: self.store.config.default_model_id.clone(),
+                model_id: self.store.effective_turn_model_id(&tid, backend),
+                agent_backend: backend,
                 reasoning_effort: self.store.config.default_reasoning_effort,
                 workspace_strategy: WorkspaceStrategy::Worktree {
                     branch: branch.clone(),
@@ -4430,9 +5453,13 @@ impl AppState {
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
                 updated_at: now.clone(),
+                last_activity_ms: Utc::now().timestamp_millis(),
+                pinned_at_ms: 0,
             };
+            let turn_model_id = thread.model_id.clone();
             let _ = self.store.db.upsert_thread(&thread);
             self.store.threads.insert(0, thread);
+            self.store.thread_backends.insert(tid.clone(), backend);
             let turn_id = format!("turn-{}", Uuid::new_v4());
             let items = vec![
                 TimelineItem::UserMessage {
@@ -4443,7 +5470,8 @@ impl AppState {
                 },
                 TimelineItem::AssistantTurn {
                     id: turn_id.clone(),
-                    model_id: backend.display_name().to_owned(),
+                    model_id: turn_model_id,
+                    agent_backend: Some(backend),
                     thinking: Some(ThinkingBlock {
                         duration_ms: 0,
                         text: String::new(),
@@ -4470,13 +5498,20 @@ impl AppState {
                 .join("sessions")
                 .join(&tid);
             let adaptive_plugins = self.store.config.adaptive_plugin_routing;
-            let (race_provider, race_model_id, mut race_env) = if backend == AgentBackend::Native {
-                let raw_m = self.store.config.default_model_id.clone();
-                let route = self.store.resolve_native_harness_route(&raw_m);
-                (route.provider, route.model_id, route.extra_env)
-            } else {
-                (None, None, Vec::new())
-            };
+            let (race_provider, race_model_id, race_effort, mut race_env) =
+                if backend == AgentBackend::Native {
+                    let raw_m = self.store.config.default_model_id.clone();
+                    let route = self.store.resolve_native_harness_route(&raw_m);
+                    let eff = supported_reasoning_efforts(
+                        backend,
+                        route.model_id.as_deref().unwrap_or(&raw_m),
+                        &[],
+                    )
+                    .map(|s| s.default.as_cli_arg().to_owned());
+                    (route.provider, route.model_id, eff, route.extra_env)
+                } else {
+                    (None, None, None, Vec::new())
+                };
             race_env.extend(self.store.live_turn_env_overrides.iter().cloned());
             let (_handle, mut rx) = spawn_live_harness_turn(
                 &self.store.runtime,
@@ -4488,6 +5523,7 @@ impl AppState {
                     prompt: prompt.clone(),
                     provider: race_provider,
                     model_id: race_model_id,
+                    effort: race_effort,
                     executor: backend.executor_flag().map(str::to_owned),
                     session_dir: Some(session_dir),
                     mock_script: None,
@@ -7781,7 +8817,7 @@ mod tests {
         let restored = store
             .revert_thread_to_user_message(&second_user_id)
             .expect("reverted text");
-        assert_eq!(restored, "Second prompt");
+        assert_eq!(restored.text, "Second prompt");
         assert_eq!(store.active_timeline().len(), 2);
     }
 
@@ -7960,5 +8996,98 @@ mod tests {
         assert_eq!(direct_route.provider.as_deref(), Some("openrouter"));
         assert_eq!(direct_route.model_id.as_deref(), Some("openrouter/free"));
         assert!(direct_route.extra_env.is_empty());
+    }
+
+    #[test]
+    fn toast_dedup_increments_repeat_count_without_flooding() {
+        let mut store = test_store();
+        store.push_toast(ToastLevel::Warning, "Gateway offline", Some("port 18082".into()));
+        store.push_toast(ToastLevel::Warning, "Gateway offline", Some("port 18082".into()));
+        store.push_toast(ToastLevel::Warning, "Gateway offline", Some("port 18082".into()));
+        assert_eq!(store.toasts.len(), 1);
+        assert_eq!(store.toasts[0].repeat_count, 3);
+    }
+
+    #[test]
+    fn reasoning_effort_support_respects_model_and_acp_capabilities() {
+        assert!(supported_reasoning_efforts(AgentBackend::Native, "claude-sonnet-4-5", &[]).is_some());
+        assert!(supported_reasoning_efforts(AgentBackend::Native, "gpt-5.4", &[]).is_some());
+        assert_eq!(
+            supported_reasoning_efforts(AgentBackend::Native, "glm-5.3", &[])
+                .expect("glm-5.3")
+                .levels,
+            vec![ReasoningEffort::Low, ReasoningEffort::High]
+        );
+        assert!(supported_reasoning_efforts(AgentBackend::Native, "deepseek-chat", &[]).is_none());
+        assert!(supported_reasoning_efforts(AgentBackend::Native, "openrouter/free", &[]).is_none());
+
+        // ACP relies strictly on dynamic configOptions (`thought_level` / effort option)
+        assert!(supported_reasoning_efforts(AgentBackend::AcpCodex, "gpt-5.3-codex", &[]).is_none());
+        let opts = vec![AcpDynamicConfigOption {
+            id: "thought_level".into(),
+            name: "Thinking".into(),
+            category: Some("thought_level".into()),
+            current_value: Some("medium".into()),
+            choices: vec![
+                AcpConfigChoice {
+                    value: "low".into(),
+                    label: "Low".into(),
+                    description: None,
+                    group: None,
+                },
+                AcpConfigChoice {
+                    value: "medium".into(),
+                    label: "Medium".into(),
+                    description: None,
+                    group: None,
+                },
+            ],
+        }];
+        let acp_sup = supported_reasoning_efforts(AgentBackend::AcpCodex, "gpt-5.3-codex", &opts)
+            .expect("acp thought_level");
+        assert_eq!(acp_sup.levels, vec![ReasoningEffort::Low, ReasoningEffort::Medium]);
+        assert_eq!(acp_sup.default, ReasoningEffort::Medium);
+    }
+
+    #[test]
+    fn page_navigation_back_preserves_state_and_streaming_activity_does_not_reorder() {
+        let mut store = test_store();
+        let tid = store.create_thread(None, Some("Streaming check".into()));
+        let before_ms = store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .last_activity_ms;
+
+        store.model_picker_provider = Some("anthropic".into());
+        store.model_picker_query = "sonnet".into();
+        store.navigate_to_mode(PrimaryMode::Resources, -240.0, true);
+        assert_eq!(store.primary_mode, PrimaryMode::Resources);
+        assert_eq!(store.page_nav_stack.len(), 1);
+
+        // Token/tool deltas must NOT rewrite `last_activity_ms`
+        store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+            thread_id: tid.clone(),
+            turn_id: "missing".into(),
+            chunk: "token".into(),
+        });
+        assert_eq!(
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .expect("thread")
+                .last_activity_ms,
+            before_ms
+        );
+
+        let restored = store.navigate_page_back().expect("pop nav snapshot");
+        assert_eq!(restored.primary_mode, PrimaryMode::Workspace);
+        assert_eq!(store.primary_mode, PrimaryMode::Workspace);
+        assert_eq!(store.model_picker_provider.as_deref(), Some("anthropic"));
+        assert_eq!(store.model_picker_query, "sonnet");
+        assert!(store.model_picker_open);
+        assert_eq!(store.pending_restore_scroll_y, Some(-240.0));
     }
 }

@@ -85,6 +85,7 @@ pub fn spawn_mock_turn_stream(
                 detail_output: "Inspecting crates/core, crates/desktop, crates/daemon".into(),
                 expanded: false,
                 diff_stats: None,
+                delegated_agent: None,
             },
         });
 
@@ -114,6 +115,7 @@ pub fn spawn_mock_turn_stream(
                 detail_output: "crates/desktop/src/ui/shell.rs\ncrates/core/src/engine.rs".into(),
                 expanded: false,
                 diff_stats: Some((12, 3)),
+                delegated_agent: None,
             },
         });
 

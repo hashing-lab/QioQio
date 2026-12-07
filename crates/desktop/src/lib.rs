@@ -293,6 +293,9 @@ pub fn run_desktop_app() {
 
     app.run(move |cx| {
         gpui_kit::init(cx);
+        if crate::ui::motion::detect_system_reduce_motion() {
+            cx.set_reduce_motion(true);
+        }
         apply_t3_theme(initial_theme, cx);
         bind_global_keys(cx);
         cx.on_action(|_: &QuitApp, cx| cx.quit());

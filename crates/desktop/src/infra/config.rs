@@ -9,15 +9,26 @@ use crate::domain::{
 };
 use crate::i18n::LanguagePreference;
 use crate::infra::http_client::GatewayEndpointConfig;
+use crate::theme::CodeThemePreference;
 
 pub const UI_FONT_SIZE_MIN: f32 = 14.0;
 pub const UI_FONT_SIZE_MAX: f32 = 20.0;
 pub const UI_FONT_SIZE_DEFAULT: f32 = 16.0;
+pub const CODE_FONT_SIZE_MIN: f32 = 11.0;
+pub const CODE_FONT_SIZE_MAX: f32 = 18.0;
+pub const CODE_FONT_SIZE_DEFAULT: f32 = 13.5;
 pub const UI_FONT_SIZE_PRESETS: &[(&str, f32)] = &[
     ("14", 14.0),
     ("16", 16.0),
     ("18", 18.0),
     ("20", 20.0),
+];
+pub const CODE_FONT_SIZE_PRESETS: &[(&str, f32)] = &[
+    ("12", 12.0),
+    ("13", 13.0),
+    ("14", 14.0),
+    ("15", 15.0),
+    ("16", 16.0),
 ];
 pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 4;
 
@@ -59,10 +70,16 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub language: LanguagePreference,
     pub theme_mode: ThemePreference,
+    #[serde(default)]
+    pub code_theme: CodeThemePreference,
     pub accent_hex: String,
     pub density: UiDensity,
     pub font_size_ui: f32,
     pub font_size_code: f32,
+    #[serde(default)]
+    pub code_font_family: Option<String>,
+    #[serde(default)]
+    pub favorite_model_ids: Vec<String>,
     pub sidebar_width: f32,
     pub right_dock_width: f32,
     pub terminal_height: f32,
@@ -103,12 +120,15 @@ impl Default for DesktopConfig {
         Self {
             config_schema_version: CURRENT_DESKTOP_CONFIG_VERSION,
             language: LanguagePreference::System,
-            theme_mode: ThemePreference::Dark,
-            accent_hex: "#5EA2F8".to_string(),
+            theme_mode: ThemePreference::QioQioCream,
+            code_theme: CodeThemePreference::Auto,
+            accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,
             font_size_ui: UI_FONT_SIZE_DEFAULT,
-            font_size_code: 14.5,
-            sidebar_width: 252.0,
+            font_size_code: CODE_FONT_SIZE_DEFAULT,
+            code_font_family: None,
+            favorite_model_ids: Vec::new(),
+            sidebar_width: 264.0,
             right_dock_width: 460.0,
             terminal_height: 220.0,
             diff_view_mode: DiffViewMode::Unified,
@@ -172,6 +192,17 @@ impl DesktopConfig {
     #[must_use]
     pub fn ui_scale(&self) -> f32 {
         self.clamped_ui_font_size() / 14.0
+    }
+
+    /// Returns the configured code font size clamped to `11.0..=18.0` (default `13.5px`).
+    #[must_use]
+    pub fn clamped_code_font_size(&self) -> f32 {
+        if self.font_size_code.is_finite() {
+            self.font_size_code
+                .clamp(CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX)
+        } else {
+            CODE_FONT_SIZE_DEFAULT
+        }
     }
 
     /// Returns `true` only when `QIOQIO_DEV_MOCK=1|true|on|yes` is explicitly set,
@@ -358,5 +389,27 @@ mod tests {
     fn invalid_toml_returns_error() {
         let err = DesktopConfig::from_toml_str("theme_mode = [invalid").unwrap_err();
         assert!(err.to_string().contains("failed parsing DesktopConfig TOML"));
+    }
+
+    #[test]
+    fn code_theme_font_and_favorites_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("code_prefs.toml");
+        let cfg = DesktopConfig {
+            code_theme: CodeThemePreference::TokyoNight,
+            code_font_family: Some("JetBrains Mono".to_string()),
+            font_size_code: 14.0,
+            favorite_model_ids: vec!["claude-sonnet-4-5".to_string(), "gpt-5.4".to_string()],
+            ..DesktopConfig::default()
+        };
+        cfg.save(&path).expect("save");
+        let loaded = DesktopConfig::load_or_default(&path).expect("load");
+        assert_eq!(loaded.code_theme, CodeThemePreference::TokyoNight);
+        assert_eq!(loaded.code_font_family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(loaded.clamped_code_font_size(), 14.0);
+        assert_eq!(
+            loaded.favorite_model_ids,
+            vec!["claude-sonnet-4-5".to_string(), "gpt-5.4".to_string()]
+        );
     }
 }
