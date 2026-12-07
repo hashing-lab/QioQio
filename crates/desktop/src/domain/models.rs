@@ -761,6 +761,22 @@ pub enum TimelineItem {
         steps: Vec<PlanStep>,
         status: PlanStatus,
     },
+    /// Independent timeline projection for a real runtime `CompactionCheckpoint`.
+    /// Original conversation history items remain intact above this marker.
+    ContextCompaction {
+        id: String,
+        checkpoint_event_id: String,
+        summary: String,
+        before_messages: usize,
+        after_messages: usize,
+        #[serde(default)]
+        before_estimated_tokens: Option<u64>,
+        #[serde(default)]
+        after_estimated_tokens: Option<u64>,
+        timestamp: String,
+        #[serde(default)]
+        expanded: bool,
+    },
     ErrorBanner {
         id: String,
         error_kind: ErrorKind,
@@ -781,6 +797,7 @@ impl TimelineItem {
             | Self::ApprovalCard { id, .. }
             | Self::AskUserCard { id, .. }
             | Self::ProposedPlanCard { id, .. }
+            | Self::ContextCompaction { id, .. }
             | Self::ErrorBanner { id, .. } => id,
         }
     }

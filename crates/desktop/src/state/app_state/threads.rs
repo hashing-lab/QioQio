@@ -672,6 +672,21 @@ impl DesktopStore {
         }
     }
 
+    pub fn toggle_compaction_card_expanded(&mut self, item_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items.iter_mut() {
+                if let TimelineItem::ContextCompaction { id, expanded, .. } = item
+                    && id == item_id
+                {
+                    *expanded = !*expanded;
+                }
+            }
+            let _ = self.db.replace_thread_timeline(&tid, items);
+        }
+    }
+
     pub fn toggle_work_log_collapsed(&mut self, turn_id: &str) {
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)

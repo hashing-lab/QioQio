@@ -646,13 +646,6 @@ impl AgentBackend {
         matches!(self, Self::AcpClaudeCode | Self::AcpCodex)
     }
 
-    /// Returns `true` when QioQio can compact the local conversation context window (`/compact`).
-    /// External ACP runtimes manage their own remote context windows and do not expose local compaction.
-    #[must_use]
-    pub fn supports_context_compaction(self) -> bool {
-        matches!(self, Self::Native)
-    }
-
     #[must_use]
     pub fn from_alias(raw: &str) -> Option<Self> {
         let norm = raw.trim().to_ascii_lowercase();

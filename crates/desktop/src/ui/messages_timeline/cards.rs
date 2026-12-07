@@ -805,3 +805,154 @@ pub(super) fn render_error_banner(
         })
 }
 
+/// Independent timeline projection card for an authoritative runtime `CompactionCheckpoint`.
+/// Original messages remain untouched above; clicking toggles visibility of the compaction summary.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_context_compaction_card(
+    app_state: &Entity<AppState>,
+    id: &str,
+    checkpoint_event_id: &str,
+    summary: &str,
+    before_messages: usize,
+    after_messages: usize,
+    before_estimated_tokens: Option<u64>,
+    after_estimated_tokens: Option<u64>,
+    timestamp: &str,
+    expanded: bool,
+    palette: &T3Palette,
+    locale: Locale,
+) -> impl IntoElement {
+    let toggle_id = id.to_owned();
+    let st_toggle = app_state.clone();
+    let short_ckpt: String = checkpoint_event_id.chars().take(12).collect();
+    let token_delta = match (before_estimated_tokens, after_estimated_tokens) {
+        (Some(b), Some(a)) => format!(
+            " · est. {:.1}k → {:.1}k tok",
+            b as f64 / 1000.0,
+            a as f64 / 1000.0
+        ),
+        _ => String::new(),
+    };
+    let meta = match locale {
+        Locale::ZhCn => {
+            if before_messages > 0 || after_messages > 0 {
+                format!(
+                    "活动上下文 {before_messages} → {after_messages} 条消息{token_delta} · 检查点 {short_ckpt}"
+                )
+            } else {
+                format!("活动上下文已压缩{token_delta} · 检查点 {short_ckpt}")
+            }
+        }
+        Locale::EnUs => {
+            if before_messages > 0 || after_messages > 0 {
+                format!(
+                    "Active context {before_messages} → {after_messages} msgs{token_delta} · checkpoint {short_ckpt}"
+                )
+            } else {
+                format!("Active context compacted{token_delta} · checkpoint {short_ckpt}")
+            }
+        }
+    };
+
+    h_flex()
+        .id(ElementId::Name(format!("compaction-card-{id}").into()))
+        .w_full()
+        .rounded_xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .overflow_hidden()
+        .child(div().w(px(3.0)).flex_shrink_0().bg(palette.accent))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .id(ElementId::Name(format!("compaction-toggle-{id}").into()))
+                        .cursor_pointer()
+                        .px_3p5()
+                        .py_2p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .hover(|s| s.bg(palette.bg_row_hover.opacity(0.65)))
+                        .on_click(move |_, _, cx| {
+                            let cid = toggle_id.clone();
+                            st_toggle.update(cx, |s, cx| {
+                                s.store.toggle_compaction_card_expanded(&cid);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(LucideIcon::Minimize2)
+                                        .size(palette.icon(13.5))
+                                        .text_color(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(tr(locale, "Context Compaction", "上下文压缩")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(meta),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(timestamp.to_owned()),
+                                )
+                                .child(
+                                    Icon::new(if expanded {
+                                        LucideIcon::ChevronDown
+                                    } else {
+                                        LucideIcon::ChevronRight
+                                    })
+                                    .size(palette.icon(13.0))
+                                    .text_color(palette.text_muted),
+                                ),
+                        )
+                        .test_support(),
+                )
+                .when(expanded, |col| {
+                    col.child(
+                        v_flex()
+                            .id(ElementId::Name(format!("compaction-body-{id}").into()))
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .bg(palette.bg_code)
+                            .px_3p5()
+                            .py_2p5()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(palette.text_secondary)
+                                    .child(summary.to_owned()),
+                            )
+                            .test_support(),
+                    )
+                }),
+        )
+        .test_support()
+}
+

@@ -26,14 +26,11 @@ pub(super) fn build_context_ring_popover(
     } else {
         palette.text_muted
     };
-    let app = app_state.clone();
     let app_toggle = app_state.clone();
     let composer_on_close = composer_input.clone();
 
     let ring_pct = (ctx_pct as f32).clamp(0.0, 100.0);
     let remaining_k = (ctx_limit.saturating_sub(ctx_used)) as f64 / 1000.0;
-    let can_compact_runtime = active_backend.supports_context_compaction();
-    let can_compact_now = can_compact_runtime && ctx_used > 0;
     let tooltip_text = match locale {
         Locale::EnUs => format!(
             "Context usage {ctx_pct}%\n{:.1}k / {}k tokens",
@@ -85,9 +82,7 @@ pub(super) fn build_context_ring_popover(
                         ),
                 ),
         )
-        .content(move |_, _, cx| {
-            let pop = cx.entity();
-            let st_compact = app.clone();
+        .content(move |_, _, _| {
             motion::animate_popover(
                 v_flex()
                     .id("cmp-ctx-popover-body")
@@ -157,46 +152,7 @@ pub(super) fn build_context_ring_popover(
                                     }),
                             ),
                     )
-                    .child(if can_compact_runtime {
-                        use gpui_kit::component::Disableable as _;
-                        action_button(
-                            "ctx-compact-btn",
-                            tr(locale, "Compact Context (/compact)", "压缩上下文 (/compact)"),
-                            ControlTone::Secondary,
-                            ControlSize::Default,
-                            &palette,
-                        )
-                        .w_full()
-                        .icon(Icon::new(LucideIcon::Minimize2))
-                        .disabled(!can_compact_now)
-                        .on_click(move |_, window, cx| {
-                            st_compact.update(cx, |s, cx| {
-                                s.store.context_popover_open = false;
-                                match s.store.compact_active_thread_context() {
-                                    Ok((before, after)) => {
-                                        s.store.push_toast(
-                                            ToastLevel::Success,
-                                            match locale {
-                                                Locale::EnUs => {
-                                                    format!("Context compacted: {before}% → {after}%")
-                                                }
-                                                Locale::ZhCn => {
-                                                    format!("上下文已压缩：{before}% → {after}%")
-                                                }
-                                            },
-                                            None,
-                                        );
-                                    }
-                                    Err(reason) => {
-                                        s.store.push_toast(ToastLevel::Warning, reason, None);
-                                    }
-                                }
-                                cx.notify();
-                            });
-                            pop.update(cx, |p, cx| p.dismiss(window, cx));
-                        })
-                        .into_any_element()
-                    } else {
+                    .child(
                         div()
                             .id("ctx-compact-unsupported")
                             .w_full()
@@ -210,17 +166,16 @@ pub(super) fn build_context_ring_popover(
                             .text_color(palette.text_muted)
                             .child(match locale {
                                 Locale::EnUs => format!(
-                                    "{} manages its context window remotely via ACP; local compaction is unavailable.",
+                                    "{} context compaction requires an authoritative runtime session (unavailable in local preview).",
                                     active_backend.display_name()
                                 ),
                                 Locale::ZhCn => format!(
-                                    "{} 通过 ACP 自行管理上下文，暂不支持本地压缩。",
+                                    "{} 上下文压缩需要由权威运行时会话执行，当前预览暂不可用。",
                                     active_backend.display_name()
                                 ),
                             })
-                            .test_support()
-                            .into_any_element()
-                    })
+                            .test_support(),
+                    )
                     .test_support(),
                 "anim-pop-ctx-ring",
             )

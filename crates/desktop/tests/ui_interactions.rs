@@ -1858,26 +1858,9 @@ fn ui_control_system_sizing_stepper_context_popover_and_segmented(cx: &mut TestA
 
     ui.click(cx, "cmp-ctx-ring-btn");
     ui.assert_visible(cx, "cmp-ctx-popover-body");
-    ui.assert_visible(cx, "ctx-compact-btn");
-    let compact_bounds = ui.bounds(cx, "ctx-compact-btn");
-    assert!(
-        f32::from(compact_bounds.size.height) >= 29.0,
-        "ctx-compact-btn must use Default height (>= 29px), got {:?}",
-        compact_bounds.size.height
-    );
-    let prev_toasts = ui.store_read(cx, |s| s.toasts.len());
-    ui.click(cx, "ctx-compact-btn");
-    let (next_toasts, next_ctx_pct) = ui.store_read(cx, |s| {
-        let pct = s
-            .active_thread()
-            .map(qioqio_desktop::domain::Thread::context_percent)
-            .unwrap_or(0);
-        (s.toasts.len(), pct)
-    });
-    assert!(
-        next_toasts > prev_toasts && next_ctx_pct < 72,
-        "clicking ctx-compact-btn must truthfully compact context below 72% (got {next_ctx_pct}%) and emit toast"
-    );
+    ui.assert_visible(cx, "ctx-compact-unsupported");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-ctx-popover-body");
 
     // 3. Segmented controls in File Tree and Diff Panel
     ui.click(cx, "hdr-toggle-files");
@@ -2007,25 +1990,16 @@ fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestApp
         s.active_thread().expect("thread").context_used_tokens
     });
 
-    // Open Native context popover -> Escape dismisses cleanly
+    // Open context popover -> Escape dismisses cleanly without mutating timeline/tokens
     ui.click(cx, "cmp-ctx-ring-btn");
     ui.assert_visible(cx, "cmp-ctx-popover-body");
-    ui.assert_visible(cx, "ctx-compact-btn");
-    ui.assert_absent(cx, "ctx-compact-unsupported");
+    ui.assert_visible(cx, "ctx-compact-unsupported");
     ui.press(cx, "escape");
-    ui.assert_absent(cx, "cmp-ctx-popover-body");
-
-    // Re-open and click Compact -> real token count drops truthfully below prior usage
-    ui.click(cx, "cmp-ctx-ring-btn");
-    ui.click(cx, "ctx-compact-btn");
     ui.assert_absent(cx, "cmp-ctx-popover-body");
     let after_tokens = ui.store_read(cx, |s| {
         s.active_thread().expect("thread").context_used_tokens
     });
-    assert!(
-        after_tokens < before_tokens,
-        "real Native compaction must reduce context_used_tokens ({after_tokens} < {before_tokens})"
-    );
+    assert_eq!(after_tokens, before_tokens);
 
     // Switch to ACP backend -> popover shows honest unsupported state without fake compact button
     ui.store_update(cx, |s| {

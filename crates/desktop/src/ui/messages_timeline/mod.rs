@@ -200,6 +200,19 @@ pub fn render_messages_timeline(
                 item_id: id.clone(),
                 tooltip: format!("{} · {title}", tr(locale, "Plan", "方案")),
             }),
+            TimelineItem::ContextCompaction {
+                id,
+                before_messages,
+                after_messages,
+                ..
+            } => Some(TimelineDot {
+                scroll_idx: idx,
+                item_id: id.clone(),
+                tooltip: format!(
+                    "{} · {before_messages} → {after_messages}",
+                    tr(locale, "Context Compaction", "上下文压缩")
+                ),
+            }),
             TimelineItem::ErrorBanner {
                 id,
                 title,
@@ -765,6 +778,7 @@ fn render_timeline_item(
         | TimelineItem::ApprovalCard { id, .. }
         | TimelineItem::AskUserCard { id, .. }
         | TimelineItem::ProposedPlanCard { id, .. }
+        | TimelineItem::ContextCompaction { id, .. }
         | TimelineItem::ErrorBanner { id, .. } => id.clone(),
     };
     let el: AnyElement = match item {
@@ -912,6 +926,31 @@ fn render_timeline_item(
             &steps,
             status,
             highlighter,
+            palette,
+            locale,
+        )
+        .into_any_element(),
+        TimelineItem::ContextCompaction {
+            id,
+            checkpoint_event_id,
+            summary,
+            before_messages,
+            after_messages,
+            before_estimated_tokens,
+            after_estimated_tokens,
+            timestamp,
+            expanded,
+        } => render_context_compaction_card(
+            app_state,
+            &id,
+            &checkpoint_event_id,
+            &summary,
+            before_messages,
+            after_messages,
+            before_estimated_tokens,
+            after_estimated_tokens,
+            &timestamp,
+            expanded,
             palette,
             locale,
         )
