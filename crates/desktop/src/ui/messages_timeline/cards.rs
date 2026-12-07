@@ -1,0 +1,807 @@
+use super::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_checkpoint_marker(
+    app_state: &Entity<AppState>,
+    id: &str,
+    turn_index: usize,
+    git_ref: &str,
+    files_changed: usize,
+    added: usize,
+    removed: usize,
+    summary: &str,
+    palette: &T3Palette,
+    locale: Locale,
+) -> impl IntoElement {
+    let st_diff = app_state.clone();
+    let st_restore = app_state.clone();
+    let git_ref_owned = git_ref.to_string();
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .child(div().flex_1().h(px(1.0)).bg(palette.border_subtle))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_size(palette.fs(11.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child(match locale {
+                            Locale::EnUs => format!("Checkpoint #{turn_index}"),
+                            Locale::ZhCn => format!("检查点 #{turn_index}"),
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fs(11.0))
+                        .text_color(palette.text_muted)
+                        .child(match locale {
+                            Locale::EnUs => format!("{files_changed} files · {summary}"),
+                            Locale::ZhCn => format!("{files_changed} 个文件 · {summary}"),
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .text_size(palette.fs(11.0))
+                        .child(
+                            div()
+                                .text_color(palette.diff_add_fg)
+                                .child(format!("+{added}")),
+                        )
+                        .child(
+                            div()
+                                .text_color(palette.diff_del_fg)
+                                .child(format!("-{removed}")),
+                        ),
+                )
+                .child(
+                    action_button(
+                        ElementId::Name(format!("cp-diff-{id}").into()),
+                        t(locale, UiText::HeaderDiff),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_diff.update(cx, |s, cx| {
+                            s.store.diff_scope = DiffScope::Checkpoint(turn_index);
+                            s.store.right_dock_open = true;
+                            s.store.right_dock_tab = RightDockTab::Diff;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        ElementId::Name(format!("cp-restore-{id}").into()),
+                        tr(locale, "Restore", "还原"),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let gref = git_ref_owned.clone();
+                        st_restore.update(cx, |s, cx| {
+                            s.restore_checkpoint_live(turn_index, gref, cx);
+                        });
+                    }),
+                ),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(palette.border_subtle))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_approval_card(
+    app_state: &Entity<AppState>,
+    id: &str,
+    tier: ApprovalTier,
+    tool_name: &str,
+    target: &str,
+    preview: &str,
+    reason: &str,
+    resolution: Option<ApprovalDecision>,
+    palette: &T3Palette,
+    locale: Locale,
+) -> impl IntoElement {
+    let is_high = tier == ApprovalTier::HighRisk;
+    let accent = if is_high { palette.danger } else { palette.warning };
+    let soft = if is_high {
+        palette.danger_soft
+    } else {
+        palette.warning_soft
+    };
+
+    let id_once = id.to_string();
+    let id_sess = id.to_string();
+    let id_deny = id.to_string();
+    let st_once = app_state.clone();
+    let st_sess = app_state.clone();
+    let st_deny = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_2p5()
+        .rounded_2xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(accent)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(if is_high {
+                                LucideIcon::ShieldAlert
+                            } else {
+                                LucideIcon::TriangleAlert
+                            })
+                            .size(palette.icon(15.0))
+                            .text_color(accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.sm)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(if is_high {
+                                    tr(
+                                        locale,
+                                        "High-Risk Action Approval Required",
+                                        "高风险操作需要人工审批",
+                                    )
+                                } else {
+                                    tr(locale, "Approval Required", "需要审批")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(soft)
+                                .text_size(palette.fs(11.0))
+                                .text_color(accent)
+                                .child(tool_name.to_string()),
+                        ),
+                )
+                .when_some(resolution, |this, dec| {
+                    this.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(palette.bg_surface_elevated)
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_secondary)
+                            .child(dec.label_for(locale)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(palette.bg_code)
+                .border_1()
+                .border_color(palette.border)
+                .text_size(palette.fonts.xs)
+                .text_color(palette.text_primary)
+                .child(target.to_string()),
+        )
+        .child(
+            div()
+                .text_size(palette.fonts.xs)
+                .text_color(palette.text_secondary)
+                .child(preview.to_string()),
+        )
+        .child(
+            div()
+                .text_size(palette.fs(11.0))
+                .text_color(palette.text_muted)
+                .child(reason.to_string()),
+        )
+        .when(resolution.is_none(), |this| {
+            this.child(
+                h_flex()
+                    .pt_1()
+                    .gap_2()
+                    .child(if is_high {
+                        action_button(
+                            ElementId::Name(format!("appr-deny-{id}").into()),
+                            tr(locale, "Deny (Safe default)", "拒绝（安全默认）"),
+                            ControlTone::Secondary,
+                            ControlSize::Default,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let cid = id_deny.clone();
+                            st_deny.update(cx, |s, cx| {
+                                s.store.resolve_approval(&cid, ApprovalDecision::Deny);
+                                cx.notify();
+                            });
+                        })
+                    } else {
+                        action_button(
+                            ElementId::Name(format!("appr-deny-{id}").into()),
+                            tr(locale, "Deny", "拒绝"),
+                            ControlTone::Danger,
+                            ControlSize::Default,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let cid = id_deny.clone();
+                            st_deny.update(cx, |s, cx| {
+                                s.store.resolve_approval(&cid, ApprovalDecision::Deny);
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .child(if is_high {
+                        action_button(
+                            ElementId::Name(format!("appr-once-{id}").into()),
+                            tr(locale, "Confirm High-Risk Allow", "确认允许高风险操作"),
+                            ControlTone::Danger,
+                            ControlSize::Default,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let cid = id_once.clone();
+                            st_once.update(cx, |s, cx| {
+                                s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
+                                cx.notify();
+                            });
+                        })
+                    } else {
+                        action_button(
+                            ElementId::Name(format!("appr-once-{id}").into()),
+                            tr(locale, "Allow Once", "仅允许本次"),
+                            ControlTone::Primary,
+                            ControlSize::Default,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let cid = id_once.clone();
+                            st_once.update(cx, |s, cx| {
+                                s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .when(!is_high, |row| {
+                        row.child(
+                            action_button(
+                                ElementId::Name(format!("appr-sess-{id}").into()),
+                                tr(locale, "Allow for Session", "本会话均允许"),
+                                ControlTone::Secondary,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let cid = id_sess.clone();
+                                st_sess.update(cx, |s, cx| {
+                                    s.store
+                                        .resolve_approval(&cid, ApprovalDecision::AllowSession);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_ask_user_card(
+    app_state: &Entity<AppState>,
+    id: &str,
+    question: &str,
+    options: &[QuestionOption],
+    selected_ids: &[String],
+    submitted: bool,
+    palette: &T3Palette,
+    locale: Locale,
+) -> impl IntoElement {
+    let cid_sub = id.to_string();
+    let st_sub = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_3()
+        .rounded_2xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_focus)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(tr(locale, "Clarifying Question", "需要确认的问题")),
+                )
+                .when(submitted, |this| {
+                    this.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(palette.success_soft)
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.success)
+                            .child(tr(locale, "Answered", "已提交")),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .text_size(palette.fonts.sm)
+                .text_color(palette.text_secondary)
+                .child(question.to_string()),
+        )
+        .child(v_flex().gap_1p5().children(options.iter().map(|opt| {
+            let selected = selected_ids.iter().any(|s| s == &opt.id);
+            let cid = id.to_string();
+            let oid = opt.id.clone();
+            let st = app_state.clone();
+
+            h_flex()
+                .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
+                .cursor_pointer()
+                .p_2p5()
+                .gap_2p5()
+                .items_start()
+                .rounded_xl()
+                .bg(if selected {
+                    palette.bg_row_active
+                } else {
+                    palette.bg_canvas
+                })
+                .border_1()
+                .border_color(if selected {
+                    palette.accent
+                } else {
+                    palette.border
+                })
+                .on_click(move |_, _, cx| {
+                    let c = cid.clone();
+                    let o = oid.clone();
+                    st.update(cx, |s, cx| {
+                        s.store.toggle_ask_user_option(&c, &o);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .mt_0p5()
+                        .size(px(14.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        })
+                        .bg(if selected {
+                            palette.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(opt.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fs(11.0))
+                                .text_color(palette.text_muted)
+                                .child(opt.description.clone()),
+                        ),
+                )
+        })))
+        .when(!submitted, |this| {
+            this.child(
+                h_flex().justify_end().child(
+                    action_button(
+                        ElementId::Name(format!("ask-submit-{id}").into()),
+                        tr(locale, "Submit Answer", "提交回答"),
+                        ControlTone::Primary,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let c = cid_sub.clone();
+                        st_sub.update(cx, |s, cx| {
+                            s.store.submit_ask_user(&c);
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_plan_card(
+    app_state: &Entity<AppState>,
+    id: &str,
+    title: &str,
+    markdown: &str,
+    steps: &[PlanStep],
+    status: PlanStatus,
+    highlighter: &SyntaxHighlighter,
+    palette: &T3Palette,
+    locale: Locale,
+) -> impl IntoElement {
+    let segments = split_markdown_preserving_tables(markdown);
+    let id_ok = id.to_string();
+    let id_rev = id.to_string();
+    let st_ok = app_state.clone();
+    let st_rev = app_state.clone();
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_3()
+        .rounded_2xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_focus)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(palette.accent_soft)
+                        .text_size(palette.fs(11.0))
+                        .text_color(palette.accent)
+                        .child(status.label_for(locale)),
+                ),
+        )
+        .children(segments.into_iter().enumerate().map(|(idx, seg)| match seg {
+            MarkdownSegment::Prose(chunk) => div()
+                .w_full()
+                .min_w_0()
+                .child(render_selectable_markdown_chunk(
+                    app_state,
+                    &format!("plan-{id}-{idx}"),
+                    chunk,
+                    palette.fonts.sm,
+                    palette.text_primary,
+                    gpui_kit::relative(1.6),
+                    palette,
+                    locale,
+                ))
+                .into_any_element(),
+            MarkdownSegment::CodeBlock { language, code } => render_treesitter_code_card(
+                app_state,
+                &format!("plan-{id}-{idx}"),
+                &language,
+                &code,
+                highlighter,
+                palette,
+                locale,
+            ),
+            MarkdownSegment::Table { .. } => div().into_any_element(),
+        }))
+        .child(
+            v_flex()
+                .gap_1()
+                .p_3()
+                .rounded_xl()
+                .bg(palette.bg_canvas)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .children(steps.iter().map(|step| {
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(if step.completed {
+                                LucideIcon::CircleCheck
+                            } else {
+                                LucideIcon::Clock
+                            })
+                            .size(palette.icon(13.0))
+                            .text_color(if step.completed {
+                                palette.success
+                            } else {
+                                palette.text_muted
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_primary)
+                                .child(step.title.clone()),
+                        )
+                })),
+        )
+        .when(status == PlanStatus::Pending, |this| {
+            this.child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        action_button(
+                            ElementId::Name(format!("plan-rev-{id}").into()),
+                            tr(locale, "Revise", "要求修改"),
+                            ControlTone::Secondary,
+                            ControlSize::Default,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let cid = id_rev.clone();
+                            st_rev.update(cx, |s, cx| {
+                                s.store.resolve_plan(&cid, false);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .child(
+                        action_button(
+                            ElementId::Name(format!("plan-ok-{id}").into()),
+                            tr(locale, "Implement Plan", "执行方案"),
+                            ControlTone::Primary,
+                            ControlSize::Default,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::Play))
+                        .on_click(move |_, _, cx| {
+                            let cid = id_ok.clone();
+                            st_ok.update(cx, |s, cx| {
+                                s.store.resolve_plan(&cid, true);
+                                cx.notify();
+                            });
+                        }),
+                    ),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_error_banner(
+    app_state: &Entity<AppState>,
+    id: &str,
+    error_kind: ErrorKind,
+    title: &str,
+    detail: &str,
+    recoverable: bool,
+    palette: &T3Palette,
+    locale: Locale,
+) -> impl IntoElement {
+    let id_dismiss = id.to_string();
+    let id_retry_dismiss = id.to_string();
+    let st_dismiss = app_state.clone();
+    let st_retry = app_state.clone();
+    let st_providers = app_state.clone();
+    let st_selfcheck = app_state.clone();
+    let st_err_cp = app_state.clone();
+    let copy_err_text = format!("{title}\n{detail}");
+
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_2()
+        .rounded_2xl()
+        .bg(palette.danger_soft)
+        .border_1()
+        .border_color(palette.danger)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(LucideIcon::CircleAlert)
+                                .size(palette.icon(15.0))
+                                .text_color(palette.danger),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.danger)
+                                .child(title.to_string()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .id(ElementId::Name(format!("err-copy-{id}").into()))
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded_md()
+                                .hover(|s| s.bg(palette.bg_canvas.opacity(0.6)))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_err_text.clone(),
+                                    ));
+                                    st_err_cp.update(cx, |s, cx| {
+                                        s.store.push_toast(
+                                            ToastLevel::Info,
+                                            tr(locale, "Copied error details", "已复制错误详情"),
+                                            None,
+                                        );
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Copy)
+                                        .size(palette.icon(11.0))
+                                        .text_color(palette.danger),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(10.0))
+                                        .text_color(palette.danger)
+                                        .child(t(locale, UiText::ActionCopy)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(palette.bg_canvas)
+                                .text_size(palette.fs(10.0))
+                                .text_color(palette.danger)
+                                .child(error_kind.badge_for(locale)),
+                        ),
+                ),
+        )
+        .child(
+            div().w_full().min_w_0().child(
+                BaseTextView::markdown(
+                    ElementId::Name(format!("err-sel-{id}").into()),
+                    detail.to_string(),
+                )
+                .selectable(true)
+                .text_size(palette.fonts.xs)
+                .text_color(palette.text_primary),
+            ),
+        )
+        .when(recoverable, |this| {
+            let is_auth = error_kind == ErrorKind::AuthExpired;
+            this.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        action_button(
+                            ElementId::Name(format!("err-retry-{id}").into()),
+                            t(locale, UiText::ActionRetry),
+                            ControlTone::Primary,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::RefreshCw))
+                        .on_click(move |_, _, cx| {
+                            let bid = id_retry_dismiss.clone();
+                            st_retry.update(cx, |s, cx| {
+                                let prompt = s.store.last_user_prompt();
+                                s.store.dismiss_error_banner(&bid);
+                                if let Some(last_prompt) = prompt {
+                                    s.submit_prompt_and_stream(last_prompt, cx);
+                                } else {
+                                    s.store.push_toast(
+                                        ToastLevel::Info,
+                                        tr(
+                                            locale,
+                                            "No previous prompt to retry",
+                                            "没有可重试的上一条提示词",
+                                        ),
+                                        None,
+                                    );
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                    )
+                    .when(is_auth, |row| {
+                        row.child(
+                            action_button(
+                                ElementId::Name(format!("err-providers-{id}").into()),
+                                t(locale, UiText::ActionAddApiKey),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::KeyRound))
+                            .on_click(move |_, _, cx| {
+                                st_providers.update(cx, |s, cx| {
+                                    s.store.primary_mode = PrimaryMode::Resources;
+                                    s.store.resources_tab = ResourcesTab::Providers;
+                                    s.store.add_provider_open = true;
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    })
+                    .child(
+                        action_button(
+                            ElementId::Name(format!("err-selfcheck-{id}").into()),
+                            t(locale, UiText::ActionSelfCheck),
+                            ControlTone::Secondary,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::ShieldAlert))
+                        .on_click(move |_, _, cx| {
+                            st_selfcheck.update(cx, |s, cx| {
+                                s.store.primary_mode = PrimaryMode::Settings;
+                                s.store.settings_tab = SettingsTab::Environment;
+                                s.refresh_env_self_check(cx);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .child(
+                        action_button(
+                            ElementId::Name(format!("err-dismiss-{id}").into()),
+                            t(locale, UiText::ActionDismiss),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let bid = id_dismiss.clone();
+                            st_dismiss.update(cx, |s, cx| {
+                                s.store.dismiss_error_banner(&bid);
+                                cx.notify();
+                            });
+                        }),
+                    ),
+            )
+        })
+}
+

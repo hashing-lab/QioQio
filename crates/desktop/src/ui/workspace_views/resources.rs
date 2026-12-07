@@ -1,0 +1,753 @@
+use super::*;
+
+/// Primary `Resources` surface (Providers & Accounts / Models & Routing / Usage & Traffic).
+/// Anti-AI UI: flat Master-Detail layout, hairline dividers, plain-text statuses, zero row-level Remove buttons.
+pub fn render_resources_view(
+    app_state: &Entity<AppState>,
+    inputs: WorkspaceViewInputs<'_>,
+    palette: &T3Palette,
+    _window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
+    let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
+    let active_tab = store.resources_tab;
+    let live_providers = store.live_providers.clone();
+    let selected_pid = store.selected_provider_id.clone();
+    let test_results = store.provider_test_results.clone();
+    let live_catalog = store.live_model_catalog.clone();
+    let live_rules = store.live_rules.clone();
+    let dry_run_res = store.live_dry_run_result.clone();
+    let dry_run_err = store.live_dry_run_error.clone();
+    let live_usage = store.live_usage_report.clone();
+    let live_requests = store.live_recent_requests.clone();
+    let selected_req_id = store.selected_request_id.clone();
+
+    let selected_provider = selected_pid
+        .as_deref()
+        .and_then(|id| live_providers.iter().find(|p| p.id == id))
+        .cloned();
+    let selected_request = selected_req_id
+        .as_deref()
+        .and_then(|id| live_requests.iter().find(|r| r.id == id))
+        .cloned();
+
+    let st_nav = app_state.clone();
+    let st_dry_run = app_state.clone();
+    let st_usage_refresh = app_state.clone();
+
+    let key_in = inputs.provider_key.clone();
+    let _ = &inputs.oauth_code;
+    let dry_in = inputs.dry_run_model.clone();
+
+    let subnav_items: Vec<(ResourcesTab, &'static str)> = ResourcesTab::ALL
+        .into_iter()
+        .map(|tab| (tab, tab.label_for(locale)))
+        .collect();
+
+    h_flex()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .items_stretch()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .px_10()
+                .py_8()
+                .overflow_y_scrollbar()
+                .id("resources-main-scroll")
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(940.0))
+                        .mx_auto()
+                        .gap_6()
+                        .child(render_page_subtabs(
+                            t(locale, UiText::ModeResources),
+                            &subnav_items,
+                            active_tab,
+                            palette,
+                            move |tab, cx| {
+                                st_nav.update(cx, |s, cx| {
+                                    s.store.resources_tab = tab;
+                                    if s.store.http_client.gateway_config().is_some() {
+                                        s.refresh_gateway_providers(cx);
+                                        s.refresh_gateway_control(cx);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(match active_tab {
+                            ResourcesTab::Providers => {
+                                render_providers_tab(app_state, &inputs, palette, cx)
+                            }
+                            ResourcesTab::Routing => {
+                                let dry_in_run = dry_in.clone();
+                                v_flex()
+                                    .gap_5()
+                                    .child(flat_section_heading(
+                                        t(locale, UiText::RoutingTitle),
+                                        Some(t(locale, UiText::RoutingSub)),
+                                        palette,
+                                    ))
+                                    // Live Route Dry-Run tester (POST /api/rules/dry-run)
+                                    .child(
+                                        settings_group_card(palette)
+                                            .py_3p5()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .text_size(palette.fs(12.5))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .child(tr(locale, "Route Dry-Run", "路由预演测试")),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .w(px(280.0))
+                                                            .child(Input::new(&dry_in).small()),
+                                                    )
+                                                    .child(
+                                                        action_button(
+                                                            "res-dry-run-btn",
+                                                            tr(locale, "Test Route", "测试路由"),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                                let raw = dry_in_run.read(cx).value().to_string();
+                                                                let model = if raw.trim().is_empty() {
+                                                                    "claude-sonnet-4-5".to_owned()
+                                                                } else {
+                                                                    raw.trim().to_owned()
+                                                                };
+                                                                st_dry_run.update(cx, |s, cx| {
+                                                                    s.run_gateway_dry_run(model, cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .children(dry_run_err.map(|err| {
+                                                div()
+                                                    .text_size(palette.fs(12.0))
+                                                    .text_color(palette.danger)
+                                                    .child(err)
+                                            }))
+                                            .when_some(dry_run_res, |col, dec| {
+                                                let rule_lbl = dec
+                                                    .rule_name
+                                                    .or(dec.selected_rule_id)
+                                                    .unwrap_or_else(|| {
+                                                        tr(locale, "default", "默认").into()
+                                                    });
+                                                let target_lbl = dec
+                                                    .provider
+                                                    .unwrap_or_else(|| {
+                                                        tr(locale, "direct", "直连").into()
+                                                    });
+                                                let model_lbl = dec
+                                                    .actual_model
+                                                    .or(dec.original_model)
+                                                    .unwrap_or_else(|| {
+                                                        tr(locale, "unchanged", "未重写").into()
+                                                    });
+                                                col.child(
+                                                    div()
+                                                        .text_size(palette.fs(12.0))
+                                                        .text_color(palette.text_secondary)
+                                                        .child(match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "决策: {} · 规则: {} · 目标: {} ({}) — {}",
+                                                                dec.decision,
+                                                                rule_lbl,
+                                                                target_lbl,
+                                                                model_lbl,
+                                                                dec.reason
+                                                            ),
+                                                            Locale::EnUs => format!(
+                                                                "Decision: {} · Rule: {} · Target: {} ({}) — {}",
+                                                                dec.decision,
+                                                                rule_lbl,
+                                                                target_lbl,
+                                                                model_lbl,
+                                                                dec.reason
+                                                            ),
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    // Ordered Routing Rules
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(palette.fs(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(match locale {
+                                                        Locale::ZhCn => {
+                                                            format!("路由规则 ({})", live_rules.len())
+                                                        }
+                                                        Locale::EnUs => {
+                                                            format!("Routing Rules ({})", live_rules.len())
+                                                        }
+                                                    }),
+                                            )
+                                            .when(live_rules.is_empty(), |this| {
+                                                this.child(
+                                                    div()
+                                                        .py_4()
+                                                        .text_size(palette.fs(13.0))
+                                                        .text_color(palette.text_muted)
+                                                        .child(tr(
+                                                            locale,
+                                                            "No routing rules loaded from qioqiod.",
+                                                            "尚未从 qioqiod 加载路由规则。",
+                                                        )),
+                                                )
+                                            })
+                                            .children(live_rules.into_iter().map(|rule| {
+                                                let rid = rule.id.clone();
+                                                let rid_ctx = rule.id.clone();
+                                                let is_default = rule.id == "default";
+                                                let enabled = rule.enabled;
+                                                let st_toggle = app_state.clone();
+                                                let st_ctx = app_state.clone();
+                                                h_flex()
+                                                    .id(ElementId::Name(
+                                                        format!("res-rule-row-{}", rule.id).into(),
+                                                    ))
+                                                    .py_3()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fs(13.5))
+                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                    .text_color(palette.text_primary)
+                                                                    .child(rule.name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fs(12.0))
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(match locale {
+                                                                        Locale::ZhCn => format!(
+                                                                            "{} · {} 次命中 (24h)",
+                                                                            rule.id, rule.hits24h
+                                                                        ),
+                                                                        Locale::EnUs => format!(
+                                                                            "{} · {} hits (24h)",
+                                                                            rule.id, rule.hits24h
+                                                                        ),
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Switch::new(ElementId::Name(
+                                                            format!("res-rule-{}", rule.id).into(),
+                                                        ))
+                                                        .checked(enabled)
+                                                        .on_change(move |v, _, cx| {
+                                                            if is_default {
+                                                                return;
+                                                            }
+                                                            let id = rid.clone();
+                                                            let next = *v;
+                                                            st_toggle.update(cx, |s, cx| {
+                                                                s.toggle_gateway_rule(id, next, cx);
+                                                            });
+                                                        }),
+                                                    )
+                                                    .context_menu(move |menu, _, _| {
+                                                        let st_t = st_ctx.clone();
+                                                        let st_c = st_ctx.clone();
+                                                        let st_d = st_ctx.clone();
+                                                        let id_t = rid_ctx.clone();
+                                                        let id_c = rid_ctx.clone();
+                                                        let id_d = rid_ctx.clone();
+                                                        let mut m = menu
+                                                            .item(
+                                                                PopupMenuItem::new(if enabled {
+                                                                    tr(
+                                                                        locale,
+                                                                        "Disable rule",
+                                                                        "停用规则",
+                                                                    )
+                                                                } else {
+                                                                    tr(
+                                                                        locale,
+                                                                        "Enable rule",
+                                                                        "启用规则",
+                                                                    )
+                                                                })
+                                                                .disabled(is_default)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let id = id_t.clone();
+                                                                    st_t.update(cx, |s, cx| {
+                                                                        s.toggle_gateway_rule(
+                                                                            id, !enabled, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::new(tr(
+                                                                    locale,
+                                                                    "Copy rule ID",
+                                                                    "复制规则 ID",
+                                                                ))
+                                                                    .icon(Icon::new(LucideIcon::Copy))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                id_c.clone(),
+                                                                            ),
+                                                                        );
+                                                                        st_c.update(cx, |s, cx| {
+                                                                            s.store.push_toast(
+                                                                                ToastLevel::Info,
+                                                                                tr(
+                                                                                    locale,
+                                                                                    "Copied rule ID",
+                                                                                    "已复制规则 ID",
+                                                                                ),
+                                                                                None,
+                                                                            );
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
+                                                            );
+                                                        if !is_default {
+                                                            m = m.separator().item(
+                                                                PopupMenuItem::new(tr(
+                                                                    locale,
+                                                                    "Delete rule",
+                                                                    "删除规则",
+                                                                ))
+                                                                    .icon(Icon::new(
+                                                                        LucideIcon::Trash,
+                                                                    ))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let id = id_d.clone();
+                                                                        st_d.update(cx, |s, cx| {
+                                                                            s.delete_gateway_rule(
+                                                                                id, cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            );
+                                                        }
+                                                        m
+                                                    })
+                                            })),
+                                    )
+                                    // Canonical Model Catalog (from GET /api/models/catalog)
+                                    .when(!live_catalog.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .pt_2()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .pb_1()
+                                                        .text_size(palette.fs(13.0))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_primary)
+                                                        .child(match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "模型目录 ({})",
+                                                                live_catalog.len()
+                                                            ),
+                                                            Locale::EnUs => format!(
+                                                                "Model Catalog ({})",
+                                                                live_catalog.len()
+                                                            ),
+                                                        }),
+                                                )
+                                                .children(live_catalog.into_iter().take(20).map(|m| {
+                                                    let title = if m.label.trim().is_empty() {
+                                                        m.id.clone()
+                                                    } else {
+                                                        m.label.clone()
+                                                    };
+                                                    let provs = if m.providers.is_empty() {
+                                                        tr(locale, "unassigned", "未分配")
+                                                            .to_owned()
+                                                    } else {
+                                                        m.providers.join(", ")
+                                                    };
+                                                    let ctx = if m.context.trim().is_empty() {
+                                                        tr(
+                                                            locale,
+                                                            "context unreported",
+                                                            "未上报上下文长度",
+                                                        )
+                                                        .to_owned()
+                                                    } else {
+                                                        m.context.clone()
+                                                    };
+                                                    h_flex()
+                                                        .py_2p5()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .border_t_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(13.0))
+                                                                .text_color(palette.text_primary)
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!("{provs} · {ctx}")),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
+                            ResourcesTab::Usage => {
+                                let (reqs, tin, tout, errs) = live_usage
+                                    .as_ref()
+                                    .map(|r| {
+                                        (
+                                            r.buckets.iter().map(|b| b.requests).sum::<u64>(),
+                                            r.buckets.iter().map(|b| b.tokens_in).sum::<u64>(),
+                                            r.buckets.iter().map(|b| b.tokens_out).sum::<u64>(),
+                                            r.buckets.iter().map(|b| b.errors).sum::<u64>(),
+                                        )
+                                    })
+                                    .unwrap_or((0, 0, 0, 0));
+                                let coverage = live_usage
+                                    .as_ref()
+                                    .and_then(|r| r.coverage.as_ref())
+                                    .map(|c| match locale {
+                                        Locale::ZhCn => format!(
+                                            "已计费 {} / {} 次请求（绝不伪造未定价调用费用）。",
+                                            c.priced_requests, c.total_requests
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "Priced {} of {} requests (unpriced calls are never fabricated).",
+                                            c.priced_requests, c.total_requests
+                                        ),
+                                    })
+                                    .unwrap_or_else(|| {
+                                        tr(
+                                            locale,
+                                            "Live Gateway usage telemetry. Unknown prices remain unreported.",
+                                            "实时网关用量遥测，未公布定价的模型不估算费用。",
+                                        )
+                                        .to_owned()
+                                    });
+                                let mut prov_counts: std::collections::BTreeMap<String, usize> =
+                                    std::collections::BTreeMap::new();
+                                for req in &live_requests {
+                                    let p = if req.provider.trim().is_empty() {
+                                        "direct".to_owned()
+                                    } else {
+                                        req.provider.clone()
+                                    };
+                                    *prov_counts.entry(p).or_default() += 1;
+                                }
+                                let max_prov_hits = prov_counts.values().copied().max().unwrap_or(1).max(1);
+                                v_flex()
+                                    .gap_5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(flat_section_heading(
+                                                t(locale, UiText::UsageTitle),
+                                                Some(&coverage),
+                                                palette,
+                                            ))
+                                            .child(
+                                                action_button(
+                                                    "res-usage-refresh",
+                                                    t(locale, UiText::ProvidersRefresh),
+                                                    ControlTone::Secondary,
+                                                    ControlSize::Default,
+                                                    palette,
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                        st_usage_refresh.update(cx, |s, cx| {
+                                                            s.refresh_gateway_providers(cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    // 4 KPI Summary Cards
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_3()
+                                            .child(metric_col(t(locale, UiText::UsageRequests), &reqs.to_string(), palette))
+                                            .child(metric_col(t(locale, UiText::UsageInputTokens), &tin.to_string(), palette))
+                                            .child(metric_col(t(locale, UiText::UsageOutputTokens), &tout.to_string(), palette))
+                                            .child(metric_col(t(locale, UiText::UsageErrors), &errs.to_string(), palette)),
+                                    )
+                                    // Proportional provider bar breakdown (when telemetry exists)
+                                    .when(!prov_counts.is_empty(), |col| {
+                                        col.child(
+                                            settings_group_card(palette)
+                                                .py_3()
+                                                .gap_2()
+                                                .children(prov_counts.into_iter().take(6).map(|(prov, cnt)| {
+                                                    let pct = ((cnt as f32 / max_prov_hits as f32) * 100.0).clamp(8.0, 100.0);
+                                                    h_flex()
+                                                        .gap_3()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .w(px(140.0))
+                                                                .text_size(palette.fonts.xs)
+                                                                .text_color(palette.text_secondary)
+                                                                .truncate()
+                                                                .child(prov),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .h(px(7.0))
+                                                                .rounded_full()
+                                                                .bg(palette.bg_surface_elevated)
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(gpui_kit::relative(pct / 100.0))
+                                                                        .rounded_full()
+                                                                        .bg(palette.accent),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(40.0))
+                                                                .text_right()
+                                                                .text_size(palette.fonts.micro)
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!("{cnt}")),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(palette.fs(13.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(format!(
+                                                        "{} ({})",
+                                                        t(locale, UiText::UsageRecentRequests),
+                                                        live_requests.len()
+                                                    )),
+                                            )
+                                            .when(live_requests.is_empty(), |this| {
+                                                this.child(
+                                                    div()
+                                                        .py_4()
+                                                        .text_size(palette.fs(12.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child(t(locale, UiText::UsageEmpty)),
+                                                )
+                                            })
+                                            .children(live_requests.iter().map(|req| {
+                                                let rid = req.id.clone();
+                                                let is_sel = selected_req_id.as_deref() == Some(req.id.as_str());
+                                                let st_sel = app_state.clone();
+                                                let model = req
+                                                    .actual_model
+                                                    .as_deref()
+                                                    .or(req.original_model.as_deref())
+                                                    .unwrap_or("unknown");
+                                                let prov = if req.provider.trim().is_empty() {
+                                                    "direct"
+                                                } else {
+                                                    req.provider.as_str()
+                                                };
+                                                let status = format!("{:?}", req.status);
+                                                let lat = req
+                                                    .latency
+                                                    .map(|ms| format!("{:.0} ms", ms))
+                                                    .unwrap_or_else(|| "—".into());
+                                                h_flex()
+                                                    .id(ElementId::Name(format!("res-req-{}", req.id).into()))
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_2p5()
+                                                    .rounded_md()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .bg(if is_sel {
+                                                        palette.bg_row_active
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .hover(|s| {
+                                                        if is_sel {
+                                                            s
+                                                        } else {
+                                                            s.bg(palette.bg_row_hover)
+                                                        }
+                                                    })
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .on_click(move |_, _, cx| {
+                                                        let id = rid.clone();
+                                                        st_sel.update(cx, |s, cx| {
+                                                            s.store.selected_request_id = Some(id);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(13.0))
+                                                            .text_color(palette.text_primary)
+                                                            .child(format!("{model} · {prov}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(12.0))
+                                                            .text_color(palette.text_muted)
+                                                            .child(format!("HTTP {status} · {lat}")),
+                                                    )
+                                            })),
+                                    )
+                                    .into_any_element()
+                            }
+                        }),
+                ),
+        )
+        // Right Provider Inspector (Master-Detail; only when a provider is selected on Providers tab)
+        .when(active_tab == ResourcesTab::Providers, |row| {
+            row.when_some(selected_provider, |row, prov| {
+                let test_res = test_results.get(&prov.id).cloned();
+                row.child(render_provider_inspector(
+                    app_state,
+                    prov,
+                    &key_in,
+                    test_res,
+                    locale,
+                    palette,
+                ))
+            })
+        })
+        // Right Request Detail Inspector (when a request row is clicked on Usage tab)
+        .when(active_tab == ResourcesTab::Usage, |row| {
+            row.when_some(selected_request, |row, req| {
+                let st_close = app_state.clone();
+                row.child(
+                    v_flex()
+                        .w(px(340.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .bg(palette.bg_sidebar)
+                        .border_l_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            h_flex()
+                                .h(px(44.0))
+                                .px_4()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(13.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(tr(locale, "Request Detail", "请求详情")),
+                                )
+                                .child(
+                                    icon_button(
+                                        "res-req-close",
+                                        LucideIcon::X,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                            st_close.update(cx, |s, cx| {
+                                                s.store.selected_request_id = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .p_4()
+                                .gap_3()
+                                .child(detail_kv(
+                                    tr(locale, "Request ID", "请求 ID"),
+                                    &req.id,
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    tr(locale, "Model", "模型"),
+                                    req.actual_model
+                                        .as_deref()
+                                        .or(req.original_model.as_deref())
+                                        .unwrap_or(tr(locale, "unknown", "未知")),
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    tr(locale, "Provider", "供应商"),
+                                    if req.provider.trim().is_empty() {
+                                        tr(locale, "direct", "直连")
+                                    } else {
+                                        req.provider.as_str()
+                                    },
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    tr(locale, "Strategy", "路由策略"),
+                                    &format!("{:?}", req.strategy),
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    tr(locale, "Status", "状态"),
+                                    &format!("{:?}", req.status),
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    tr(locale, "Latency", "延迟"),
+                                    &req.latency
+                                        .map(|ms| format!("{:.0} ms", ms))
+                                        .unwrap_or_else(|| "—".into()),
+                                    palette,
+                                )),
+                        ),
+                )
+            })
+        })
+}
+
