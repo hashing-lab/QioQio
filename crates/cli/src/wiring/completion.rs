@@ -19,6 +19,7 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("bb", "Interact with the shared blackboard"),
     ("bb-mcp", "Serve the shared blackboard over MCP stdio"),
     ("eval", "Run an offline evaluation suite and Deletion Test ablation"),
+    ("compact", "Compact a persisted session context log cleanly"),
     ("daemon", "Start a persistent background session daemon"),
     ("attach", "Attach to a running daemon session"),
     ("curate", "Scan .agents/skills/ and reversibly archive stale skills"),

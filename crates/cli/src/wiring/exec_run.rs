@@ -101,11 +101,19 @@ pub(crate) fn engine_config_for_profile(profile: &ProfileConfig) -> EngineConfig
 }
 
 pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
-    exec_run_inner(args, None).await
+    exec_run_inner(args, None, None).await
+}
+
+pub async fn exec_run_with_resume(
+    args: RunArgs,
+    resume_log: Option<PathBuf>,
+) -> Result<AgentRunOutcome> {
+    exec_run_inner(args, resume_log, None).await
 }
 
 pub(super) async fn exec_run_inner(
     args: RunArgs,
+    resume_log: Option<PathBuf>,
     stream_json: Option<oneshot::Sender<StreamJson>>,
 ) -> Result<AgentRunOutcome> {
     if args.prompt.trim().is_empty() {
@@ -295,6 +303,44 @@ pub(super) async fn exec_run_inner(
     }
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
+    let restored_history = if let Some(rlog_path) = resume_log.as_ref().filter(|p| p.is_file()) {
+        let canonical_rlog = std::fs::canonicalize(rlog_path).unwrap_or_else(|_| rlog_path.clone());
+        let restored = if canonical_rlog == log_path {
+            crate::interactive::history::restore_session_from_log(
+                event_log.as_ref(),
+                session.as_ref(),
+                &profile.scenario.id,
+                &default_role,
+                &profile.model.default_model,
+            )
+            .await?
+        } else {
+            let ext_log = JsonlTreeEventLog::open(&canonical_rlog)?;
+            crate::interactive::history::restore_session_from_log(
+                &ext_log,
+                session.as_ref(),
+                &profile.scenario.id,
+                &default_role,
+                &profile.model.default_model,
+            )
+            .await?
+        };
+        if !restored.active_history.is_empty() {
+            let hist = Arc::new(crate::interactive::history::InteractiveHistoryPlugin::new(
+                restored.active_history.clone(),
+            ));
+            let mut reg_guard = tool_registry
+                .write()
+                .map_err(|_| anyhow::anyhow!("tool registry lock poisoned"))?;
+            plugins.mount(
+                hist as Arc<dyn qioqio_core::HarnessPlugin>,
+                &mut reg_guard,
+            )?;
+        }
+        restored.active_history
+    } else {
+        Vec::new()
+    };
 
     let engine_config = engine_config_for_profile(&profile);
 
@@ -433,7 +479,16 @@ pub(super) async fn exec_run_inner(
             );
             let role_id = AgentId::from_string(effective_default_role.clone());
             base_ctx.agent_id = role_id.clone();
-            let mut task = make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
+            let prompt_for_exec = if is_external_executor(exec.as_ref()) && !restored_history.is_empty() {
+                crate::interactive::history::format_external_history_prompt(
+                    &restored_history,
+                    &args.prompt,
+                )
+            } else {
+                args.prompt.clone()
+            };
+            let mut task =
+                make_agent_task(&profile, &effective_default_role, prompt_for_exec, None, false);
             stamp_untrusted(&mut task);
             if is_external_executor(exec.as_ref()) {
                 execute_external_with_guards(
@@ -452,9 +507,17 @@ pub(super) async fn exec_run_inner(
 
         TopologyKind::OrchestratorWorker | TopologyKind::BlackboardSwarm => {
             if has_external_role {
+                let ext_prompt = if restored_history.is_empty() {
+                    args.prompt.clone()
+                } else {
+                    crate::interactive::history::format_external_history_prompt(
+                        &restored_history,
+                        &args.prompt,
+                    )
+                };
                 run_hybrid_orchestration(
                     &profile,
-                    &args.prompt,
+                    &ext_prompt,
                     &role_executors,
                     &ensure_role_executor,
                     &enriching_session,

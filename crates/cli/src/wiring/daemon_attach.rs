@@ -191,6 +191,13 @@ async fn handle_attach_line(
         }
         return Ok(false);
     }
+    if let Some(rest) = trimmed.strip_prefix("/compact") {
+        let target_tokens = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        session
+            .send(&ClientFrame::Compact { target_tokens })
+            .await?;
+        return Ok(false);
+    }
     if let Some(after_at) = trimmed.strip_prefix('@')
         && let Some((agent, msg)) = after_at.split_once(char::is_whitespace)
     {

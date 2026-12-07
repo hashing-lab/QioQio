@@ -15,10 +15,17 @@ use crate::interactive::turn_exec::NativeStreamObserver;
 use crate::policy::SecretRedactor;
 
 pub async fn exec_run_stream_json(args: RunArgs) -> Result<AgentRunOutcome> {
+    exec_run_stream_json_with_resume(args, None).await
+}
+
+pub async fn exec_run_stream_json_with_resume(
+    args: RunArgs,
+    resume_log: Option<std::path::PathBuf>,
+) -> Result<AgentRunOutcome> {
     let (started_tx, started_rx) = oneshot::channel();
     let (finished_tx, finished_rx) = oneshot::channel();
     let run = async {
-        let outcome = exec_run_inner(args, Some(started_tx)).await;
+        let outcome = exec_run_inner(args, resume_log, Some(started_tx)).await;
         let _ = finished_tx.send(());
         outcome
     };

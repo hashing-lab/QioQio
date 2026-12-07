@@ -244,6 +244,9 @@ impl DaemonSessionHost {
         let pending = self.backend.pending_hitl().await;
         let status = self.backend.status().await;
         let head_event_id = self.backend.head_event_id().await;
+        let compaction_capability = self.backend.compaction_capability().await;
+        let (active_context_tokens_est, last_input_tokens, context_limit_tokens) =
+            self.backend.context_snapshot().await;
         SessionStatusSnapshot {
             status,
             head_event_id,
@@ -252,6 +255,10 @@ impl DaemonSessionHost {
             attached_clients: self.attached_clients.load(Ordering::SeqCst),
             active_agent: None,
             summary: None,
+            compaction_capability,
+            active_context_tokens_est,
+            last_input_tokens,
+            context_limit_tokens,
         }
     }
 
@@ -365,6 +372,9 @@ impl DaemonSessionHost {
         let pending = self.backend.pending_hitl().await;
         let status = self.backend.status().await;
         let head_event_id = self.backend.head_event_id().await;
+        let compaction_capability = self.backend.compaction_capability().await;
+        let (active_context_tokens_est, last_input_tokens, context_limit_tokens) =
+            self.backend.context_snapshot().await;
 
         let welcome = ServerFrame::Welcome {
             session_id: self.backend.session_id(),
@@ -378,6 +388,10 @@ impl DaemonSessionHost {
                 attached_clients: self.attached_clients.load(Ordering::SeqCst),
                 active_agent: None,
                 summary: None,
+                compaction_capability,
+                active_context_tokens_est,
+                last_input_tokens,
+                context_limit_tokens,
             },
         };
 
@@ -461,6 +475,23 @@ impl DaemonSessionHost {
                     Ok(()) => CommandOutcome::None,
                     Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
                         code: "rewind_failed".to_owned(),
+                        message: err.to_string(),
+                    })),
+                }
+            }
+            ClientFrame::Compact { target_tokens } => {
+                let _guard = self.write_lock.lock().await;
+                match self.backend.compact(target_tokens).await {
+                    Ok(msg) if msg.starts_with("Nothing to compact") => {
+                        CommandOutcome::Reply(Box::new(ServerFrame::ActionableAlert {
+                            kind: "compact_noop".to_owned(),
+                            message: msg,
+                            options: Vec::new(),
+                        }))
+                    }
+                    Ok(_) => CommandOutcome::None,
+                    Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
+                        code: "compact_failed".to_owned(),
                         message: err.to_string(),
                     })),
                 }

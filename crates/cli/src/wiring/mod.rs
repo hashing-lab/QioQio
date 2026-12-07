@@ -7,6 +7,7 @@ pub mod acp_scan;
 pub mod assembly;
 pub mod blackboard;
 pub mod commands;
+pub mod compact_cmd;
 pub mod completion;
 pub mod curate_cmd;
 pub mod daemon_attach;
@@ -45,10 +46,11 @@ pub use commands::{
 };
 pub use daemon_attach::{exec_attach, parse_attach_target};
 pub use daemon_bridge::exec_daemon;
+pub use compact_cmd::exec_compact;
 pub(crate) use debate::run_coordinated_group_debate;
 pub use eval_cmd::exec_eval;
-pub use exec_run::exec_run;
-pub use stream_json::exec_run_stream_json;
+pub use exec_run::{exec_run, exec_run_with_resume};
+pub use stream_json::{exec_run_stream_json, exec_run_stream_json_with_resume};
 pub(crate) use exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
 pub(crate) use external_exec::{build_external_sandbox_spec, execute_external_with_guards};
 #[allow(unused_imports)]

@@ -288,6 +288,8 @@ async fn spawn_controller_with_role_llms(
         qioqio_sandbox::SandboxMode::Off => "off",
     });
     let shared_telemetry = Arc::new(StdRwLock::new(Arc::clone(&telemetry)));
+    let shared_compaction_supported = Arc::new(AtomicBool::new(false));
+    let shared_context_window = Arc::new(StdRwLock::new(profile.model.context_window));
     let plan_plugin = Arc::new(PlanModePlugin::new());
     let (scenario_tx, scenario_rx) = mpsc::unbounded_channel();
     scenario_switch.bind_plan_plugin(Arc::clone(&plan_plugin));
@@ -341,6 +343,12 @@ async fn spawn_controller_with_role_llms(
         mock_script.as_ref(),
         &mut role_llms,
     )?;
+    shared_compaction_supported.store(
+        role_executors
+            .get(&effective_default_role)
+            .is_some_and(|e| matches!(e.kind(), qioqio_core::ExecutorKind::Native)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let has_initial_prompt = config
         .initial_prompt
         .as_deref()
@@ -518,6 +526,8 @@ async fn spawn_controller_with_role_llms(
         profile_implied_untrusted,
         shared_untrusted: Arc::clone(&shared_untrusted),
         shared_explicit_untrusted: Arc::clone(&shared_explicit_untrusted),
+        shared_compaction_supported: Arc::clone(&shared_compaction_supported),
+        shared_context_window: Arc::clone(&shared_context_window),
     };
     actor_state
         .backend_hook
@@ -572,6 +582,8 @@ async fn spawn_controller_with_role_llms(
         shared_untrusted,
         shared_explicit_untrusted,
         shared_redactor,
+        shared_compaction_supported,
+        shared_context_window,
         qioqio_home,
         workdir: workspace_root,
     };

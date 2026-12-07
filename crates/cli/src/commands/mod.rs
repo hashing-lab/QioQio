@@ -34,6 +34,8 @@ pub enum Commands {
     Replay(ReplayArgs),
     /// Inspect or roll back the tree head pointer on an event log JSONL
     Tree(TreeArgs),
+    /// Execute authoritative L2 context compaction on a persisted session log
+    Compact(Box<CompactArgs>),
     /// List active executors, sandbox config, and plugins for a profile
     Agents(AgentsArgs),
     /// Interact with the shared blackboard (read, write, claim, release, list)

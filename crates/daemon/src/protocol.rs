@@ -26,6 +26,16 @@ pub struct AttachmentRef {
     pub label: Option<String>,
 }
 
+/// Authoritative per-session runtime capability status advertised over daemon IPC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionCapability {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
 /// Point-in-time session summary returned in `Welcome`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatusSnapshot {
@@ -39,6 +49,14 @@ pub struct SessionStatusSnapshot {
     pub active_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub compaction_capability: SessionCapability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context_tokens_est: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit_tokens: Option<u64>,
 }
 
 /// OS-neutral client-to-daemon NDJSON/WebSocket control frame.
@@ -77,6 +95,10 @@ pub enum ClientFrame {
         target_event_id: String,
         #[serde(default)]
         include_workspace: bool,
+    },
+    Compact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_tokens: Option<usize>,
     },
     Detach,
     ShutdownDaemon,

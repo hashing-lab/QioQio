@@ -486,6 +486,15 @@ impl ActorState {
 
         self.sync_untrusted_repo();
         self.sync_shared_guards();
+        self.shared_compaction_supported.store(
+            self.role_executors
+                .get(&self.effective_default_role)
+                .is_some_and(|e| matches!(e.kind(), ExecutorKind::Native)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Ok(mut g) = self.shared_context_window.write() {
+            *g = self.profile.model.context_window;
+        }
         Ok(())
     }
 }

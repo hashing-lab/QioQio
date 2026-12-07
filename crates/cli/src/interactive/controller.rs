@@ -213,6 +213,8 @@ pub struct InteractiveSessionController {
     pub(super) shared_untrusted: Arc<AtomicBool>,
     pub(super) shared_explicit_untrusted: Arc<AtomicBool>,
     pub(super) shared_redactor: SecretRedactor,
+    pub(super) shared_compaction_supported: Arc<AtomicBool>,
+    pub(super) shared_context_window: Arc<StdRwLock<Option<u64>>>,
     pub(super) qioqio_home: PathBuf,
     pub(super) workdir: PathBuf,
 }
@@ -308,6 +310,15 @@ impl InteractiveSessionController {
     }
     pub fn backend_hook(&self) -> &Arc<dyn ControllerBackendHook> {
         &self.backend_hook
+    }
+    pub fn supports_local_compaction(&self) -> bool {
+        self.shared_compaction_supported.load(Ordering::Relaxed)
+    }
+    pub fn context_window_tokens(&self) -> Option<u64> {
+        self.shared_context_window
+            .read()
+            .ok()
+            .and_then(|g| *g)
     }
     pub fn is_untrusted_repo(&self) -> bool {
         self.shared_untrusted.load(Ordering::Relaxed)
@@ -437,6 +448,8 @@ pub(super) struct ActorState {
     pub(super) profile_implied_untrusted: bool,
     pub(super) shared_untrusted: Arc<AtomicBool>,
     pub(super) shared_explicit_untrusted: Arc<AtomicBool>,
+    pub(super) shared_compaction_supported: Arc<AtomicBool>,
+    pub(super) shared_context_window: Arc<StdRwLock<Option<u64>>>,
 }
 
 impl ActorState {

@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use async_trait::async_trait;
-use qioqio_core::{EventId, SessionId, SessionStatus};
+use qioqio_core::{EventId, EventPayload, SessionId, SessionStatus, estimate_input_tokens};
 use qioqio_daemon::{
     BackendNotification, DaemonError, DaemonHostConfig, DaemonResult, DaemonRunOptions,
     DaemonSessionBackend, DefaultSecretRedactor, IpcEndpoint, OutboundRedactor, PendingHitlItem,
-    WebhookConfig, WsServerConfig, start_daemon,
+    SessionCapability, WebhookConfig, WsServerConfig, start_daemon,
 };
 use qioqio_profiles::{CliOverrides, QioqioHome};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -293,6 +293,52 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
         .await
         .map_err(|e| DaemonError::Backend(e.to_string()))?;
         Ok(())
+    }
+
+    async fn compact(&self, target_tokens: Option<usize>) -> DaemonResult<String> {
+        let outcome = execute_slash_command(SlashCommand::Compact(target_tokens), &self.ctrl)
+            .await
+            .map_err(|e| DaemonError::Backend(e.to_string()))?;
+        match outcome {
+            crate::interactive::slash::SlashOutcome::Output(msg) => Ok(msg),
+            _ => Ok("Compaction executed".to_owned()),
+        }
+    }
+
+    async fn compaction_capability(&self) -> SessionCapability {
+        if self.ctrl.supports_local_compaction() {
+            SessionCapability::Supported
+        } else {
+            SessionCapability::Unsupported
+        }
+    }
+
+    async fn context_snapshot(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let hist = self.ctrl.history_plugin().history_handle();
+        let msgs = hist.read().await;
+        let active_est = Some(if msgs.is_empty() {
+            0
+        } else {
+            estimate_input_tokens("", &msgs, std::iter::empty())
+        });
+        let last_input = match self.ctrl.event_log().head().await {
+            Ok(Some(head)) => self
+                .ctrl
+                .event_log()
+                .lineage(&head)
+                .await
+                .ok()
+                .and_then(|lineage| {
+                    lineage.iter().rev().find_map(|ev| match &ev.payload {
+                        EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
+                            Some(usage.input_tokens)
+                        }
+                        _ => None,
+                    })
+                }),
+            _ => None,
+        };
+        (active_est, last_input, self.ctrl.context_window_tokens())
     }
 
     async fn shutdown(&self) -> DaemonResult<()> {

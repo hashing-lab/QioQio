@@ -14,7 +14,7 @@ pub use blackboard::{
     BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardOp, BlackboardQuery,
     BlackboardStore, InMemoryBlackboardStore, IntentClaim,
 };
-pub use engine::{EngineConfig, HarnessEngine};
+pub use engine::{EngineConfig, HarnessEngine, estimate_input_tokens};
 pub use error::{CoreError, CoreResult};
 pub use event::{
     EventEnvelope, EventLog, EventPayload, InMemoryEventLog, JsonlTreeEventLog,
