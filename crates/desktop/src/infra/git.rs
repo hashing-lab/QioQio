@@ -945,6 +945,41 @@ pub fn git_restore_checkpoint(repo_dir: &Path, git_ref: &str) -> Result<Option<S
     Ok(backup_sha)
 }
 
+/// Lists files modified between `git_ref` and the current working tree using `git diff --numstat`.
+/// Returns `(path, added, removed)` pairs.
+#[must_use]
+pub fn git_changed_files_since_ref(repo_dir: &Path, git_ref: &str) -> Vec<(String, usize, usize)> {
+    let clean_ref = git_ref.trim();
+    if clean_ref.is_empty() || detect_git_branch(repo_dir).is_none() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["diff", "--numstat", clean_ref])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let added = parts.next()?.trim().parse::<usize>().unwrap_or(0);
+            let removed = parts.next()?.trim().parse::<usize>().unwrap_or(0);
+            let path = parts.next()?.trim().to_owned();
+            if path.is_empty() {
+                None
+            } else {
+                Some((path, added, removed))
+            }
+        })
+        .collect()
+}
+
 /// Initializes a brand-new real local Git repository under `parent_dir/<slug>` with an initial
 /// `README.md` so Command Palette `New project` never creates fake mock paths.
 pub fn git_init_new_project(parent_dir: &Path, raw_name: &str) -> Result<PathBuf, String> {

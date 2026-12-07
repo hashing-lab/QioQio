@@ -179,6 +179,16 @@ pub fn t(locale: Locale, key: UiText) -> &'static str {
     catalog_for(locale).lookup(key)
 }
 
+/// Concise inline bilingual selector for UI copy that doesn't require a dedicated [`UiText`] key.
+#[inline]
+#[must_use]
+pub const fn tr(locale: Locale, en: &'static str, zh: &'static str) -> &'static str {
+    match locale {
+        Locale::EnUs => en,
+        Locale::ZhCn => zh,
+    }
+}
+
 /// Strongly-typed UI message keys for QioQio Desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiText {
@@ -339,6 +349,14 @@ pub enum UiText {
     // Settings -> General & Appearance
     SettingsGeneralTitle,
     SettingsGeneralSub,
+    SettingsThemeSectionTitle,
+    SettingsThemeClassicLight,
+    SettingsThemeClassicNight,
+    SettingsThemeQioQio,
+    SettingsBrandVariantLabel,
+    SettingsBrandVariantDesc,
+    SettingsAutoSaveLabel,
+    SettingsAutoSaveDesc,
     SettingsThemeSystem,
     SettingsThemeSystemDesc,
     SettingsThemeCream,
@@ -352,6 +370,10 @@ pub enum UiText {
     SettingsFontSizeDesc,
     SettingsCloseBehaviorLabel,
     SettingsCloseBehaviorDesc,
+    SettingsCompactRowsLabel,
+    SettingsCompactRowsDesc,
+    SettingsAutoCheckpointLabel,
+    SettingsAutoCheckpointDesc,
     SettingsCloseQuit,
     SettingsCloseHide,
     SettingsAutoStartLabel,
@@ -414,6 +436,39 @@ pub enum UiText {
     SettingsResetConfig,
     SettingsRestoreProxy,
     SettingsOfflineRestore,
+
+    // Visual-reference alignment & toast controls
+    HeroWelcomeTitle,
+    SidebarGroupActive,
+    SidebarGroupPinned,
+    SidebarGroupRecent,
+    SidebarGroupCompleted,
+    SidebarPinHint,
+    SidebarAllProjects,
+    SidebarManageProjects,
+    ActionBack,
+    SettingsCodeSectionTitle,
+    SettingsCodeThemeLabel,
+    SettingsCodeThemeDesc,
+    SettingsCodeThemeAuto,
+    SettingsCodeFontLabel,
+    SettingsCodeFontSizeLabel,
+    SettingsCodePreviewLabel,
+    ModelPickerAll,
+    ModelPickerFavorites,
+    ModelPickerEmpty,
+    ThinkingEffortLabel,
+    ThinkingEffortDefault,
+    AgentSwitchTitle,
+    AgentSwitchManage,
+    NativeRoutingLabel,
+    StatusServiceOnline,
+    StatusServiceOffline,
+    StatusContextLabel,
+    ProvidersSearchPlaceholder,
+    ToastClearAll,
+    ToastCopyDetail,
+    ToastDismiss,
 }
 
 #[cfg(test)]
@@ -553,6 +608,14 @@ mod tests {
         UiText::ProvidersTest,
         UiText::SettingsGeneralTitle,
         UiText::SettingsGeneralSub,
+        UiText::SettingsThemeSectionTitle,
+        UiText::SettingsThemeClassicLight,
+        UiText::SettingsThemeClassicNight,
+        UiText::SettingsThemeQioQio,
+        UiText::SettingsBrandVariantLabel,
+        UiText::SettingsBrandVariantDesc,
+        UiText::SettingsAutoSaveLabel,
+        UiText::SettingsAutoSaveDesc,
         UiText::SettingsThemeSystem,
         UiText::SettingsThemeSystemDesc,
         UiText::SettingsThemeCream,
@@ -566,6 +629,10 @@ mod tests {
         UiText::SettingsFontSizeDesc,
         UiText::SettingsCloseBehaviorLabel,
         UiText::SettingsCloseBehaviorDesc,
+        UiText::SettingsCompactRowsLabel,
+        UiText::SettingsCompactRowsDesc,
+        UiText::SettingsAutoCheckpointLabel,
+        UiText::SettingsAutoCheckpointDesc,
         UiText::SettingsCloseQuit,
         UiText::SettingsCloseHide,
         UiText::SettingsAutoStartLabel,
@@ -622,6 +689,37 @@ mod tests {
         UiText::SettingsResetConfig,
         UiText::SettingsRestoreProxy,
         UiText::SettingsOfflineRestore,
+        UiText::HeroWelcomeTitle,
+        UiText::SidebarGroupActive,
+        UiText::SidebarGroupPinned,
+        UiText::SidebarGroupRecent,
+        UiText::SidebarGroupCompleted,
+        UiText::SidebarPinHint,
+        UiText::SidebarAllProjects,
+        UiText::SidebarManageProjects,
+        UiText::ActionBack,
+        UiText::SettingsCodeSectionTitle,
+        UiText::SettingsCodeThemeLabel,
+        UiText::SettingsCodeThemeDesc,
+        UiText::SettingsCodeThemeAuto,
+        UiText::SettingsCodeFontLabel,
+        UiText::SettingsCodeFontSizeLabel,
+        UiText::SettingsCodePreviewLabel,
+        UiText::ModelPickerAll,
+        UiText::ModelPickerFavorites,
+        UiText::ModelPickerEmpty,
+        UiText::ThinkingEffortLabel,
+        UiText::ThinkingEffortDefault,
+        UiText::AgentSwitchTitle,
+        UiText::AgentSwitchManage,
+        UiText::NativeRoutingLabel,
+        UiText::StatusServiceOnline,
+        UiText::StatusServiceOffline,
+        UiText::StatusContextLabel,
+        UiText::ProvidersSearchPlaceholder,
+        UiText::ToastClearAll,
+        UiText::ToastCopyDetail,
+        UiText::ToastDismiss,
     ];
 
     #[test]
@@ -663,6 +761,59 @@ mod tests {
         assert_ne!(
             t(Locale::EnUs, UiText::SettingsGeneralTitle),
             t(Locale::ZhCn, UiText::SettingsGeneralTitle)
+        );
+    }
+
+    #[test]
+    fn inline_tr_and_localized_domain_infra_helpers_return_bilingual_text() {
+        use crate::domain::{
+            ApprovalDecision, DevPanelTab, DiffScope, ErrorKind, PlanStatus, PresetId,
+            ReasoningEffort, ResolvedTheme, SessionStatus, ToolKind, ToolStatus, WorkMode,
+            WorkspaceStrategy, mention_files_for, slash_commands_for,
+        };
+        use crate::infra::env_check::{
+            DetectedCredentialKind, EnvCheckCategory, EnvCheckSeverity, EnvFixAction,
+        };
+        use crate::infra::http_client::MockHttpMode;
+
+        assert_eq!(tr(Locale::EnUs, "Save", "保存"), "Save");
+        assert_eq!(tr(Locale::ZhCn, "Save", "保存"), "保存");
+
+        for &loc in &Locale::ALL {
+            assert!(!ResolvedTheme::QioQioCream.label_for(loc).is_empty());
+            assert!(!DiffScope::Uncommitted.label_for(loc).is_empty());
+            assert!(!SessionStatus::Streaming.label_for(loc).is_empty());
+            assert!(!WorkMode::Plan.label_for(loc).is_empty());
+            assert!(!ReasoningEffort::High.label_for(loc).is_empty());
+            assert!(!WorkspaceStrategy::Local.short_badge_for(loc).is_empty());
+            assert!(!ToolKind::Bash.label_for(loc).is_empty());
+            assert!(!ToolStatus::Running.label_for(loc).is_empty());
+            assert!(!ApprovalDecision::AllowOnce.label_for(loc).is_empty());
+            assert!(!PlanStatus::Approved.label_for(loc).is_empty());
+            assert!(!ErrorKind::RateLimit429.badge_for(loc).is_empty());
+            assert!(!DevPanelTab::Presets.label_for(loc).is_empty());
+            assert!(!PresetId::IdleWorkspace.title_for(loc).is_empty());
+            assert!(!PresetId::IdleWorkspace.description_for(loc).is_empty());
+            assert!(!slash_commands_for(loc).is_empty());
+            assert!(!mention_files_for(loc).is_empty());
+            assert!(!EnvCheckCategory::CoreRuntime.label_for(loc).is_empty());
+            assert!(!EnvCheckSeverity::Blocking.label_for(loc).is_empty());
+            assert!(!EnvFixAction::StartDaemon.button_label_for(loc).is_empty());
+            assert!(
+                !DetectedCredentialKind::ApiKey
+                    .badge_label_for(loc)
+                    .is_empty()
+            );
+            assert!(!MockHttpMode::Online.label_for(loc).is_empty());
+        }
+
+        assert_ne!(
+            SessionStatus::Streaming.label_for(Locale::EnUs),
+            SessionStatus::Streaming.label_for(Locale::ZhCn)
+        );
+        assert_ne!(
+            DevPanelTab::Inspectors.label_for(Locale::EnUs),
+            DevPanelTab::Inspectors.label_for(Locale::ZhCn)
         );
     }
 }

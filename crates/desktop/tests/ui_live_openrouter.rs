@@ -24,6 +24,7 @@ use gpui_kit::{ElementId, TestAppContext};
 use tempfile::TempDir;
 
 use qioqio_desktop::domain::TimelineItem;
+use qioqio_desktop::infra::http_client::GatewayProviderSummary;
 use qioqio_desktop::infra::service::AgentBackend;
 use qioqio_desktop::state::live_turn::find_qioqio_harness_bin;
 
@@ -58,18 +59,32 @@ fn ui_live_openrouter_free_full_chat_fork_and_handoff_e2e(cx: &mut TestAppContex
     ui.store_update(cx, |s| {
         s.live_turn_env_overrides
             .push(("OPENROUTER_API_KEY".to_owned(), api_key.clone()));
+        s.live_providers.push(GatewayProviderSummary {
+            id: "openrouter".to_owned(),
+            name: "OpenRouter".to_owned(),
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
+            protocol: "openai-compat".to_owned(),
+            key_stored: true,
+            local: Some(false),
+            enabled: true,
+            health: "healthy".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec!["openrouter/free".to_owned()]),
+            auth_type: Some("api_key".to_owned()),
+        });
     });
 
-    // 1. Open the real Model Picker UI -> click OpenRouter LobeHub rail icon -> select `openrouter/free` -> Done
+    // 1. Open Model Switch -> click OpenRouter LobeHub rail icon -> select `openrouter/free` (auto-commits & closes)
     ui.open_model_picker(cx);
     ui.click(cx, "mdl-rail-openrouter");
     ui.click(cx, "pop-cat-mdl-0");
-    ui.assert_visible(cx, "mdl-picker-done");
+    ui.assert_absent(cx, "cmp-model-panel");
     assert_eq!(
         ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
         "openrouter/free"
     );
-    ui.close_model_picker(cx);
 
     // 2. Type a real prompt into the live Composer and click the real circular Send button
     ui.set_composer_text(

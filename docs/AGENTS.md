@@ -55,3 +55,11 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 - Forbidden for Antigravity: extracting/reusing local Antigravity IDE/CLI OAuth tokens, Keyring/SQLite/encrypted credential files, embedding hardcoded Antigravity `clientSecret`, spoofing official Antigravity client headers, or relaying Antigravity subscriptions into third-party API pools.
 - Allowed Antigravity channel: official local ACP protocol adapter (`agy acp`) only.
 - **UI Rule**: The Antigravity reverse-proxy entry may be shown in Desktop UI **strictly in `disabled` state** with hover tooltip `"QioQio 不支持滥用"` and zero enable/bypass controls.
+
+## Desktop Brand Themes & UI Design Principles (Locked — Pure Rust GPUI)
+- **Native-Only Rule**: `crates/desktop/` MUST use native Rust + GPUI + `gpui-kit = "=0.11.0"`. NEVER embed WebView/HTML/React/Tailwind or replace live business data with mock/demo fixtures.
+- **3-Family Theme System (Do NOT Overwrite or Delete QioQio Brand Themes)**:
+  - **Light**: `#FFFFFF` canvas, `#F5F5F5` sidebar, `#202124` ink, `#26282C` graphite accent.
+  - **Night**: `#08090A` canvas, `#101112` sidebar, `#151617` surface, `#F1F1F1` ink, `#E4E5E8` silver accent.
+  - **QioQio Signature (Default Family)** with `Cream` (`#FAF7F2` canvas, `#F1ECE5` sidebar, `#FFFCF8` surface, `#22252C` ink, `#326DA0` accent, `#E3EDF5` active row), `Midnight` (`#15181D` canvas, `#191C21` sidebar, `#20242B` surface, `#F3ECE3` ivory ink, `#78B4E5` accent, `#263748` active row), and `Follow System` (`System`).
+- **Locked Layout & Restraint**: Single persistent `264px` sidebar (brand + `New Thread`/`Providers`/`Agents` + underline `Threads`/`Projects` + bottom `Settings`), flat underline sub-tabs on secondary pages, capsule-free empty-thread quick actions below the centered Composer, silent immediate auto-save for appearance/language (no repetitive toast popups), and `./crates/desktop/scripts/run-ui-tests.sh --all` + `palette.fonts.*` (zero hardcoded font sizes).

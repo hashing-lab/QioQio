@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::domain::models::*;
+use crate::i18n::{Locale, tr};
 
 pub fn catalog_models() -> Vec<ModelOption> {
     vec![
@@ -64,58 +65,116 @@ pub fn catalog_models() -> Vec<ModelOption> {
 }
 
 pub fn slash_commands() -> Vec<SlashCommandDef> {
+    slash_commands_for(Locale::EnUs)
+}
+
+pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
     vec![
         SlashCommandDef {
             command: "/plan",
-            description: "Switch thread into Read-Only Plan Mode",
+            description: tr(
+                locale,
+                "Switch thread into Read-Only Plan Mode",
+                "切换到只读规划模式",
+            ),
             shortcut: Some("Shift+Tab"),
         },
         SlashCommandDef {
             command: "/act",
-            description: "Switch thread into Supervised Act Mode",
+            description: tr(
+                locale,
+                "Switch thread into Supervised Act Mode",
+                "切换到执行前确认模式",
+            ),
             shortcut: Some("Shift+Tab"),
         },
         SlashCommandDef {
             command: "/auto",
-            description: "Switch thread into Auto Full-Access Mode",
+            description: tr(
+                locale,
+                "Switch thread into Auto Full-Access Mode",
+                "切换到全自动执行模式",
+            ),
             shortcut: Some("Shift+Tab"),
         },
         SlashCommandDef {
             command: "/diff",
-            description: "Toggle the right-side Git Diff review panel",
+            description: tr(
+                locale,
+                "Toggle the right-side Git Diff review panel",
+                "打开或关闭右侧 Git 变更面板",
+            ),
             shortcut: Some("Ctrl+D"),
         },
         SlashCommandDef {
             command: "/terminal",
-            description: "Toggle the embedded Alacritty terminal drawer",
+            description: tr(
+                locale,
+                "Toggle the embedded Alacritty terminal drawer",
+                "打开或关闭底部嵌入式终端抽屉",
+            ),
             shortcut: Some("Ctrl+J"),
         },
         SlashCommandDef {
             command: "/checkpoint",
-            description: "Snapshot current mock working tree as a Git checkpoint",
+            description: tr(
+                locale,
+                "Snapshot current mock working tree as a Git checkpoint",
+                "为当前工作区创建一次 Git 检查点快照",
+            ),
             shortcut: None,
         },
         SlashCommandDef {
             command: "/compact",
-            description: "Compact conversation context window usage",
+            description: tr(
+                locale,
+                "Compact conversation context window usage",
+                "压缩当前对话上下文窗口占用",
+            ),
             shortcut: None,
         },
         SlashCommandDef {
             command: "/clear",
-            description: "Clear active thread messages",
+            description: tr(
+                locale,
+                "Clear active thread messages",
+                "清空当前对话时间线",
+            ),
             shortcut: None,
         },
     ]
 }
 
 pub fn mention_files() -> Vec<(&'static str, &'static str)> {
+    mention_files_for(Locale::EnUs)
+}
+
+pub fn mention_files_for(locale: Locale) -> Vec<(&'static str, &'static str)> {
     vec![
-        ("crates/core/src/engine.rs", "HarnessEngine core event loop"),
-        ("crates/daemon/src/server.rs", "Local IPC & WebSocket daemon"),
-        ("crates/sandbox/src/worktree.rs", "Git worktree isolation provider"),
-        ("crates/desktop/src/ui/shell.rs", "GPUI desktop root shell"),
-        ("apps/web/src/components/ChatView.tsx", "Reference T3 Code chat view"),
-        ("Cargo.toml", "Workspace manifest"),
+        (
+            "crates/core/src/engine.rs",
+            tr(locale, "HarnessEngine core event loop", "HarnessEngine 核心事件循环"),
+        ),
+        (
+            "crates/daemon/src/server.rs",
+            tr(locale, "Local IPC & WebSocket daemon", "本地 IPC 与 WebSocket 守护服务"),
+        ),
+        (
+            "crates/sandbox/src/worktree.rs",
+            tr(locale, "Git worktree isolation provider", "Git Worktree 隔离沙箱提供器"),
+        ),
+        (
+            "crates/desktop/src/ui/shell.rs",
+            tr(locale, "GPUI desktop root shell", "GPUI 桌面端主框架"),
+        ),
+        (
+            "apps/web/src/components/ChatView.tsx",
+            tr(locale, "Reference T3 Code chat view", "参考 T3 Code 对话视图"),
+        ),
+        (
+            "Cargo.toml",
+            tr(locale, "Workspace manifest", "工作区配置清单"),
+        ),
     ]
 }
 
@@ -333,6 +392,8 @@ fn base_projects() -> Vec<Project> {
 }
 
 fn base_threads() -> Vec<Thread> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let min_ms = 60_000_i64;
     vec![
         Thread {
             id: "th-desktop-ui".into(),
@@ -346,12 +407,15 @@ fn base_threads() -> Vec<Thread> {
                 path: ".worktrees/gpui-desktop".into(),
             },
             model_id: "claude-sonnet-4-5".into(),
+            agent_backend: crate::infra::service::AgentBackend::Native,
             reasoning_effort: ReasoningEffort::High,
             context_used_tokens: 48_400,
             context_limit_tokens: 200_000,
             diff_added: 44,
             diff_removed: 9,
             updated_at: "2m".into(),
+            last_activity_ms: now_ms - 2 * min_ms,
+            pinned_at_ms: now_ms - min_ms,
             unread: false,
         },
         Thread {
@@ -366,12 +430,15 @@ fn base_threads() -> Vec<Thread> {
                 path: ".worktrees/worktree-lock".into(),
             },
             model_id: "claude-opus-4-5".into(),
+            agent_backend: crate::infra::service::AgentBackend::Native,
             reasoning_effort: ReasoningEffort::Max,
             context_used_tokens: 91_200,
             context_limit_tokens: 200_000,
             diff_added: 12,
             diff_removed: 3,
             updated_at: "18m".into(),
+            last_activity_ms: now_ms - 18 * min_ms,
+            pinned_at_ms: now_ms - 10 * min_ms,
             unread: false,
         },
         Thread {
@@ -382,13 +449,16 @@ fn base_threads() -> Vec<Thread> {
             status: SessionStatus::RunningTools,
             work_mode: WorkMode::Act,
             workspace_strategy: WorkspaceStrategy::Local,
-            model_id: "gpt-6.2-sol".into(),
+            model_id: "gpt-5.3-codex".into(),
+            agent_backend: crate::infra::service::AgentBackend::AcpCodex,
             reasoning_effort: ReasoningEffort::High,
             context_used_tokens: 63_500,
             context_limit_tokens: 256_000,
             diff_added: 27,
             diff_removed: 11,
             updated_at: "now".into(),
+            last_activity_ms: now_ms - 500,
+            pinned_at_ms: 0,
             unread: true,
         },
         Thread {
@@ -402,13 +472,16 @@ fn base_threads() -> Vec<Thread> {
                 branch: "t3code/m10-banner".into(),
                 path: ".worktrees/m10-banner".into(),
             },
-            model_id: "claude-sonnet-4-5".into(),
+            model_id: "gemini-3-1-pro".into(),
+            agent_backend: crate::infra::service::AgentBackend::AcpAntigravity,
             reasoning_effort: ReasoningEffort::Medium,
             context_used_tokens: 34_100,
             context_limit_tokens: 200_000,
             diff_added: 6,
             diff_removed: 2,
             updated_at: "5m".into(),
+            last_activity_ms: now_ms - 5 * min_ms,
+            pinned_at_ms: 0,
             unread: true,
         },
         Thread {
@@ -422,13 +495,16 @@ fn base_threads() -> Vec<Thread> {
                 branch: "t3code/split-diff".into(),
                 path: ".worktrees/split-diff".into(),
             },
-            model_id: "gemini-3-1-pro".into(),
+            model_id: "glm-5.3".into(),
+            agent_backend: crate::infra::service::AgentBackend::AcpZcode,
             reasoning_effort: ReasoningEffort::High,
             context_used_tokens: 118_000,
             context_limit_tokens: 1_000_000,
             diff_added: 185,
             diff_removed: 64,
             updated_at: "1h".into(),
+            last_activity_ms: now_ms - 60 * min_ms,
+            pinned_at_ms: 0,
             unread: false,
         },
         Thread {
@@ -439,13 +515,16 @@ fn base_threads() -> Vec<Thread> {
             status: SessionStatus::WaitingUserInput,
             work_mode: WorkMode::Act,
             workspace_strategy: WorkspaceStrategy::Local,
-            model_id: "deepseek-r1".into(),
+            model_id: "claude-sonnet-4-5".into(),
+            agent_backend: crate::infra::service::AgentBackend::AcpClaudeCode,
             reasoning_effort: ReasoningEffort::High,
             context_used_tokens: 41_900,
             context_limit_tokens: 128_000,
             diff_added: 0,
             diff_removed: 0,
             updated_at: "3h".into(),
+            last_activity_ms: now_ms - 180 * min_ms,
+            pinned_at_ms: 0,
             unread: false,
         },
         Thread {
@@ -459,13 +538,16 @@ fn base_threads() -> Vec<Thread> {
                 branch: "t3code/webhook-retry".into(),
                 path: ".worktrees/webhook-retry".into(),
             },
-            model_id: "claude-sonnet-4-5".into(),
+            model_id: "gpt-5.3-codex".into(),
+            agent_backend: crate::infra::service::AgentBackend::AcpCodex,
             reasoning_effort: ReasoningEffort::Low,
             context_used_tokens: 162_000,
             context_limit_tokens: 200_000,
             diff_added: 19,
             diff_removed: 7,
             updated_at: "Yesterday".into(),
+            last_activity_ms: now_ms - 24 * 60 * min_ms,
+            pinned_at_ms: 0,
             unread: false,
         },
     ]
@@ -495,6 +577,7 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
         TimelineItem::AssistantTurn {
             id: "msg-a1".into(),
             model_id: "claude-sonnet-4-5".into(),
+            agent_backend: Some(crate::infra::service::AgentBackend::Native),
             thinking: Some(ThinkingBlock {
                 text: "Let me trace `HarnessEngine::dispatch_turn` first. We want checkpoints emitted before mutating the worktree so rollback is atomic and zero-cost. I should also check `DiffPanel.tsx` for scope wiring.".into(),
                 duration_ms: 4_200,
@@ -513,6 +596,7 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
                     detail_output: "pub async fn dispatch_turn(&mut self, turn: TurnInput) -> Result<TurnReceipt>".into(),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
                 WorkLogEntry {
                     id: "wl-2".into(),
@@ -525,6 +609,7 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
                     detail_output: "crates/sandbox/src/worktree.rs:112: pub fn create_checkpoint_ref(...)".into(),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
                 WorkLogEntry {
                     id: "wl-3".into(),
@@ -537,6 +622,7 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
                     detail_output: "+ self.emit_checkpoint_if_dirty(&turn.thread_id).await?;\n+ self.event_log.append_durable(envelope).await?;".into(),
                     expanded: false,
                     diff_stats: Some((18, 5)),
+                    delegated_agent: None,
                 },
                 WorkLogEntry {
                     id: "wl-4".into(),
@@ -549,6 +635,7 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
                     detail_output: "running 28 tests\ntest engine::tests::durable_checkpoint_snapshot ... ok\ntest result: ok. 28 passed; 0 failed".into(),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
             ],
             work_log_collapsed: false,
@@ -619,6 +706,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
             items.push(TimelineItem::AssistantTurn {
                 id: "msg-stream-a".into(),
                 model_id: "claude-sonnet-4-5".into(),
+                agent_backend: Some(crate::infra::service::AgentBackend::Native),
                 thinking: Some(ThinkingBlock {
                     text: "Structuring a concise breakdown covering `alacritty_terminal::Term`, `vte::ansi::Processor`, and immutable cell snapshots handed to GPUI render...".into(),
                     duration_ms: 1_850,
@@ -636,6 +724,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                     detail_output: "pub struct EmbeddedTerminal { term: Term<VoidListener>, ... }".into(),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 }],
                 work_log_collapsed: false,
                 markdown: "### Zero-Block Terminal Pipeline\n\nThe terminal drawer isolates VT100 parsing from GPU rendering in three steps:\n\n1. Incoming byte chunks pass through `alacritty_terminal::vte::ansi::Processor`.\n2. The `Term` grid updates cell runes, flags, and SGR colors in place.\n3. GPUI paints a lightweight row snapshot...".into(),
@@ -669,6 +758,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
             items.push(TimelineItem::AssistantTurn {
                 id: "msg-storm-a".into(),
                 model_id: "claude-opus-4-5".into(),
+                agent_backend: Some(crate::infra::service::AgentBackend::Native),
                 thinking: Some(ThinkingBlock {
                     text: "Fanning out read-only audits across sandbox net_proxy, worktree merge queue, and daemon WebSocket auth...".into(),
                     duration_ms: 2_900,
@@ -687,6 +777,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                         detail_output: "All spawns routed through LocalProcessProvider / os_sandbox.".into(),
                         expanded: false,
                         diff_stats: None,
+                        delegated_agent: None,
                     },
                     WorkLogEntry {
                         id: "storm-2".into(),
@@ -699,6 +790,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                         detail_output: "Checking crates/daemon/src/ws.rs lines 45-190".into(),
                         expanded: true,
                         diff_stats: None,
+                        delegated_agent: Some(crate::infra::service::AgentBackend::AcpClaudeCode),
                     },
                     WorkLogEntry {
                         id: "storm-3".into(),
@@ -711,6 +803,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                         detail_output: "Checking qioqio-core v0.7.0\nChecking qioqio-sandbox v0.7.0\nChecking qioqio-daemon v0.7.0...".into(),
                         expanded: true,
                         diff_stats: None,
+                        delegated_agent: None,
                     },
                     WorkLogEntry {
                         id: "storm-4".into(),
@@ -723,6 +816,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                         detail_output: "{\"lease_id\":\"ls_9f81\",\"ttl_secs\":120}".into(),
                         expanded: false,
                         diff_stats: None,
+                        delegated_agent: None,
                     },
                 ],
                 work_log_collapsed: false,

@@ -541,6 +541,7 @@ pub fn parse_stream_json_line(
                     detail_output: String::new(),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
             })
         }
@@ -617,6 +618,7 @@ pub struct LiveTurnRequest {
     pub prompt: String,
     pub provider: Option<String>,
     pub model_id: Option<String>,
+    pub effort: Option<String>,
     pub executor: Option<String>,
     pub session_dir: Option<PathBuf>,
     pub mock_script: Option<PathBuf>,
@@ -637,6 +639,7 @@ pub fn spawn_live_harness_turn(
         prompt,
         provider,
         model_id,
+        effort,
         executor,
         session_dir,
         mock_script,
@@ -674,6 +677,9 @@ pub fn spawn_live_harness_turn(
         }
         if let Some(m) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--model").arg(m);
+        }
+        if let Some(eff) = effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--effort").arg(eff);
         }
         if let Some(exec) = executor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--executor").arg(exec);

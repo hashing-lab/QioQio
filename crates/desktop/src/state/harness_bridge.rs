@@ -289,6 +289,7 @@ pub fn translate_server_frame(
                     detail_output: arguments.to_string(),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
             }],
             EventPayload::ToolResult {
@@ -318,6 +319,7 @@ pub fn translate_server_frame(
                     detail_output: output.content,
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
             }],
             EventPayload::VerificationResult {
@@ -343,6 +345,7 @@ pub fn translate_server_frame(
                     detail_output: diagnostics.join("\n"),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
             }],
             _ => Vec::new(),

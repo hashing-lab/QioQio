@@ -1,50 +1,47 @@
 ---
 name: qioqio-desktop-ui
-description: Design and implementation rules for QioQio Desktop (GPUI + gpui-kit 0.11.0). Enforces Anti-AI UI restraint, QioQio Cream/Midnight/System native themes, 4-mode IA, productized live Gateway views, safe high-risk approvals, and real Wayland screenshot verification.
+description: Design and implementation rules for QioQio Desktop (GPUI + gpui-kit 0.11.0). Enforces Anti-AI UI restraint, the 3-family theme system (Light / Night / QioQio Cream & Midnight), single persistent sidebar + flat underline pages, capsule-free quick actions, silent appearance auto-save, unified typography, and real Wayland screenshot verification.
 ---
 
-# QioQio Desktop UI Skill (Locked M4.1 Visual Baseline)
+# QioQio Desktop UI Skill (Locked Visual & Brand Principles)
 
 Apply this skill whenever editing `crates/desktop/` or reviewing QioQio Desktop UI changes.
 
-## 1. Visual Baseline & Brand Identity
-- **Locked Baseline Screenshots**: `docs/v0.8/visual_baseline/` (approved M4.1 real Wayland captures).
-- **Themes** (mapped directly onto `gpui-kit = "=0.11.0"` native `ThemeColor` in `crates/desktop/src/theme/t3_theme.rs` — NEVER upgrade `gpui-kit` unprompted and NEVER build a parallel theme engine):
-  - **QioQio Cream** (primary brand showcase light theme): `#FAF7F2` canvas, `#F1ECE5` rail/sidebar/titlebar, `#FFFCF8` elevated surface, `#22252C` ink text, `#326DA0` cat-eye blue accent.
-  - **QioQio Midnight** (default dark theme): `#15181D` canvas, `#191C21` rail/sidebar/titlebar, `#20242B` surface, `#F3ECE3` ivory text, `#78B4E5` cat-eye blue accent.
-  - **Follow System**: resolves OS dark/light appearance dynamically.
-- **Logo**: Use the official unredrawn Cat-Q icon in `crates/desktop/assets/icons/icon.png` inside the 48px Left Rail header (pixel-aligned with the 48px TitleBar hairline). Never redraw or decorate the app with cat novelty motifs.
+## 1. Non-Negotiable Architecture & Implementation Boundaries
+- **Pure Rust + GPUI + `gpui-kit = "=0.11.0"` ONLY**: NEVER embed HTML/WebView, React, Tailwind, or web frameworks, and NEVER upgrade `gpui-kit` unprompted.
+- **Preserve Real Data & Features**: Keep all existing workspace panels, Gateway CRUD, Keychain secrets, OAuth, ACP adapters, approvals, File Tree, Diff, Terminal, and Session Tree intact.
+- **Single Authoritative Typography Scale**: Every view in `crates/desktop/src/ui/` MUST read text sizes from `palette.fonts.*` or `palette.fs(...)` — NEVER hardcoded `.text_xs()` / `.text_sm()` / `.text_size(px(...))`.
 
-## 2. Information Architecture (4-Mode Rail)
-- **48px Left Rail**: `Workspace` / `Resources` / `Integrations` (top) + **`Settings` pinned at bottom**.
-- **Zero Duplicate Navigation**:
-  - Never put mode tabs in the TitleBar.
-  - Never put a second `Settings` icon in the Workspace Sidebar footer.
-  - Hide developer/mock debug controls from production chrome by default (accessible only from `Settings → Diagnostics & Advanced` or `Ctrl+Shift+D`).
-- **Workspace**: Preserve the mature legacy T3 Code Workspace (`sidebar.rs`, `messages_timeline.rs`, `composer.rs`, `diff_panel.rs`, `terminal_drawer.rs`).
-- **Global Approvals**: TitleBar compact `Bell + count` trigger → flat non-blocking right Approvals Drawer + inline HITL cards + full audit history in `Settings → Security & Approvals`.
+## 2. Locked 3-Family Brand Theme System (`ThemeFamily` + `ResolvedTheme`)
+Do NOT remove, rename, or replace the QioQio signature themes with generic zinc/black palettes:
+1. **QioQio Signature (Default Family)** (`ThemePreference::{QioQioCream, QioQioMidnight, System}`):
+   - **QioQio Cream** (`cream`): `#FAF7F2` warm paper canvas, `#F1ECE5` sidebar/footer, `#FFFCF8` surface, `#FFFFFF` elevated, `#22252C` ink text, `#545B65` secondary, `#62666C` muted, `#326DA0` Qio Blue accent (`on_accent #FFFFFF`), `#E3EDF5` active row, `#EAE5DD` hover, `#DCD3C9` border, `#E9E2D9` hairline.
+   - **QioQio Midnight** (`midnight`): `#15181D` warm graphite canvas, `#191C21` sidebar/footer, `#20242B` surface, `#292E36` elevated, `#F3ECE3` ivory text, `#BFC1C6` secondary, `#969BA3` muted, `#78B4E5` Qio Blue accent (`on_accent #141A20`), `#263748` active row, `#252A31` hover, `#3D424B` border, `#2B3037` hairline.
+   - **Follow System** (`system`): dynamically resolves OS appearance between `QioQioCream` and `QioQioMidnight`.
+2. **Classic Light** (`light` / `white`): `#FFFFFF` canvas, `#F5F5F5` sidebar, `#202124` ink, `#26282C` graphite accent, `#E7E8EA` active row.
+3. **Classic Night** (`night` / `dark` / `black`): `#08090A` canvas, `#101112` sidebar, `#151617` surface, `#F1F1F1` ink, `#E4E5E8` silver accent, `#26272A` active row.
+- Map all 4 palettes cleanly in `crates/desktop/src/theme/t3_theme.rs` via `apply_t3_theme_resolved` onto `gpui-kit` `ThemeColor`.
+- **Logo**: Use the official unredrawn Cat-Q icon (`crates/desktop/assets/icons/icon.png`) in the top-left brand header and empty welcome hero. Never redraw or decorate the app with mascot novelties.
 
-## 3. Strict Anti-AI UI Rules
-Reference Zed, Linear, Raycast, macOS native apps, and the existing T3 Code Workspace.
-1. **Flat by default**: Prefer surface contrast and 1px subtle hairlines over bordered boxes. **Never nest cards inside cards** (`GroupBox` stacking).
-2. **Text before badge**: Plain text + icon + hierarchy ALWAYS win over pills/tags. **Never wrap** file paths, model names, Git branches, worktree names, session counts, `Keychain`, `unpriced`, or execution states in rounded capsules.
-3. **Space before border**: Use generous padding (`12px–16px` rows, `20px–24px` section gaps) before adding borders.
-4. **Neutral by default**: Ordinary metadata stays muted/neutral; reserve accent blue for focus/primary intent and amber/red for real warnings/errors.
-5. **Productized Lists (Resources / Integrations / Settings)**:
-   - Use user-friendly display names, clear provider/app icons, and truthful connection/key states from real `qioqiod` APIs.
-   - **Never expose destructive `Remove`/`Delete` buttons directly on every list row** — place them inside a detail inspector or explicit action menu with confirmation.
-   - **Never fabricate** stats cards, decorative charts, fake USD costs, or mock rows on live Gateway pages.
-   - Keep `Settings → General & Appearance` clean and native (auto-save visual preferences immediately); put technical ports, internal `RuntimePhase`, TOML/SQLite paths, and diagnostics checks under `Settings → Diagnostics & Advanced`.
+## 3. Information Architecture & Page Structure
+- **Single Persistent 264px Sidebar** (visible across `Workspace`, `Resources`, `Integrations`, `Settings`; collapsible via header toggle / shortcut):
+  - Top `48px` header: Cat-Q mark + `QioQio` + `← →` history + collapse.
+  - Primary nav: `New Thread` (bold, `SquarePen` in `palette.accent`), `Providers & Models`, `Agents & Skills`.
+  - Section bar: flat underline `Threads | Projects` tabs (no pill box) + `Search` & `Add Project` icon buttons.
+  - Density-aware thread rows (`36px` comfortable / `30px` compact) grouped into Inbox, Active, Completed.
+  - Sidebar Footer: `Settings` (`rail-mode-Settings`) on left + `v0.8` on right.
+- **48px Top TitleBar**: Flat breadcrumb (`Project / Thread` or `Mode / Subtab`) + borderless branch badge + quiet right panel toggles (`Approvals`, `Files`, `Diff`, `Terminal`). Zero mode tabs in TitleBar.
+- **29px Bottom StatusBar**:
+  - Left: `Local service online/offline` dot -> Resources, 4-palette Theme Popover (`sb-status-theme`), silent EN/ZH switcher (`sb-status-lang`).
+  - Right: branch/agent metadata, `N% ctx`, quiet `Dev` drawer toggle (`sb-status-dev`).
+- **Empty New-Thread Welcome**: `[52px Cat-Q Logo] -> Title -> Project Picker -> Centered 760px Composer -> Capsule-Free Quick Actions (icon + plain label, zero rounded borders/fills)`.
+- **Flattened Resources / Integrations / Settings**: Centered `940px` pages using horizontal underline sub-tabs (`render_page_subtabs`) and hairline-divided rows directly on canvas (no secondary left subnav column or card-in-card nesting).
 
-## 4. Safe High-Risk Approvals
-- Visually and behaviorally separate **Standard** vs **High-Risk** approvals.
-- For **High-Risk** approvals:
-  - **NEVER** style `Allow Once` as the prominent blue primary button.
-  - Clearly display the exact command/action, target scope, risk explanation, and M10 safety reason.
-  - Keep **safe action (`Deny`)** prominent/default and require explicit secondary confirmation for destructive execution.
-  - Strictly respect M10 and backend safety policies; UI must never bypass underlying denial rules.
+## 4. Restraint, Auto-Save & Toast Hygiene
+- **Silent Auto-Save**: Theme, variant, density, and language changes take effect and persist immediately without pushing repetitive `"Saved desktop.toml"` or `"Language updated"` toasts.
+- **Elevated Toast Stack**: Neutral `1px` outer border + `3px` left semantic strip + `28×28` icon squircle + hover copy/close actions + `Clear all (N)` when stacked + auto-dismiss progress hairline (`Info`/`Success` `4.5s`, `Warning` `6.5s`, `Error` sticky).
+- **Safe High-Risk Approvals**: Keep Standard vs High-Risk approvals clearly separated; `Allow Once` is never a loud primary button on high-risk actions, and Antigravity reverse-proxy stays strictly `disabled` with `"QioQio 不支持滥用"`.
 
 ## 5. Verification Gate (Before Claiming Done)
-1. `RUSTC_WRAPPER="" cargo clippy --offline -p qioqio-desktop --no-deps --all-targets -- -D warnings`
-2. `RUSTC_WRAPPER="" cargo test --offline -p qioqio-desktop` (including real `qioqiod` E2E tests)
-3. Capture and visually inspect **real GPU-rendered `qioqio-desktop` Wayland screenshots** connected to live `qioqiod` in **BOTH QioQio Cream AND QioQio Midnight** (`1440×900` and `1080×720`) using `read_file`. Clearly distinguish real daemon actions from offline presets.
+1. `./crates/desktop/scripts/run-ui-tests.sh --all` (runs headless GPUI tests, 0-hardcoded-font-size audit, `clippy --no-deps -- -D warnings`, unit tests, and E2E wiring tests).
+2. Capture and inspect **real GPU-rendered `qioqio-desktop` Wayland screenshots** (`QIOQIO_DESKTOP_THEME=cream/midnight/light/night`, `1440×900`) against `docs/v0.8/visual_baseline/` via `read_file`.

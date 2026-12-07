@@ -1,31 +1,52 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
+    Anchor, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
 
-use crate::domain::{ContextChipKind, ThemePreference, ToastLevel, UiDensity};
-use crate::i18n::{LanguagePreference, UiText, t};
-use crate::infra::config::WindowCloseBehavior;
+use crate::domain::{ContextChipKind, ThemeFamily, ThemePreference, ToastLevel, UiDensity};
+use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
+use crate::infra::config::{
+    CODE_FONT_SIZE_MAX, CODE_FONT_SIZE_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN,
+    WindowCloseBehavior,
+};
 use crate::infra::env_check::{EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::GatewayProviderSummary;
 use crate::infra::service::AgentBackend;
+use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{
     AppState, DeleteConfirmTarget, IntegrationsTab, PrimaryMode, ProviderModalTab, ResourcesTab,
     SettingsTab,
 };
-use crate::theme::{T3Palette, apply_t3_theme_resolved};
-use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
+use crate::theme::{
+    CodeThemePreference, T3Palette, apply_t3_theme_resolved, available_mono_fonts,
+    resolve_mono_font_family,
+};
+use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
+use crate::ui::controls::{
+    ControlSize, ControlTone, SegmentedOption, action_button, code_theme_mini_swatch,
+    icon_button, numeric_stepper, segmented_control, select_menu_row, select_trigger,
+};
+use crate::ui::messages_timeline::render_treesitter_code_card;
 use crate::ui::provider_modal::{ANTI_ABUSE_TOOLTIP, BLOCKED_ABUSE_CHANNELS, PROVIDER_TEMPLATES};
+
+const SETTINGS_CODE_PREVIEW_SNIPPET: &str = r#"/// Independent TextMate syntax preview
+pub fn route_turn(agent: &str, effort: Option<&str>) -> bool {
+    let is_supported = matches!(agent, "native" | "claude-code" | "codex");
+    if let Some(level) = effort {
+        println!("routing {agent} with effort={level}");
+    }
+    is_supported
+}"#;
 
 /// Interactive GPUI `InputState` handles owned by `DesktopShell` and passed into M4.2 views.
 pub struct WorkspaceViewInputs<'a> {
@@ -33,18 +54,21 @@ pub struct WorkspaceViewInputs<'a> {
     pub provider_url: &'a Entity<InputState>,
     pub add_provider_key: &'a Entity<InputState>,
     pub provider_key: &'a Entity<InputState>,
+    pub provider_search: &'a Entity<InputState>,
     pub oauth_code: &'a Entity<InputState>,
     pub dry_run_model: &'a Entity<InputState>,
     pub remote_ws_url: &'a Entity<InputState>,
     pub remote_ws_token: &'a Entity<InputState>,
 }
 
-fn friendly_protocol(proto: &str) -> &'static str {
+fn friendly_protocol(proto: &str, locale: Locale) -> &'static str {
     match proto.trim().to_ascii_lowercase().as_str() {
         "anthropic" => "Anthropic API",
-        "openai-compat" | "openai_compat" | "openai" => "OpenAI-compatible",
+        "openai-compat" | "openai_compat" | "openai" => {
+            tr(locale, "OpenAI-compatible", "OpenAI 兼容")
+        }
         "google" | "gemini" => "Gemini API",
-        _ => "Custom API",
+        _ => tr(locale, "Custom API", "自定义 API"),
     }
 }
 
@@ -65,251 +89,79 @@ fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &T3Palette) -
     let brand = BrandIcon::for_provider_or_model(&hint);
 
     div()
-        .w(px(28.0))
-        .h(px(28.0))
+        .w(px(36.0))
+        .h(px(36.0))
         .flex_shrink_0()
         .rounded_lg()
-        .bg(palette.bg_row_hover)
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border)
         .flex()
         .items_center()
         .justify_center()
-        .child(render_brand_icon(brand, palette.icon(16.0), palette))
+        .child(render_brand_icon(brand, palette.icon(17.5), palette))
 }
 
-/// Flat, native left sub-navigation column shared by Resources, Integrations, and Settings.
-/// Includes compact Back-to-Workspace and primary mode links since the left 48px rail was merged into Orca sidebar/status bar.
-#[allow(clippy::too_many_arguments)]
-fn render_subnav_column<T: Copy + PartialEq + 'static>(
-    app_state: &Entity<AppState>,
-    locale: crate::i18n::Locale,
-    current_mode: PrimaryMode,
+/// Horizontal underline sub-tabs rendered inside centered flat settings/resources/integrations pages.
+fn render_page_subtabs<T: Copy + PartialEq + 'static>(
     title: &'static str,
     items: &[(T, &'static str)],
     active: T,
     palette: &T3Palette,
     on_select: impl Fn(T, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let st_ws = app_state.clone();
-    let st_res = app_state.clone();
-    let st_int = app_state.clone();
-
-    v_flex()
-        .w(px(228.0))
-        .h_full()
-        .flex_shrink_0()
-        .px_3()
-        .py_3()
-        .gap_1()
-        .bg(palette.bg_sidebar)
-        .border_r_1()
+    h_flex()
+        .w_full()
+        .gap_6()
+        .border_b_1()
         .border_color(palette.border_subtle)
-        .child(
-            v_flex()
-                .pb_2p5()
-                .mb_1p5()
-                .gap_0p5()
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .child(
-                    h_flex()
-                        .id("rail-mode-Workspace")
-                        .cursor_pointer()
-                        .px_2()
-                        .h(px(28.0))
-                        .gap_1p5()
-                        .items_center()
-                        .rounded_md()
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, _, cx| {
-                            st_ws.update(cx, |s, cx| {
-                                s.store.primary_mode = PrimaryMode::Workspace;
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::ArrowLeft)
-                                .size(palette.icon(13.0))
-                                .text_color(palette.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(t(locale, UiText::BackToWorkspace)),
-                        )
-                        .test_support(),
-                )
-                .child(
-                    h_flex()
-                        .id("rail-mode-Resources")
-                        .cursor_pointer()
-                        .px_2()
-                        .h(px(28.0))
-                        .gap_1p5()
-                        .items_center()
-                        .rounded_md()
-                        .bg(if current_mode == PrimaryMode::Resources {
-                            palette.bg_row_active
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|s| {
-                            if current_mode == PrimaryMode::Resources {
-                                s
-                            } else {
-                                s.bg(palette.bg_row_hover)
-                            }
-                        })
-                        .on_click(move |_, _, cx| {
-                            st_res.update(cx, |s, cx| {
-                                s.store.primary_mode = PrimaryMode::Resources;
-                                s.scan_local_credentials(cx);
-                                if s.store.http_client.gateway_config().is_some() {
-                                    s.refresh_gateway_providers(cx);
-                                    s.refresh_gateway_control(cx);
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Cpu)
-                                .size(palette.icon(13.0))
-                                .text_color(if current_mode == PrimaryMode::Resources {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(if current_mode == PrimaryMode::Resources {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .child(t(locale, UiText::SidebarNavProviders)),
-                        )
-                        .test_support(),
-                )
-                .child(
-                    h_flex()
-                        .id("rail-mode-Integrations")
-                        .cursor_pointer()
-                        .px_2()
-                        .h(px(28.0))
-                        .gap_1p5()
-                        .items_center()
-                        .rounded_md()
-                        .bg(if current_mode == PrimaryMode::Integrations {
-                            palette.bg_row_active
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|s| {
-                            if current_mode == PrimaryMode::Integrations {
-                                s
-                            } else {
-                                s.bg(palette.bg_row_hover)
-                            }
-                        })
-                        .on_click(move |_, _, cx| {
-                            st_int.update(cx, |s, cx| {
-                                s.store.primary_mode = PrimaryMode::Integrations;
-                                if s.store.http_client.gateway_config().is_some() {
-                                    s.refresh_gateway_integrations(cx);
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Blocks)
-                                .size(palette.icon(13.0))
-                                .text_color(if current_mode == PrimaryMode::Integrations {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(if current_mode == PrimaryMode::Integrations {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .child(t(locale, UiText::SidebarNavAgents)),
-                        )
-                        .test_support(),
-                ),
-        )
-        .child(
-            div()
-                .px_2()
-                .pb_1p5()
-                .text_size(palette.fonts.micro)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(palette.text_muted)
-                .child(title),
-        )
         .children(items.iter().map(|&(item, label)| {
             let selected = item == active;
             let cb = on_select.clone();
             div()
                 .id(ElementId::Name(format!("subnav-{title}-{label}").into()))
                 .cursor_pointer()
-                .px_2p5()
-                .py_1p5()
-                .rounded_md()
-                .text_size(palette.fonts.sm)
-                .font_weight(if selected {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .bg(if selected {
-                    palette.bg_row_active
+                .pb_2p5()
+                .border_b_2()
+                .border_color(if selected {
+                    palette.accent
                 } else {
                     gpui_kit::transparent_black()
+                })
+                .text_size(palette.fonts.sm)
+                .font_weight(if selected {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::NORMAL
                 })
                 .text_color(if selected {
                     palette.text_primary
                 } else {
-                    palette.text_secondary
+                    palette.text_muted
                 })
-                .hover(|s| {
-                    if selected {
-                        s
-                    } else {
-                        s.bg(palette.bg_row_hover)
-                    }
-                })
+                .hover(|s| s.text_color(palette.text_primary))
                 .on_click(move |_, _, cx| cb(item, cx))
                 .child(label)
+                .test_support()
         }))
 }
 
+/// Flat hairline-separated list container (zero rounded box / card-in-card borders).
 fn settings_group_card(palette: &T3Palette) -> gpui_kit::Div {
     v_flex()
         .w_full()
         .min_w_0()
-        .px_4()
-        .rounded_xl()
-        .bg(palette.bg_surface)
-        .border_1()
+        .border_t_1()
         .border_color(palette.border_subtle)
-        .overflow_hidden()
 }
 
 fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette) -> impl IntoElement {
     v_flex()
-        .gap_0p5()
+        .gap_1()
         .pb_1()
         .child(
             div()
-                .text_size(palette.fs(15.0))
+                .text_size(palette.fs(22.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
                 .child(title.to_owned()),
@@ -317,7 +169,7 @@ fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette
         .when_some(subtitle, |this, sub| {
             this.child(
                 div()
-                    .text_size(palette.fs(12.0))
+                    .text_size(palette.fonts.xs)
                     .text_color(palette.text_muted)
                     .child(sub.to_owned()),
             )
@@ -372,6 +224,8 @@ pub fn render_resources_view(
     let url_in = inputs.provider_url.clone();
     let add_key_in = inputs.add_provider_key.clone();
     let key_in = inputs.provider_key.clone();
+    let prov_search_in = inputs.provider_search.clone();
+    let prov_search_query = store.provider_search_query.trim().to_ascii_lowercase();
     let _ = &inputs.oauth_code;
     let dry_in = inputs.dry_run_model.clone();
 
@@ -387,41 +241,38 @@ pub fn render_resources_view(
         .h_full()
         .overflow_hidden()
         .items_stretch()
-        .child(render_subnav_column(
-            app_state,
-            locale,
-            PrimaryMode::Resources,
-            t(locale, UiText::ModeResources),
-            &subnav_items,
-            active_tab,
-            palette,
-            move |tab, cx| {
-                st_nav.update(cx, |s, cx| {
-                    s.store.resources_tab = tab;
-                    if s.store.http_client.gateway_config().is_some() {
-                        s.refresh_gateway_providers(cx);
-                        s.refresh_gateway_control(cx);
-                    }
-                    cx.notify();
-                });
-            },
-        ))
-        // Main flat content canvas
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .px_8()
-                .py_6()
+                .px_10()
+                .py_8()
                 .overflow_y_scrollbar()
                 .id("resources-main-scroll")
                 .child(
                     v_flex()
                         .w_full()
-                        .max_w(px(860.0))
-                        .gap_5()
+                        .max_w(px(940.0))
+                        .mx_auto()
+                        .gap_6()
+                        .child(render_page_subtabs(
+                            t(locale, UiText::ModeResources),
+                            &subnav_items,
+                            active_tab,
+                            palette,
+                            move |tab, cx| {
+                                st_nav.update(cx, |s, cx| {
+                                    s.store.resources_tab = tab;
+                                    if s.store.http_client.gateway_config().is_some() {
+                                        s.refresh_gateway_providers(cx);
+                                        s.refresh_gateway_control(cx);
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
                         .child(match active_tab {
                             ResourcesTab::Providers => {
                                 let conn_sub = match &live_gw {
@@ -479,57 +330,69 @@ pub fn render_resources_view(
                                                     .gap_2()
                                                     .when(gw_disconnected, |row| {
                                                         row.child(
-                                                            Button::new("res-prov-start-daemon")
-                                                                .primary()
-                                                                .small()
-                                                                .label(t(locale, UiText::ProvidersStartDaemon))
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_start_gw.update(cx, |s, cx| {
-                                                                        s.start_or_connect_qioqiod(cx);
-                                                                    });
-                                                                }),
+                                                            action_button(
+                                                                "res-prov-start-daemon",
+                                                                t(locale, UiText::ProvidersStartDaemon),
+                                                                ControlTone::Primary,
+                                                                ControlSize::Default,
+                                                                palette,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                st_start_gw.update(cx, |s, cx| {
+                                                                    s.start_or_connect_qioqiod(cx);
+                                                                });
+                                                            }),
                                                         )
                                                     })
                                                     .child(
-                                                        Button::new("res-prov-scan-creds")
-                                                            .outline()
-                                                            .small()
-                                                            .disabled(scanning_creds)
-                                                            .label(if scanning_creds {
+                                                        action_button(
+                                                            "res-prov-scan-creds",
+                                                            if scanning_creds {
                                                                 t(locale, UiText::ProvidersScanning)
                                                             } else {
                                                                 t(locale, UiText::ProvidersScanCredentials)
-                                                            })
-                                                            .on_click(move |_, _, cx| {
-                                                                st_scan_creds.update(cx, |s, cx| {
-                                                                    s.store.credential_scan_modal_open = true;
-                                                                    s.scan_local_credentials(cx);
-                                                                });
-                                                            }),
+                                                            },
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .disabled(scanning_creds)
+                                                        .on_click(move |_, _, cx| {
+                                                            st_scan_creds.update(cx, |s, cx| {
+                                                                s.store.credential_scan_modal_open = true;
+                                                                s.scan_local_credentials(cx);
+                                                            });
+                                                        }),
                                                     )
                                                     .child(
-                                                        Button::new("res-prov-refresh")
-                                                            .outline()
-                                                            .small()
-                                                            .label(t(locale, UiText::ProvidersRefresh))
-                                                            .on_click(move |_, _, cx| {
-                                                                st_refresh.update(cx, |s, cx| {
-                                                                    if s.store.http_client.gateway_config().is_none()
-                                                                        && let Some(ep) = crate::infra::service::discover_local_gateway_endpoint()
-                                                                    {
-                                                                        s.store.http_client.configure_gateway(Some(ep));
-                                                                    }
-                                                                    s.refresh_gateway_providers(cx);
-                                                                    s.scan_local_credentials(cx);
-                                                                });
-                                                            }),
+                                                        action_button(
+                                                            "res-prov-refresh",
+                                                            t(locale, UiText::ProvidersRefresh),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_refresh.update(cx, |s, cx| {
+                                                                if s.store.http_client.gateway_config().is_none()
+                                                                    && let Some(ep) = crate::infra::service::discover_local_gateway_endpoint()
+                                                                {
+                                                                    s.store.http_client.configure_gateway(Some(ep));
+                                                                }
+                                                                s.refresh_gateway_providers(cx);
+                                                                s.scan_local_credentials(cx);
+                                                            });
+                                                        }),
                                                     )
                                                     .child(
-                                                        Button::new("res-prov-add-toggle")
-                                                            .primary()
-                                                            .small()
-                                                            .label(t(locale, UiText::ProvidersAddProvider))
-                                                            .on_click(move |_, window, cx| {
+                                                        action_button(
+                                                            "res-prov-add-toggle",
+                                                            t(locale, UiText::ProvidersAddProvider),
+                                                            ControlTone::Primary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, window, cx| {
                                                                 let tpl = &PROVIDER_TEMPLATES[0];
                                                                 tpl_name_in.update(cx, |i, cx| {
                                                                     i.set_value(tpl.name, window, cx);
@@ -595,16 +458,19 @@ pub fn render_resources_view(
                                                         ),
                                                 )
                                                 .child(
-                                                    Button::new("res-open-scan-modal-btn")
-                                                        .outline()
-                                                        .xsmall()
-                                                        .label(t(locale, UiText::ModalReviewAndImport))
-                                                        .on_click(move |_, _, cx| {
-                                                            st_open_scan_banner.update(cx, |s, cx| {
-                                                                s.store.credential_scan_modal_open = true;
-                                                                cx.notify();
-                                                            });
-                                                        }),
+                                                    action_button(
+                                                        "res-open-scan-modal-btn",
+                                                        t(locale, UiText::ModalReviewAndImport),
+                                                        ControlTone::Secondary,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        st_open_scan_banner.update(cx, |s, cx| {
+                                                            s.store.credential_scan_modal_open = true;
+                                                            cx.notify();
+                                                        });
+                                                    }),
                                                 )
                                                 .test_support(),
                                         )
@@ -615,12 +481,44 @@ pub fn render_resources_view(
                                             .text_color(palette.danger)
                                             .child(err)
                                     }))
-                                    // Clean flat Provider list with inline Test / Edit / Delete actions
+                                    // Flat bottom-bordered Search Bar + Filtered Provider List
                                     .child(
-                                        v_flex()
-                                            .border_t_1()
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .py_2()
+                                            .border_b_1()
                                             .border_color(palette.border_subtle)
-                                            .when(live_providers.is_empty(), |this| {
+                                            .child(
+                                                Icon::new(LucideIcon::Search)
+                                                    .size(palette.icon(14.5))
+                                                    .text_color(palette.text_muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        Input::new(&prov_search_in)
+                                                            .small()
+                                                            .appearance(false),
+                                                    ),
+                                            ),
+                                    )
+                                    .child({
+                                        let filtered_providers: Vec<&GatewayProviderSummary> = live_providers
+                                            .iter()
+                                            .filter(|p| {
+                                                prov_search_query.is_empty()
+                                                    || p.display_name().to_ascii_lowercase().contains(&prov_search_query)
+                                                    || p.base_url.to_ascii_lowercase().contains(&prov_search_query)
+                                                    || p.protocol.to_ascii_lowercase().contains(&prov_search_query)
+                                            })
+                                            .collect();
+
+                                        v_flex()
+                                            .when(filtered_providers.is_empty(), |this| {
                                                 this.child(
                                                     div()
                                                         .py_6()
@@ -629,7 +527,7 @@ pub fn render_resources_view(
                                                         .child(t(locale, UiText::ProvidersEmptyHint)),
                                                 )
                                             })
-                                            .children(live_providers.iter().map(|prov| {
+                                            .children(filtered_providers.into_iter().map(|prov| {
                                                 let pid = prov.id.clone();
                                                 let pid_test = prov.id.clone();
                                                 let prov_for_edit = prov.clone();
@@ -644,19 +542,48 @@ pub fn render_resources_view(
                                                 let edit_url_in = url_in.clone();
                                                 let edit_key_in = add_key_in.clone();
                                                 let (dot_color, status_text) = if !prov.enabled {
-                                                    (palette.text_muted, "Disabled".to_owned())
+                                                    (
+                                                        palette.text_muted,
+                                                        tr(locale, "Disabled", "已停用").to_owned(),
+                                                    )
                                                 } else if prov.health.eq_ignore_ascii_case("down") {
-                                                    (palette.danger, "Unreachable".to_owned())
+                                                    (
+                                                        palette.danger,
+                                                        tr(locale, "Unreachable", "不可达")
+                                                            .to_owned(),
+                                                    )
                                                 } else if prov.key_stored {
                                                     let latency = prov
                                                         .p50
                                                         .map(|ms| format!(" · {:.0} ms", ms))
                                                         .unwrap_or_default();
-                                                    (palette.success, format!("Keychain ready{latency}"))
+                                                    (
+                                                        palette.success,
+                                                        match locale {
+                                                            Locale::ZhCn => {
+                                                                format!("密钥链就绪{latency}")
+                                                            }
+                                                            Locale::EnUs => {
+                                                                format!("Keychain ready{latency}")
+                                                            }
+                                                        },
+                                                    )
                                                 } else if prov.is_local() {
-                                                    (palette.success, "Local · No key needed".to_owned())
+                                                    (
+                                                        palette.success,
+                                                        tr(
+                                                            locale,
+                                                            "Local · No key needed",
+                                                            "本地服务 · 无需密钥",
+                                                        )
+                                                        .to_owned(),
+                                                    )
                                                 } else {
-                                                    (palette.warning, "API key needed".to_owned())
+                                                    (
+                                                        palette.warning,
+                                                        tr(locale, "API key needed", "需要 API 密钥")
+                                                            .to_owned(),
+                                                    )
                                                 };
 
                                                 h_flex()
@@ -716,7 +643,7 @@ pub fn render_resources_view(
                                                                             .truncate()
                                                                             .child(format!(
                                                                                 "{} · {}",
-                                                                                friendly_protocol(&prov.protocol),
+                                                                                friendly_protocol(&prov.protocol, locale),
                                                                                 display_host(&prov.base_url)
                                                                             )),
                                                                     ),
@@ -741,12 +668,15 @@ pub fn render_resources_view(
                                                                     .child(status_text),
                                                             )
                                                             .child(
-                                                                Button::new(ElementId::Name(
-                                                                    format!("res-prov-test-{}", prov.id).into(),
-                                                                ))
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .label(t(locale, UiText::ProvidersTest))
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("res-prov-test-{}", prov.id).into(),
+                                                                    ),
+                                                                    t(locale, UiText::ProvidersTest),
+                                                                    ControlTone::Ghost,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
                                                                 .on_click(move |_, _, cx| {
                                                                     let id = pid_test.clone();
                                                                     st_test_row.update(cx, |s, cx| {
@@ -755,12 +685,15 @@ pub fn render_resources_view(
                                                                 }),
                                                             )
                                                             .child(
-                                                                Button::new(ElementId::Name(
-                                                                    format!("res-prov-edit-{}", prov.id).into(),
-                                                                ))
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .label(t(locale, UiText::ProvidersEdit))
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("res-prov-edit-{}", prov.id).into(),
+                                                                    ),
+                                                                    t(locale, UiText::ProvidersEdit),
+                                                                    ControlTone::Ghost,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
                                                                 .on_click(move |_, window, cx| {
                                                                     let p = prov_for_edit.clone();
                                                                     edit_name_in.update(cx, |i, cx| {
@@ -792,12 +725,14 @@ pub fn render_resources_view(
                                                                 }),
                                                             )
                                                             .child(
-                                                                Button::new(ElementId::Name(
-                                                                    format!("res-prov-del-{}", prov.id).into(),
-                                                                ))
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .icon(Icon::new(LucideIcon::Trash))
+                                                                icon_button(
+                                                                    ElementId::Name(
+                                                                        format!("res-prov-del-{}", prov.id).into(),
+                                                                    ),
+                                                                    LucideIcon::Trash,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
                                                                 .tooltip(t(locale, UiText::ProvidersDelete))
                                                                 .on_click(move |_, _, cx| {
                                                                     let id = pid_del.clone();
@@ -819,8 +754,8 @@ pub fn render_resources_view(
                                                                     .text_color(palette.text_muted),
                                                             ),
                                                     )
-                                            })),
-                                    )
+                                            }))
+                                    })
                                     // Subscription Accounts (OAuth Login -> opens AddProviderModal OAuth tab)
                                     .child({
                                         let st_codex_dev = app_state.clone();
@@ -865,52 +800,61 @@ pub fn render_resources_view(
                                                             .gap_1p5()
                                                             .flex_wrap()
                                                             .child(
-                                                                Button::new("res-oauth-codex-device")
-                                                                    .outline()
-                                                                    .xsmall()
-                                                                    .label(t(locale, UiText::ProvidersOAuthCodexDevice))
-                                                                    .on_click(move |_, _, cx| {
-                                                                        st_codex_dev.update(cx, |s, cx| {
-                                                                            s.start_oauth_login(
-                                                                                "openai_chatgpt",
-                                                                                "Codex / ChatGPT OAuth",
-                                                                                "device_auth",
-                                                                                cx,
-                                                                            );
-                                                                        });
-                                                                    }),
+                                                                action_button(
+                                                                    "res-oauth-codex-device",
+                                                                    t(locale, UiText::ProvidersOAuthCodexDevice),
+                                                                    ControlTone::Secondary,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_codex_dev.update(cx, |s, cx| {
+                                                                        s.start_oauth_login(
+                                                                            "openai_chatgpt",
+                                                                            "Codex / ChatGPT OAuth",
+                                                                            "device_auth",
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
                                                             )
                                                             .child(
-                                                                Button::new("res-oauth-codex-pkce")
-                                                                    .outline()
-                                                                    .xsmall()
-                                                                    .label(t(locale, UiText::ProvidersOAuthCodexBrowser))
-                                                                    .on_click(move |_, _, cx| {
-                                                                        st_codex_pkce.update(cx, |s, cx| {
-                                                                            s.start_oauth_login(
-                                                                                "openai_chatgpt",
-                                                                                "Codex / ChatGPT OAuth",
-                                                                                "oauth_pkce",
-                                                                                cx,
-                                                                            );
-                                                                        });
-                                                                    }),
+                                                                action_button(
+                                                                    "res-oauth-codex-pkce",
+                                                                    t(locale, UiText::ProvidersOAuthCodexBrowser),
+                                                                    ControlTone::Secondary,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_codex_pkce.update(cx, |s, cx| {
+                                                                        s.start_oauth_login(
+                                                                            "openai_chatgpt",
+                                                                            "Codex / ChatGPT OAuth",
+                                                                            "oauth_pkce",
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
                                                             )
                                                             .child(
-                                                                Button::new("res-oauth-claude-pkce")
-                                                                    .outline()
-                                                                    .xsmall()
-                                                                    .label(t(locale, UiText::ProvidersOAuthClaude))
-                                                                    .on_click(move |_, _, cx| {
-                                                                        st_claude_pkce.update(cx, |s, cx| {
-                                                                            s.start_oauth_login(
-                                                                                "claude_oauth",
-                                                                                "Claude Code OAuth",
-                                                                                "oauth_pkce",
-                                                                                cx,
-                                                                            );
-                                                                        });
-                                                                    }),
+                                                                action_button(
+                                                                    "res-oauth-claude-pkce",
+                                                                    t(locale, UiText::ProvidersOAuthClaude),
+                                                                    ControlTone::Secondary,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_claude_pkce.update(cx, |s, cx| {
+                                                                        s.start_oauth_login(
+                                                                            "claude_oauth",
+                                                                            "Claude Code OAuth",
+                                                                            "oauth_pkce",
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
                                                             ),
                                                     ),
                                             )
@@ -971,7 +915,10 @@ pub fn render_resources_view(
                                                                             div()
                                                                                 .text_size(palette.fonts.micro)
                                                                                 .text_color(palette.text_muted)
-                                                                                .child(format!("{model_cnt} models")),
+                                                                                .child(match locale {
+                                                                                    Locale::ZhCn => format!("{model_cnt} 个模型"),
+                                                                                    Locale::EnUs => format!("{model_cnt} models"),
+                                                                                }),
                                                                         )
                                                                     }),
                                                             )
@@ -988,12 +935,15 @@ pub fn render_resources_view(
                                                             .gap_1p5()
                                                             .flex_shrink_0()
                                                             .child(
-                                                                Button::new(ElementId::Name(
-                                                                    format!("res-sub-models-{}", sub_id_mod).into(),
-                                                                ))
-                                                                .outline()
-                                                                .xsmall()
-                                                                .label(t(locale, UiText::ProvidersSubModels))
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("res-sub-models-{}", sub_id_mod).into(),
+                                                                    ),
+                                                                    t(locale, UiText::ProvidersSubModels),
+                                                                    ControlTone::Secondary,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
                                                                 .on_click(move |_, _, cx| {
                                                                     let id = sub_id_mod.clone();
                                                                     st_sub_mod.update(cx, |s, cx| {
@@ -1002,12 +952,15 @@ pub fn render_resources_view(
                                                                 }),
                                                             )
                                                             .child(
-                                                                Button::new(ElementId::Name(
-                                                                    format!("res-sub-refresh-{}", sub_id_ref).into(),
-                                                                ))
-                                                                .outline()
-                                                                .xsmall()
-                                                                .label(t(locale, UiText::ProvidersSubRefresh))
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("res-sub-refresh-{}", sub_id_ref).into(),
+                                                                    ),
+                                                                    t(locale, UiText::ProvidersSubRefresh),
+                                                                    ControlTone::Secondary,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
                                                                 .on_click(move |_, _, cx| {
                                                                     let id = sub_id_ref.clone();
                                                                     st_sub_ref.update(cx, |s, cx| {
@@ -1016,12 +969,15 @@ pub fn render_resources_view(
                                                                 }),
                                                             )
                                                             .child(
-                                                                Button::new(ElementId::Name(
-                                                                    format!("res-sub-del-{}", sub_id_del).into(),
-                                                                ))
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .label(t(locale, UiText::ProvidersSubRemove))
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("res-sub-del-{}", sub_id_del).into(),
+                                                                    ),
+                                                                    t(locale, UiText::ProvidersSubRemove),
+                                                                    ControlTone::Ghost,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
                                                                 .on_click(move |_, _, cx| {
                                                                     let id = sub_id_del.clone();
                                                                     let label = sub_label_del.clone();
@@ -1121,56 +1077,77 @@ pub fn render_resources_view(
                                                     .gap_2()
                                                     .flex_wrap()
                                                     .child(
-                                                        Button::new("res-proxy-copy-openai")
-                                                            .outline()
-                                                            .xsmall()
-                                                            .label(t(locale, UiText::ProvidersProxyCopyOpenAi))
-                                                            .on_click(move |_, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(openai_env.clone()),
-                                                                );
-                                                                st_copy_oai.update(cx, |s, cx| {
-                                                                    s.store.push_toast(
-                                                                        ToastLevel::Success,
+                                                        action_button(
+                                                            "res-proxy-copy-openai",
+                                                            t(locale, UiText::ProvidersProxyCopyOpenAi),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Compact,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(openai_env.clone()),
+                                                            );
+                                                            st_copy_oai.update(cx, |s, cx| {
+                                                                s.store.push_toast(
+                                                                    ToastLevel::Success,
+                                                                    tr(
+                                                                        locale,
                                                                         "Copied OpenAI proxy env vars",
-                                                                        None,
-                                                                    );
-                                                                    cx.notify();
-                                                                });
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("res-proxy-copy-anthropic")
-                                                            .outline()
-                                                            .xsmall()
-                                                            .label(t(locale, UiText::ProvidersProxyCopyAnthropic))
-                                                            .on_click(move |_, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(anthropic_env.clone()),
+                                                                        "已复制 OpenAI 代理环境变量",
+                                                                    ),
+                                                                    None,
                                                                 );
-                                                                st_copy_ant.update(cx, |s, cx| {
-                                                                    s.store.push_toast(
-                                                                        ToastLevel::Success,
-                                                                        "Copied Anthropic proxy env vars",
-                                                                        None,
-                                                                    );
-                                                                    cx.notify();
-                                                                });
-                                                            }),
+                                                                cx.notify();
+                                                            });
+                                                        }),
                                                     )
                                                     .child(
-                                                        Button::new("res-proxy-copy-curl")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label(t(locale, UiText::ProvidersProxyCopyCurl))
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "res-proxy-copy-anthropic",
+                                                            t(locale, UiText::ProvidersProxyCopyAnthropic),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Compact,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(anthropic_env.clone()),
+                                                            );
+                                                            st_copy_ant.update(cx, |s, cx| {
+                                                                s.store.push_toast(
+                                                                    ToastLevel::Success,
+                                                                    tr(
+                                                                        locale,
+                                                                        "Copied Anthropic proxy env vars",
+                                                                        "已复制 Anthropic 代理环境变量",
+                                                                    ),
+                                                                    None,
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        action_button(
+                                                            "res-proxy-copy-curl",
+                                                            t(locale, UiText::ProvidersProxyCopyCurl),
+                                                            ControlTone::Ghost,
+                                                            ControlSize::Compact,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(curl_cmd.clone()),
                                                                 );
                                                                 st_copy_curl.update(cx, |s, cx| {
                                                                     s.store.push_toast(
                                                                         ToastLevel::Info,
-                                                                        "Copied curl test command",
+                                                                        tr(
+                                                                            locale,
+                                                                            "Copied curl test command",
+                                                                            "已复制 curl 测试命令",
+                                                                        ),
                                                                         None,
                                                                     );
                                                                     cx.notify();
@@ -1233,14 +1210,17 @@ pub fn render_resources_view(
                                                         div()
                                                             .flex_shrink_0()
                                                             .child(
-                                                                Button::new(ElementId::Name(
-                                                                    format!("res-blocked-btn-{}", ch.id)
-                                                                        .into(),
-                                                                ))
-                                                                .outline()
-                                                                .small()
-                                                                .disabled(true)
-                                                                .label("Disabled"),
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("res-blocked-btn-{}", ch.id)
+                                                                            .into(),
+                                                                    ),
+                                                                    t(locale, UiText::ProvidersDisabled),
+                                                                    ControlTone::Secondary,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .disabled(true),
                                                             ),
                                                     )
                                             })),
@@ -1266,7 +1246,7 @@ pub fn render_resources_view(
                                                     .text_size(palette.fs(12.5))
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(palette.text_primary)
-                                                    .child("Route Dry-Run"),
+                                                    .child(tr(locale, "Route Dry-Run", "路由预演测试")),
                                             )
                                             .child(
                                                 h_flex()
@@ -1278,11 +1258,14 @@ pub fn render_resources_view(
                                                             .child(Input::new(&dry_in).small()),
                                                     )
                                                     .child(
-                                                        Button::new("res-dry-run-btn")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Test Route")
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "res-dry-run-btn",
+                                                            tr(locale, "Test Route", "测试路由"),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 let raw = dry_in_run.read(cx).value().to_string();
                                                                 let model = if raw.trim().is_empty() {
                                                                     "claude-sonnet-4-5".to_owned()
@@ -1305,26 +1288,42 @@ pub fn render_resources_view(
                                                 let rule_lbl = dec
                                                     .rule_name
                                                     .or(dec.selected_rule_id)
-                                                    .unwrap_or_else(|| "default".into());
+                                                    .unwrap_or_else(|| {
+                                                        tr(locale, "default", "默认").into()
+                                                    });
                                                 let target_lbl = dec
                                                     .provider
-                                                    .unwrap_or_else(|| "direct".into());
+                                                    .unwrap_or_else(|| {
+                                                        tr(locale, "direct", "直连").into()
+                                                    });
                                                 let model_lbl = dec
                                                     .actual_model
                                                     .or(dec.original_model)
-                                                    .unwrap_or_else(|| "unchanged".into());
+                                                    .unwrap_or_else(|| {
+                                                        tr(locale, "unchanged", "未重写").into()
+                                                    });
                                                 col.child(
                                                     div()
                                                         .text_size(palette.fs(12.0))
                                                         .text_color(palette.text_secondary)
-                                                        .child(format!(
-                                                            "Decision: {} · Rule: {} · Target: {} ({}) — {}",
-                                                            dec.decision,
-                                                            rule_lbl,
-                                                            target_lbl,
-                                                            model_lbl,
-                                                            dec.reason
-                                                        )),
+                                                        .child(match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "决策: {} · 规则: {} · 目标: {} ({}) — {}",
+                                                                dec.decision,
+                                                                rule_lbl,
+                                                                target_lbl,
+                                                                model_lbl,
+                                                                dec.reason
+                                                            ),
+                                                            Locale::EnUs => format!(
+                                                                "Decision: {} · Rule: {} · Target: {} ({}) — {}",
+                                                                dec.decision,
+                                                                rule_lbl,
+                                                                target_lbl,
+                                                                model_lbl,
+                                                                dec.reason
+                                                            ),
+                                                        }),
                                                 )
                                             }),
                                     )
@@ -1338,7 +1337,14 @@ pub fn render_resources_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(format!("Routing Rules ({})", live_rules.len())),
+                                                    .child(match locale {
+                                                        Locale::ZhCn => {
+                                                            format!("路由规则 ({})", live_rules.len())
+                                                        }
+                                                        Locale::EnUs => {
+                                                            format!("Routing Rules ({})", live_rules.len())
+                                                        }
+                                                    }),
                                             )
                                             .when(live_rules.is_empty(), |this| {
                                                 this.child(
@@ -1346,7 +1352,11 @@ pub fn render_resources_view(
                                                         .py_4()
                                                         .text_size(palette.fs(13.0))
                                                         .text_color(palette.text_muted)
-                                                        .child("No routing rules loaded from qioqiod."),
+                                                        .child(tr(
+                                                            locale,
+                                                            "No routing rules loaded from qioqiod.",
+                                                            "尚未从 qioqiod 加载路由规则。",
+                                                        )),
                                                 )
                                             })
                                             .children(live_rules.into_iter().map(|rule| {
@@ -1379,10 +1389,16 @@ pub fn render_resources_view(
                                                                 div()
                                                                     .text_size(palette.fs(12.0))
                                                                     .text_color(palette.text_muted)
-                                                                    .child(format!(
-                                                                        "{} · {} hits (24h)",
-                                                                        rule.id, rule.hits24h
-                                                                    )),
+                                                                    .child(match locale {
+                                                                        Locale::ZhCn => format!(
+                                                                            "{} · {} 次命中 (24h)",
+                                                                            rule.id, rule.hits24h
+                                                                        ),
+                                                                        Locale::EnUs => format!(
+                                                                            "{} · {} hits (24h)",
+                                                                            rule.id, rule.hits24h
+                                                                        ),
+                                                                    }),
                                                             ),
                                                     )
                                                     .child(
@@ -1411,9 +1427,17 @@ pub fn render_resources_view(
                                                         let mut m = menu
                                                             .item(
                                                                 PopupMenuItem::new(if enabled {
-                                                                    "Disable rule"
+                                                                    tr(
+                                                                        locale,
+                                                                        "Disable rule",
+                                                                        "停用规则",
+                                                                    )
                                                                 } else {
-                                                                    "Enable rule"
+                                                                    tr(
+                                                                        locale,
+                                                                        "Enable rule",
+                                                                        "启用规则",
+                                                                    )
                                                                 })
                                                                 .disabled(is_default)
                                                                 .on_click(move |_, _, cx| {
@@ -1426,7 +1450,11 @@ pub fn render_resources_view(
                                                                 }),
                                                             )
                                                             .item(
-                                                                PopupMenuItem::new("Copy rule ID")
+                                                                PopupMenuItem::new(tr(
+                                                                    locale,
+                                                                    "Copy rule ID",
+                                                                    "复制规则 ID",
+                                                                ))
                                                                     .icon(Icon::new(LucideIcon::Copy))
                                                                     .on_click(move |_, _, cx| {
                                                                         cx.write_to_clipboard(
@@ -1437,7 +1465,11 @@ pub fn render_resources_view(
                                                                         st_c.update(cx, |s, cx| {
                                                                             s.store.push_toast(
                                                                                 ToastLevel::Info,
-                                                                                "Copied rule ID",
+                                                                                tr(
+                                                                                    locale,
+                                                                                    "Copied rule ID",
+                                                                                    "已复制规则 ID",
+                                                                                ),
                                                                                 None,
                                                                             );
                                                                             cx.notify();
@@ -1446,7 +1478,11 @@ pub fn render_resources_view(
                                                             );
                                                         if !is_default {
                                                             m = m.separator().item(
-                                                                PopupMenuItem::new("Delete rule")
+                                                                PopupMenuItem::new(tr(
+                                                                    locale,
+                                                                    "Delete rule",
+                                                                    "删除规则",
+                                                                ))
                                                                     .icon(Icon::new(
                                                                         LucideIcon::Trash,
                                                                     ))
@@ -1476,10 +1512,16 @@ pub fn render_resources_view(
                                                         .text_size(palette.fs(13.0))
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(palette.text_primary)
-                                                        .child(format!(
-                                                            "Model Catalog ({})",
-                                                            live_catalog.len()
-                                                        )),
+                                                        .child(match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "模型目录 ({})",
+                                                                live_catalog.len()
+                                                            ),
+                                                            Locale::EnUs => format!(
+                                                                "Model Catalog ({})",
+                                                                live_catalog.len()
+                                                            ),
+                                                        }),
                                                 )
                                                 .children(live_catalog.into_iter().take(20).map(|m| {
                                                     let title = if m.label.trim().is_empty() {
@@ -1488,12 +1530,18 @@ pub fn render_resources_view(
                                                         m.label.clone()
                                                     };
                                                     let provs = if m.providers.is_empty() {
-                                                        "unassigned".to_owned()
+                                                        tr(locale, "unassigned", "未分配")
+                                                            .to_owned()
                                                     } else {
                                                         m.providers.join(", ")
                                                     };
                                                     let ctx = if m.context.trim().is_empty() {
-                                                        "context unreported".to_owned()
+                                                        tr(
+                                                            locale,
+                                                            "context unreported",
+                                                            "未上报上下文长度",
+                                                        )
+                                                        .to_owned()
                                                     } else {
                                                         m.context.clone()
                                                     };
@@ -1535,15 +1583,23 @@ pub fn render_resources_view(
                                 let coverage = live_usage
                                     .as_ref()
                                     .and_then(|r| r.coverage.as_ref())
-                                    .map(|c| {
-                                        format!(
+                                    .map(|c| match locale {
+                                        Locale::ZhCn => format!(
+                                            "已计费 {} / {} 次请求（绝不伪造未定价调用费用）。",
+                                            c.priced_requests, c.total_requests
+                                        ),
+                                        Locale::EnUs => format!(
                                             "Priced {} of {} requests (unpriced calls are never fabricated).",
                                             c.priced_requests, c.total_requests
-                                        )
+                                        ),
                                     })
                                     .unwrap_or_else(|| {
-                                        "Live Gateway usage telemetry. Unknown prices remain unreported."
-                                            .to_owned()
+                                        tr(
+                                            locale,
+                                            "Live Gateway usage telemetry. Unknown prices remain unreported.",
+                                            "实时网关用量遥测，未公布定价的模型不估算费用。",
+                                        )
+                                        .to_owned()
                                     });
                                 let mut prov_counts: std::collections::BTreeMap<String, usize> =
                                     std::collections::BTreeMap::new();
@@ -1568,11 +1624,14 @@ pub fn render_resources_view(
                                                 palette,
                                             ))
                                             .child(
-                                                Button::new("res-usage-refresh")
-                                                    .outline()
-                                                    .small()
-                                                    .label(t(locale, UiText::ProvidersRefresh))
-                                                    .on_click(move |_, _, cx| {
+                                                action_button(
+                                                    "res-usage-refresh",
+                                                    t(locale, UiText::ProvidersRefresh),
+                                                    ControlTone::Secondary,
+                                                    ControlSize::Default,
+                                                    palette,
+                                                )
+                                                .on_click(move |_, _, cx| {
                                                         st_usage_refresh.update(cx, |s, cx| {
                                                             s.refresh_gateway_providers(cx);
                                                         });
@@ -1735,6 +1794,7 @@ pub fn render_resources_view(
                     prov,
                     &key_in,
                     test_res,
+                    locale,
                     palette,
                 ))
             })
@@ -1764,14 +1824,16 @@ pub fn render_resources_view(
                                         .text_size(palette.fs(13.0))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
-                                        .child("Request Detail"),
+                                        .child(tr(locale, "Request Detail", "请求详情")),
                                 )
                                 .child(
-                                    Button::new("res-req-close")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(LucideIcon::X))
-                                        .on_click(move |_, _, cx| {
+                                    icon_button(
+                                        "res-req-close",
+                                        LucideIcon::X,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
                                             st_close.update(cx, |s, cx| {
                                                 s.store.selected_request_id = None;
                                                 cx.notify();
@@ -1783,36 +1845,40 @@ pub fn render_resources_view(
                             v_flex()
                                 .p_4()
                                 .gap_3()
-                                .child(detail_kv("Request ID", &req.id, palette))
                                 .child(detail_kv(
-                                    "Model",
-                                    req.actual_model
-                                        .as_deref()
-                                        .or(req.original_model.as_deref())
-                                        .unwrap_or("unknown"),
+                                    tr(locale, "Request ID", "请求 ID"),
+                                    &req.id,
                                     palette,
                                 ))
                                 .child(detail_kv(
-                                    "Provider",
+                                    tr(locale, "Model", "模型"),
+                                    req.actual_model
+                                        .as_deref()
+                                        .or(req.original_model.as_deref())
+                                        .unwrap_or(tr(locale, "unknown", "未知")),
+                                    palette,
+                                ))
+                                .child(detail_kv(
+                                    tr(locale, "Provider", "供应商"),
                                     if req.provider.trim().is_empty() {
-                                        "direct"
+                                        tr(locale, "direct", "直连")
                                     } else {
                                         req.provider.as_str()
                                     },
                                     palette,
                                 ))
                                 .child(detail_kv(
-                                    "Strategy",
+                                    tr(locale, "Strategy", "路由策略"),
                                     &format!("{:?}", req.strategy),
                                     palette,
                                 ))
                                 .child(detail_kv(
-                                    "Status",
+                                    tr(locale, "Status", "状态"),
                                     &format!("{:?}", req.status),
                                     palette,
                                 ))
                                 .child(detail_kv(
-                                    "Latency",
+                                    tr(locale, "Latency", "延迟"),
                                     &req.latency
                                         .map(|ms| format!("{:.0} ms", ms))
                                         .unwrap_or_else(|| "—".into()),
@@ -1829,6 +1895,7 @@ fn render_provider_inspector(
     prov: GatewayProviderSummary,
     key_input: &Entity<InputState>,
     test_res: Option<qioqio_contract::api::ProviderTestResult>,
+    locale: Locale,
     palette: &T3Palette,
 ) -> impl IntoElement {
     let pid_close = app_state.clone();
@@ -1878,11 +1945,13 @@ fn render_provider_inspector(
                         .child(prov.display_name().to_owned()),
                 )
                 .child(
-                    Button::new("prov-insp-close")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(LucideIcon::X))
-                        .on_click(move |_, _, cx| {
+                    icon_button(
+                        "prov-insp-close",
+                        LucideIcon::X,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
                             pid_close.update(cx, |s, cx| {
                                 s.store.selected_provider_id = None;
                                 s.store.provider_confirm_remove_id = None;
@@ -1913,7 +1982,7 @@ fn render_provider_inspector(
                                         .text_size(palette.fs(12.5))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
-                                        .child("Enabled"),
+                                        .child(tr(locale, "Enabled", "已启用")),
                                 )
                                 .child(
                                     div()
@@ -1921,7 +1990,7 @@ fn render_provider_inspector(
                                         .text_color(palette.text_muted)
                                         .child(format!(
                                             "{} · {}",
-                                            friendly_protocol(&prov.protocol),
+                                            friendly_protocol(&prov.protocol, locale),
                                             prov.id
                                         )),
                                 ),
@@ -1938,7 +2007,11 @@ fn render_provider_inspector(
                                 }),
                         ),
                 )
-                .child(detail_kv("Endpoint URL", &prov.base_url, palette))
+                .child(detail_kv(
+                    tr(locale, "Endpoint URL", "端点地址"),
+                    &prov.base_url,
+                    palette,
+                ))
                 // Credentials (OS Keychain)
                 .child(
                     v_flex()
@@ -1951,18 +2024,34 @@ fn render_provider_inspector(
                                 .text_size(palette.fs(12.5))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
-                                .child("API Key (OS Keychain)"),
+                                .child(tr(
+                                    locale,
+                                    "API Key (OS Keychain)",
+                                    "API 密钥（系统密钥链）",
+                                )),
                         )
                         .child(
                             div()
                                 .text_size(palette.fs(11.5))
                                 .text_color(palette.text_muted)
                                 .child(if prov.key_stored {
-                                    "Key stored in OS Keychain. Never echoed or saved to TOML."
+                                    tr(
+                                        locale,
+                                        "Key stored in OS Keychain. Never echoed or saved to TOML.",
+                                        "密钥已安全保存在系统密钥链中，绝不会回显或写入 TOML 文件。",
+                                    )
                                 } else if prov.is_local() {
-                                    "Local endpoint — API key is optional."
+                                    tr(
+                                        locale,
+                                        "Local endpoint — API key is optional.",
+                                        "本地服务端点 — API 密钥可选。",
+                                    )
                                 } else {
-                                    "No API key stored yet. Paste a key to store directly in OS Keychain."
+                                    tr(
+                                        locale,
+                                        "No API key stored yet. Paste a key to store directly in OS Keychain.",
+                                        "尚未保存 API 密钥，粘贴密钥后将直接存入系统密钥链。",
+                                    )
                                 }),
                         )
                         .child(Input::new(key_input).small())
@@ -1970,35 +2059,41 @@ fn render_provider_inspector(
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Button::new("prov-insp-save-key")
-                                        .primary()
-                                        .small()
-                                        .label("Save to Keychain")
-                                        .on_click(move |_, window, cx| {
-                                            let secret = key_in_save.read(cx).value().to_string();
-                                            if secret.trim().is_empty() {
-                                                return;
-                                            }
-                                            key_in_save.update(cx, |i, cx| {
-                                                i.set_value("", window, cx);
-                                            });
-                                            let id = pid_save_key.clone();
-                                            st_save_key.update(cx, |s, cx| {
-                                                s.put_gateway_provider_key(
-                                                    id,
-                                                    secret.trim().to_owned(),
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                    action_button(
+                                        "prov-insp-save-key",
+                                        tr(locale, "Save to Keychain", "保存到密钥链"),
+                                        ControlTone::Primary,
+                                        ControlSize::Default,
+                                        palette,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let secret = key_in_save.read(cx).value().to_string();
+                                        if secret.trim().is_empty() {
+                                            return;
+                                        }
+                                        key_in_save.update(cx, |i, cx| {
+                                            i.set_value("", window, cx);
+                                        });
+                                        let id = pid_save_key.clone();
+                                        st_save_key.update(cx, |s, cx| {
+                                            s.put_gateway_provider_key(
+                                                id,
+                                                secret.trim().to_owned(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
                                 )
                                 .when(prov.key_stored, |row| {
                                     row.child(
-                                        Button::new("prov-insp-clear-key")
-                                            .outline()
-                                            .small()
-                                            .label("Clear Key")
-                                            .on_click(move |_, _, cx| {
+                                        action_button(
+                                            "prov-insp-clear-key",
+                                            tr(locale, "Clear Key", "清除密钥"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Default,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
                                                 let id = pid_clear_key.clone();
                                                 st_clear_key.update(cx, |s, cx| {
                                                     s.delete_gateway_provider_key(id, cx);
@@ -2020,29 +2115,35 @@ fn render_provider_inspector(
                                 .text_size(palette.fs(12.5))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
-                                .child("Connectivity & Models"),
+                                .child(tr(locale, "Connectivity & Models", "连通性与模型")),
                         )
                         .child(
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Button::new("prov-insp-test")
-                                        .outline()
-                                        .small()
-                                        .label("Test Connection")
-                                        .on_click(move |_, _, cx| {
-                                            let id = pid_test.clone();
-                                            st_test.update(cx, |s, cx| {
-                                                s.test_gateway_provider(id, false, cx);
-                                            });
-                                        }),
+                                    action_button(
+                                        "prov-insp-test",
+                                        tr(locale, "Test Connection", "测试连接"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Default,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let id = pid_test.clone();
+                                        st_test.update(cx, |s, cx| {
+                                            s.test_gateway_provider(id, false, cx);
+                                        });
+                                    }),
                                 )
                                 .child(
-                                    Button::new("prov-insp-discover")
-                                        .ghost()
-                                        .small()
-                                        .label("Discover Models")
-                                        .on_click(move |_, _, cx| {
+                                    action_button(
+                                        "prov-insp-discover",
+                                        tr(locale, "Discover Models", "探测模型列表"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Default,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
                                             let id = pid_disc.clone();
                                             st_disc.update(cx, |s, cx| {
                                                 s.test_gateway_provider(id, true, cx);
@@ -2053,13 +2154,16 @@ fn render_provider_inspector(
                         .when_some(test_res, |col, res| {
                             let msg = if res.ok {
                                 format!(
-                                    "Reachable{}",
+                                    "{}{}",
+                                    tr(locale, "Reachable", "连接正常"),
                                     res.latency_ms
                                         .map(|ms| format!(" · {:.0} ms", ms))
                                         .unwrap_or_default()
                                 )
                             } else {
-                                res.error.unwrap_or_else(|| "Connection check failed".into())
+                                res.error.unwrap_or_else(|| {
+                                    tr(locale, "Connection check failed", "连接检测失败").into()
+                                })
                             };
                             col.child(
                                 div()
@@ -2080,7 +2184,15 @@ fn render_provider_inspector(
                                         div()
                                             .text_size(palette.fs(11.5))
                                             .text_color(palette.text_muted)
-                                            .child(format!("Discovered models ({})", discovered.len())),
+                                            .child(match locale {
+                                                Locale::ZhCn => {
+                                                    format!("已发现模型 ({})", discovered.len())
+                                                }
+                                                Locale::EnUs => format!(
+                                                    "Discovered models ({})",
+                                                    discovered.len()
+                                                ),
+                                            }),
                                     )
                                     .children(discovered.into_iter().take(8).map(|m| {
                                         div()
@@ -2100,11 +2212,14 @@ fn render_provider_inspector(
                         .border_t_1()
                         .border_color(palette.border_subtle)
                         .child(
-                            Button::new("prov-insp-rm-arm")
-                                .ghost()
-                                .small()
-                                .label("Remove Provider…")
-                                .on_click(move |_, _, cx| {
+                            action_button(
+                                "prov-insp-rm-arm",
+                                tr(locale, "Remove Provider…", "移除供应商…"),
+                                ControlTone::Danger,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
                                     let id = pid_arm_rm.clone();
                                     let name = pname_arm_rm.clone();
                                     st_arm_rm.update(cx, |s, cx| {
@@ -2149,53 +2264,43 @@ pub fn render_integrations_view(
         .map(|tab| (tab, tab.label_for(int_locale)))
         .collect();
 
-    h_flex()
+    v_flex()
         .flex_1()
-        .min_h_0()
         .min_w_0()
+        .min_h_0()
         .h_full()
-        .overflow_hidden()
-        .items_stretch()
-        .child(render_subnav_column(
-            app_state,
-            int_locale,
-            PrimaryMode::Integrations,
-            t(int_locale, UiText::ModeIntegrations),
-            &subnav_items,
-            active_tab,
-            palette,
-            move |tab, cx| {
-                st_nav.update(cx, |s, cx| {
-                    s.store.integrations_tab = tab;
-                    if s.store.http_client.gateway_config().is_some() {
-                        s.refresh_gateway_integrations(cx);
-                    }
-                    cx.notify();
-                });
-            },
-        ))
+        .px_10()
+        .py_8()
+        .overflow_y_scrollbar()
+        .id("integrations-main-scroll")
         .child(
             v_flex()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .px_8()
-                .py_6()
-                .overflow_y_scrollbar()
-                .id("integrations-main-scroll")
-                .child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(860.0))
-                        .gap_5()
-                        .children(live_err.map(|err| {
-                            div()
-                                .text_size(palette.fs(12.0))
-                                .text_color(palette.danger)
-                                .child(err)
-                        }))
-                        .child(match active_tab {
+                .w_full()
+                .max_w(px(940.0))
+                .mx_auto()
+                .gap_6()
+                .child(render_page_subtabs(
+                    t(int_locale, UiText::ModeIntegrations),
+                    &subnav_items,
+                    active_tab,
+                    palette,
+                    move |tab, cx| {
+                        st_nav.update(cx, |s, cx| {
+                            s.store.integrations_tab = tab;
+                            if s.store.http_client.gateway_config().is_some() {
+                                s.refresh_gateway_integrations(cx);
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+                .children(live_err.map(|err| {
+                    div()
+                        .text_size(palette.fs(12.0))
+                        .text_color(palette.danger)
+                        .child(err)
+                }))
+                .child(match active_tab {
                             IntegrationsTab::Agents => {
                                 let st_rescan_acp = app_state.clone();
                                 v_flex()
@@ -2213,11 +2318,14 @@ pub fn render_integrations_view(
                                                         palette,
                                                     ))
                                                     .child(
-                                                        Button::new("int-acp-rescan")
-                                                            .outline()
-                                                            .small()
-                                                            .label(t(int_locale, UiText::AcpRescanPath))
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "int-acp-rescan",
+                                                            t(int_locale, UiText::AcpRescanPath),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 st_rescan_acp.update(cx, |s, cx| {
                                                                     s.refresh_local_acp_backends(cx);
                                                                 });
@@ -2233,11 +2341,28 @@ pub fn render_integrations_view(
                                                         let st_use = app_state.clone();
                                                         let st_reprobe = app_state.clone();
                                                         let (dot_color, status_text) = if item.installed {
-                                                            (palette.success, "Installed")
+                                                            (
+                                                                palette.success,
+                                                                tr(int_locale, "Installed", "已安装"),
+                                                            )
                                                         } else if item.via_npx_fallback {
-                                                            (palette.warning, "npx fallback")
+                                                            (
+                                                                palette.warning,
+                                                                tr(
+                                                                    int_locale,
+                                                                    "npx fallback",
+                                                                    "npx 回退可用",
+                                                                ),
+                                                            )
                                                         } else {
-                                                            (palette.text_muted, "Not installed")
+                                                            (
+                                                                palette.text_muted,
+                                                                tr(
+                                                                    int_locale,
+                                                                    "Not installed",
+                                                                    "未安装",
+                                                                ),
+                                                            )
                                                         };
                                                         let detail_line = item
                                                             .binary_path
@@ -2259,17 +2384,19 @@ pub fn render_integrations_view(
                                                                     .gap_3()
                                                                     .child(
                                                                         div()
-                                                                            .w(px(28.0))
-                                                                            .h(px(28.0))
+                                                                            .w(px(36.0))
+                                                                            .h(px(36.0))
                                                                             .flex_shrink_0()
                                                                             .rounded_lg()
-                                                                            .bg(palette.bg_row_hover)
+                                                                            .bg(palette.bg_surface)
+                                                                            .border_1()
+                                                                            .border_color(palette.border)
                                                                             .flex()
                                                                             .items_center()
                                                                             .justify_center()
-                                                                            .child(render_brand_icon(
-                                                                                BrandIcon::for_agent_backend(b),
-                                                                                palette.icon(16.0),
+                                                                            .child(render_agent_runtime_icon(
+                                                                                b,
+                                                                                palette.icon(17.5),
                                                                                 palette,
                                                                             )),
                                                                     )
@@ -2328,14 +2455,9 @@ pub fn render_integrations_view(
                                                                                 .id(ElementId::Name(
                                                                                     format!("int-acp-models-{b:?}").into(),
                                                                                 ))
-                                                                                .px_2()
-                                                                                .py_0p5()
-                                                                                .rounded_md()
-                                                                                .bg(palette.bg_surface_elevated)
-                                                                                .border_1()
-                                                                                .border_color(palette.border_subtle)
+                                                                                .px_1()
                                                                                 .text_size(palette.fonts.micro)
-                                                                                .text_color(palette.text_secondary)
+                                                                                .text_color(palette.text_muted)
                                                                                 .child(format!(
                                                                                     "{model_count} {}",
                                                                                     t(int_locale, UiText::AcpModelsReady)
@@ -2345,12 +2467,15 @@ pub fn render_integrations_view(
                                                                     })
                                                                     .when(b != AgentBackend::Native, |r| {
                                                                         r.child(
-                                                                            Button::new(ElementId::Name(
-                                                                                format!("int-acp-reprobe-{b:?}").into(),
-                                                                            ))
-                                                                            .outline()
-                                                                            .xsmall()
-                                                                            .label(t(int_locale, UiText::AcpReprobeModels))
+                                                                            action_button(
+                                                                                ElementId::Name(
+                                                                                    format!("int-acp-reprobe-{b:?}").into(),
+                                                                                ),
+                                                                                t(int_locale, UiText::AcpReprobeModels),
+                                                                                ControlTone::Secondary,
+                                                                                ControlSize::Compact,
+                                                                                palette,
+                                                                            )
                                                                             .on_click(move |_, _, cx| {
                                                                                 st_reprobe.update(cx, |s, cx| {
                                                                                     s.probe_acp_models_for_backend(b, true, cx);
@@ -2367,12 +2492,15 @@ pub fn render_integrations_view(
                                                                             .child(t(int_locale, UiText::AcpActive))
                                                                             .into_any_element()
                                                                     } else {
-                                                                        Button::new(ElementId::Name(
-                                                                            format!("int-acp-use-{b:?}").into(),
-                                                                        ))
-                                                                        .ghost()
-                                                                        .small()
-                                                                        .label(t(int_locale, UiText::AcpUse))
+                                                                        action_button(
+                                                                            ElementId::Name(
+                                                                                format!("int-acp-use-{b:?}").into(),
+                                                                            ),
+                                                                            t(int_locale, UiText::AcpUse),
+                                                                            ControlTone::Ghost,
+                                                                            ControlSize::Compact,
+                                                                            palette,
+                                                                        )
                                                                         .on_click(move |_, _, cx| {
                                                                             st_use.update(cx, |s, cx| {
                                                                                 if s.store.request_agent_backend_switch(b) {
@@ -2395,16 +2523,31 @@ pub fn render_integrations_view(
                                                     .justify_between()
                                                     .items_center()
                                                     .child(flat_section_heading(
-                                                        "Observed Local Tools",
-                                                        Some("Discovered local CLI, Desktop, and Web AI tools observed by qioqiod."),
+                                                        tr(
+                                                            int_locale,
+                                                            "Observed Local Tools",
+                                                            "已观测的本地工具",
+                                                        ),
+                                                        Some(tr(
+                                                            int_locale,
+                                                            "Discovered local CLI, Desktop, and Web AI tools observed by qioqiod.",
+                                                            "qioqiod 自动探测到的本地 CLI、桌面端与 Web AI 工具。",
+                                                        )),
                                                         palette,
                                                     ))
                                                     .child(
-                                                        Button::new("int-agents-refresh")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Refresh")
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "int-agents-refresh",
+                                                            tr(
+                                                                int_locale,
+                                                                "Refresh",
+                                                                "刷新",
+                                                            ),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 st_refresh.update(cx, |s, cx| {
                                                                     s.refresh_gateway_integrations(cx);
                                                                 });
@@ -2421,16 +2564,24 @@ pub fn render_integrations_view(
                                                                 .py_6()
                                                                 .text_size(palette.fs(13.0))
                                                                 .text_color(palette.text_muted)
-                                                                .child("No external agents discovered by qioqiod yet."),
+                                                                .child(tr(
+                                                                    int_locale,
+                                                                    "No external agents discovered by qioqiod yet.",
+                                                                    "qioqiod 暂未发现外部 Agent。",
+                                                                )),
                                                         )
                                                     })
                                                     .children(agents.into_iter().map(|agent| {
                                                         let state_text = if agent.running {
-                                                            "Running"
+                                                            tr(int_locale, "Running", "运行中")
                                                         } else if agent.executable_exists.unwrap_or(false) {
-                                                            "Installed"
+                                                            tr(int_locale, "Installed", "已安装")
                                                         } else {
-                                                            "Config detected"
+                                                            tr(
+                                                                int_locale,
+                                                                "Config detected",
+                                                                "检测到配置",
+                                                            )
                                                         };
                                                         let model_note = agent
                                                             .current_model
@@ -2502,37 +2653,62 @@ pub fn render_integrations_view(
                                             .justify_between()
                                             .items_center()
                                             .child(flat_section_heading(
-                                                "Skills & MCP",
-                                                Some("Local SKILL.md skills ($skill in Composer) and MCP servers governed by qioqiod."),
+                                                tr(int_locale, "Skills & MCP", "技能与 MCP"),
+                                                Some(tr(
+                                                    int_locale,
+                                                    "Local SKILL.md skills ($skill in Composer) and MCP servers governed by qioqiod.",
+                                                    "由 qioqiod 管理的本地 SKILL.md 技能（输入 `$skill` 调用）与 MCP 服务器。",
+                                                )),
                                                 palette,
                                             ))
                                             .child(
                                                 h_flex()
                                                     .gap_2()
                                                     .child(
-                                                        Button::new("int-local-skills-rescan")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Re-scan Local")
-                                                            .on_click(move |_, _, cx| {
-                                                                st_rescan_local.update(cx, |s, cx| {
-                                                                    s.store.refresh_local_skills();
-                                                                    let n = s.store.local_skills.len();
-                                                                    s.store.push_toast(
-                                                                        ToastLevel::Info,
-                                                                        format!("Found {n} local skill(s)"),
-                                                                        None,
-                                                                    );
-                                                                    cx.notify();
-                                                                });
-                                                            }),
+                                                        action_button(
+                                                            "int-local-skills-rescan",
+                                                            tr(
+                                                                int_locale,
+                                                                "Re-scan Local",
+                                                                "重扫本地目录",
+                                                            ),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_rescan_local.update(cx, |s, cx| {
+                                                                s.store.refresh_local_skills();
+                                                                let n = s.store.local_skills.len();
+                                                                s.store.push_toast(
+                                                                    ToastLevel::Info,
+                                                                    match int_locale {
+                                                                        Locale::ZhCn => format!(
+                                                                            "已发现 {n} 个本地技能"
+                                                                        ),
+                                                                        Locale::EnUs => format!(
+                                                                            "Found {n} local skill(s)"
+                                                                        ),
+                                                                    },
+                                                                    None,
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }),
                                                     )
                                                     .child(
-                                                        Button::new("int-caps-scan")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Scan Gateway")
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "int-caps-scan",
+                                                            tr(
+                                                                int_locale,
+                                                                "Scan Gateway",
+                                                                "扫描网关能力",
+                                                            ),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 st_scan.update(cx, |s, cx| {
                                                                     s.scan_gateway_capabilities(cx);
                                                                 });
@@ -2549,10 +2725,16 @@ pub fn render_integrations_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(format!(
-                                                        "Local Workspace Skills ({})",
-                                                        local_skills.len()
-                                                    )),
+                                                    .child(match int_locale {
+                                                        Locale::ZhCn => format!(
+                                                            "本地工作区技能 ({})",
+                                                            local_skills.len()
+                                                        ),
+                                                        Locale::EnUs => format!(
+                                                            "Local Workspace Skills ({})",
+                                                            local_skills.len()
+                                                        ),
+                                                    }),
                                             )
                                             .when(local_skills.is_empty(), |col| {
                                                 col.child(
@@ -2560,7 +2742,11 @@ pub fn render_integrations_view(
                                                         .py_3()
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("No local SKILL.md files detected under workspace `skills/`, `.qioqio/skills/`, or `$QIOQIO_HOME/skills/`."),
+                                                        .child(tr(
+                                                            int_locale,
+                                                            "No local SKILL.md files detected under workspace `skills/`, `.qioqio/skills/`, or `$QIOQIO_HOME/skills/`.",
+                                                            "在工作区 `skills/`、`.qioqio/skills/` 或 `$QIOQIO_HOME/skills/` 下未检测到 SKILL.md 文件。",
+                                                        )),
                                                 )
                                             })
                                             .children(local_skills.into_iter().take(20).map(|sk| {
@@ -2616,12 +2802,19 @@ pub fn render_integrations_view(
                                                             ),
                                                     )
                                                     .child(
-                                                        Button::new(ElementId::Name(
-                                                            format!("int-attach-sk-{}", sk.name).into(),
-                                                        ))
-                                                        .outline()
-                                                        .small()
-                                                        .label("Attach $skill")
+                                                        action_button(
+                                                            ElementId::Name(
+                                                                format!("int-attach-sk-{}", sk.name).into(),
+                                                            ),
+                                                            tr(
+                                                                int_locale,
+                                                                "Attach $skill",
+                                                                "附加 $skill",
+                                                            ),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Compact,
+                                                            palette,
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             let name = sk_name.clone();
                                                             let path = sk_path.clone();
@@ -2634,7 +2827,14 @@ pub fn render_integrations_view(
                                                                 s.store.primary_mode = PrimaryMode::Workspace;
                                                                 s.store.push_toast(
                                                                     ToastLevel::Success,
-                                                                    format!("Attached ${name}"),
+                                                                    match int_locale {
+                                                                        Locale::ZhCn => {
+                                                                            format!("已附加 ${name}")
+                                                                        }
+                                                                        Locale::EnUs => format!(
+                                                                            "Attached ${name}"
+                                                                        ),
+                                                                    },
                                                                     Some(path),
                                                                 );
                                                                 cx.notify();
@@ -2652,7 +2852,16 @@ pub fn render_integrations_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(format!("Gateway Discovered Skills ({})", skills.len())),
+                                                    .child(match int_locale {
+                                                        Locale::ZhCn => format!(
+                                                            "网关发现的技能 ({})",
+                                                            skills.len()
+                                                        ),
+                                                        Locale::EnUs => format!(
+                                                            "Gateway Discovered Skills ({})",
+                                                            skills.len()
+                                                        ),
+                                                    }),
                                             )
                                             .when(skills.is_empty(), |col| {
                                                 col.child(
@@ -2660,7 +2869,11 @@ pub fn render_integrations_view(
                                                         .py_3()
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("No Gateway-indexed skills yet. Click Scan Gateway when qioqiod is running."),
+                                                        .child(tr(
+                                                            int_locale,
+                                                            "No Gateway-indexed skills yet. Click Scan Gateway when qioqiod is running.",
+                                                            "暂未索引到网关技能，请在 qioqiod 运行后点击“扫描网关能力”。",
+                                                        )),
                                                 )
                                             })
                                             .children(skills.into_iter().take(20).map(|sk| {
@@ -2705,7 +2918,14 @@ pub fn render_integrations_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(format!("MCP Servers ({})", mcps.len())),
+                                                    .child(match int_locale {
+                                                        Locale::ZhCn => {
+                                                            format!("MCP 服务器 ({})", mcps.len())
+                                                        }
+                                                        Locale::EnUs => {
+                                                            format!("MCP Servers ({})", mcps.len())
+                                                        }
+                                                    }),
                                             )
                                             .when(mcps.is_empty(), |col| {
                                                 col.child(
@@ -2713,7 +2933,11 @@ pub fn render_integrations_view(
                                                         .py_3()
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("No MCP servers detected."),
+                                                        .child(tr(
+                                                            int_locale,
+                                                            "No MCP servers detected.",
+                                                            "未检测到 MCP 服务器。",
+                                                        )),
                                                 )
                                             })
                                             .children(mcps.into_iter().map(|srv| {
@@ -2757,7 +2981,14 @@ pub fn render_integrations_view(
                                 let gw_endpoint_label = store
                                     .http_client
                                     .gateway_config()
-                                    .map(|ep| format!("Connected to {} · Ready for pairing", ep.base_url));
+                                    .map(|ep| match int_locale {
+                                        Locale::ZhCn => {
+                                            format!("已连接 {} · 等待配对", ep.base_url)
+                                        }
+                                        Locale::EnUs => {
+                                            format!("Connected to {} · Ready for pairing", ep.base_url)
+                                        }
+                                    });
                                 let st_ext_start = app_state.clone();
                                 v_flex()
                                 .gap_4()
@@ -2766,8 +2997,12 @@ pub fn render_integrations_view(
                                         .justify_between()
                                         .items_center()
                                         .child(flat_section_heading(
-                                            "Browser Extension",
-                                            Some("MV3 web AI bridge with explicit user pairing and opt-in workspace disclosure."),
+                                            tr(int_locale, "Browser Extension", "浏览器扩展"),
+                                            Some(tr(
+                                                int_locale,
+                                                "MV3 web AI bridge with explicit user pairing and opt-in workspace disclosure.",
+                                                "支持显式用户配对与按需工作区授权的 MV3 网页 AI 桥接扩展。",
+                                            )),
                                             palette,
                                         ))
                                         .child(
@@ -2775,23 +3010,33 @@ pub fn render_integrations_view(
                                                 .gap_2()
                                                 .when(gw_endpoint_label.is_none(), |row| {
                                                     row.child(
-                                                        Button::new("int-ext-start-gw")
-                                                            .primary()
-                                                            .small()
-                                                            .label("Start qioqiod")
-                                                            .on_click(move |_, _, cx| {
-                                                                st_ext_start.update(cx, |s, cx| {
-                                                                    s.start_or_connect_qioqiod(cx);
-                                                                });
-                                                            }),
+                                                        action_button(
+                                                            "int-ext-start-gw",
+                                                            tr(
+                                                                int_locale,
+                                                                "Start qioqiod",
+                                                                "启动 qioqiod",
+                                                            ),
+                                                            ControlTone::Primary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_ext_start.update(cx, |s, cx| {
+                                                                s.start_or_connect_qioqiod(cx);
+                                                            });
+                                                        }),
                                                     )
                                                 })
                                                 .child(
-                                                    Button::new("int-ext-refresh")
-                                                        .outline()
-                                                        .small()
-                                                        .label("Refresh")
-                                                        .on_click(move |_, _, cx| {
+                                                    action_button(
+                                                        "int-ext-refresh",
+                                                        tr(int_locale, "Refresh", "刷新"),
+                                                        ControlTone::Secondary,
+                                                        ControlSize::Default,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
                                                             st_refresh.update(cx, |s, cx| {
                                                                 s.refresh_gateway_integrations(cx);
                                                             });
@@ -2808,7 +3053,12 @@ pub fn render_integrations_view(
                                             palette.text_muted
                                         })
                                         .child(gw_endpoint_label.unwrap_or_else(|| {
-                                            "qioqiod is not connected. Start qioqiod before pairing the Chrome extension.".to_owned()
+                                            tr(
+                                                int_locale,
+                                                "qioqiod is not connected. Start qioqiod before pairing the Chrome extension.",
+                                                "qioqiod 尚未连接，请先启动 qioqiod 再配对 Chrome 扩展。",
+                                            )
+                                            .to_owned()
                                         })),
                                 )
                                 .child(
@@ -2821,7 +3071,11 @@ pub fn render_integrations_view(
                                                     .py_6()
                                                     .text_size(palette.fs(13.0))
                                                     .text_color(palette.text_muted)
-                                                    .child("No pending browser extension pairing requests. Start pairing from the QioQio Chrome extension to approve here."),
+                                                    .child(tr(
+                                                        int_locale,
+                                                        "No pending browser extension pairing requests. Start pairing from the QioQio Chrome extension to approve here.",
+                                                        "暂无待审批的浏览器扩展配对请求。在 QioQio Chrome 扩展中发起配对后可在此批准。",
+                                                    )),
                                             )
                                         })
                                         .children(pairs.into_iter().map(|sess| {
@@ -2859,12 +3113,19 @@ pub fn render_integrations_view(
                                                     h_flex()
                                                         .gap_2()
                                                         .child(
-                                                            Button::new(ElementId::Name(
-                                                                format!("ext-ok-{}", sess.pair_id).into(),
-                                                            ))
-                                                            .primary()
-                                                            .small()
-                                                            .label("Approve")
+                                                            action_button(
+                                                                ElementId::Name(
+                                                                    format!("ext-ok-{}", sess.pair_id).into(),
+                                                                ),
+                                                                tr(
+                                                                    int_locale,
+                                                                    "Approve",
+                                                                    "批准",
+                                                                ),
+                                                                ControlTone::Primary,
+                                                                ControlSize::Compact,
+                                                                palette,
+                                                            )
                                                             .on_click(move |_, _, cx| {
                                                                 let id = pid_ok.clone();
                                                                 st_ok.update(cx, |s, cx| {
@@ -2873,12 +3134,19 @@ pub fn render_integrations_view(
                                                             }),
                                                         )
                                                         .child(
-                                                            Button::new(ElementId::Name(
-                                                                format!("ext-no-{}", sess.pair_id).into(),
-                                                            ))
-                                                            .danger()
-                                                            .small()
-                                                            .label("Reject")
+                                                            action_button(
+                                                                ElementId::Name(
+                                                                    format!("ext-no-{}", sess.pair_id).into(),
+                                                                ),
+                                                                tr(
+                                                                    int_locale,
+                                                                    "Reject",
+                                                                    "拒绝",
+                                                                ),
+                                                                ControlTone::Danger,
+                                                                ControlSize::Compact,
+                                                                palette,
+                                                            )
                                                             .on_click(move |_, _, cx| {
                                                                 let id = pid_no.clone();
                                                                 st_no.update(cx, |s, cx| {
@@ -2894,8 +3162,12 @@ pub fn render_integrations_view(
                             IntegrationsTab::Endpoints => v_flex()
                                 .gap_5()
                                 .child(flat_section_heading(
-                                    "Endpoints & Bypass",
-                                    Some("Registered LLM endpoint allowlist and passthrough bypass domains."),
+                                    tr(int_locale, "Endpoints & Bypass", "端点与直连绕过"),
+                                    Some(tr(
+                                        int_locale,
+                                        "Registered LLM endpoint allowlist and passthrough bypass domains.",
+                                        "已注册的模型端点白名单与直连透传绕过域名。",
+                                    )),
                                     palette,
                                 ))
                                 .child(
@@ -2907,10 +3179,16 @@ pub fn render_integrations_view(
                                                 .text_size(palette.fs(13.0))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(palette.text_primary)
-                                                .child(format!(
-                                                    "LLM Endpoints ({})",
-                                                    endpoints.len()
-                                                )),
+                                                .child(match int_locale {
+                                                    Locale::ZhCn => format!(
+                                                        "LLM 端点 ({})",
+                                                        endpoints.len()
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "LLM Endpoints ({})",
+                                                        endpoints.len()
+                                                    ),
+                                                }),
                                         )
                                         .when(endpoints.is_empty(), |col| {
                                             col.child(
@@ -2918,7 +3196,11 @@ pub fn render_integrations_view(
                                                     .py_3()
                                                     .text_size(palette.fs(12.5))
                                                     .text_color(palette.text_muted)
-                                                    .child("No endpoints loaded from qioqiod."),
+                                                    .child(tr(
+                                                        int_locale,
+                                                        "No endpoints loaded from qioqiod.",
+                                                        "尚未从 qioqiod 加载端点。",
+                                                    )),
                                             )
                                         })
                                         .children(endpoints.into_iter().take(20).map(|ep| {
@@ -2980,9 +3262,17 @@ pub fn render_integrations_view(
                                                     let hc = hosts_copy.clone();
                                                     menu.item(
                                                         PopupMenuItem::new(if enabled {
-                                                            "Disable endpoint"
+                                                            tr(
+                                                                int_locale,
+                                                                "Disable endpoint",
+                                                                "停用端点",
+                                                            )
                                                         } else {
-                                                            "Enable endpoint"
+                                                            tr(
+                                                                int_locale,
+                                                                "Enable endpoint",
+                                                                "启用端点",
+                                                            )
                                                         })
                                                         .on_click(move |_, _, cx| {
                                                             let id = id_t.clone();
@@ -2994,7 +3284,11 @@ pub fn render_integrations_view(
                                                         }),
                                                     )
                                                     .item(
-                                                        PopupMenuItem::new("Copy hosts")
+                                                        PopupMenuItem::new(tr(
+                                                            int_locale,
+                                                            "Copy hosts",
+                                                            "复制域名列表",
+                                                        ))
                                                             .icon(Icon::new(LucideIcon::Copy))
                                                             .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
@@ -3005,7 +3299,11 @@ pub fn render_integrations_view(
                                                                 st_c.update(cx, |s, cx| {
                                                                     s.store.push_toast(
                                                                         ToastLevel::Info,
-                                                                        "Copied endpoint hosts",
+                                                                        tr(
+                                                                            int_locale,
+                                                                            "Copied endpoint hosts",
+                                                                            "已复制端点域名",
+                                                                        ),
                                                                         None,
                                                                     );
                                                                     cx.notify();
@@ -3014,7 +3312,11 @@ pub fn render_integrations_view(
                                                     )
                                                     .separator()
                                                     .item(
-                                                        PopupMenuItem::new("Delete custom endpoint")
+                                                        PopupMenuItem::new(tr(
+                                                            int_locale,
+                                                            "Delete custom endpoint",
+                                                            "删除自定义端点",
+                                                        ))
                                                             .icon(Icon::new(LucideIcon::Trash))
                                                             .on_click(move |_, _, cx| {
                                                                 let id = id_d.clone();
@@ -3043,10 +3345,16 @@ pub fn render_integrations_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(format!(
-                                                        "Global Bypass Hosts ({})",
-                                                        snap.global.len()
-                                                    )),
+                                                    .child(match int_locale {
+                                                        Locale::ZhCn => format!(
+                                                            "全局绕过主机 ({})",
+                                                            snap.global.len()
+                                                        ),
+                                                        Locale::EnUs => format!(
+                                                            "Global Bypass Hosts ({})",
+                                                            snap.global.len()
+                                                        ),
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -3056,7 +3364,12 @@ pub fn render_integrations_view(
                                                     .text_size(palette.fs(12.5))
                                                     .text_color(palette.text_secondary)
                                                     .child(if snap.global.is_empty() {
-                                                        "No global bypass hosts configured.".to_owned()
+                                                        tr(
+                                                            int_locale,
+                                                            "No global bypass hosts configured.",
+                                                            "未配置全局绕过主机。",
+                                                        )
+                                                        .to_owned()
                                                     } else {
                                                         snap.global.join(" · ")
                                                     }),
@@ -3093,18 +3406,28 @@ pub fn render_integrations_view(
                                                                 .text_size(palette.fs(11.5))
                                                                 .text_color(palette.text_muted)
                                                                 .child(if br.enabled {
-                                                                    "Active"
+                                                                    tr(
+                                                                        int_locale,
+                                                                        "Active",
+                                                                        "已启用",
+                                                                    )
                                                                 } else {
-                                                                    "Disabled"
+                                                                    tr(
+                                                                        int_locale,
+                                                                        "Disabled",
+                                                                        "已停用",
+                                                                    )
                                                                 }),
                                                         )
                                                         .context_menu(move |menu, _, _| {
                                                             let st_rm = st_b.clone();
                                                             let id_rm = bid.clone();
                                                             menu.item(
-                                                                PopupMenuItem::new(
+                                                                PopupMenuItem::new(tr(
+                                                                    int_locale,
                                                                     "Remove bypass rule",
-                                                                )
+                                                                    "移除绕过规则",
+                                                                ))
                                                                 .icon(Icon::new(LucideIcon::Trash))
                                                                 .on_click(move |_, _, cx| {
                                                                     let id = id_rm.clone();
@@ -3122,8 +3445,7 @@ pub fn render_integrations_view(
                                 })
                                 .into_any_element(),
                         }),
-                ),
-        )
+                )
 }
 
 /// Primary `Settings` surface (pinned at bottom of Left Rail).
@@ -3153,9 +3475,9 @@ pub fn render_settings_view(
     let db_label = store.db.path_label();
 
     let st_nav = app_state.clone();
-    let st_sys = app_state.clone();
-    let st_cream = app_state.clone();
-    let st_mid = app_state.clone();
+    let st_light = app_state.clone();
+    let st_night = app_state.clone();
+    let st_qio = app_state.clone();
     let st_density = app_state.clone();
     let st_cp = app_state.clone();
     let st_dev_tools = app_state.clone();
@@ -3165,6 +3487,9 @@ pub fn render_settings_view(
     let st_offline_rec = app_state.clone();
     let st_restart_svc = app_state.clone();
     let st_diag = app_state.clone();
+    let mono_fonts = available_mono_fonts(cx);
+    let projects_snapshot = store.projects.clone();
+    let threads_snapshot = store.threads.clone();
 
     let locale = store.active_locale();
     let subnav_items: Vec<(SettingsTab, &'static str)> = SettingsTab::ALL
@@ -3172,125 +3497,236 @@ pub fn render_settings_view(
         .map(|tab| (tab, tab.label_for(locale)))
         .collect();
 
-    h_flex()
+    v_flex()
         .flex_1()
-        .min_h_0()
         .min_w_0()
+        .min_h_0()
         .h_full()
-        .overflow_hidden()
-        .items_stretch()
-        .child(render_subnav_column(
-            app_state,
-            locale,
-            PrimaryMode::Settings,
-            t(locale, UiText::ModeSettings),
-            &subnav_items,
-            active_tab,
-            palette,
-            move |tab, cx| {
-                st_nav.update(cx, |s, cx| {
-                    s.store.settings_tab = tab;
-                    if tab == SettingsTab::Environment {
-                        s.refresh_env_self_check(cx);
-                    }
-                    if matches!(tab, SettingsTab::Gateway | SettingsTab::Models | SettingsTab::StorageToml)
-                        && s.store.http_client.gateway_config().is_some()
-                    {
-                        s.refresh_gateway_control(cx);
-                    }
-                    cx.notify();
-                });
-            },
-        ))
+        .px_10()
+        .py_8()
+        .overflow_y_scrollbar()
+        .id("settings-main-scroll")
         .child(
             v_flex()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .px_8()
-                .py_6()
-                .overflow_y_scrollbar()
-                .id("settings-main-scroll")
-                .child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(780.0))
-                        .gap_6()
-                        .child(match active_tab {
-                            SettingsTab::General | SettingsTab::Appearance => v_flex()
-                                .gap_6()
-                                .child(flat_section_heading(
-                                    t(locale, UiText::SettingsGeneralTitle),
-                                    Some(t(locale, UiText::SettingsGeneralSub)),
-                                    palette,
-                                ))
-                                // Theme picker: System / Studio Light / Obsidian Dark
-                                .child(
+                .w_full()
+                .max_w(px(940.0))
+                .mx_auto()
+                .gap_6()
+                .child(render_page_subtabs(
+                    t(locale, UiText::ModeSettings),
+                    &subnav_items,
+                    active_tab,
+                    palette,
+                    move |tab, cx| {
+                        st_nav.update(cx, |s, cx| {
+                            s.store.settings_tab = tab;
+                            if tab == SettingsTab::Environment {
+                                s.refresh_env_self_check(cx);
+                            }
+                            if matches!(tab, SettingsTab::Gateway | SettingsTab::Models | SettingsTab::StorageToml)
+                                && s.store.http_client.gateway_config().is_some()
+                            {
+                                s.refresh_gateway_control(cx);
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(match active_tab {
+                    SettingsTab::General | SettingsTab::Appearance => {
+                        let theme_family = cfg.theme_mode.family();
+                        let next_qio_pref = match cfg.theme_mode {
+                            ThemePreference::QioQioCream
+                            | ThemePreference::QioQioMidnight
+                            | ThemePreference::System => cfg.theme_mode,
+                            ThemePreference::Light => ThemePreference::QioQioCream,
+                            ThemePreference::Dark => ThemePreference::QioQioMidnight,
+                        };
+                        v_flex()
+                            .gap_6()
+                            .child(flat_section_heading(
+                                t(locale, UiText::SettingsGeneralTitle),
+                                Some(t(locale, UiText::SettingsGeneralSub)),
+                                palette,
+                            ))
+                            // 3-Family Theme Grid: Light / Night / QioQio Signature
+                            .child(
+                                v_flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.sm)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(t(locale, UiText::SettingsThemeSectionTitle)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_stretch()
+                                            .gap_3()
+                                            .child(theme_option(
+                                                "light",
+                                                t(locale, UiText::SettingsThemeClassicLight),
+                                                rgb(0xFFFFFF).into(),
+                                                rgb(0xF5F5F5).into(),
+                                                rgb(0x202124).into(),
+                                                rgb(0xDADCE0).into(),
+                                                theme_family == ThemeFamily::Light,
+                                                palette,
+                                                move |cx| {
+                                                    st_light.update(cx, |s, cx| {
+                                                        s.store.set_theme_mode(ThemePreference::Light);
+                                                        cx.notify();
+                                                    });
+                                                    apply_t3_theme_resolved(
+                                                        ThemePreference::Light.resolve(system_is_dark),
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(theme_option(
+                                                "night",
+                                                t(locale, UiText::SettingsThemeClassicNight),
+                                                rgb(0x08090A).into(),
+                                                rgb(0x101112).into(),
+                                                rgb(0xE4E5E8).into(),
+                                                rgb(0x353638).into(),
+                                                theme_family == ThemeFamily::Night,
+                                                palette,
+                                                move |cx| {
+                                                    st_night.update(cx, |s, cx| {
+                                                        s.store.set_theme_mode(ThemePreference::Dark);
+                                                        cx.notify();
+                                                    });
+                                                    apply_t3_theme_resolved(
+                                                        ThemePreference::Dark.resolve(system_is_dark),
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(theme_option(
+                                                "qioqio",
+                                                t(locale, UiText::SettingsThemeQioQio),
+                                                rgb(0xFAF7F2).into(),
+                                                rgb(0xF1ECE5).into(),
+                                                rgb(0x326DA0).into(),
+                                                rgb(0xDCD3C9).into(),
+                                                theme_family == ThemeFamily::QioQio,
+                                                palette,
+                                                move |cx| {
+                                                    st_qio.update(cx, |s, cx| {
+                                                        s.store.set_theme_mode(next_qio_pref);
+                                                        cx.notify();
+                                                    });
+                                                    apply_t3_theme_resolved(
+                                                        next_qio_pref.resolve(system_is_dark),
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    ),
+                            )
+                            // Conditional QioQio Brand Appearance Variant (Cream / Midnight / Follow System)
+                            .when(theme_family == ThemeFamily::QioQio, |col| {
+                                col.child(
                                     h_flex()
                                         .w_full()
-                                        .min_w_0()
-                                        .items_stretch()
-                                        .gap_3()
-                                        .child(theme_option(
-                                            "system",
-                                            t(locale, UiText::SettingsThemeSystem),
-                                            t(locale, UiText::SettingsThemeSystemDesc),
-                                            if system_is_dark {
-                                                rgb(0x121215).into()
-                                            } else {
-                                                rgb(0xFFFFFF).into()
-                                            },
-                                            palette.accent,
-                                            cfg.theme_mode == ThemePreference::System,
-                                            palette,
-                                            move |cx| {
-                                                st_sys.update(cx, |s, cx| {
-                                                    s.store.set_theme_mode(ThemePreference::System);
-                                                    cx.notify();
-                                                });
-                                                apply_t3_theme_resolved(system_is_dark, cx);
-                                            },
-                                        ))
-                                        .child(theme_option(
-                                            "light",
-                                            t(locale, UiText::SettingsThemeCream),
-                                            t(locale, UiText::SettingsThemeCreamDesc),
-                                            rgb(0xFFFFFF).into(),
-                                            rgb(0x2563EB).into(),
-                                            cfg.theme_mode == ThemePreference::Light,
-                                            palette,
-                                            move |cx| {
-                                                st_cream.update(cx, |s, cx| {
-                                                    s.store.set_theme_mode(ThemePreference::Light);
-                                                    cx.notify();
-                                                });
-                                                apply_t3_theme_resolved(false, cx);
-                                            },
-                                        ))
-                                        .child(theme_option(
-                                            "dark",
-                                            t(locale, UiText::SettingsThemeMidnight),
-                                            t(locale, UiText::SettingsThemeMidnightDesc),
-                                            rgb(0x121215).into(),
-                                            rgb(0x5EA2F8).into(),
-                                            cfg.theme_mode == ThemePreference::Dark,
-                                            palette,
-                                            move |cx| {
-                                                st_mid.update(cx, |s, cx| {
-                                                    s.store.set_theme_mode(ThemePreference::Dark);
-                                                    cx.notify();
-                                                });
-                                                apply_t3_theme_resolved(true, cx);
-                                            },
-                                        )),
+                                        .py_3p5()
+                                        .gap_4()
+                                        .justify_between()
+                                        .items_center()
+                                        .border_b_1()
+                                        .border_color(palette.border_subtle)
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(13.5))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(palette.text_primary)
+                                                        .child(t(locale, UiText::SettingsBrandVariantLabel)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(12.0))
+                                                        .text_color(palette.text_muted)
+                                                        .child(t(locale, UiText::SettingsBrandVariantDesc)),
+                                                ),
+                                        )
+                                        .child({
+                                            let selected_idx = match cfg.theme_mode {
+                                                ThemePreference::QioQioCream => 0,
+                                                ThemePreference::QioQioMidnight => 1,
+                                                _ => 2,
+                                            };
+                                            let st_seg = app_state.clone();
+                                            segmented_control(
+                                                "set-theme-variant-seg",
+                                                vec![
+                                                    SegmentedOption {
+                                                        id: ElementId::Name("set-theme-variant-cream".into()),
+                                                        label: "Cream".into(),
+                                                        icon: None,
+                                                    },
+                                                    SegmentedOption {
+                                                        id: ElementId::Name("set-theme-variant-midnight".into()),
+                                                        label: "Midnight".into(),
+                                                        icon: None,
+                                                    },
+                                                    SegmentedOption {
+                                                        id: ElementId::Name("set-theme-variant-system".into()),
+                                                        label: t(locale, UiText::SettingsThemeSystem).into(),
+                                                        icon: None,
+                                                    },
+                                                ],
+                                                selected_idx,
+                                                ControlSize::Default,
+                                                palette,
+                                                move |idx, _, cx| {
+                                                    let next_pref = match idx {
+                                                        0 => ThemePreference::QioQioCream,
+                                                        1 => ThemePreference::QioQioMidnight,
+                                                        _ => ThemePreference::System,
+                                                    };
+                                                    st_seg.update(cx, |s, cx| {
+                                                        s.store.set_theme_mode(next_pref);
+                                                        cx.notify();
+                                                    });
+                                                    apply_t3_theme_resolved(
+                                                        next_pref.resolve(system_is_dark),
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                        }),
                                 )
-                                .child(
-                                    settings_group_card(palette)
-                                        // Language switcher row (System / English / 简体中文 — extensible)
+                            })
+                            .child(
+                                settings_group_card(palette)
+                                        // Language switcher row (System / English / 简体中文 — extensible Select dropdown)
                                         .child({
                                             let current_lang = cfg.language;
                                             let sys_resolved = LanguagePreference::System.resolve();
+                                            let lang_label = move |pref: LanguagePreference| -> String {
+                                                match pref {
+                                                    LanguagePreference::System => format!(
+                                                        "{} ({})",
+                                                        t(locale, UiText::SettingsLanguageSystem),
+                                                        sys_resolved.native_name()
+                                                    ),
+                                                    LanguagePreference::EnUs => "English".to_owned(),
+                                                    LanguagePreference::ZhCn => "简体中文".to_owned(),
+                                                }
+                                            };
+                                            let current_lang_label = lang_label(current_lang);
+                                            let st_lang_pop = app_state.clone();
+                                            let pal_lang = *palette;
+
                                             h_flex()
                                                 .id("set-language-row")
                                                 .w_full()
@@ -3321,44 +3757,61 @@ pub fn render_settings_view(
                                                         ),
                                                 )
                                                 .child(
-                                                    h_flex()
-                                                        .flex_wrap()
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .flex_shrink_0()
-                                                        .children(LanguagePreference::ALL.iter().map(|&pref| {
-                                                            let active = current_lang == pref;
-                                                            let st_l = app_state.clone();
-                                                            let lbl = match pref {
-                                                                LanguagePreference::System => format!(
-                                                                    "{} ({})",
-                                                                    t(locale, UiText::SettingsLanguageSystem),
-                                                                    sys_resolved.native_name()
-                                                                ),
-                                                                LanguagePreference::EnUs => "English".to_owned(),
-                                                                LanguagePreference::ZhCn => "简体中文".to_owned(),
-                                                            };
-                                                            Button::new(ElementId::Name(
-                                                                format!("set-lang-{}", pref.id_slug()).into(),
-                                                            ))
-                                                            .small()
-                                                            .outline()
-                                                            .when(active, |b| b.bg(palette.bg_row_active))
-                                                            .label(lbl)
-                                                            .on_click(move |_, _, cx| {
-                                                                st_l.update(cx, |s, cx| {
-                                                                    s.store.set_language(pref);
-                                                                    cx.notify();
-                                                                });
-                                                            })
-                                                        })),
+                                                    Popover::new("set-lang-popover")
+                                                        .anchor(Anchor::BottomRight)
+                                                        .offset(px(4.0))
+                                                        .p_0()
+                                                        .overflow_hidden()
+                                                        .trigger(select_trigger(
+                                                            "set-lang-btn",
+                                                            Some(
+                                                                Icon::new(LucideIcon::Globe)
+                                                                    .size(palette.controls.icon_sm)
+                                                                    .text_color(palette.text_secondary)
+                                                                    .into_any_element(),
+                                                            ),
+                                                            current_lang_label,
+                                                            px(210.0),
+                                                            palette,
+                                                        ))
+                                                        .content(move |_, _, cx| {
+                                                            let pop = cx.entity();
+                                                            v_flex()
+                                                                .w(px(220.0))
+                                                                .bg(pal_lang.bg_surface_elevated)
+                                                                .p_1()
+                                                                .gap_0p5()
+                                                                .children(LanguagePreference::ALL.iter().copied().map(|pref| {
+                                                                    let pop_row = pop.clone();
+                                                                    let st_l = st_lang_pop.clone();
+                                                                    let active = current_lang == pref;
+                                                                    select_menu_row(
+                                                                        ElementId::Name(
+                                                                            format!("set-lang-{}", pref.id_slug()).into(),
+                                                                        ),
+                                                                        None,
+                                                                        lang_label(pref),
+                                                                        None,
+                                                                        active,
+                                                                        None,
+                                                                        &pal_lang,
+                                                                        move |window, cx| {
+                                                                            st_l.update(cx, |s, cx| {
+                                                                                s.store.set_language(pref);
+                                                                                cx.notify();
+                                                                            });
+                                                                            pop_row.update(cx, |p, cx| p.dismiss(window, cx));
+                                                                        },
+                                                                    )
+                                                                }))
+                                                        }),
                                                 )
                                                 .test_support()
                                         })
                                         .child({
                                             let current_font = cfg.clamped_ui_font_size();
-                                            let presets =
-                                                crate::infra::config::UI_FONT_SIZE_PRESETS;
+                                            let can_dec = current_font > UI_FONT_SIZE_MIN + 0.01;
+                                            let can_inc = current_font < UI_FONT_SIZE_MAX - 0.01;
                                             let st_dec = app_state.clone();
                                             let st_inc = app_state.clone();
                                             h_flex()
@@ -3366,8 +3819,6 @@ pub fn render_settings_view(
                                                 .gap_4()
                                                 .justify_between()
                                                 .items_center()
-                                                .border_b_1()
-                                                .border_color(palette.border_subtle)
                                                 .child(
                                                     v_flex()
                                                         .flex_1()
@@ -3387,69 +3838,376 @@ pub fn render_settings_view(
                                                                 .child(t(locale, UiText::SettingsFontSizeDesc)),
                                                         ),
                                                 )
+                                                .child(numeric_stepper(
+                                                    "set-font",
+                                                    format!("{current_font:.0} px"),
+                                                    can_dec,
+                                                    can_inc,
+                                                    palette,
+                                                    move |_, cx| {
+                                                        st_dec.update(cx, |s, cx| {
+                                                            let next = (s.store.config.clamped_ui_font_size() - 1.0)
+                                                                .round()
+                                                                .clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX);
+                                                            s.store.set_ui_font_size(next);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                    move |_, cx| {
+                                                        st_inc.update(cx, |s, cx| {
+                                                            let next = (s.store.config.clamped_ui_font_size() + 1.0)
+                                                                .round()
+                                                                .clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX);
+                                                            s.store.set_ui_font_size(next);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ))
+                                        }),
+                                )
+                                .child(flat_section_heading(
+                                    t(locale, UiText::SettingsCodeSectionTitle),
+                                    Some(t(locale, UiText::SettingsCodeThemeDesc)),
+                                    palette,
+                                ))
+                                .child({
+                                    let code_pref = cfg.code_theme;
+                                    let resolved_code = code_pref.resolve(palette.theme);
+                                    let active_theme_pal = resolved_code.palette();
+                                    let theme_btn_label = if code_pref == CodeThemePreference::Auto {
+                                        format!(
+                                            "{} · {}",
+                                            t(locale, UiText::SettingsCodeThemeAuto),
+                                            resolved_code.display_name()
+                                        )
+                                    } else {
+                                        resolved_code.display_name().to_owned()
+                                    };
+                                    let current_mono = cfg.code_font_family.clone();
+                                    let resolved_mono = resolve_mono_font_family(
+                                        current_mono.as_deref(),
+                                        cx,
+                                    );
+                                    let font_btn_label = if current_mono.is_none() {
+                                        format!(
+                                            "{} · {}",
+                                            tr(locale, "Auto", "自动"),
+                                            resolved_mono
+                                        )
+                                    } else {
+                                        resolved_mono.to_owned()
+                                    };
+                                    let current_code_size = cfg.clamped_code_font_size();
+                                    let st_ct = app_state.clone();
+                                    let st_cf = app_state.clone();
+                                    let pal_ct = *palette;
+                                    let pal_cf = *palette;
+                                    let fonts_for_pop = mono_fonts.clone();
+                                    let preview_highlighter = SyntaxHighlighter::new();
+
+                                    settings_group_card(palette)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .py_3p5()
+                                                .gap_4()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
                                                 .child(
-                                                    h_flex()
-                                                        .flex_wrap()
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .flex_shrink_0()
-                                                        .children(presets.iter().map(|&(lbl, sz)| {
-                                                            let active = (current_font - sz).abs() < 0.25;
-                                                            let st_p = app_state.clone();
-                                                            Button::new(ElementId::Name(
-                                                                format!("set-font-preset-{lbl}").into(),
-                                                            ))
-                                                            .small()
-                                                            .outline()
-                                                            .when(active, |b| b.bg(palette.bg_row_active))
-                                                            .label(lbl)
-                                                            .on_click(move |_, _, cx| {
-                                                                st_p.update(cx, |s, cx| {
-                                                                    s.store.set_ui_font_size(sz);
-                                                                    cx.notify();
-                                                                });
-                                                            })
-                                                        }))
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
                                                         .child(
-                                                            Button::new("set-font-dec")
-                                                                .ghost()
-                                                                .small()
-                                                                .label("−")
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_dec.update(cx, |s, cx| {
-                                                                        let next = s.store.config.clamped_ui_font_size() - 0.5;
-                                                                        s.store.set_ui_font_size(next);
-                                                                        cx.notify();
-                                                                    });
-                                                                }),
+                                                            div()
+                                                                .text_size(palette.fs(13.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(t(locale, UiText::SettingsCodeThemeLabel)),
                                                         )
                                                         .child(
                                                             div()
-                                                                .min_w(px(44.0))
-                                                                .text_center()
-                                                                .text_size(palette.fs(12.5))
-                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                .text_color(palette.text_primary)
-                                                                .child(format!("{current_font:.1}px")),
-                                                        )
-                                                        .child(
-                                                            Button::new("set-font-inc")
-                                                                .ghost()
-                                                                .small()
-                                                                .label("+")
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_inc.update(cx, |s, cx| {
-                                                                        let next = s.store.config.clamped_ui_font_size() + 0.5;
-                                                                        s.store.set_ui_font_size(next);
-                                                                        cx.notify();
-                                                                    });
-                                                                }),
+                                                                .text_size(palette.fs(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(t(locale, UiText::SettingsCodeThemeDesc)),
                                                         ),
                                                 )
+                                                .child(
+                                                    Popover::new("set-code-theme-popover")
+                                                        .anchor(Anchor::BottomRight)
+                                                        .offset(px(4.0))
+                                                        .p_0()
+                                                        .overflow_hidden()
+                                                        .trigger(select_trigger(
+                                                            "set-code-theme-btn",
+                                                            Some(code_theme_mini_swatch(
+                                                                active_theme_pal,
+                                                                palette.border,
+                                                            )),
+                                                            theme_btn_label,
+                                                            px(228.0),
+                                                            palette,
+                                                        ))
+                                                        .content(move |_, _, cx| {
+                                                            let pop = cx.entity();
+                                                            v_flex()
+                                                                .id("set-code-theme-scroll")
+                                                                .w(px(276.0))
+                                                                .max_h(px(340.0))
+                                                                .overflow_y_scrollbar()
+                                                                .bg(pal_ct.bg_surface_elevated)
+                                                                .p_1()
+                                                                .gap_0p5()
+                                                                .children(CodeThemePreference::ALL.iter().copied().map(
+                                                                    |pref| {
+                                                                        let pop_row = pop.clone();
+                                                                        let st_row = st_ct.clone();
+                                                                        let selected = code_pref == pref;
+                                                                        let resolved = pref.resolve(pal_ct.theme);
+                                                                        let swatch_pal = resolved.palette();
+                                                                        let title = if pref == CodeThemePreference::Auto {
+                                                                            format!(
+                                                                                "{} ({})",
+                                                                                t(locale, UiText::SettingsCodeThemeAuto),
+                                                                                resolved.display_name()
+                                                                            )
+                                                                        } else {
+                                                                            pref.label_en().to_owned()
+                                                                        };
+                                                                        select_menu_row(
+                                                                            ElementId::Name(
+                                                                                format!("set-code-theme-{}", pref.id_slug()).into(),
+                                                                            ),
+                                                                            Some(code_theme_mini_swatch(
+                                                                                swatch_pal,
+                                                                                pal_ct.border,
+                                                                            )),
+                                                                            title,
+                                                                            None,
+                                                                            selected,
+                                                                            None,
+                                                                            &pal_ct,
+                                                                            move |window, cx| {
+                                                                                st_row.update(cx, |s, cx| {
+                                                                                    s.store.set_code_theme(pref);
+                                                                                    cx.notify();
+                                                                                });
+                                                                                pop_row.update(cx, |p, cx| p.dismiss(window, cx));
+                                                                            },
+                                                                        )
+                                                                    },
+                                                                ))
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .py_3p5()
+                                                .gap_4()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(13.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(t(locale, UiText::SettingsCodeFontLabel)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(tr(
+                                                                    locale,
+                                                                    "Applied to code blocks, diffs, file preview, inline code, and terminal.",
+                                                                    "作用于代码块、代码差异、文件预览、行内代码与内置终端。",
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Popover::new("set-code-font-popover")
+                                                        .anchor(Anchor::BottomRight)
+                                                        .offset(px(4.0))
+                                                        .p_0()
+                                                        .overflow_hidden()
+                                                        .trigger(select_trigger(
+                                                            "set-code-font-btn",
+                                                            None,
+                                                            font_btn_label,
+                                                            px(228.0),
+                                                            palette,
+                                                        ))
+                                                        .content(move |_, _, cx| {
+                                                            let pop = cx.entity();
+                                                            let is_auto = current_mono.is_none();
+                                                            let pop_auto = pop.clone();
+                                                            let st_auto = st_cf.clone();
+                                                            v_flex()
+                                                                .w(px(236.0))
+                                                                .bg(pal_cf.bg_surface_elevated)
+                                                                .p_1()
+                                                                .gap_0p5()
+                                                                .child(select_menu_row(
+                                                                    "set-code-font-auto",
+                                                                    None,
+                                                                    tr(
+                                                                        locale,
+                                                                        "Auto (System Mono)",
+                                                                        "自动（系统等宽字体）",
+                                                                    ),
+                                                                    None,
+                                                                    is_auto,
+                                                                    None,
+                                                                    &pal_cf,
+                                                                    move |window, cx| {
+                                                                        st_auto.update(cx, |s, cx| {
+                                                                            s.store.set_code_font_family(None);
+                                                                            cx.notify();
+                                                                        });
+                                                                        pop_auto.update(cx, |p, cx| p.dismiss(window, cx));
+                                                                    },
+                                                                ))
+                                                                .children(fonts_for_pop.iter().enumerate().map(|(i, &font_name)| {
+                                                                    let pop_f = pop.clone();
+                                                                    let st_f = st_cf.clone();
+                                                                    let selected = current_mono.as_deref() == Some(font_name);
+                                                                    select_menu_row(
+                                                                        ElementId::Name(format!("set-code-font-{i}").into()),
+                                                                        None,
+                                                                        font_name,
+                                                                        None,
+                                                                        selected,
+                                                                        Some(font_name),
+                                                                        &pal_cf,
+                                                                        move |window, cx| {
+                                                                            st_f.update(cx, |s, cx| {
+                                                                                s.store.set_code_font_family(Some(font_name.to_owned()));
+                                                                                cx.notify();
+                                                                            });
+                                                                            pop_f.update(cx, |p, cx| p.dismiss(window, cx));
+                                                                        },
+                                                                    )
+                                                                }))
+                                                        }),
+                                                ),
+                                        )
+                                        .child({
+                                            let st_cdec = app_state.clone();
+                                            let st_cinc = app_state.clone();
+                                            let can_dec = current_code_size > CODE_FONT_SIZE_MIN + 0.01;
+                                            let can_inc = current_code_size < CODE_FONT_SIZE_MAX - 0.01;
+                                            h_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .py_3p5()
+                                                .gap_4()
+                                                .justify_between()
+                                                .items_center()
+                                                .border_b_1()
+                                                .border_color(palette.border_subtle)
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(13.5))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(t(locale, UiText::SettingsCodeFontSizeLabel)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(12.0))
+                                                                .text_color(palette.text_muted)
+                                                                .child(tr(
+                                                                    locale,
+                                                                    "Adjust monospace size for code blocks and diffs.",
+                                                                    "调整代码块与差异视图的等宽字号。",
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(numeric_stepper(
+                                                    "set-code-size",
+                                                    format!("{current_code_size:.0} px"),
+                                                    can_dec,
+                                                    can_inc,
+                                                    palette,
+                                                    move |_, cx| {
+                                                        st_cdec.update(cx, |s, cx| {
+                                                            let next = (s.store.config.clamped_code_font_size() - 1.0)
+                                                                .round()
+                                                                .clamp(CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX);
+                                                            s.store.set_code_font_size(next);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                    move |_, cx| {
+                                                        st_cinc.update(cx, |s, cx| {
+                                                            let next = (s.store.config.clamped_code_font_size() + 1.0)
+                                                                .round()
+                                                                .clamp(CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX);
+                                                            s.store.set_code_font_size(next);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ))
                                         })
+                                        .child(
+                                            v_flex()
+                                                .pt_3p5()
+                                                .pb_1()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fs(13.0))
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(palette.text_primary)
+                                                                .child(t(locale, UiText::SettingsCodePreviewLabel)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fonts.micro)
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!(
+                                                                    "{} · tm-themes v1.12.12 · MIT",
+                                                                    palette.code_theme.id.display_name()
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(render_treesitter_code_card(
+                                                    app_state,
+                                                    "settings-code-preview",
+                                                    "rust",
+                                                    SETTINGS_CODE_PREVIEW_SNIPPET,
+                                                    &preview_highlighter,
+                                                    palette,
+                                                    locale,
+                                                )),
+                                        )
+                                })
+                                .child(
+                                    settings_group_card(palette)
                                         .child(setting_toggle_row(
-                                            "Compact thread rows",
-                                            "Show denser vertical spacing in the Workspace sidebar.",
+                                            t(locale, UiText::SettingsCompactRowsLabel),
+                                            t(locale, UiText::SettingsCompactRowsDesc),
                                             "set-view-compact",
                                             cfg.density == UiDensity::Compact,
                                             palette,
@@ -3461,8 +4219,8 @@ pub fn render_settings_view(
                                             },
                                         ))
                                         .child(setting_toggle_row(
-                                            "Auto-checkpoint before turns",
-                                            "Record a durable Git checkpoint before the agent edits files.",
+                                            t(locale, UiText::SettingsAutoCheckpointLabel),
+                                            t(locale, UiText::SettingsAutoCheckpointDesc),
                                             "set-view-autocheckpoint",
                                             cfg.auto_checkpoint,
                                             palette,
@@ -3508,9 +4266,27 @@ pub fn render_settings_view(
                                                     });
                                                 }
                                             },
-                                        )),
+                                        ))
+                                        .child(
+                                            v_flex()
+                                                .py_3p5()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(13.5))
+                                                        .text_color(palette.text_primary)
+                                                        .child(t(locale, UiText::SettingsAutoSaveLabel)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fs(12.0))
+                                                        .text_color(palette.text_muted)
+                                                        .child(t(locale, UiText::SettingsAutoSaveDesc)),
+                                                ),
+                                        ),
                                 )
-                                .into_any_element(),
+                                .into_any_element()
+                        }
                             SettingsTab::Environment => {
                                 let report = store.env_check_report.clone();
                                 let running = store.env_check_running;
@@ -3539,7 +4315,9 @@ pub fn render_settings_view(
                                 let checked_at = report
                                     .as_ref()
                                     .map(|r| r.checked_at.clone())
-                                    .unwrap_or_else(|| "pending".to_owned());
+                                    .unwrap_or_else(|| {
+                                        tr(locale, "pending", "待检测").to_owned()
+                                    });
 
                                 let banner_color = if report.is_none() {
                                     palette.text_muted
@@ -3551,19 +4329,39 @@ pub fn render_settings_view(
                                     palette.success
                                 };
                                 let banner_text = if report.is_none() {
-                                    "Running live environment self-check…".to_owned()
+                                    tr(
+                                        locale,
+                                        "Running live environment self-check…",
+                                        "正在执行实时环境自检…",
+                                    )
+                                    .to_owned()
                                 } else if blocking > 0 {
-                                    format!(
-                                        "{blocking} blocking issue(s) must be fixed before live chat turns can succeed (checked {checked_at})."
-                                    )
+                                    match locale {
+                                        Locale::ZhCn => format!(
+                                            "存在 {blocking} 项阻塞问题，修复后才能正常执行对话回合（检测时间 {checked_at}）。"
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "{blocking} blocking issue(s) must be fixed before live chat turns can succeed (checked {checked_at})."
+                                        ),
+                                    }
                                 } else if warnings > 0 {
-                                    format!(
-                                        "0 blocking issues · {warnings} item(s) need attention · {ready} ready (checked {checked_at})."
-                                    )
+                                    match locale {
+                                        Locale::ZhCn => format!(
+                                            "0 项阻塞问题 · {warnings} 项需要注意 · {ready} 项就绪（检测时间 {checked_at}）。"
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "0 blocking issues · {warnings} item(s) need attention · {ready} ready (checked {checked_at})."
+                                        ),
+                                    }
                                 } else {
-                                    format!(
-                                        "Environment ready for live chat & coding · {ready} ready, {optional_missing} optional missing (checked {checked_at})."
-                                    )
+                                    match locale {
+                                        Locale::ZhCn => format!(
+                                            "实时对话与编码环境就绪 · {ready} 项就绪，{optional_missing} 项可选缺失（检测时间 {checked_at}）。"
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "Environment ready for live chat & coding · {ready} ready, {optional_missing} optional missing (checked {checked_at})."
+                                        ),
+                                    }
                                 };
 
                                 v_flex()
@@ -3577,8 +4375,16 @@ pub fn render_settings_view(
                                             .child(
                                                 v_flex().flex_1().min_w_0().child(
                                                     flat_section_heading(
-                                                        "Environment & Self-Check",
-                                                        Some("Honest live audit of runtime binaries, API keys / ACP agents, and CLI tools — with one-click repair."),
+                                                        tr(
+                                                            locale,
+                                                            "Environment & Self-Check",
+                                                            "环境与自检",
+                                                        ),
+                                                        Some(tr(
+                                                            locale,
+                                                            "Honest live audit of runtime binaries, API keys / ACP agents, and CLI tools — with one-click repair.",
+                                                            "真实检测运行时依赖、API 密钥 / ACP Agent 与 CLI 工具状态，并支持一键修复。",
+                                                        )),
                                                         palette,
                                                     ),
                                                 ),
@@ -3589,27 +4395,45 @@ pub fn render_settings_view(
                                                     .flex_shrink_0()
                                                     .when(has_auto, |row| {
                                                         row.child(
-                                                            Button::new("env-chk-autofix")
-                                                                .primary()
-                                                                .small()
-                                                                .label("Auto-Fix Safe Items")
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_autofix.update(cx, |s, cx| {
-                                                                        s.run_safe_env_auto_fixes(cx);
-                                                                    });
-                                                                }),
+                                                            action_button(
+                                                                "env-chk-autofix",
+                                                                tr(
+                                                                    locale,
+                                                                    "Auto-Fix Safe Items",
+                                                                    "一键修复安全项",
+                                                                ),
+                                                                ControlTone::Primary,
+                                                                ControlSize::Default,
+                                                                palette,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                st_autofix.update(cx, |s, cx| {
+                                                                    s.run_safe_env_auto_fixes(cx);
+                                                                });
+                                                            }),
                                                         )
                                                     })
                                                     .child(
-                                                        Button::new("env-chk-recheck")
-                                                            .outline()
-                                                            .small()
-                                                            .label(if running {
-                                                                "Checking…"
+                                                        action_button(
+                                                            "env-chk-recheck",
+                                                            if running {
+                                                                tr(
+                                                                    locale,
+                                                                    "Checking…",
+                                                                    "正在检查…",
+                                                                )
                                                             } else {
-                                                                "Re-check All"
-                                                            })
-                                                            .on_click(move |_, _, cx| {
+                                                                tr(
+                                                                    locale,
+                                                                    "Re-check All",
+                                                                    "全部重新检查",
+                                                                )
+                                                            },
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 st_recheck.update(cx, |s, cx| {
                                                                     s.refresh_env_self_check(cx);
                                                                 });
@@ -3655,11 +4479,23 @@ pub fn render_settings_view(
                                                 h_flex()
                                                     .gap_6()
                                                     .pt_1()
-                                                    .child(metric_col("Blocking", &blocking.to_string(), palette))
-                                                    .child(metric_col("Attention", &warnings.to_string(), palette))
-                                                    .child(metric_col("Ready", &ready.to_string(), palette))
                                                     .child(metric_col(
-                                                        "Optional missing",
+                                                        tr(locale, "Blocking", "阻塞"),
+                                                        &blocking.to_string(),
+                                                        palette,
+                                                    ))
+                                                    .child(metric_col(
+                                                        tr(locale, "Attention", "待关注"),
+                                                        &warnings.to_string(),
+                                                        palette,
+                                                    ))
+                                                    .child(metric_col(
+                                                        tr(locale, "Ready", "就绪"),
+                                                        &ready.to_string(),
+                                                        palette,
+                                                    ))
+                                                    .child(metric_col(
+                                                        tr(locale, "Optional missing", "可选缺失"),
                                                         &optional_missing.to_string(),
                                                         palette,
                                                     )),
@@ -3682,7 +4518,7 @@ pub fn render_settings_view(
                                                         .text_size(palette.fonts.sm)
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(palette.text_primary)
-                                                        .child(cat.label()),
+                                                        .child(cat.label_for(locale)),
                                                 )
                                                 .children(cat_items.into_iter().map(|item| {
                                                     let (dot_color, badge_bg, badge_fg) =
@@ -3760,7 +4596,7 @@ pub fn render_settings_view(
                                                                                 .text_size(palette.fonts.micro)
                                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                                 .text_color(badge_fg)
-                                                                                .child(item.severity.label()),
+                                                                                .child(item.severity.label_for(locale)),
                                                                         ),
                                                                 )
                                                                 .child(
@@ -3773,26 +4609,29 @@ pub fn render_settings_view(
                                                         )
                                                         .when_some(item.fix_action, |row, act| {
                                                             let lbl = if is_busy {
-                                                                "Working…".to_owned()
+                                                                tr(locale, "Working…", "处理中…")
+                                                                    .to_owned()
                                                             } else {
-                                                                act.button_label()
+                                                                act.button_label_for(locale)
                                                             };
                                                             let btn_id = ElementId::Name(
                                                                 format!("env-fix-{}", item_id).into(),
                                                             );
-                                                            let btn = match sev {
-                                                                EnvCheckSeverity::Blocking => {
-                                                                    Button::new(btn_id).primary().small()
-                                                                }
-                                                                EnvCheckSeverity::Ready => {
-                                                                    Button::new(btn_id).ghost().small()
-                                                                }
-                                                                _ => Button::new(btn_id).outline().small(),
+                                                            let tone = match sev {
+                                                                EnvCheckSeverity::Blocking => ControlTone::Primary,
+                                                                EnvCheckSeverity::Ready => ControlTone::Ghost,
+                                                                _ => ControlTone::Secondary,
                                                             };
                                                             row.child(
-                                                                btn.disabled(is_busy)
-                                                                    .label(lbl)
-                                                                    .on_click(move |_, _, cx| {
+                                                                action_button(
+                                                                    btn_id,
+                                                                    lbl,
+                                                                    tone,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .disabled(is_busy)
+                                                                .on_click(move |_, _, cx| {
                                                                         let id = item_id.clone();
                                                                         let a = act.clone();
                                                                         st_fix.update(cx, |s, cx| {
@@ -3809,8 +4648,12 @@ pub fn render_settings_view(
                             SettingsTab::Gateway => v_flex()
                                 .gap_5()
                                 .child(flat_section_heading(
-                                    "Security & Approvals",
-                                    Some("M10 safety policies are enforced by the runtime and cannot be bypassed by UI actions."),
+                                    tr(locale, "Security & Approvals", "安全与审批"),
+                                    Some(tr(
+                                        locale,
+                                        "M10 safety policies are enforced by the runtime and cannot be bypassed by UI actions.",
+                                        "M10 安全策略由运行时强制执行，无法通过 UI 操作绕过。",
+                                    )),
                                     palette,
                                 ))
                                 .child(
@@ -3822,10 +4665,16 @@ pub fn render_settings_view(
                                                 .text_size(palette.fs(13.0))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(palette.text_primary)
-                                                .child(format!(
-                                                    "Approval History ({})",
-                                                    harness_history.len() + gw_history.len()
-                                                )),
+                                                .child(match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "审批历史 ({})",
+                                                        harness_history.len() + gw_history.len()
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "Approval History ({})",
+                                                        harness_history.len() + gw_history.len()
+                                                    ),
+                                                }),
                                         )
                                         .when(
                                             harness_history.is_empty() && gw_history.is_empty(),
@@ -3837,7 +4686,11 @@ pub fn render_settings_view(
                                                         .border_color(palette.border_subtle)
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("No completed approval decisions recorded in this session."),
+                                                        .child(tr(
+                                                            locale,
+                                                            "No completed approval decisions recorded in this session.",
+                                                            "本会话尚无已完成的审批记录。",
+                                                        )),
                                                 )
                                             },
                                         )
@@ -3869,7 +4722,7 @@ pub fn render_settings_view(
                                                         div()
                                                             .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_secondary)
-                                                            .child(dec.label()),
+                                                            .child(dec.label_for(locale)),
                                                     )
                                             },
                                         ))
@@ -3887,10 +4740,16 @@ pub fn render_settings_view(
                                                             div()
                                                                 .text_size(palette.fs(13.0))
                                                                 .text_color(palette.text_primary)
-                                                                .child(format!(
-                                                                    "Gateway · {}",
-                                                                    appr.capability_name
-                                                                )),
+                                                                .child(match locale {
+                                                                    Locale::ZhCn => format!(
+                                                                        "网关 · {}",
+                                                                        appr.capability_name
+                                                                    ),
+                                                                    Locale::EnUs => format!(
+                                                                        "Gateway · {}",
+                                                                        appr.capability_name
+                                                                    ),
+                                                                }),
                                                         )
                                                         .child(
                                                             div()
@@ -3911,21 +4770,37 @@ pub fn render_settings_view(
                             SettingsTab::Models => {
                                 let proxy_summary = match &live_status {
                                     Some(st) => match st.system_proxy.state {
-                                        qioqio_contract::api::HealthState::Ok => {
-                                            "System proxy takeover is active."
-                                        }
-                                        qioqio_contract::api::HealthState::Disabled => {
-                                            "Optional system proxy takeover is not enabled (normal for direct workspace use)."
-                                        }
-                                        _ => "System proxy requires attention. Use Restore System Proxy to revert cleanly.",
+                                        qioqio_contract::api::HealthState::Ok => tr(
+                                            locale,
+                                            "System proxy takeover is active.",
+                                            "系统代理接管当前处于开启状态。",
+                                        ),
+                                        qioqio_contract::api::HealthState::Disabled => tr(
+                                            locale,
+                                            "Optional system proxy takeover is not enabled (normal for direct workspace use).",
+                                            "可选系统代理接管未启用（直连工作区模式下的正常状态）。",
+                                        ),
+                                        _ => tr(
+                                            locale,
+                                            "System proxy requires attention. Use Restore System Proxy to revert cleanly.",
+                                            "系统代理状态异常，请点击“恢复系统代理”以安全回滚。",
+                                        ),
                                     },
-                                    None => "qioqiod is not connected. Start the local background service to manage network routing.",
+                                    None => tr(
+                                        locale,
+                                        "qioqiod is not connected. Start the local background service to manage network routing.",
+                                        "qioqiod 未连接。请启动本地后台服务以管理网络路由。",
+                                    ),
                                 };
                                 v_flex()
                                     .gap_5()
                                     .child(flat_section_heading(
-                                        "Network & Service",
-                                        Some("Actions here affect OS-level proxy settings and require explicit confirmation."),
+                                        tr(locale, "Network & Service", "网络与服务"),
+                                        Some(tr(
+                                            locale,
+                                            "Actions here affect OS-level proxy settings and require explicit confirmation.",
+                                            "此处的配置会影响操作系统级代理设置，需经显式确认后生效。",
+                                        )),
                                         palette,
                                     ))
                                     .child(
@@ -3943,7 +4818,11 @@ pub fn render_settings_view(
                                                             .text_size(palette.fs(13.5))
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(palette.text_primary)
-                                                            .child("System Proxy Takeover"),
+                                                            .child(tr(
+                                                                locale,
+                                                                "System Proxy Takeover",
+                                                                "系统代理接管",
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -3957,71 +4836,105 @@ pub fn render_settings_view(
                                                     .gap_2()
                                                     .flex_wrap()
                                                     .child(
-                                                        Button::new("set-net-refresh")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Refresh Status")
-                                                            .on_click(move |_, _, cx| {
-                                                                st_refresh.update(cx, |s, cx| {
-                                                                    s.refresh_gateway_control(cx);
+                                                        action_button(
+                                                            "set-net-refresh",
+                                                            tr(
+                                                                locale,
+                                                                "Refresh Status",
+                                                                "刷新状态",
+                                                            ),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_refresh.update(cx, |s, cx| {
+                                                                s.refresh_gateway_control(cx);
+                                                            });
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        action_button(
+                                                            "set-net-restore",
+                                                            t(locale, UiText::SettingsRestoreProxy),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_restore.update(cx, |s, cx| {
+                                                                s.run_gateway_proxy_action(true, cx);
+                                                            });
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        action_button(
+                                                            "set-net-retake",
+                                                            tr(
+                                                                locale,
+                                                                "Re-apply Proxy",
+                                                                "重新应用代理",
+                                                            ),
+                                                            ControlTone::Ghost,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_retake.update(cx, |s, cx| {
+                                                                s.run_gateway_proxy_action(false, cx);
+                                                            });
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        action_button(
+                                                            "set-net-offline-recovery",
+                                                            t(locale, UiText::SettingsOfflineRestore),
+                                                            ControlTone::Ghost,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_offline_rec.update(cx, |s, cx| {
+                                                                s.store.delete_confirm_modal =
+                                                                    Some(DeleteConfirmTarget::RestoreProxy);
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        action_button(
+                                                            "set-net-start-qioqiod",
+                                                            tr(
+                                                                locale,
+                                                                "Start / Connect qioqiod",
+                                                                "启动 / 连接 qioqiod",
+                                                            ),
+                                                            ControlTone::Ghost,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click({
+                                                            let st_start = st_restart_svc.clone();
+                                                            move |_, _, cx| {
+                                                                st_start.update(cx, |s, cx| {
+                                                                    s.start_or_connect_qioqiod(cx);
                                                                 });
-                                                            }),
+                                                            }
+                                                        }),
                                                     )
                                                     .child(
-                                                        Button::new("set-net-restore")
-                                                            .outline()
-                                                            .small()
-                                                            .label(t(locale, UiText::SettingsRestoreProxy))
-                                                            .on_click(move |_, _, cx| {
-                                                                st_restore.update(cx, |s, cx| {
-                                                                    s.run_gateway_proxy_action(true, cx);
-                                                                });
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("set-net-retake")
-                                                            .ghost()
-                                                            .small()
-                                                            .label("Re-apply Proxy")
-                                                            .on_click(move |_, _, cx| {
-                                                                st_retake.update(cx, |s, cx| {
-                                                                    s.run_gateway_proxy_action(false, cx);
-                                                                });
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("set-net-offline-recovery")
-                                                            .ghost()
-                                                            .small()
-                                                            .label(t(locale, UiText::SettingsOfflineRestore))
-                                                            .on_click(move |_, _, cx| {
-                                                                st_offline_rec.update(cx, |s, cx| {
-                                                                    s.store.delete_confirm_modal =
-                                                                        Some(DeleteConfirmTarget::RestoreProxy);
-                                                                    cx.notify();
-                                                                });
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("set-net-start-qioqiod")
-                                                            .ghost()
-                                                            .small()
-                                                            .label("Start / Connect qioqiod")
-                                                            .on_click({
-                                                                let st_start = st_restart_svc.clone();
-                                                                move |_, _, cx| {
-                                                                    st_start.update(cx, |s, cx| {
-                                                                        s.start_or_connect_qioqiod(cx);
-                                                                    });
-                                                                }
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("set-net-restart-svc")
-                                                            .ghost()
-                                                            .small()
-                                                            .label("Restart Service")
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "set-net-restart-svc",
+                                                            tr(
+                                                                locale,
+                                                                "Restart Service",
+                                                                "重启后台服务",
+                                                            ),
+                                                            ControlTone::Ghost,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 st_restart_svc.update(cx, |s, cx| {
                                                                     s.restart_local_daemon(cx);
                                                                 });
@@ -4048,7 +4961,11 @@ pub fn render_settings_view(
                                                             .text_size(palette.fs(13.5))
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(palette.text_primary)
-                                                            .child("Local Gateway Root CA"),
+                                                            .child(tr(
+                                                                locale,
+                                                                "Local Gateway Root CA",
+                                                                "本地网关根证书 (CA)",
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -4059,9 +4976,23 @@ pub fn render_settings_view(
                                                                 palette.text_muted
                                                             })
                                                             .child(if ca_status.initialized {
-                                                                format!("Initialized · {ca_path_str}")
+                                                                match locale {
+                                                                    Locale::ZhCn => format!(
+                                                                        "已初始化 · {ca_path_str}"
+                                                                    ),
+                                                                    Locale::EnUs => format!(
+                                                                        "Initialized · {ca_path_str}"
+                                                                    ),
+                                                                }
                                                             } else {
-                                                                format!("Not initialized · Expected at {ca_path_str}")
+                                                                match locale {
+                                                                    Locale::ZhCn => format!(
+                                                                        "未初始化 · 预期路径 {ca_path_str}"
+                                                                    ),
+                                                                    Locale::EnUs => format!(
+                                                                        "Not initialized · Expected at {ca_path_str}"
+                                                                    ),
+                                                                }
                                                             }),
                                                     ),
                                             )
@@ -4069,26 +5000,44 @@ pub fn render_settings_view(
                                                 h_flex()
                                                     .gap_2()
                                                     .child(
-                                                        Button::new("set-net-ca-init")
-                                                            .outline()
-                                                            .small()
-                                                            .label(if ca_status.initialized {
-                                                                "Verify / Re-check CA"
+                                                        action_button(
+                                                            "set-net-ca-init",
+                                                            if ca_status.initialized {
+                                                                tr(
+                                                                    locale,
+                                                                    "Verify / Re-check CA",
+                                                                    "校验 / 重检根证书",
+                                                                )
                                                             } else {
-                                                                "Initialize Local CA"
-                                                            })
-                                                            .on_click(move |_, _, cx| {
-                                                                st_ca_init.update(cx, |s, cx| {
-                                                                    s.init_local_ca(cx);
-                                                                });
-                                                            }),
+                                                                tr(
+                                                                    locale,
+                                                                    "Initialize Local CA",
+                                                                    "初始化本地根证书",
+                                                                )
+                                                            },
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_ca_init.update(cx, |s, cx| {
+                                                                s.init_local_ca(cx);
+                                                            });
+                                                        }),
                                                     )
                                                     .child(
-                                                        Button::new("set-net-ca-copy")
-                                                            .ghost()
-                                                            .small()
-                                                            .label("Copy CA Path")
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "set-net-ca-copy",
+                                                            tr(
+                                                                locale,
+                                                                "Copy CA Path",
+                                                                "复制证书路径",
+                                                            ),
+                                                            ControlTone::Ghost,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(
                                                                         ca_path_copy.clone(),
@@ -4097,7 +5046,11 @@ pub fn render_settings_view(
                                                                 st_ca_copy.update(cx, |s, cx| {
                                                                     s.store.push_toast(
                                                                         ToastLevel::Info,
-                                                                        "CA path copied",
+                                                                        tr(
+                                                                            locale,
+                                                                            "CA path copied",
+                                                                            "已复制 CA 证书路径",
+                                                                        ),
                                                                         Some(ca_path_copy.clone()),
                                                                     );
                                                                     cx.notify();
@@ -4126,13 +5079,21 @@ pub fn render_settings_view(
                                                             .text_size(palette.fs(13.5))
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(palette.text_primary)
-                                                            .child("Remote Daemon Pairing (WebSocket / SSH Tunnel)"),
+                                                            .child(tr(
+                                                                locale,
+                                                                "Remote Daemon Pairing (WebSocket / SSH Tunnel)",
+                                                                "远程守护进程配对（WebSocket / SSH 隧道）",
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_muted)
-                                                            .child("Attach to a remote `qioqio-harness daemon --ws` endpoint. Saved targets store URLs only; session tokens stay in memory."),
+                                                            .child(tr(
+                                                                locale,
+                                                                "Attach to a remote `qioqio-harness daemon --ws` endpoint. Saved targets store URLs only; session tokens stay in memory.",
+                                                                "连接远程 `qioqio-harness daemon --ws` 端点。已保存的目标仅保存 URL，会话令牌仅保留在内存中。",
+                                                            )),
                                                     ),
                                             )
                                             .child(
@@ -4155,32 +5116,42 @@ pub fn render_settings_view(
                                                 h_flex()
                                                     .gap_2()
                                                     .child(
-                                                        Button::new("set-net-ws-connect")
-                                                            .primary()
-                                                            .small()
-                                                            .label("Connect")
-                                                            .on_click(move |_, window, cx| {
-                                                                let ws_url = url_in_conn.read(cx).value().to_string();
-                                                                let tok_raw = tok_in_conn.read(cx).value().to_string();
-                                                                tok_in_conn.update(cx, |i, cx| {
-                                                                    i.set_value("", window, cx);
-                                                                });
-                                                                let tok = if tok_raw.trim().is_empty() {
-                                                                    None
-                                                                } else {
-                                                                    Some(tok_raw.trim().to_owned())
-                                                                };
-                                                                st_ws_conn.update(cx, |s, cx| {
-                                                                    s.attach_remote_ws_session(ws_url, tok, cx);
-                                                                });
-                                                            }),
+                                                        action_button(
+                                                            "set-net-ws-connect",
+                                                            tr(locale, "Connect", "连接"),
+                                                            ControlTone::Primary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            let ws_url = url_in_conn.read(cx).value().to_string();
+                                                            let tok_raw = tok_in_conn.read(cx).value().to_string();
+                                                            tok_in_conn.update(cx, |i, cx| {
+                                                                i.set_value("", window, cx);
+                                                            });
+                                                            let tok = if tok_raw.trim().is_empty() {
+                                                                None
+                                                            } else {
+                                                                Some(tok_raw.trim().to_owned())
+                                                            };
+                                                            st_ws_conn.update(cx, |s, cx| {
+                                                                s.attach_remote_ws_session(ws_url, tok, cx);
+                                                            });
+                                                        }),
                                                     )
                                                     .child(
-                                                        Button::new("set-net-ws-save")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Save Target")
-                                                            .on_click(move |_, _, cx| {
+                                                        action_button(
+                                                            "set-net-ws-save",
+                                                            tr(
+                                                                locale,
+                                                                "Save Target",
+                                                                "保存目标",
+                                                            ),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
                                                                 let ws_url = url_in_save.read(cx).value().to_string();
                                                                 let host_label = ws_url
                                                                     .trim()
@@ -4194,8 +5165,19 @@ pub fn render_settings_view(
                                                                     if s.store.add_remote_daemon_profile(host_label, ws_url) {
                                                                         s.store.push_toast(
                                                                             ToastLevel::Success,
-                                                                            "Saved remote daemon target",
-                                                                            Some("URL saved without plaintext token".into()),
+                                                                            tr(
+                                                                                locale,
+                                                                                "Saved remote daemon target",
+                                                                                "已保存远程守护进程目标",
+                                                                            ),
+                                                                            Some(
+                                                                                tr(
+                                                                                    locale,
+                                                                                    "URL saved without plaintext token",
+                                                                                    "仅保存了 URL，未持久化明文令牌",
+                                                                                )
+                                                                                .into(),
+                                                                            ),
                                                                         );
                                                                     }
                                                                     cx.notify();
@@ -4245,12 +5227,19 @@ pub fn render_settings_view(
                                                                     h_flex()
                                                                         .gap_1p5()
                                                                         .child(
-                                                                            Button::new(ElementId::Name(
-                                                                                format!("set-net-ws-saved-conn-{idx}").into(),
-                                                                            ))
-                                                                            .outline()
-                                                                            .xsmall()
-                                                                            .label("Connect")
+                                                                            action_button(
+                                                                                ElementId::Name(
+                                                                                    format!("set-net-ws-saved-conn-{idx}").into(),
+                                                                                ),
+                                                                                tr(
+                                                                                    locale,
+                                                                                    "Connect",
+                                                                                    "连接",
+                                                                                ),
+                                                                                ControlTone::Secondary,
+                                                                                ControlSize::Compact,
+                                                                                palette,
+                                                                            )
                                                                             .on_click(move |_, window, cx| {
                                                                                 let url = ws_for_conn.clone();
                                                                                 let tok_raw = tok_in_saved.read(cx).value().to_string();
@@ -4268,12 +5257,19 @@ pub fn render_settings_view(
                                                                             }),
                                                                         )
                                                                         .child(
-                                                                            Button::new(ElementId::Name(
-                                                                                format!("set-net-ws-saved-rm-{idx}").into(),
-                                                                            ))
-                                                                            .ghost()
-                                                                            .xsmall()
-                                                                            .label("Remove")
+                                                                            action_button(
+                                                                                ElementId::Name(
+                                                                                    format!("set-net-ws-saved-rm-{idx}").into(),
+                                                                                ),
+                                                                                tr(
+                                                                                    locale,
+                                                                                    "Remove",
+                                                                                    "移除",
+                                                                                ),
+                                                                                ControlTone::Ghost,
+                                                                                ControlSize::Compact,
+                                                                                palette,
+                                                                            )
                                                                             .on_click(move |_, _, cx| {
                                                                                 st_rm.update(cx, |s, cx| {
                                                                                     s.store.remove_remote_daemon_profile(idx);
@@ -4293,29 +5289,57 @@ pub fn render_settings_view(
                                 v_flex()
                                     .gap_5()
                                     .child(flat_section_heading(
-                                        "Workspace & Git",
-                                        Some("Defaults used when creating new threads, isolated Git worktrees, and M6 adaptive Harness routing."),
+                                        tr(locale, "Workspace & Git", "工作区与 Git"),
+                                        Some(tr(
+                                            locale,
+                                            "Defaults used when creating new threads, isolated Git worktrees, and M6 adaptive Harness routing.",
+                                            "新建对话、创建隔离 Git worktree 与启用 M6 自适应 Harness 路由时的默认配置。",
+                                        )),
                                         palette,
                                     ))
                                     .child(
                                         v_flex()
                                             .border_t_1()
                                             .border_color(palette.border_subtle)
-                                            .child(flat_info_row("Default model", &cfg.default_model_id, palette))
                                             .child(flat_info_row(
-                                                "Default reasoning effort",
-                                                cfg.default_reasoning_effort.label(),
+                                                tr(locale, "Default model", "默认模型"),
+                                                &cfg.default_model_id,
                                                 palette,
                                             ))
                                             .child(flat_info_row(
-                                                "Default work mode",
-                                                cfg.default_work_mode.label(),
+                                                tr(
+                                                    locale,
+                                                    "Default reasoning effort",
+                                                    "默认推理深度",
+                                                ),
+                                                cfg.default_reasoning_effort.label_for(locale),
                                                 palette,
                                             ))
-                                            .child(flat_info_row("Worktree branch prefix", &cfg.worktree_prefix, palette))
+                                            .child(flat_info_row(
+                                                tr(locale, "Default work mode", "默认执行模式"),
+                                                cfg.default_work_mode.label_for(locale),
+                                                palette,
+                                            ))
+                                            .child(flat_info_row(
+                                                tr(
+                                                    locale,
+                                                    "Worktree branch prefix",
+                                                    "Worktree 分支前缀",
+                                                ),
+                                                &cfg.worktree_prefix,
+                                                palette,
+                                            ))
                                             .child(setting_toggle_row(
-                                                "Adaptive Harness routing (M6)",
-                                                "Defers heavy hook plugins on lightweight read-only prompts while keeping security guards and KV-cache prefixes intact.",
+                                                tr(
+                                                    locale,
+                                                    "Adaptive Harness routing (M6)",
+                                                    "自适应 Harness 路由 (M6)",
+                                                ),
+                                                tr(
+                                                    locale,
+                                                    "Defers heavy hook plugins on lightweight read-only prompts while keeping security guards and KV-cache prefixes intact.",
+                                                    "在轻量只读提示词下延后加载重型钩子插件，同时完整保留安全校验与 KV 缓存前缀。",
+                                                ),
                                                 "set-adaptive-routing",
                                                 cfg.adaptive_plugin_routing,
                                                 palette,
@@ -4327,6 +5351,120 @@ pub fn render_settings_view(
                                                 },
                                             )),
                                     )
+                                    .child({
+                                        let st_proj_add = app_state.clone();
+                                        let can_remove_any = projects_snapshot.len() > 1;
+                                        v_flex()
+                                            .gap_3()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(flat_section_heading(
+                                                        tr(locale, "Workspace Projects", "工作区项目"),
+                                                        Some(tr(
+                                                            locale,
+                                                            "Projects shown in the sidebar project filter and thread creation menu.",
+                                                            "用于侧边栏项目筛选器与新建对话的工作区目录。",
+                                                        )),
+                                                        palette,
+                                                    ))
+                                                    .child(
+                                                        action_button(
+                                                            "set-proj-add",
+                                                            t(locale, UiText::SidebarAddProject),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .icon(Icon::new(LucideIcon::FolderPlus))
+                                                        .on_click(move |_, _, cx| {
+                                                                st_proj_add.update(cx, |s, cx| {
+                                                                    s.store.command_palette_open = true;
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                settings_group_card(palette).children(
+                                                    projects_snapshot.iter().enumerate().map(|(idx, proj)| {
+                                                        let pid = proj.id.clone();
+                                                        let thread_count = threads_snapshot
+                                                            .iter()
+                                                            .filter(|t| t.project_id == proj.id)
+                                                            .count();
+                                                        let is_last = idx + 1 == projects_snapshot.len();
+                                                        let st_rm = app_state.clone();
+                                                        h_flex()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .py_3()
+                                                            .gap_3()
+                                                            .items_center()
+                                                            .when(!is_last, |r| {
+                                                                r.border_b_1().border_color(palette.border_subtle)
+                                                            })
+                                                            .child(
+                                                                Icon::new(LucideIcon::Folder)
+                                                                    .size(palette.icon(15.0))
+                                                                    .text_color(palette.text_secondary),
+                                                            )
+                                                            .child(
+                                                                v_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .text_size(palette.fs(13.5))
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(palette.text_primary)
+                                                                            .child(proj.name.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .text_size(palette.fs(12.0))
+                                                                            .text_color(palette.text_muted)
+                                                                            .child(format!(
+                                                                                "{} · {} {}",
+                                                                                proj.root_path,
+                                                                                thread_count,
+                                                                                tr(locale, "threads", "个对话")
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("set-proj-rm-{}", proj.id).into(),
+                                                                    ),
+                                                                    tr(locale, "Remove", "移除"),
+                                                                    ControlTone::Ghost,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .disabled(!can_remove_any)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let id_rm = pid.clone();
+                                                                    st_rm.update(cx, |s, cx| {
+                                                                        if let Err(err) = s.store.remove_project(&id_rm) {
+                                                                            s.store.push_toast(
+                                                                                ToastLevel::Warning,
+                                                                                err,
+                                                                                None,
+                                                                            );
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                            )
+                                                    }),
+                                                ),
+                                            )
+                                    })
                                     .into_any_element()
                             }
                             SettingsTab::StorageToml => v_flex()
@@ -4336,8 +5474,16 @@ pub fn render_settings_view(
                                         .justify_between()
                                         .items_center()
                                         .child(flat_section_heading(
-                                            "Diagnostics & Advanced",
-                                            Some("Live self-checks, internal service endpoints, local storage paths, and developer tools."),
+                                            tr(
+                                                locale,
+                                                "Diagnostics & Advanced",
+                                                "诊断与高级设置",
+                                            ),
+                                            Some(tr(
+                                                locale,
+                                                "Live self-checks, internal service endpoints, local storage paths, and developer tools.",
+                                                "实时系统自检、内部服务端点、本地存储路径与开发者调试工具。",
+                                            )),
                                             palette,
                                         ))
                                         .child(
@@ -4345,26 +5491,40 @@ pub fn render_settings_view(
                                                 .gap_2()
                                                 .child({
                                                     let st_doc = app_state.clone();
-                                                    Button::new("set-diag-doctor")
-                                                        .outline()
-                                                        .small()
-                                                        .label("Run Harness Doctor")
-                                                        .on_click(move |_, _, cx| {
-                                                            st_doc.update(cx, |s, cx| {
-                                                                s.run_harness_doctor(cx);
-                                                            });
-                                                        })
+                                                    action_button(
+                                                        "set-diag-doctor",
+                                                        tr(
+                                                            locale,
+                                                            "Run Harness Doctor",
+                                                            "运行 Harness 体检",
+                                                        ),
+                                                        ControlTone::Secondary,
+                                                        ControlSize::Default,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        st_doc.update(cx, |s, cx| {
+                                                            s.run_harness_doctor(cx);
+                                                        });
+                                                    })
                                                 })
                                                 .child(
-                                                    Button::new("set-diag-run")
-                                                        .outline()
-                                                        .small()
-                                                        .label(if diag_running {
-                                                            "Running…"
+                                                    action_button(
+                                                        "set-diag-run",
+                                                        if diag_running {
+                                                            tr(locale, "Running…", "检测中…")
                                                         } else {
-                                                            "Run Gateway Checks"
-                                                        })
-                                                        .on_click(move |_, _, cx| {
+                                                            tr(
+                                                                locale,
+                                                                "Run Gateway Checks",
+                                                                "运行网关检查",
+                                                            )
+                                                        },
+                                                        ControlTone::Secondary,
+                                                        ControlSize::Default,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
                                                             st_diag.update(cx, |s, cx| {
                                                                 s.run_gateway_diagnostics(cx);
                                                             });
@@ -4386,29 +5546,49 @@ pub fn render_settings_view(
                                             .border_t_1()
                                             .border_color(palette.border_subtle)
                                             .child(flat_info_row(
-                                                "Auth Authority",
-                                                &format!(
-                                                    "{} ({} gateway providers)",
-                                                    doc.auth_authority, doc.registered_providers
-                                                ),
+                                                tr(locale, "Auth Authority", "认证授权源"),
+                                                &match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "{}（{} 个网关供应商）",
+                                                        doc.auth_authority, doc.registered_providers
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "{} ({} gateway providers)",
+                                                        doc.auth_authority, doc.registered_providers
+                                                    ),
+                                                },
                                                 palette,
                                             ))
                                             .child(flat_info_row(
-                                                "qioqiod Daemon",
-                                                &format!(
-                                                    "{} · {} hosted sessions",
-                                                    doc.daemon_status, doc.hosted_session_count
-                                                ),
+                                                tr(locale, "qioqiod Daemon", "qioqiod 守护进程"),
+                                                &match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "{} · {} 个托管会话",
+                                                        doc.daemon_status, doc.hosted_session_count
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "{} · {} hosted sessions",
+                                                        doc.daemon_status, doc.hosted_session_count
+                                                    ),
+                                                },
                                                 palette,
                                             ))
                                             .child(flat_info_row(
-                                                "ACP Adapters",
-                                                &format!(
-                                                    "{}/{} on PATH ({})",
-                                                    doc.acp_ready_count,
-                                                    doc.acp_total_count,
-                                                    doc.acp_summary
-                                                ),
+                                                tr(locale, "ACP Adapters", "ACP 适配器"),
+                                                &match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "{}/{} 已就绪 ({})",
+                                                        doc.acp_ready_count,
+                                                        doc.acp_total_count,
+                                                        doc.acp_summary
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "{}/{} on PATH ({})",
+                                                        doc.acp_ready_count,
+                                                        doc.acp_total_count,
+                                                        doc.acp_summary
+                                                    ),
+                                                },
                                                 palette,
                                             )),
                                     )
@@ -4426,10 +5606,16 @@ pub fn render_settings_view(
                                                         .text_size(palette.fs(12.5))
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(palette.text_primary)
-                                                        .child(format!(
-                                                            "Active Thread Event Tree ({} events)",
-                                                            events.len()
-                                                        )),
+                                                        .child(match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "当前对话事件树（{} 条事件）",
+                                                                events.len()
+                                                            ),
+                                                            Locale::EnUs => format!(
+                                                                "Active Thread Event Tree ({} events)",
+                                                                events.len()
+                                                            ),
+                                                        }),
                                                 )
                                                 .children(events.into_iter().rev().take(6).map(|ev| {
                                                     let eid = ev.event_id.clone();
@@ -4450,12 +5636,19 @@ pub fn render_settings_view(
                                                                 )),
                                                         )
                                                         .child(
-                                                            Button::new(ElementId::Name(
-                                                                format!("ev-rewind-{}", ev.event_id).into(),
-                                                            ))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Rewind here")
+                                                            action_button(
+                                                                ElementId::Name(
+                                                                    format!("ev-rewind-{}", ev.event_id).into(),
+                                                                ),
+                                                                tr(
+                                                                    locale,
+                                                                    "Rewind here",
+                                                                    "回退至此",
+                                                                ),
+                                                                ControlTone::Ghost,
+                                                                ControlSize::Compact,
+                                                                palette,
+                                                            )
                                                             .on_click(move |_, _, cx| {
                                                                 let target = eid.clone();
                                                                 st_rw.update(cx, |s, cx| {
@@ -4511,7 +5704,11 @@ pub fn render_settings_view(
                                                             } else {
                                                                 palette.warning
                                                             })
-                                                            .child(if chk.ok { "OK" } else { "Check" }),
+                                                            .child(if chk.ok {
+                                                                tr(locale, "OK", "正常")
+                                                            } else {
+                                                                tr(locale, "Check", "需检查")
+                                                            }),
                                                     )
                                             })),
                                     )
@@ -4521,24 +5718,50 @@ pub fn render_settings_view(
                                         .border_t_1()
                                         .border_color(palette.border_subtle)
                                         .child(flat_info_row(
-                                            "Service internals",
+                                            tr(locale, "Service internals", "服务内部状态"),
                                             &match &live_status {
-                                                Some(st) => format!(
-                                                    "Phase: {:?} · Gateway :{} · Frontend :{} · Proxy: {:?}",
-                                                    st.phase,
-                                                    st.gateway.port,
-                                                    st.frontend.port,
-                                                    st.system_proxy.state
-                                                ),
-                                                None => "Disconnected".to_owned(),
+                                                Some(st) => match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "阶段: {:?} · 网关 :{} · 前端 :{} · 代理: {:?}",
+                                                        st.phase,
+                                                        st.gateway.port,
+                                                        st.frontend.port,
+                                                        st.system_proxy.state
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "Phase: {:?} · Gateway :{} · Frontend :{} · Proxy: {:?}",
+                                                        st.phase,
+                                                        st.gateway.port,
+                                                        st.frontend.port,
+                                                        st.system_proxy.state
+                                                    ),
+                                                },
+                                                None => tr(locale, "Disconnected", "未连接")
+                                                    .to_owned(),
                                             },
                                             palette,
                                         ))
-                                        .child(flat_info_row("Preferences TOML", &config_path_str, palette))
-                                        .child(flat_info_row("Local SQLite WAL", db_label, palette))
+                                        .child(flat_info_row(
+                                            tr(locale, "Preferences TOML", "TOML 配置文件"),
+                                            &config_path_str,
+                                            palette,
+                                        ))
+                                        .child(flat_info_row(
+                                            tr(locale, "Local SQLite WAL", "本地 SQLite WAL"),
+                                            db_label,
+                                            palette,
+                                        ))
                                         .child(setting_toggle_row(
-                                            "Show Developer Panel controls",
-                                            "Expose mock transport and preset inspector buttons in Workspace chrome (Ctrl+Shift+D).",
+                                            tr(
+                                                locale,
+                                                "Show Developer Panel controls",
+                                                "显示开发者面板入口",
+                                            ),
+                                            tr(
+                                                locale,
+                                                "Expose mock transport and preset inspector buttons in Workspace chrome (Ctrl+Shift+D).",
+                                                "在工作区界面中展示模拟传输与预设调试工具（快捷键 Ctrl+Shift+D）。",
+                                            ),
                                             "set-view-devtools",
                                             cfg.show_developer_tools,
                                             palette,
@@ -4559,14 +5782,21 @@ pub fn render_settings_view(
                                                     div()
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child("TOML Preferences"),
+                                                        .child(tr(
+                                                            locale,
+                                                            "TOML Preferences",
+                                                            "TOML 偏好配置",
+                                                        )),
                                                 )
                                                 .child(
-                                                    Button::new("set-reset-config-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .label(t(locale, UiText::SettingsResetConfig))
-                                                        .on_click(move |_, _, cx| {
+                                                    action_button(
+                                                        "set-reset-config-btn",
+                                                        t(locale, UiText::SettingsResetConfig),
+                                                        ControlTone::Ghost,
+                                                        ControlSize::Default,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
                                                             st_reset.update(cx, |s, cx| {
                                                                 s.store.delete_confirm_modal =
                                                                     Some(DeleteConfirmTarget::ResetConfig);
@@ -4578,8 +5808,7 @@ pub fn render_settings_view(
                                 )
                                 .into_any_element(),
                         }),
-                ),
-        )
+                )
 }
 
 fn detail_kv(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
@@ -4688,9 +5917,10 @@ fn metric_col(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement
 fn theme_option(
     id_slug: &str,
     title: &str,
-    subtitle: &str,
-    bg_swatch: gpui_kit::Hsla,
-    accent_swatch: gpui_kit::Hsla,
+    bg_canvas: gpui_kit::Hsla,
+    bg_side: gpui_kit::Hsla,
+    fg_accent: gpui_kit::Hsla,
+    border_col: gpui_kit::Hsla,
     selected: bool,
     palette: &T3Palette,
     on_click: impl Fn(&mut App) + 'static,
@@ -4700,50 +5930,65 @@ fn theme_option(
         .flex_1()
         .min_w_0()
         .cursor_pointer()
-        .p_3()
+        .p_2p5()
         .gap_2()
-        .rounded_xl()
-        .bg(if selected {
-            palette.bg_surface
-        } else {
-            gpui_kit::transparent_black()
-        })
+        .rounded_lg()
+        .bg(palette.bg_surface)
         .border_1()
         .border_color(if selected {
             palette.accent
         } else {
-            palette.border_subtle
+            palette.border
         })
         .hover(|s| s.bg(palette.bg_row_hover))
         .on_click(move |_, _, cx| on_click(cx))
         .child(
-            div()
+            // Mini UI wireframe preview (30% sidebar + 70% centered welcome composer)
+            h_flex()
                 .w_full()
-                .h(px(28.0))
+                .h(px(74.0))
                 .rounded_md()
-                .bg(bg_swatch)
+                .overflow_hidden()
+                .bg(bg_canvas)
                 .border_1()
-                .border_color(palette.border_subtle)
-                .p_1p5()
-                .flex()
-                .items_center()
-                .justify_between()
+                .border_color(border_col)
                 .child(
-                    div()
-                        .w(px(28.0))
-                        .h(px(5.0))
-                        .rounded_full()
-                        .bg(accent_swatch),
+                    v_flex()
+                        .w(gpui_kit::relative(0.30))
+                        .h_full()
+                        .p_2()
+                        .gap_1p5()
+                        .bg(bg_side)
+                        .child(div().w_full().h(px(3.0)).rounded_full().bg(fg_accent.opacity(0.35)))
+                        .child(div().w(gpui_kit::relative(0.82)).h(px(3.0)).rounded_full().bg(fg_accent.opacity(0.25)))
+                        .child(div().w(gpui_kit::relative(0.68)).h(px(3.0)).rounded_full().bg(fg_accent.opacity(0.2))),
                 )
-                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(accent_swatch)),
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(div().w(gpui_kit::relative(0.52)).h(px(4.0)).rounded_full().bg(fg_accent.opacity(0.5)))
+                        .child(
+                            div()
+                                .w(gpui_kit::relative(0.76))
+                                .h(px(22.0))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(fg_accent.opacity(0.35)),
+                        ),
+                ),
         )
         .child(
             h_flex()
+                .px_0p5()
                 .justify_between()
                 .items_center()
                 .child(
                     div()
-                        .text_size(palette.fs(13.0))
+                        .text_size(palette.fonts.sm)
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .child(title.to_owned()),
@@ -4751,16 +5996,10 @@ fn theme_option(
                 .when(selected, |r| {
                     r.child(
                         Icon::new(LucideIcon::Check)
-                            .size(palette.icon(13.0))
+                            .size(palette.icon(13.5))
                             .text_color(palette.accent),
                     )
                 }),
-        )
-        .child(
-            div()
-                .text_size(palette.fs(12.0))
-                .text_color(palette.text_muted)
-                .child(subtitle.to_owned()),
         )
         .test_support()
 }

@@ -1,9 +1,8 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -11,10 +10,11 @@ use gpui_kit::{
 };
 
 use crate::domain::*;
-use crate::i18n::{UiText, t};
+use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::http_client::MockHttpMode;
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
+use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 pub fn render_dev_panel(
     app_state: &Entity<AppState>,
@@ -22,7 +22,9 @@ pub fn render_dev_panel(
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
-    let active_tab = app_state.read(cx).store.dev_panel_tab;
+    let store = &app_state.read(cx).store;
+    let active_tab = store.dev_panel_tab;
+    let locale = store.active_locale();
 
     v_flex()
         .flex_1()
@@ -71,7 +73,7 @@ pub fn render_dev_panel(
                                 cx.notify();
                             });
                         })
-                        .child(tab.label())
+                        .child(tab.label_for(locale))
                 })),
         )
         // Scrollable Tab Body
@@ -177,23 +179,29 @@ fn render_presets_tab(
             h_flex()
                 .gap_2()
                 .child(
-                    Button::new("dev-load-mock-showcase")
-                        .primary()
-                        .small()
-                        .label(t(locale, UiText::DevLoadShowcase))
-                        .on_click(move |_, _, cx| {
-                            st_showcase.update(cx, |s, cx| {
-                                s.store.load_mock_showcase();
-                                cx.notify();
-                            });
-                        }),
+                    action_button(
+                        "dev-load-mock-showcase",
+                        t(locale, UiText::DevLoadShowcase),
+                        ControlTone::Primary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_showcase.update(cx, |s, cx| {
+                            s.store.load_mock_showcase();
+                            cx.notify();
+                        });
+                    }),
                 )
                 .child(
-                    Button::new("dev-reset-clean")
-                        .outline()
-                        .small()
-                        .label(t(locale, UiText::DevResetClean))
-                        .on_click(move |_, _, cx| {
+                    action_button(
+                        "dev-reset-clean",
+                        t(locale, UiText::DevResetClean),
+                        ControlTone::Secondary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
                             st_clean.update(cx, |s, cx| {
                                 s.store.reset_to_clean_workspace();
                                 cx.notify();
@@ -240,14 +248,14 @@ fn render_presets_tab(
                                         .text_size(palette.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
-                                        .child(preset.title()),
+                                        .child(preset.title_for(locale)),
                                 )
                                 .when(active, |row| {
                                     row.child(
                                         div()
                                             .text_size(palette.fs(10.0))
                                             .text_color(palette.accent)
-                                            .child("ACTIVE"),
+                                            .child(tr(locale, "ACTIVE", "当前")),
                                     )
                                 }),
                         )
@@ -255,7 +263,7 @@ fn render_presets_tab(
                             div()
                                 .text_size(palette.fs(11.0))
                                 .text_color(palette.text_muted)
-                                .child(preset.description()),
+                                .child(preset.description_for(locale)),
                         )
                         .test_support()
                 }))
@@ -267,6 +275,7 @@ fn render_state_tab(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let active_status = store
         .active_thread()
         .map(|t| t.status)
@@ -291,7 +300,14 @@ fn render_state_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("ACTIVE THREAD SESSION STATUS", palette))
+                .child(section_title(
+                    tr(
+                        locale,
+                        "ACTIVE THREAD SESSION STATUS",
+                        "当前对话会话状态",
+                    ),
+                    palette,
+                ))
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -326,7 +342,7 @@ fn render_state_tab(
                                     div()
                                         .text_size(palette.fs(11.0))
                                         .text_color(palette.text_primary)
-                                        .child(status.label()),
+                                        .child(status.label_for(locale)),
                                 )
                         })),
                 ),
@@ -335,32 +351,48 @@ fn render_state_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("EXECUTION MODE & WORKSPACE", palette))
+                .child(section_title(
+                    tr(locale, "EXECUTION MODE & WORKSPACE", "执行模式与工作区"),
+                    palette,
+                ))
                 .child(
                     h_flex()
                         .gap_1()
                         .children(WorkMode::ALL.into_iter().map(|mode| {
                             let selected = mode == active_mode;
                             let st = app_state.clone();
-                            Button::new(ElementId::Name(format!("dev-wm-{mode:?}").into()))
-                                .xsmall()
-                                .outline()
-                                .label(mode.label())
-                                .when(selected, |b| b.bg(palette.accent_soft))
-                                .on_click(move |_, _, cx| {
-                                    st.update(cx, |s, cx| {
-                                        s.store.set_active_work_mode(mode);
-                                        cx.notify();
-                                    });
-                                })
+                            action_button(
+                                ElementId::Name(format!("dev-wm-{mode:?}").into()),
+                                mode.label_for(locale),
+                                if selected {
+                                    ControlTone::Primary
+                                } else {
+                                    ControlTone::Secondary
+                                },
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.store.set_active_work_mode(mode);
+                                    cx.notify();
+                                });
+                            })
                         }))
                         .child(
-                            Button::new("dev-toggle-ws")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::GitBranch))
-                                .label("Toggle Local / Worktree")
-                                .on_click(move |_, _, cx| {
+                            action_button(
+                                "dev-toggle-ws",
+                                tr(
+                                    locale,
+                                    "Toggle Local / Worktree",
+                                    "切换本地 / Worktree",
+                                ),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::GitBranch))
+                            .on_click(move |_, _, cx| {
                                     st_ws.update(cx, |s, cx| {
                                         s.store.toggle_workspace_strategy();
                                         cx.notify();
@@ -374,22 +406,31 @@ fn render_state_tab(
             v_flex()
                 .gap_1p5()
                 .child(section_title(
-                    &format!("CONTEXT WINDOW USAGE ({ctx_pct}%)"),
+                    &match locale {
+                        Locale::ZhCn => format!("上下文窗口占用 ({ctx_pct}%)"),
+                        Locale::EnUs => format!("CONTEXT WINDOW USAGE ({ctx_pct}%)"),
+                    },
                     palette,
                 ))
                 .child(h_flex().gap_1().children([15u8, 45, 72, 94, 100].into_iter().map(|p| {
                     let st = app_state.clone();
-                    Button::new(ElementId::Name(format!("dev-ctx-{p}").into()))
-                        .xsmall()
-                        .outline()
-                        .label(format!("{p}%"))
-                        .when(ctx_pct == p, |b| b.bg(palette.accent_soft))
-                        .on_click(move |_, _, cx| {
-                            st.update(cx, |s, cx| {
-                                s.store.set_context_usage_percent(p);
-                                cx.notify();
-                            });
-                        })
+                    action_button(
+                        ElementId::Name(format!("dev-ctx-{p}").into()),
+                        format!("{p}%"),
+                        if ctx_pct == p {
+                            ControlTone::Primary
+                        } else {
+                            ControlTone::Secondary
+                        },
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st.update(cx, |s, cx| {
+                            s.store.set_context_usage_percent(p);
+                            cx.notify();
+                        });
+                    })
                 }))),
         )
         // Stream Speed & Live Simulation
@@ -397,7 +438,10 @@ fn render_state_tab(
             v_flex()
                 .gap_1p5()
                 .child(section_title(
-                    &format!("TOKIO STREAM SPEED ({stream_delay}ms / tick)"),
+                    &match locale {
+                        Locale::ZhCn => format!("TOKIO 流式输出速率 ({stream_delay}ms / tick)"),
+                        Locale::EnUs => format!("TOKIO STREAM SPEED ({stream_delay}ms / tick)"),
+                    },
                     palette,
                 ))
                 .child(
@@ -405,17 +449,23 @@ fn render_state_tab(
                         .gap_1()
                         .children([15u64, 45, 110, 240].into_iter().map(|ms| {
                             let st = app_state.clone();
-                            Button::new(ElementId::Name(format!("dev-spd-{ms}").into()))
-                                .xsmall()
-                                .outline()
-                                .label(format!("{ms}ms"))
-                                .when(stream_delay == ms, |b| b.bg(palette.accent_soft))
-                                .on_click(move |_, _, cx| {
-                                    st.update(cx, |s, cx| {
-                                        s.store.config.mock_stream_delay_ms = ms;
-                                        cx.notify();
-                                    });
-                                })
+                            action_button(
+                                ElementId::Name(format!("dev-spd-{ms}").into()),
+                                format!("{ms}ms"),
+                                if stream_delay == ms {
+                                    ControlTone::Primary
+                                } else {
+                                    ControlTone::Secondary
+                                },
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.store.config.mock_stream_delay_ms = ms;
+                                    cx.notify();
+                                });
+                            })
                         })),
                 )
                 .child(
@@ -423,28 +473,43 @@ fn render_state_tab(
                         .gap_2()
                         .pt_1()
                         .child(
-                            Button::new("dev-run-sim")
-                                .primary()
-                                .small()
-                                .icon(Icon::new(LucideIcon::Play))
-                                .label("Trigger Live Stream Turn")
-                                .on_click(move |_, _, cx| {
-                                    st_sim.update(cx, |s, cx| {
-                                        s.store.set_active_status(SessionStatus::Idle);
-                                        s.submit_prompt_and_stream(
-                                            "Simulate full thinking + tool call + code stream turn".into(),
-                                            cx,
-                                        );
-                                    });
-                                }),
+                            action_button(
+                                "dev-run-sim",
+                                tr(
+                                    locale,
+                                    "Trigger Live Stream Turn",
+                                    "触发实时流式回合",
+                                ),
+                                ControlTone::Primary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::Play))
+                            .on_click(move |_, _, cx| {
+                                st_sim.update(cx, |s, cx| {
+                                    s.store.set_active_status(SessionStatus::Idle);
+                                    s.submit_prompt_and_stream(
+                                        tr(
+                                            locale,
+                                            "Simulate full thinking + tool call + code stream turn",
+                                            "模拟完整的思考过程 + 工具调用 + 代码流式输出回合",
+                                        )
+                                        .into(),
+                                        cx,
+                                    );
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("dev-stop-sim")
-                                .danger()
-                                .small()
-                                .icon(Icon::new(LucideIcon::Square))
-                                .label("Stop")
-                                .on_click(move |_, _, cx| {
+                            action_button(
+                                "dev-stop-sim",
+                                tr(locale, "Stop", "停止"),
+                                ControlTone::Danger,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::Square))
+                            .on_click(move |_, _, cx| {
                                     st_stop.update(cx, |s, cx| {
                                         s.store.stop_active_stream();
                                         cx.notify();
@@ -461,6 +526,7 @@ fn render_inject_tab(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let tool_kind = store.dev_inject_tool_kind;
     let tool_status = store.dev_inject_tool_status;
 
@@ -479,24 +545,33 @@ fn render_inject_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("INJECT WORK-LOG TOOL CALL", palette))
+                .child(section_title(
+                    tr(locale, "INJECT WORK-LOG TOOL CALL", "注入工作日志工具调用"),
+                    palette,
+                ))
                 .child(
                     h_flex()
                         .flex_wrap()
                         .gap_1()
                         .children(ToolKind::ALL.into_iter().map(|k| {
                             let st = app_state.clone();
-                            Button::new(ElementId::Name(format!("inj-tk-{k:?}").into()))
-                                .xsmall()
-                                .outline()
-                                .label(k.label())
-                                .when(k == tool_kind, |b| b.bg(palette.accent_soft))
-                                .on_click(move |_, _, cx| {
-                                    st.update(cx, |s, cx| {
-                                        s.store.dev_inject_tool_kind = k;
-                                        cx.notify();
-                                    });
-                                })
+                            action_button(
+                                ElementId::Name(format!("inj-tk-{k:?}").into()),
+                                k.label_for(locale),
+                                if k == tool_kind {
+                                    ControlTone::Primary
+                                } else {
+                                    ControlTone::Secondary
+                                },
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.store.dev_inject_tool_kind = k;
+                                    cx.notify();
+                                });
+                            })
                         })),
                 )
                 .child(
@@ -506,24 +581,33 @@ fn render_inject_tab(
                             .into_iter()
                             .map(|ts| {
                                 let st = app_state.clone();
-                                Button::new(ElementId::Name(format!("inj-ts-{ts:?}").into()))
-                                    .xsmall()
-                                    .outline()
-                                    .label(ts.label())
-                                    .when(ts == tool_status, |b| b.bg(palette.accent_soft))
-                                    .on_click(move |_, _, cx| {
-                                        st.update(cx, |s, cx| {
-                                            s.store.dev_inject_tool_status = ts;
-                                            cx.notify();
-                                        });
-                                    })
+                                action_button(
+                                    ElementId::Name(format!("inj-ts-{ts:?}").into()),
+                                    ts.label_for(locale),
+                                    if ts == tool_status {
+                                        ControlTone::Primary
+                                    } else {
+                                        ControlTone::Secondary
+                                    },
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.dev_inject_tool_status = ts;
+                                        cx.notify();
+                                    });
+                                })
                             }))
                         .child(
-                            Button::new("inj-tool-go")
-                                .primary()
-                                .xsmall()
-                                .label("+ Inject Tool")
-                                .on_click(move |_, _, cx| {
+                            action_button(
+                                "inj-tool-go",
+                                tr(locale, "+ Inject Tool", "+ 注入工具"),
+                                ControlTone::Primary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
                                     st_tool.update(cx, |s, cx| {
                                         let k = s.store.dev_inject_tool_kind;
                                         let st = s.store.dev_inject_tool_status;
@@ -537,106 +621,227 @@ fn render_inject_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("INJECT TIMELINE CARDS & INTERACTIONS", palette))
+                .child(section_title(
+                    tr(
+                        locale,
+                        "INJECT TIMELINE CARDS & INTERACTIONS",
+                        "注入时间线卡片与交互",
+                    ),
+                    palette,
+                ))
                 .child(
                     h_flex()
                         .flex_wrap()
                         .gap_1p5()
                         .child(
-                            Button::new("inj-md")
-                                .outline()
-                                .xsmall()
-                                .label("+ Thinking & Markdown")
-                                .on_click(move |_, _, cx| {
-                                    st_md.update(cx, |s, cx| {
-                                        s.store.inject_thinking_and_markdown();
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "inj-md",
+                                tr(
+                                    locale,
+                                    "+ Thinking & Markdown",
+                                    "+ 思考与 Markdown",
+                                ),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_md.update(cx, |s, cx| {
+                                    s.store.inject_thinking_and_markdown();
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("inj-appr-std")
-                                .outline()
-                                .xsmall()
-                                .label("+ Standard Approval")
-                                .on_click(move |_, _, cx| {
-                                    st_appr_std.update(cx, |s, cx| {
-                                        s.store.inject_approval(ApprovalTier::Standard);
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "inj-appr-std",
+                                tr(locale, "+ Standard Approval", "+ 标准审批"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_appr_std.update(cx, |s, cx| {
+                                    s.store.inject_approval(ApprovalTier::Standard);
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("inj-appr-hr")
-                                .danger()
-                                .xsmall()
-                                .label("+ High-Risk Approval")
-                                .on_click(move |_, _, cx| {
-                                    st_appr_hr.update(cx, |s, cx| {
-                                        s.store.inject_approval(ApprovalTier::HighRisk);
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "inj-appr-hr",
+                                tr(locale, "+ High-Risk Approval", "+ 高危审批"),
+                                ControlTone::Danger,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_appr_hr.update(cx, |s, cx| {
+                                    s.store.inject_approval(ApprovalTier::HighRisk);
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("inj-ask")
-                                .outline()
-                                .xsmall()
-                                .label("+ AskUser Question")
-                                .on_click(move |_, _, cx| {
-                                    st_ask.update(cx, |s, cx| {
-                                        s.store.inject_ask_user();
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "inj-ask",
+                                tr(locale, "+ AskUser Question", "+ 用户追问卡片"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_ask.update(cx, |s, cx| {
+                                    s.store.inject_ask_user();
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("inj-plan")
-                                .outline()
-                                .xsmall()
-                                .label("+ Proposed Plan")
-                                .on_click(move |_, _, cx| {
-                                    st_plan.update(cx, |s, cx| {
-                                        s.store.inject_proposed_plan();
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "inj-plan",
+                                tr(locale, "+ Proposed Plan", "+ 执行计划卡片"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_plan.update(cx, |s, cx| {
+                                    s.store.inject_proposed_plan();
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("inj-cp")
-                                .outline()
-                                .xsmall()
-                                .label("+ Checkpoint & Diff")
-                                .on_click(move |_, _, cx| {
-                                    st_cp.update(cx, |s, cx| {
-                                        s.store.inject_checkpoint_and_diff();
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "inj-cp",
+                                tr(locale, "+ Checkpoint & Diff", "+ 检查点与变更"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_cp.update(cx, |s, cx| {
+                                    s.store.inject_checkpoint_and_diff();
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("inj-term")
-                                .outline()
-                                .xsmall()
-                                .label("+ Terminal ANSI Burst")
-                                .on_click(move |_, _, cx| {
-                                    st_term.update(cx, |s, cx| {
-                                        s.store.inject_terminal_burst();
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "inj-term",
+                                tr(locale, "+ Terminal ANSI Burst", "+ 终端 ANSI 输出"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_term.update(cx, |s, cx| {
+                                    s.store.inject_terminal_burst();
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("inj-toast")
-                                .ghost()
-                                .xsmall()
-                                .label("+ Toast Alert")
-                                .on_click(move |_, _, cx| {
-                                    st_toast.update(cx, |s, cx| {
+                            action_button(
+                                "inj-toast",
+                                tr(locale, "+ Toast Alert", "+ 通知 Toast"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click({
+                                let st_t = st_toast.clone();
+                                move |_, _, cx| {
+                                    st_t.update(cx, |s, cx| {
                                         s.store.push_toast(
                                             ToastLevel::Success,
-                                            "Synthetic Toast Triggered",
-                                            Some("Dispatched from Developer Panel".into()),
+                                            tr(
+                                                locale,
+                                                "Synthetic Toast Triggered",
+                                                "已触发模拟 Toast 通知",
+                                            ),
+                                            Some(
+                                                tr(
+                                                    locale,
+                                                    "Dispatched from Developer Panel",
+                                                    "由开发者面板发送",
+                                                )
+                                                .into(),
+                                            ),
+                                        );
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-toast-all",
+                                tr(locale, "+ All 4 Toasts", "+ 全部 4 种 Toast"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                    st_toast.update(cx, |s, cx| {
+                                        s.store.clear_toasts();
+                                        s.store.push_toast(
+                                            ToastLevel::Info,
+                                            tr(
+                                                locale,
+                                                "Indexing workspace symbols",
+                                                "正在索引工作区符号",
+                                            ),
+                                            Some(
+                                                tr(
+                                                    locale,
+                                                    "Scanned 11 crates under crates/",
+                                                    "已扫描 crates/ 下 11 个 crate",
+                                                )
+                                                .into(),
+                                            ),
+                                        );
+                                        s.store.push_toast(
+                                            ToastLevel::Success,
+                                            tr(
+                                                locale,
+                                                "Saved desktop.toml",
+                                                "已保存 desktop.toml",
+                                            ),
+                                            Some(s.store.config_path.display().to_string()),
+                                        );
+                                        s.store.push_toast(
+                                            ToastLevel::Warning,
+                                            tr(
+                                                locale,
+                                                "Rate limit approaching",
+                                                "速率限制即将达到上限",
+                                            ),
+                                            Some(
+                                                tr(
+                                                    locale,
+                                                    "Upstream quota at 84% for this window",
+                                                    "当前时间窗口上游配额已使用 84%",
+                                                )
+                                                .into(),
+                                            ),
+                                        );
+                                        s.store.push_toast(
+                                            ToastLevel::Error,
+                                            tr(
+                                                locale,
+                                                "Provider connection failed",
+                                                "供应商连接失败",
+                                            ),
+                                            Some(
+                                                tr(
+                                                    locale,
+                                                    "HTTP 401 from configured endpoint; inspect Keychain",
+                                                    "配置端点返回 HTTP 401；请检查系统密钥链凭证",
+                                                )
+                                                .into(),
+                                            ),
                                         );
                                         cx.notify();
                                     });
@@ -647,7 +852,10 @@ fn render_inject_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("INJECT ERROR BANNERS", palette))
+                .child(section_title(
+                    tr(locale, "INJECT ERROR BANNERS", "注入错误横幅"),
+                    palette,
+                ))
                 .child(
                     h_flex().flex_wrap().gap_1().children(
                         [
@@ -659,11 +867,14 @@ fn render_inject_tab(
                         .into_iter()
                         .map(|ek| {
                             let st = app_state.clone();
-                            Button::new(ElementId::Name(format!("inj-err-{ek:?}").into()))
-                                .danger()
-                                .xsmall()
-                                .label(ek.badge())
-                                .on_click(move |_, _, cx| {
+                            action_button(
+                                ElementId::Name(format!("inj-err-{ek:?}").into()),
+                                ek.badge_for(locale),
+                                ControlTone::Danger,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| {
                                         s.store.inject_error_banner(ek);
                                         cx.notify();
@@ -681,7 +892,8 @@ fn render_layout_tab(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
-    let is_dark = store.config.theme_mode == ThemePreference::Dark;
+    let locale = store.active_locale();
+    let is_dark = store.config.theme_mode.resolve_dark(false);
     let is_compact = store.config.density == UiDensity::Compact;
     let sidebar_open = store.sidebar_open;
     let terminal_open = store.terminal_open;
@@ -709,11 +921,18 @@ fn render_layout_tab(
         .child(
             v_flex()
                 .gap_2()
-                .child(section_title("VISUAL & PANEL TOGGLES", palette))
+                .child(section_title(
+                    tr(locale, "VISUAL & PANEL TOGGLES", "视觉与面板开关"),
+                    palette,
+                ))
                 .child(
                     Switch::new("dev-sw-dark")
                         .checked(is_dark)
-                        .label("Dark Theme (T3 Obsidian)")
+                        .label(tr(
+                            locale,
+                            "Dark Theme (QioQio Midnight)",
+                            "深色主题（QioQio Midnight）",
+                        ))
                         .on_change(move |_, _, cx| {
                             let next = st_theme.update(cx, |s, cx| {
                                 s.store.toggle_theme();
@@ -727,7 +946,7 @@ fn render_layout_tab(
                 .child(
                     Switch::new("dev-sw-compact")
                         .checked(is_compact)
-                        .label("Compact Sidebar Density")
+                        .label(tr(locale, "Compact Sidebar Density", "紧凑侧边栏密度"))
                         .on_change(move |_, _, cx| {
                             st_density.update(cx, |s, cx| {
                                 s.store.toggle_density();
@@ -738,7 +957,7 @@ fn render_layout_tab(
                 .child(
                     Switch::new("dev-sw-sidebar")
                         .checked(sidebar_open)
-                        .label("Left Thread Sidebar")
+                        .label(tr(locale, "Left Thread Sidebar", "左侧对话侧边栏"))
                         .on_change(move |checked, _, cx| {
                             let val = *checked;
                             st_sb.update(cx, |s, cx| {
@@ -750,7 +969,11 @@ fn render_layout_tab(
                 .child(
                     Switch::new("dev-sw-term")
                         .checked(terminal_open)
-                        .label("Bottom Alacritty Terminal Drawer")
+                        .label(tr(
+                            locale,
+                            "Bottom Alacritty Terminal Drawer",
+                            "底部 Alacritty 终端抽屉",
+                        ))
                         .on_change(move |checked, _, cx| {
                             let val = *checked;
                             st_term.update(cx, |s, cx| {
@@ -760,12 +983,19 @@ fn render_layout_tab(
                         }),
                 )
                 .child(
-                    Button::new("dev-open-welcome")
-                        .outline()
-                        .xsmall()
-                        .icon(Icon::new(LucideIcon::Sparkles))
-                        .label("Preview Welcome / Agent Onboarding")
-                        .on_click(move |_, _, cx| {
+                    action_button(
+                        "dev-open-welcome",
+                        tr(
+                            locale,
+                            "Preview Welcome / Agent Onboarding",
+                            "预览欢迎页 / Agent 引导",
+                        ),
+                        ControlTone::Secondary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .icon(Icon::new(LucideIcon::Sparkles))
+                    .on_click(move |_, _, cx| {
                             st_welcome.update(cx, |s, cx| {
                                 s.store.onboarding_open = true;
                                 cx.notify();
@@ -776,7 +1006,14 @@ fn render_layout_tab(
         .child(
             v_flex()
                 .gap_1p5()
-                .child(section_title("QIOQIOD GATEWAY & HARNESS TRANSPORT", palette))
+                .child(section_title(
+                    tr(
+                        locale,
+                        "QIOQIOD GATEWAY & HARNESS TRANSPORT",
+                        "QIOQIOD 网关与 HARNESS 传输",
+                    ),
+                    palette,
+                ))
                 .child(
                     div()
                         .text_size(palette.fs(11.0))
@@ -786,8 +1023,12 @@ fn render_layout_tab(
                             palette.text_muted
                         })
                         .child(match &live_gw {
-                            Some(cfg) => format!("Gateway: Live ({})", cfg.base_url),
-                            None => "Gateway: Mock simulator".to_owned(),
+                            Some(cfg) => match locale {
+                                Locale::ZhCn => format!("网关: 在线 ({})", cfg.base_url),
+                                Locale::EnUs => format!("Gateway: Live ({})", cfg.base_url),
+                            },
+                            None => tr(locale, "Gateway: Mock simulator", "网关：Mock 模拟器")
+                                .to_owned(),
                         }),
                 )
                 .child(
@@ -799,8 +1040,16 @@ fn render_layout_tab(
                             palette.text_muted
                         })
                         .child(match &live_session_id {
-                            Some(sid) => format!("Harness IPC: Attached ({sid})"),
-                            None => "Harness IPC: Detached (Mock stream)".to_owned(),
+                            Some(sid) => match locale {
+                                Locale::ZhCn => format!("Harness IPC: 已附着 ({sid})"),
+                                Locale::EnUs => format!("Harness IPC: Attached ({sid})"),
+                            },
+                            None => tr(
+                                locale,
+                                "Harness IPC: Detached (Mock stream)",
+                                "Harness IPC: 未附着（模拟流）",
+                            )
+                            .to_owned(),
                         }),
                 )
                 .child(
@@ -808,44 +1057,57 @@ fn render_layout_tab(
                         .flex_wrap()
                         .gap_1()
                         .child(
-                            Button::new("dev-gw-live")
-                                .xsmall()
-                                .outline()
-                                .label("Connect qioqiod (:18082)")
-                                .on_click(move |_, _, cx| {
-                                    let default_url = format!(
-                                        "http://{}:{}",
-                                        qioqio_contract::BIND_HOST,
-                                        qioqio_contract::DEFAULT_CONTROL_PORT
-                                    );
-                                    st_gw_connect.update(cx, |s, cx| {
-                                        let tok = s.store.config.gateway_token_path.clone();
-                                        s.configure_gateway_endpoint(Some(default_url), tok, cx);
-                                    });
-                                }),
+                            action_button(
+                                "dev-gw-live",
+                                tr(
+                                    locale,
+                                    "Connect qioqiod (:18082)",
+                                    "连接 qioqiod (:18082)",
+                                ),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let default_url = format!(
+                                    "http://{}:{}",
+                                    qioqio_contract::BIND_HOST,
+                                    qioqio_contract::DEFAULT_CONTROL_PORT
+                                );
+                                st_gw_connect.update(cx, |s, cx| {
+                                    let tok = s.store.config.gateway_token_path.clone();
+                                    s.configure_gateway_endpoint(Some(default_url), tok, cx);
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("dev-gw-mock")
-                                .xsmall()
-                                .outline()
-                                .label("Use Mock HTTP")
-                                .on_click(move |_, _, cx| {
-                                    st_gw_disconnect.update(cx, |s, cx| {
-                                        s.configure_gateway_endpoint(None, None, cx);
-                                    });
-                                }),
+                            action_button(
+                                "dev-gw-mock",
+                                tr(locale, "Use Mock HTTP", "使用 Mock HTTP"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_gw_disconnect.update(cx, |s, cx| {
+                                    s.configure_gateway_endpoint(None, None, cx);
+                                });
+                            }),
                         )
                         .when(live_session_id.is_some(), |this| {
                             this.child(
-                                Button::new("dev-harness-detach")
-                                    .xsmall()
-                                    .outline()
-                                    .label("Detach Harness")
-                                    .on_click(move |_, _, cx| {
-                                        st_harness_detach.update(cx, |s, cx| {
-                                            s.disconnect_harness_session(cx);
-                                        });
-                                    }),
+                                action_button(
+                                    "dev-harness-detach",
+                                    tr(locale, "Detach Harness", "断开 Harness"),
+                                    ControlTone::Secondary,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_harness_detach.update(cx, |s, cx| {
+                                        s.disconnect_harness_session(cx);
+                                    });
+                                }),
                             )
                         }),
                 )
@@ -855,27 +1117,40 @@ fn render_layout_tab(
                         .gap_1()
                         .children(MockHttpMode::ALL.into_iter().map(|m| {
                             let st = app_state.clone();
-                            Button::new(ElementId::Name(format!("dev-http-{m:?}").into()))
-                                .xsmall()
-                                .outline()
-                                .label(m.label())
-                                .when(m == http_mode, |b| b.bg(palette.accent_soft))
-                                .on_click(move |_, _, cx| {
-                                    st.update(cx, |s, cx| s.set_http_mode(m, cx));
-                                })
+                            action_button(
+                                ElementId::Name(format!("dev-http-{m:?}").into()),
+                                m.label_for(locale),
+                                if m == http_mode {
+                                    ControlTone::Primary
+                                } else {
+                                    ControlTone::Secondary
+                                },
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st.update(cx, |s, cx| s.set_http_mode(m, cx));
+                            })
                         })),
                 )
                 .child(
-                    Button::new("dev-http-probe")
-                        .primary()
-                        .small()
-                        .icon(Icon::new(LucideIcon::Globe))
-                        .label(if live_gw.is_some() {
-                            "Probe Live Gateway /api/health"
+                    action_button(
+                        "dev-http-probe",
+                        if live_gw.is_some() {
+                            tr(
+                                locale,
+                                "Probe Live Gateway /api/health",
+                                "探测实时网关 /api/health",
+                            )
                         } else {
-                            "Send Mock Health Probe"
-                        })
-                        .on_click(move |_, _, cx| {
+                            tr(locale, "Send Mock Health Probe", "发送模拟健康检查探测")
+                        },
+                        ControlTone::Primary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .icon(Icon::new(LucideIcon::Globe))
+                    .on_click(move |_, _, cx| {
                             st_probe.update(cx, |s, cx| {
                                 s.run_http_probe(cx);
                             });
@@ -923,6 +1198,7 @@ fn render_inspectors_tab(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let db = store.last_db_stats.clone();
     let toml_preview = store
         .config
@@ -964,7 +1240,14 @@ fn render_inspectors_tab(
                         .items_center()
                         .justify_between()
                         .child(section_title(
-                            &format!("HOSTED HARNESS SESSIONS ({})", discovered_sessions.len()),
+                            &match locale {
+                                Locale::ZhCn => {
+                                    format!("托管 HARNESS 会话 ({})", discovered_sessions.len())
+                                }
+                                Locale::EnUs => {
+                                    format!("HOSTED HARNESS SESSIONS ({})", discovered_sessions.len())
+                                }
+                            },
                             palette,
                         ))
                         .child(
@@ -972,30 +1255,43 @@ fn render_inspectors_tab(
                                 .gap_1()
                                 .child({
                                     let st_ws_remote = app_state.clone();
-                                    Button::new("insp-remote-ws-attach")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Attach WS")
-                                        .on_click(move |_, _, cx| {
-                                            let url = std::env::var("QIOQIO_REMOTE_WS_URL")
-                                                .unwrap_or_else(|_| "ws://127.0.0.1:8787".to_owned());
-                                            let token = std::env::var("QIOQIO_REMOTE_WS_TOKEN").ok();
-                                            st_ws_remote.update(cx, |s, cx| {
-                                                s.attach_remote_ws_session(url, token, cx);
-                                            });
-                                        })
+                                    action_button(
+                                        "insp-remote-ws-attach",
+                                        tr(locale, "Attach WS", "连接 WS"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let url = std::env::var("QIOQIO_REMOTE_WS_URL")
+                                            .unwrap_or_else(|_| "ws://127.0.0.1:8787".to_owned());
+                                        let token = std::env::var("QIOQIO_REMOTE_WS_TOKEN").ok();
+                                        st_ws_remote.update(cx, |s, cx| {
+                                            s.attach_remote_ws_session(url, token, cx);
+                                        });
+                                    })
                                 })
                                 .child(
-                                    Button::new("insp-sessions-scan")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Scan")
-                                        .on_click(move |_, _, cx| {
+                                    action_button(
+                                        "insp-sessions-scan",
+                                        tr(locale, "Scan", "扫描"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
                                             st_scan_sessions.update(cx, |s, cx| {
                                                 let count = s.store.refresh_discovered_sessions();
                                                 s.store.push_toast(
                                                     ToastLevel::Info,
-                                                    format!("Found {count} hosted qioqiod sessions"),
+                                                    match locale {
+                                                        Locale::ZhCn => format!(
+                                                            "发现 {count} 个托管 qioqiod 会话"
+                                                        ),
+                                                        Locale::EnUs => format!(
+                                                            "Found {count} hosted qioqiod sessions"
+                                                        ),
+                                                    },
                                                     None,
                                                 );
                                                 cx.notify();
@@ -1015,7 +1311,11 @@ fn render_inspectors_tab(
                         div()
                             .text_size(palette.fs(10.5))
                             .text_color(palette.text_muted)
-                            .child("No hosted sessions discovered yet (click Scan when qioqiod is running)."),
+                            .child(tr(
+                                locale,
+                                "No hosted sessions discovered yet (click Scan when qioqiod is running).",
+                                "暂未发现托管会话（请在 qioqiod 运行后点击“扫描”）。",
+                            )),
                     )
                 })
                 .children(discovered_sessions.into_iter().map(|sess| {
@@ -1047,20 +1347,37 @@ fn render_inspectors_tab(
                                     div()
                                         .text_size(palette.fs(10.0))
                                         .text_color(palette.text_muted)
-                                        .child(format!(
-                                            "clients: {} · pending HITL: {}",
-                                            sess.attached_clients, sess.pending_hitl_count
-                                        )),
+                                        .child(match locale {
+                                            Locale::ZhCn => format!(
+                                                "客户端: {} · 待处理 HITL: {}",
+                                                sess.attached_clients, sess.pending_hitl_count
+                                            ),
+                                            Locale::EnUs => format!(
+                                                "clients: {} · pending HITL: {}",
+                                                sess.attached_clients, sess.pending_hitl_count
+                                            ),
+                                        }),
                                 ),
                         )
                         .when_some(target, |row, ipc_target| {
                             row.child(
-                                Button::new(ElementId::Name(
-                                    format!("insp-sess-attach-{}", sess.session_id).into(),
-                                ))
-                                .xsmall()
-                                .outline()
-                                .label(if is_active { "Attached" } else { "Attach" })
+                                action_button(
+                                    ElementId::Name(
+                                        format!("insp-sess-attach-{}", sess.session_id).into(),
+                                    ),
+                                    if is_active {
+                                        tr(locale, "Attached", "已附着")
+                                    } else {
+                                        tr(locale, "Attach", "附着")
+                                    },
+                                    if is_active {
+                                        ControlTone::Primary
+                                    } else {
+                                        ControlTone::Secondary
+                                    },
+                                    ControlSize::Compact,
+                                    palette,
+                                )
                                 .on_click(move |_, _, cx| {
                                     let session_id = sid.clone();
                                     let target_str = ipc_target.clone();
@@ -1086,15 +1403,25 @@ fn render_inspectors_tab(
                         .items_center()
                         .justify_between()
                         .child(section_title(
-                            &format!("GATEWAY USAGE & REQUESTS ({})", live_requests.len()),
+                            &match locale {
+                                Locale::ZhCn => {
+                                    format!("网关用量与请求 ({})", live_requests.len())
+                                }
+                                Locale::EnUs => {
+                                    format!("GATEWAY USAGE & REQUESTS ({})", live_requests.len())
+                                }
+                            },
                             palette,
                         ))
                         .child(
-                            Button::new("insp-gw-usage-refresh")
-                                .outline()
-                                .xsmall()
-                                .label("Refresh")
-                                .on_click(move |_, _, cx| {
+                            action_button(
+                                "insp-gw-usage-refresh",
+                                tr(locale, "Refresh", "刷新"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
                                     st_refresh_monitor.update(cx, |s, cx| {
                                         s.refresh_gateway_providers(cx);
                                     });
@@ -1115,20 +1442,29 @@ fn render_inspectors_tab(
                         div()
                             .text_size(palette.fs(10.5))
                             .text_color(palette.text_secondary)
-                            .child(format!(
-                                "buckets: {} · reqs: {} · tokens: {} in / {} out",
-                                report.buckets.len(),
-                                reqs,
-                                tin,
-                                tout
-                            )),
+                            .child(match locale {
+                                Locale::ZhCn => format!(
+                                    "分段: {} · 请求: {} · tokens: {} 输入 / {} 输出",
+                                    report.buckets.len(),
+                                    reqs,
+                                    tin,
+                                    tout
+                                ),
+                                Locale::EnUs => format!(
+                                    "buckets: {} · reqs: {} · tokens: {} in / {} out",
+                                    report.buckets.len(),
+                                    reqs,
+                                    tin,
+                                    tout
+                                ),
+                            }),
                     )
                 })
                 .children(live_requests.into_iter().take(5).map(|req| {
                     let model = req
                         .actual_model
                         .or(req.original_model)
-                        .unwrap_or_else(|| "unknown".to_owned());
+                        .unwrap_or_else(|| tr(locale, "unknown", "未知").to_owned());
                     let code = req
                         .code
                         .map(|c| c.to_string())
@@ -1175,23 +1511,29 @@ fn render_inspectors_tab(
                             h_flex()
                                 .gap_1()
                                 .child(
-                                    Button::new("insp-db-seed")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Persist")
-                                        .on_click(move |_, _, cx| {
-                                            st_seed.update(cx, |s, cx| {
-                                                s.store.seed_database();
-                                                cx.notify();
-                                            });
-                                        }),
+                                    action_button(
+                                        "insp-db-seed",
+                                        tr(locale, "Persist", "持久化"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_seed.update(cx, |s, cx| {
+                                            s.store.seed_database();
+                                            cx.notify();
+                                        });
+                                    }),
                                 )
                                 .child(
-                                    Button::new("insp-db-reset")
-                                        .danger()
-                                        .xsmall()
-                                        .label("Clear")
-                                        .on_click(move |_, _, cx| {
+                                    action_button(
+                                        "insp-db-reset",
+                                        tr(locale, "Clear", "清空"),
+                                        ControlTone::Danger,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
                                             st_reset_db.update(cx, |s, cx| {
                                                 s.store.reset_database();
                                                 cx.notify();
@@ -1204,14 +1546,24 @@ fn render_inspectors_tab(
                     div()
                         .text_size(palette.fs(11.0))
                         .text_color(palette.text_secondary)
-                        .child(format!(
-                            "projects: {} · threads: {} · items: {} · diffs: {} (mode: {})",
-                            db.projects,
-                            db.threads,
-                            db.timeline_items,
-                            db.diff_files,
-                            db.journal_mode
-                        )),
+                        .child(match locale {
+                            Locale::ZhCn => format!(
+                                "项目: {} · 对话: {} · 条目: {} · 变更: {} (模式: {})",
+                                db.projects,
+                                db.threads,
+                                db.timeline_items,
+                                db.diff_files,
+                                db.journal_mode
+                            ),
+                            Locale::EnUs => format!(
+                                "projects: {} · threads: {} · items: {} · diffs: {} (mode: {})",
+                                db.projects,
+                                db.threads,
+                                db.timeline_items,
+                                db.diff_files,
+                                db.journal_mode
+                            ),
+                        }),
                 )
                 .child(
                     div()
@@ -1240,28 +1592,37 @@ fn render_inspectors_tab(
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .child(section_title("LOCAL CONFIG (TOML)", palette))
+                        .child(section_title(
+                            tr(locale, "LOCAL CONFIG (TOML)", "本地配置 (TOML)"),
+                            palette,
+                        ))
                         .child(
                             h_flex()
                                 .gap_1()
                                 .child(
-                                    Button::new("insp-toml-save")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Save")
-                                        .on_click(move |_, _, cx| {
-                                            st_save_cfg.update(cx, |s, cx| {
-                                                s.store.save_config();
-                                                cx.notify();
-                                            });
-                                        }),
+                                    action_button(
+                                        "insp-toml-save",
+                                        tr(locale, "Save", "保存"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_save_cfg.update(cx, |s, cx| {
+                                            s.store.save_config();
+                                            cx.notify();
+                                        });
+                                    }),
                                 )
                                 .child(
-                                    Button::new("insp-toml-reload")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Reload")
-                                        .on_click(move |_, _, cx| {
+                                    action_button(
+                                        "insp-toml-reload",
+                                        tr(locale, "Reload", "重载"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
                                             st_reload_cfg.update(cx, |s, cx| {
                                                 s.store.reload_config();
                                                 cx.notify();
@@ -1290,16 +1651,26 @@ fn render_inspectors_tab(
                 .border_1()
                 .border_color(palette.border)
                 .child(section_title(
-                    &format!("REQWEST HTTP TRACES ({})", http_traces.len()),
+                    &match locale {
+                        Locale::ZhCn => {
+                            format!("REQWEST HTTP 追踪 ({})", http_traces.len())
+                        }
+                        Locale::EnUs => format!("REQWEST HTTP TRACES ({})", http_traces.len()),
+                    },
                     palette,
                 ))
-                .children(http_traces.into_iter().take(5).map(|tr| {
+                .children(http_traces.into_iter().take(5).map(|trace| {
                     div()
                         .text_size(palette.fs(10.5))
                         .text_color(palette.text_secondary)
                         .child(format!(
                             "[{}] {} {} -> {} ({}ms) {}",
-                            tr.timestamp, tr.method, tr.endpoint, tr.status, tr.duration_ms, tr.note
+                            trace.timestamp,
+                            trace.method,
+                            trace.endpoint,
+                            trace.status,
+                            trace.duration_ms,
+                            trace.note
                         ))
                 })),
         )
@@ -1317,15 +1688,21 @@ fn render_inspectors_tab(
                         .items_center()
                         .justify_between()
                         .child(section_title(
-                            &format!("TRACING LOG STREAM ({})", logs.len()),
+                            &match locale {
+                                Locale::ZhCn => format!("TRACING 日志流 ({})", logs.len()),
+                                Locale::EnUs => format!("TRACING LOG STREAM ({})", logs.len()),
+                            },
                             palette,
                         ))
                         .child(
-                            Button::new("insp-logs-clear")
-                                .ghost()
-                                .xsmall()
-                                .label("Clear")
-                                .on_click(move |_, _, cx| {
+                            action_button(
+                                "insp-logs-clear",
+                                tr(locale, "Clear", "清空"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
                                     st_clear_logs.update(cx, |s, cx| {
                                         s.store.logs.clear();
                                         cx.notify();
