@@ -28,20 +28,28 @@ Do NOT remove, rename, or replace the QioQio signature themes with generic zinc/
   - Top `48px` header: Cat-Q mark + `QioQio` + `← →` history + collapse.
   - Primary nav: `New Thread` (bold, `SquarePen` in `palette.accent`), `Providers & Models`, `Agents & Skills`.
   - Section bar: flat underline `Threads | Projects` tabs (no pill box) + `Search` & `Add Project` icon buttons.
-  - Density-aware thread rows (`36px` comfortable / `30px` compact) grouped into Inbox, Active, Completed.
+  - Density-aware thread rows (`>=36px` comfortable / `>=30px` compact, scaling smoothly with UI fonts above `16px` and `line_height(relative(1.22))` so subtitles never clip at `20px`) grouped into Inbox, Active, Completed.
   - Sidebar Footer: `Settings` (`rail-mode-Settings`) on left + `v0.8` on right.
-- **48px Top TitleBar**: Flat breadcrumb (`Project / Thread` or `Mode / Subtab`) + borderless branch badge + quiet right panel toggles (`Approvals`, `Files`, `Diff`, `Terminal`). Zero mode tabs in TitleBar.
+- **48px Top TitleBar**: Flat breadcrumb (`Project / Thread` or `Mode / Subtab`) with bounded `max_w` project/branch crumbs and `min_w(72px)` thread title so narrow `920px` windows remain readable + borderless branch badge + quiet right panel toggles (`Approvals`, `Files`, `Diff`, `Terminal`). Zero mode tabs in TitleBar.
 - **29px Bottom StatusBar**:
-  - Left: `Local service online/offline` dot -> Resources, 4-palette Theme Popover (`sb-status-theme`), silent EN/ZH switcher (`sb-status-lang`).
+  - Left: `Local service online/offline` dot -> Resources, 4-palette Theme Popover (`sb-status-theme` via `Size::Small` + `controls.radius_sm`), silent EN/ZH switcher (`sb-status-lang`).
   - Right: branch/agent metadata, `N% ctx`, quiet `Dev` drawer toggle (`sb-status-dev`).
 - **Empty New-Thread Welcome**: `[52px Cat-Q Logo] -> Title -> Project Picker -> Centered 760px Composer -> Capsule-Free Quick Actions (icon + plain label, zero rounded borders/fills)`.
 - **Flattened Resources / Integrations / Settings**: Centered `940px` pages using horizontal underline sub-tabs (`render_page_subtabs`) and hairline-divided rows directly on canvas (no secondary left subnav column or card-in-card nesting).
 
-## 4. Restraint, Auto-Save & Toast Hygiene
+## 4. Shared Control System & Interaction Consistency
+- **Authoritative Shared Controls (`crates/desktop/src/ui/controls.rs` & `T3Palette::controls: ControlMetrics`)**:
+  - Use `ControlMetrics` (`radius_sm: 5px`, `radius_md: 6px`, `radius_lg: 8px`, font-scaled heights & `icon_sm`/`icon_md`) rather than per-page magic padding, height, or radii.
+  - Use semantic constructors: `action_button` (`Primary`/`Secondary`/`Ghost`/`Danger`), `icon_button`, `select_trigger`, `toolbar_select_trigger` (capsule-free icon + label + chevron in Composer), `select_menu_row`, `segmented_control`, `numeric_stepper_with_reset` (keyboard stepping `←/→/+/−/0/r`, focus outline, quiet reset button when modified), and `code_theme_mini_swatch`.
+  - **Prohibited**: Zero `.xsmall()` calls in `crates/desktop/src/ui/`. Never assign `ControlTone::Danger` to routine non-destructive actions (`Deny`, `Reject`, `Cancel`, `Reset` without data loss); reserve `Danger` for `Delete`, `Confirm High-Risk Allow`, and destructive confirms.
+- **Context Ring Honesty & Escape Focus Restoration**: Hover displays a concise read-only Tooltip (`context_ring.rs`); clicking opens a controlled Popover (`context_popover_open`) showing percentage, token counts, and `Compact Context` gated by `AgentBackend::supports_context_compaction()` (live turn compaction on `Native`; honest unsupported status on ACP backends). `Escape` / `CloseOverlays` dismisses open popovers and restores focus to `composer_input`.
+
+## 5. Restraint, Auto-Save & Toast Hygiene
 - **Silent Auto-Save**: Theme, variant, density, and language changes take effect and persist immediately without pushing repetitive `"Saved desktop.toml"` or `"Language updated"` toasts.
-- **Elevated Toast Stack**: Neutral `1px` outer border + `3px` left semantic strip + `28×28` icon squircle + hover copy/close actions + `Clear all (N)` when stacked + auto-dismiss progress hairline (`Info`/`Success` `4.5s`, `Warning` `6.5s`, `Error` sticky).
+- **Top-Right Elevated Toast Stack (`top: 56px, right: 16px`)**: Anchored directly below the 48px TitleBar so bottom-right Composer controls and Settings actions are never obscured. Uses neutral `1px` outer border + `3px` left semantic strip + `28×28` icon squircle + hover copy/close actions + `Clear all (N)` when stacked + auto-dismiss progress hairline (`Info`/`Success` `4.5s`, `Warning` `6.5s`, `Error` sticky).
 - **Safe High-Risk Approvals**: Keep Standard vs High-Risk approvals clearly separated; `Allow Once` is never a loud primary button on high-risk actions, and Antigravity reverse-proxy stays strictly `disabled` with `"QioQio 不支持滥用"`.
 
-## 5. Verification Gate (Before Claiming Done)
-1. `./crates/desktop/scripts/run-ui-tests.sh --all` (runs headless GPUI tests, 0-hardcoded-font-size audit, `clippy --no-deps -- -D warnings`, unit tests, and E2E wiring tests).
-2. Capture and inspect **real GPU-rendered `qioqio-desktop` Wayland screenshots** (`QIOQIO_DESKTOP_THEME=cream/midnight/light/night`, `1440×900`) against `docs/v0.8/visual_baseline/` via `read_file`.
+## 6. Verification Gate (Before Claiming Done)
+1. `./crates/desktop/scripts/run-ui-tests.sh --all` (runs headless GPUI `ui_interactions`, 0-hardcoded-font-size audit, `clippy --no-deps -p qioqio-desktop --all-targets -- -D warnings`, unit tests, and E2E wiring tests).
+2. `./crates/desktop/scripts/capture-headless.sh <out_dir>` to render offscreen GPU control-matrix, 4-theme, popover, narrow-width (`920px`), and `20px`-font PNGs, then inspect with `read_file`.
+3. `python3 scripts/audit_code_size.py` when adding/refactoring modules in `crates/desktop/`.
