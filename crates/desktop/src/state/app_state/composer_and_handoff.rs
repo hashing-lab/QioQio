@@ -1892,6 +1892,116 @@ impl DesktopStore {
             list.retain(|m| m.id != msg_id);
         }
     }
+
+    pub(crate) fn apply_compaction_outcome(
+        &mut self,
+        tid: &str,
+        res: Result<HarnessCompactOutcome, String>,
+    ) {
+        self.compaction_in_flight = None;
+        let locale = self.active_locale();
+        match res {
+            Ok(out) if out.compacted => {
+                let ckpt_id = out
+                    .checkpoint_event_id
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let summary = out.summary.unwrap_or_else(|| {
+                    format!(
+                        "Compacted active context from {} to {} messages.",
+                        out.before_messages, out.after_messages
+                    )
+                });
+                let card = TimelineItem::ContextCompaction {
+                    id: format!("compact-{}", &ckpt_id[..ckpt_id.len().min(12)]),
+                    checkpoint_event_id: ckpt_id,
+                    summary,
+                    before_messages: out.before_messages,
+                    after_messages: out.after_messages,
+                    before_estimated_tokens: Some(out.before_estimated_tokens),
+                    after_estimated_tokens: Some(out.after_estimated_tokens),
+                    timestamp: Utc::now().format("%H:%M").to_string(),
+                    expanded: false,
+                };
+                let prev_thread = self.threads.iter().find(|t| t.id == tid).cloned();
+                self.timelines
+                    .entry(tid.to_owned())
+                    .or_default()
+                    .push(card);
+                let tl_res = if let Some(items) = self.timelines.get(tid) {
+                    self.db.replace_thread_timeline(tid, items)
+                } else {
+                    Ok(())
+                };
+                let th_res = if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    t.active_context_tokens_est = Some(out.after_estimated_tokens);
+                    t.updated_at = "just now".to_string();
+                    t.last_activity_ms = Utc::now().timestamp_millis();
+                    let clone = t.clone();
+                    self.db.upsert_thread(&clone)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = tl_res.and(th_res) {
+                    if let Some(items) = self.timelines.get_mut(tid) {
+                        items.pop();
+                    }
+                    if let (Some(prev), Some(t)) =
+                        (prev_thread, self.threads.iter_mut().find(|t| t.id == tid))
+                    {
+                        *t = prev;
+                    }
+                    self.push_toast(
+                        ToastLevel::Error,
+                        tr(
+                            locale,
+                            "Database persistence failed; compaction rolled back in UI",
+                            "数据库持久化失败，已回滚界面压缩卡片",
+                        ),
+                        Some(err.to_string()),
+                    );
+                } else {
+                    self.push_toast(
+                        ToastLevel::Success,
+                        match locale {
+                            Locale::EnUs => format!(
+                                "Context compacted: {} → {} msgs (est. {:.1}k → {:.1}k tok)",
+                                out.before_messages,
+                                out.after_messages,
+                                out.before_estimated_tokens as f64 / 1000.0,
+                                out.after_estimated_tokens as f64 / 1000.0
+                            ),
+                            Locale::ZhCn => format!(
+                                "上下文已压缩：{} → {} 条消息（约 {:.1}k → {:.1}k tok）",
+                                out.before_messages,
+                                out.after_messages,
+                                out.before_estimated_tokens as f64 / 1000.0,
+                                out.after_estimated_tokens as f64 / 1000.0
+                            ),
+                        },
+                        None,
+                    );
+                    self.refresh_db_stats();
+                }
+            }
+            Ok(out) => {
+                self.push_toast(
+                    ToastLevel::Warning,
+                    out.reason.unwrap_or_else(|| {
+                        tr(locale, "Nothing to compact.", "当前无可压缩的上下文。")
+                            .to_owned()
+                    }),
+                    None,
+                );
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Context compaction failed", "上下文压缩失败"),
+                    Some(err),
+                );
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -1979,113 +2089,7 @@ impl AppState {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
-                this.store.compaction_in_flight = None;
-                let locale = this.store.active_locale();
-                match res {
-                    Ok(out) if out.compacted => {
-                        let ckpt_id = out
-                            .checkpoint_event_id
-                            .unwrap_or_else(|| Uuid::new_v4().to_string());
-                        let summary = out.summary.unwrap_or_else(|| {
-                            format!(
-                                "Compacted active context from {} to {} messages.",
-                                out.before_messages, out.after_messages
-                            )
-                        });
-                        let card = TimelineItem::ContextCompaction {
-                            id: format!("compact-{}", &ckpt_id[..ckpt_id.len().min(12)]),
-                            checkpoint_event_id: ckpt_id,
-                            summary,
-                            before_messages: out.before_messages,
-                            after_messages: out.after_messages,
-                            before_estimated_tokens: Some(out.before_estimated_tokens),
-                            after_estimated_tokens: Some(out.after_estimated_tokens),
-                            timestamp: Utc::now().format("%H:%M").to_string(),
-                            expanded: false,
-                        };
-                        let prev_thread = this.store.threads.iter().find(|t| t.id == tid).cloned();
-                        this.store
-                            .timelines
-                            .entry(tid.clone())
-                            .or_default()
-                            .push(card);
-                        let tl_res = if let Some(items) = this.store.timelines.get(&tid) {
-                            this.store.db.replace_thread_timeline(&tid, items)
-                        } else {
-                            Ok(())
-                        };
-                        let th_res = if let Some(t) =
-                            this.store.threads.iter_mut().find(|t| t.id == tid)
-                        {
-                            t.active_context_tokens_est = Some(out.after_estimated_tokens);
-                            t.updated_at = "just now".to_string();
-                            t.last_activity_ms = Utc::now().timestamp_millis();
-                            let clone = t.clone();
-                            this.store.db.upsert_thread(&clone)
-                        } else {
-                            Ok(())
-                        };
-                        if let Err(err) = tl_res.and(th_res) {
-                            if let Some(items) = this.store.timelines.get_mut(&tid) {
-                                items.pop();
-                            }
-                            if let (Some(prev), Some(t)) = (
-                                prev_thread,
-                                this.store.threads.iter_mut().find(|t| t.id == tid),
-                            ) {
-                                *t = prev;
-                            }
-                            this.store.push_toast(
-                                ToastLevel::Error,
-                                tr(
-                                    locale,
-                                    "Database persistence failed; compaction rolled back in UI",
-                                    "数据库持久化失败，已回滚界面压缩卡片",
-                                ),
-                                Some(err.to_string()),
-                            );
-                        } else {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                match locale {
-                                    Locale::EnUs => format!(
-                                        "Context compacted: {} → {} msgs (est. {:.1}k → {:.1}k tok)",
-                                        out.before_messages,
-                                        out.after_messages,
-                                        out.before_estimated_tokens as f64 / 1000.0,
-                                        out.after_estimated_tokens as f64 / 1000.0
-                                    ),
-                                    Locale::ZhCn => format!(
-                                        "上下文已压缩：{} → {} 条消息（约 {:.1}k → {:.1}k tok）",
-                                        out.before_messages,
-                                        out.after_messages,
-                                        out.before_estimated_tokens as f64 / 1000.0,
-                                        out.after_estimated_tokens as f64 / 1000.0
-                                    ),
-                                },
-                                None,
-                            );
-                            this.store.refresh_db_stats();
-                        }
-                    }
-                    Ok(out) => {
-                        this.store.push_toast(
-                            ToastLevel::Warning,
-                            out.reason.unwrap_or_else(|| {
-                                tr(locale, "Nothing to compact.", "当前无可压缩的上下文。")
-                                    .to_owned()
-                            }),
-                            None,
-                        );
-                    }
-                    Err(err) => {
-                        this.store.push_toast(
-                            ToastLevel::Error,
-                            tr(locale, "Context compaction failed", "上下文压缩失败"),
-                            Some(err),
-                        );
-                    }
-                }
+                this.store.apply_compaction_outcome(&tid, res);
                 cx.notify();
             });
         })

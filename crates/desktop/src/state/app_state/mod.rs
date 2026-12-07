@@ -39,8 +39,8 @@ use crate::infra::syntax::SyntaxHighlighter;
 use crate::infra::terminal::EmbeddedTerminal;
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
-    AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, HarnessDoctorSnapshot,
-    LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, SessionEventSummary,
+    AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, HarnessCompactOutcome,
+    HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, SessionEventSummary,
     append_workspace_blackboard_entry, estimate_session_active_context_tokens,
     find_qioqio_harness_bin, load_thread_session_events, load_workspace_blackboard_entries,
     rollback_thread_session_to, run_harness_compact_blocking, run_harness_doctor_blocking,

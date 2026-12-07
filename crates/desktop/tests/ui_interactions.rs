@@ -7,14 +7,17 @@
 
 mod ui_harness;
 
-use gpui_kit::{ElementId, TestAppContext};
+use gpui_kit::{ElementId, TestAppContext, px, size};
 
-use qioqio_desktop::domain::{PresetId, ReasoningEffort, TimelineItem, WorkMode};
+use qioqio_desktop::domain::{PresetId, ReasoningEffort, TimelineItem, ToastLevel, WorkMode};
+use qioqio_desktop::i18n::{LanguagePreference, Locale};
+use qioqio_desktop::infra::config::{CODE_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT};
 use qioqio_desktop::infra::env_check::{DetectedCredentialKind, DetectedLocalCredential};
 use qioqio_desktop::infra::http_client::GatewayProviderSummary;
 use qioqio_desktop::infra::service::AgentBackend;
 use qioqio_desktop::state::{LiveTurnEvent, PrimaryMode, ResourcesTab, SettingsTab};
 use qioqio_desktop::theme::CodeThemePreference;
+use qioqio_desktop::ui::controls::format_font_reset_tooltip;
 
 use ui_harness::UiDriver;
 
@@ -2042,4 +2045,104 @@ fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestApp
     ui.assert_visible(cx, "cmp-ctx-popover-body");
     ui.assert_absent(cx, "ctx-compact-btn");
     ui.assert_visible(cx, "ctx-compact-unsupported");
+}
+
+/// Verifies compact `1024×680` viewport at `20px` UI font size in both English and Chinese
+/// wraps/fits Composer toolbar buttons so `cmp-ctx-ring-btn` and `cmp-send-circle` never clip.
+#[gpui_kit::test]
+fn ui_compact_1024x680_20px_composer_bounds_en_and_zh(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+    for lang in [LanguagePreference::EnUs, LanguagePreference::ZhCn] {
+        ui.store_update(cx, |s| {
+            s.apply_preset(PresetId::IdleWorkspace);
+            s.clear_toasts();
+            s.set_ui_font_size(20.0);
+            s.set_language(lang);
+        });
+        let card = ui.bounds(cx, "cmp-card");
+        let ring = ui.bounds(cx, "cmp-ctx-ring-btn");
+        let send = ui.bounds(cx, "cmp-send-circle");
+
+        let card_left = f32::from(card.origin.x);
+        let card_right = card_left + f32::from(card.size.width);
+        let ring_left = f32::from(ring.origin.x);
+        let ring_right = ring_left + f32::from(ring.size.width);
+        let send_left = f32::from(send.origin.x);
+        let send_right = send_left + f32::from(send.size.width);
+
+        assert!(
+            ring_left >= card_left - 1.0 && ring_right <= card_right + 1.0 && ring_right <= 1024.0,
+            "{lang:?}: cmp-ctx-ring-btn [{ring_left}..{ring_right}] overflowed cmp-card [{card_left}..{card_right}]"
+        );
+        assert!(
+            send_left >= card_left - 1.0 && send_right <= card_right + 1.0 && send_right <= 1024.0,
+            "{lang:?}: cmp-send-circle [{send_left}..{send_right}] overflowed cmp-card [{card_left}..{card_right}]"
+        );
+    }
+}
+
+/// Verifies Code & UI font reset tooltips derive dynamically from the default constants
+/// (`13.5 px` and `16 px`) and reset buttons restore exact defaults.
+#[gpui_kit::test]
+fn ui_code_font_reset_tooltip_matches_default_13_5(cx: &mut TestAppContext) {
+    assert_eq!(
+        format_font_reset_tooltip(Locale::EnUs, CODE_FONT_SIZE_DEFAULT),
+        "Reset to default (13.5 px)"
+    );
+    assert_eq!(
+        format_font_reset_tooltip(Locale::ZhCn, CODE_FONT_SIZE_DEFAULT),
+        "恢复默认 (13.5 px)"
+    );
+    assert_eq!(
+        format_font_reset_tooltip(Locale::EnUs, UI_FONT_SIZE_DEFAULT),
+        "Reset to default (16 px)"
+    );
+    assert_eq!(
+        format_font_reset_tooltip(Locale::ZhCn, UI_FONT_SIZE_DEFAULT),
+        "恢复默认 (16 px)"
+    );
+
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.scroll(cx, "set-code-theme-btn", -420.0);
+    ui.click(cx, "set-code-size-inc");
+    ui.assert_visible(cx, "set-code-size-reset");
+    ui.click(cx, "set-code-size-reset");
+    assert!(
+        (ui.store_read(cx, |s| s.config.font_size_code) - CODE_FONT_SIZE_DEFAULT).abs() < 0.01
+    );
+}
+
+/// Verifies mode-aware Toast placement:
+/// - In `Workspace`, `toast-stack` sits top-right above `cmp-card` (zero Composer occlusion).
+/// - In `Settings`, `toast-stack` anchors bottom-right completely clear of top subtabs & header.
+#[gpui_kit::test]
+fn ui_toast_placement_non_occlusion_workspace_and_settings(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.store_update(cx, |s| {
+        s.clear_toasts();
+        s.push_toast(
+            ToastLevel::Info,
+            "Workspace notice",
+            Some("Check toast position".to_owned()),
+        );
+    });
+    let ws_toast = ui.bounds(cx, "toast-stack");
+    let card = ui.bounds(cx, "cmp-card");
+    let ws_toast_bottom = f32::from(ws_toast.origin.y) + f32::from(ws_toast.size.height);
+    let card_top = f32::from(card.origin.y);
+    assert!(
+        ws_toast_bottom <= card_top + 1.0,
+        "workspace toast bottom ({ws_toast_bottom}) must not overlap cmp-card top ({card_top})"
+    );
+
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    let set_toast = ui.bounds(cx, "toast-stack");
+    let set_seg = ui.bounds(cx, "set-theme-variant-seg");
+    let seg_bottom = f32::from(set_seg.origin.y) + f32::from(set_seg.size.height);
+    let set_toast_top = f32::from(set_toast.origin.y);
+    assert!(
+        set_toast_top > seg_bottom && set_toast_top > 400.0,
+        "settings toast top ({set_toast_top}) must sit cleanly below top subtabs/controls (seg_bottom={seg_bottom})"
+    );
 }

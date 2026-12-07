@@ -448,3 +448,117 @@ fn page_navigation_back_preserves_state_and_streaming_activity_does_not_reorder(
     assert!(store.model_picker_open);
     assert_eq!(store.pending_restore_scroll_y, Some(-240.0));
 }
+
+#[test]
+fn compaction_preserves_original_timeline_appends_card_and_rolls_back_on_db_error() {
+    let mut store = test_store();
+    store.apply_preset(PresetId::IdleWorkspace);
+    let tid = store.active_thread_id.clone().expect("active thread");
+    let before_ids: Vec<String> = store
+        .active_timeline()
+        .iter()
+        .map(|item| item.id().to_owned())
+        .collect();
+    assert!(!before_ids.is_empty());
+
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.last_input_tokens = Some(12_345);
+        t.active_context_tokens_est = Some(9_000);
+    }
+
+    let ok_outcome = HarnessCompactOutcome {
+        compacted: true,
+        checkpoint_event_id: Some("ckpt-e2e-12345678".to_owned()),
+        pruned_up_to: None,
+        summary: Some("Compacted early turns safely.".to_owned()),
+        before_messages: 8,
+        after_messages: 3,
+        kept_messages_count: 2,
+        before_estimated_tokens: 9_000,
+        after_estimated_tokens: 1_850,
+        reason: None,
+    };
+    store.apply_compaction_outcome(&tid, Ok(ok_outcome));
+
+    let after_timeline = store.active_timeline();
+    assert_eq!(after_timeline.len(), before_ids.len() + 1);
+    let preserved_prefix: Vec<String> = after_timeline[..before_ids.len()]
+        .iter()
+        .map(|item| item.id().to_owned())
+        .collect();
+    assert_eq!(preserved_prefix, before_ids);
+    assert!(matches!(
+        after_timeline.last(),
+        Some(TimelineItem::ContextCompaction {
+            checkpoint_event_id,
+            before_messages: 8,
+            after_messages: 3,
+            after_estimated_tokens: Some(1_850),
+            ..
+        }) if checkpoint_event_id == "ckpt-e2e-12345678"
+    ));
+    let thread_after = store.active_thread().expect("thread");
+    assert_eq!(thread_after.active_context_tokens_est, Some(1_850));
+    assert_eq!(thread_after.last_input_tokens, Some(12_345));
+
+    // Inject SQLite persistence error -> in-memory timeline card and token updates must roll back
+    store.clear_toasts();
+    store.db.inject_timeline_write_failure_for_test();
+    let len_before_err = store.active_timeline().len();
+    let rollback_outcome = HarnessCompactOutcome {
+        compacted: true,
+        checkpoint_event_id: Some("ckpt-should-rollback".to_owned()),
+        pruned_up_to: None,
+        summary: Some("Should fail DB write.".to_owned()),
+        before_messages: 6,
+        after_messages: 2,
+        kept_messages_count: 2,
+        before_estimated_tokens: 1_850,
+        after_estimated_tokens: 600,
+        reason: None,
+    };
+    store.apply_compaction_outcome(&tid, Ok(rollback_outcome));
+    assert_eq!(store.active_timeline().len(), len_before_err);
+    assert_eq!(
+        store.active_thread().expect("thread").active_context_tokens_est,
+        Some(1_850)
+    );
+    assert!(
+        store
+            .toasts
+            .iter()
+            .any(|t| t.level == ToastLevel::Error),
+        "expected Error toast after DB rollback"
+    );
+}
+
+#[test]
+fn compaction_capability_blocks_streaming_and_unknown_context_never_fabricates() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Unknown Window".into()));
+    let unknown_limit = store.known_model_context_limit("custom/local-unknown-model");
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.model_id = "custom/local-unknown-model".to_owned();
+        t.context_limit_tokens = unknown_limit;
+        t.status = SessionStatus::Streaming;
+        t.last_input_tokens = Some(4_321);
+        t.active_context_tokens_est = Some(2_100);
+    }
+
+    let thread = store.active_thread().expect("thread");
+    assert_eq!(thread.context_limit_tokens, 0);
+    let view = thread.context_usage_view();
+    assert_eq!(view.limit_tokens, None);
+    assert_eq!(view.percent, None);
+    assert_eq!(view.last_input_tokens, Some(4_321));
+    assert_eq!(view.active_context_est_tokens, Some(2_100));
+
+    let cap = store.active_compaction_capability();
+    assert!(
+        !cap.can_run_now,
+        "running turn must never permit concurrent compaction"
+    );
+    if cap.support == CompactionSupport::Supported {
+        assert!(cap.blocked_reason.is_some());
+    }
+}

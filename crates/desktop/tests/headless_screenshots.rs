@@ -500,6 +500,54 @@ fn capture_headless_showcase_screenshots() {
             &out_dir.join("control_matrix_midnight.png"),
         );
     }
+
+    if should_run(&filter, "compact_1024_20px_en") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.0), px(680.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::EnUs);
+            s.set_ui_font_size(20.0);
+        });
+        h.capture_png(&out_dir.join("compact_1024_20px_en.png"));
+    }
+
+    if should_run(&filter, "compact_1024_20px_zh") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.0), px(680.0)),
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.set_ui_font_size(20.0);
+        });
+        h.capture_png(&out_dir.join("compact_1024_20px_zh.png"));
+    }
+
+    if should_run(&filter, "settings_toast_bottom_right") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::General;
+            s.set_code_font_size(16.0);
+            s.push_toast(
+                qioqio_desktop::domain::ToastLevel::Info,
+                "Authoritative session notice",
+                Some("Bottom-right stack leaves top navigation clear.".to_owned()),
+            );
+        });
+        h.capture_png(&out_dir.join("settings_toast_bottom_right.png"));
+    }
 }
 
 struct ControlMatrixView {

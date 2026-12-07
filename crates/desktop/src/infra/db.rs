@@ -603,6 +603,18 @@ impl DesktopDb {
         .await
         .context("tokio spawn_blocking panicked")?
     }
+
+    #[cfg(test)]
+    pub(crate) fn inject_timeline_write_failure_for_test(&self) {
+        let guard = self.conn.lock().expect("db conn lock");
+        guard
+            .execute_batch(
+                "CREATE TRIGGER IF NOT EXISTS test_fail_timeline_insert \
+                 BEFORE INSERT ON timeline_items BEGIN \
+                 SELECT RAISE(ABORT, 'injected db write failure'); END;",
+            )
+            .expect("install timeline write failure trigger");
+    }
 }
 
 #[cfg(test)]

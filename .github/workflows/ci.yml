@@ -40,6 +40,7 @@ jobs:
           cargo test --locked -p qioqio-cli --test e2e_delta_modes_swarm
           cargo test --locked -p qioqio-cli --test e2e_doctor_unified
           cargo test --locked -p qioqio-cli --test e2e_auth_gateway_live
+          cargo test --locked -p qioqio-cli --test e2e_real_compaction
 
   rust-macos:
     name: Rust Unified Workspace (macOS Apple Silicon)
