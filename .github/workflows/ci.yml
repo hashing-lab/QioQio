@@ -28,14 +28,19 @@ jobs:
         run: cargo check --workspace --all-targets --locked
       - name: Run workspace clippy gate
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run unified workspace library & unit tests
+      - name: Run core, runtime, daemon, and desktop tests (lib + integration)
         run: |
-          cargo test --locked -p qioqio-core -p qioqio-llm -p qioqio-profiles -p qioqio-evals -p qioqio-daemon -p qioqio-desktop -p qioqiod \
-            -p qioqio-contract -p qioqio-policy -p qioqio-platform -p qioqio-capture -p qioqio-gateway -p qioqio-gateway-cli -p qioqio-cli --lib
-      - name: Run daemon, desktop UI, and CLI E2E suites
+          cargo test --locked \
+            -p qioqio-core -p qioqio-llm -p qioqio-profiles -p qioqio-evals \
+            -p qioqio-daemon -p qioqio-desktop -p qioqiod
+      - name: Run contract, policy, platform, capture, and gateway tests (lib + integration)
         run: |
-          cargo test --locked -p qioqio-daemon --tests
-          cargo test --locked -p qioqio-desktop --test ui_interactions
+          cargo test --locked \
+            -p qioqio-contract -p qioqio-policy -p qioqio-platform \
+            -p qioqio-capture -p qioqio-gateway -p qioqio-gateway-cli
+      - name: Run CLI library and E2E suites
+        run: |
+          cargo test --locked -p qioqio-cli --lib
           cargo test --locked -p qioqio-cli --test e2e_ux_tier1
           cargo test --locked -p qioqio-cli --test e2e_delta_modes_swarm
           cargo test --locked -p qioqio-cli --test e2e_doctor_unified

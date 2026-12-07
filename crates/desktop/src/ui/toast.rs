@@ -14,6 +14,50 @@ use crate::state::{AppState, PrimaryMode};
 use crate::theme::T3Palette;
 use crate::ui::motion;
 
+/// Maximum simultaneously rendered toast cards so long multi-toast bursts stay strictly above
+/// the Workspace Composer row even at compact `1024×680` / `20px` font scale.
+pub const MAX_VISIBLE_TOASTS: usize = 2;
+
+/// Selects up to `max_visible` toast cards to render simultaneously without dropping or swallowing
+/// important errors: `ToastLevel::Error` items always receive top visibility priority, with
+/// remaining slots filled by the newest non-error items, preserving chronological order among
+/// selected cards. Returns `(visible_cards, hidden_count)`.
+#[must_use]
+pub fn select_visible_toasts(
+    toasts: &[ToastMessage],
+    max_visible: usize,
+) -> (Vec<ToastMessage>, usize) {
+    if toasts.len() <= max_visible {
+        return (toasts.to_vec(), 0);
+    }
+    let mut chosen_indices: Vec<usize> = Vec::with_capacity(max_visible);
+    // Pass 1: newest errors first so critical failures are never hidden behind info/success bursts.
+    for (idx, t) in toasts.iter().enumerate().rev() {
+        if chosen_indices.len() == max_visible {
+            break;
+        }
+        if t.level == ToastLevel::Error {
+            chosen_indices.push(idx);
+        }
+    }
+    // Pass 2: newest remaining non-error toasts fill any remaining slots.
+    for (idx, t) in toasts.iter().enumerate().rev() {
+        if chosen_indices.len() == max_visible {
+            break;
+        }
+        if t.level != ToastLevel::Error {
+            chosen_indices.push(idx);
+        }
+    }
+    chosen_indices.sort_unstable();
+    let visible: Vec<ToastMessage> = chosen_indices
+        .into_iter()
+        .map(|i| toasts[i].clone())
+        .collect();
+    let hidden = toasts.len().saturating_sub(visible.len());
+    (visible, hidden)
+}
+
 /// UTF-8 character-safe clamping for multi-line toast descriptions.
 #[must_use]
 pub fn truncate_toast_detail(text: &str, max_chars: usize) -> String {
@@ -41,6 +85,7 @@ pub fn render_toast_stack(
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();
     let count = toasts.len();
+    let (visible_toasts, hidden_count) = select_visible_toasts(&toasts, MAX_VISIBLE_TOASTS);
     let st_clear = app_state.clone();
     let card_bg = palette.bg_surface_elevated;
 
@@ -61,35 +106,59 @@ pub fn render_toast_stack(
         .when(count >= 2, |stack| {
             stack.child(
                 h_flex()
-                    .id("toast-clear-all")
-                    .cursor_pointer()
-                    .h(px(24.0))
-                    .px_2p5()
-                    .gap_1()
                     .items_center()
-                    .rounded_full()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .when(!palette.is_dark, gpui_kit::Styled::shadow_sm)
-                    .text_size(palette.fonts.micro)
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(palette.text_secondary)
-                    .hover(|s| {
-                        s.bg(palette.bg_row_hover)
-                            .text_color(palette.text_primary)
+                    .gap_1p5()
+                    .when(hidden_count > 0, |row| {
+                        row.child(
+                            div()
+                                .id("toast-overflow-badge")
+                                .h(px(24.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded_full()
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_size(palette.fonts.micro)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_muted)
+                                .child(format!("+{hidden_count}"))
+                                .test_support(),
+                        )
                     })
-                    .on_click(move |_, _, cx| {
-                        st_clear.update(cx, |s, cx| {
-                            s.store.clear_toasts();
-                            cx.notify();
-                        });
-                    })
-                    .child(format!("{} ({count})", t(locale, UiText::ToastClearAll)))
-                    .test_support(),
+                    .child(
+                        h_flex()
+                            .id("toast-clear-all")
+                            .cursor_pointer()
+                            .h(px(24.0))
+                            .px_2p5()
+                            .gap_1()
+                            .items_center()
+                            .rounded_full()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .when(!palette.is_dark, gpui_kit::Styled::shadow_sm)
+                            .text_size(palette.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .hover(|s| {
+                                s.bg(palette.bg_row_hover)
+                                    .text_color(palette.text_primary)
+                            })
+                            .on_click(move |_, _, cx| {
+                                st_clear.update(cx, |s, cx| {
+                                    s.store.clear_toasts();
+                                    cx.notify();
+                                });
+                            })
+                            .child(format!("{} ({count})", t(locale, UiText::ToastClearAll)))
+                            .test_support(),
+                    ),
             )
         })
-        .children(toasts.into_iter().map(|toast| {
+        .children(visible_toasts.into_iter().map(|toast| {
             let (accent, accent_soft, icon) = match toast.level {
                 ToastLevel::Info => (palette.accent, palette.accent_soft, LucideIcon::Info),
                 ToastLevel::Success => (
@@ -114,7 +183,7 @@ pub fn render_toast_stack(
                 .detail
                 .as_deref()
                 .filter(|d| !d.trim().is_empty())
-                .map(|d| truncate_toast_detail(d, 160));
+                .map(|d| truncate_toast_detail(d, 96));
             let copy_payload = toast
                 .detail
                 .as_deref()
@@ -193,6 +262,10 @@ pub fn render_toast_stack(
                                             .when_some(detail_clamped, |col, detail| {
                                                 col.child(
                                                     div()
+                                                        .min_w_0()
+                                                        .w_full()
+                                                        .overflow_hidden()
+                                                        .truncate()
                                                         .text_size(palette.fonts.xs)
                                                         .text_color(palette.text_secondary)
                                                         .child(detail),
@@ -299,5 +372,27 @@ mod tests {
         assert_eq!(ToastLevel::Success.auto_dismiss_ms(), Some(4_500));
         assert_eq!(ToastLevel::Warning.auto_dismiss_ms(), Some(6_500));
         assert_eq!(ToastLevel::Error.auto_dismiss_ms(), None);
+    }
+
+    #[test]
+    fn select_visible_toasts_caps_stack_and_prioritizes_errors() {
+        let mk = |id: &str, level: ToastLevel| ToastMessage {
+            id: id.to_owned(),
+            level,
+            title: id.to_owned(),
+            detail: None,
+            repeat_count: 1,
+        };
+        let all = vec![
+            mk("t1", ToastLevel::Error),
+            mk("t2", ToastLevel::Info),
+            mk("t3", ToastLevel::Success),
+            mk("t4", ToastLevel::Warning),
+        ];
+        let (vis, hidden) = select_visible_toasts(&all, MAX_VISIBLE_TOASTS);
+        assert_eq!(hidden, 2);
+        assert_eq!(vis.len(), 2);
+        assert_eq!(vis[0].id, "t1", "Error toast must never be hidden");
+        assert_eq!(vis[1].id, "t4", "Newest non-error fills remaining slot");
     }
 }

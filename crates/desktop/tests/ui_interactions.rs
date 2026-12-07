@@ -1434,20 +1434,26 @@ fn ui_toast_beautified_stack_dismiss_copy_and_clear_all(cx: &mut TestAppContext)
     assert_eq!(ids.len(), 4);
     ui.assert_visible(cx, "toast-stack");
     ui.assert_visible(cx, "toast-clear-all");
-    for id in &ids {
+    ui.assert_visible(cx, "toast-overflow-badge");
+    // Bounded stack renders MAX_VISIBLE_TOASTS=2 prioritizing Error (ids[3]) + newest non-error (ids[2])
+    for id in [&ids[2], &ids[3]] {
         ui.assert_visible(cx, ElementId::Name(format!("toast-{id}").into()));
         ui.assert_visible(cx, ElementId::Name(format!("toast-copy-{id}").into()));
         ui.assert_visible(cx, ElementId::Name(format!("toast-x-{id}").into()));
     }
+    ui.assert_absent(cx, ElementId::Name(format!("toast-{}", ids[0]).into()));
+    ui.assert_absent(cx, ElementId::Name(format!("toast-{}", ids[1]).into()));
 
     // Copy detail does not error or dismiss toast
-    ui.click(cx, ElementId::Name(format!("toast-copy-{}", ids[1]).into()));
+    ui.click(cx, ElementId::Name(format!("toast-copy-{}", ids[2]).into()));
     assert_eq!(ui.store_read(cx, |s| s.toasts.len()), 4);
 
-    // Dismiss single toast (Success) -> 3 left
-    ui.click(cx, ElementId::Name(format!("toast-x-{}", ids[1]).into()));
+    // Dismiss visible Warning toast -> queued Success toast (ids[1]) surfaces cleanly; Error stays visible
+    ui.click(cx, ElementId::Name(format!("toast-x-{}", ids[2]).into()));
     assert_eq!(ui.store_read(cx, |s| s.toasts.len()), 3);
-    ui.assert_absent(cx, ElementId::Name(format!("toast-{}", ids[1]).into()));
+    ui.assert_absent(cx, ElementId::Name(format!("toast-{}", ids[2]).into()));
+    ui.assert_visible(cx, ElementId::Name(format!("toast-{}", ids[1]).into()));
+    ui.assert_visible(cx, ElementId::Name(format!("toast-{}", ids[3]).into()));
     ui.assert_visible(cx, "toast-clear-all");
 
     // Clear all -> stack disappears cleanly
@@ -2160,5 +2166,38 @@ fn ui_toast_placement_non_occlusion_workspace_and_settings(cx: &mut TestAppConte
     assert!(
         set_toast_top > seg_bottom && set_toast_top > 400.0,
         "settings toast top ({set_toast_top}) must sit cleanly below top subtabs/controls (seg_bottom={seg_bottom})"
+    );
+}
+
+/// Regression: 4 long multi-line toasts in compact `1024×680` Workspace at `20px` font must stay
+/// strictly above `cmp-card` (never overlapping Stop / Model / Send) while keeping Error visible.
+#[gpui_kit::test]
+fn ui_four_long_toasts_1024x680_20px_never_overlap_composer_and_keep_errors_visible(
+    cx: &mut TestAppContext,
+) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+    ui.store_update(cx, |s| {
+        s.apply_preset(PresetId::IdleWorkspace);
+        s.set_ui_font_size(20.0);
+        s.clear_toasts();
+        let long_detail = "Detailed operational notice explaining workspace indexing, session synchronization, checkpoint verification, and token accounting across active providers without overflowing the layout.".to_owned();
+        s.push_toast(ToastLevel::Error, "Critical provider authentication error", Some(long_detail.clone()));
+        s.push_toast(ToastLevel::Info, "Workspace symbols refreshed", Some(long_detail.clone()));
+        s.push_toast(ToastLevel::Success, "Configuration persisted safely", Some(long_detail.clone()));
+        s.push_toast(ToastLevel::Warning, "Upstream rate limit warning", Some(long_detail));
+    });
+
+    let err_id = ui.store_read(cx, |s| s.toasts[0].id.clone());
+    ui.assert_visible(cx, "toast-stack");
+    ui.assert_visible(cx, "toast-overflow-badge");
+    ui.assert_visible(cx, ElementId::Name(format!("toast-{err_id}").into()));
+
+    let toast_bounds = ui.bounds(cx, "toast-stack");
+    let card_bounds = ui.bounds(cx, "cmp-card");
+    let toast_bottom = f32::from(toast_bounds.origin.y) + f32::from(toast_bounds.size.height);
+    let card_top = f32::from(card_bounds.origin.y);
+    assert!(
+        toast_bottom <= card_top + 1.0,
+        "4 long toasts at 1024x680/20px must not overlap cmp-card: toast_bottom={toast_bottom}, card_top={card_top}"
     );
 }
