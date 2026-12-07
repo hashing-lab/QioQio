@@ -34,6 +34,22 @@ All write tasks MUST run in an isolated git worktree/branch branched from the re
 
 ---
 
+## Engineering Governance, UI Polish & Session Persistence Hardening — CLOSED & INTEGRATED (2026-12-07)
+
+- **Branch / Approved HEAD**: `code_quality_and_ui_polish` @ `94ca107af0c8d1e8d965314196bcb1dc64fad526` (includes `qioqio_v08_unified_architecture` @ `810d676` via `773f880`)
+- **Integration Target / Merge Commit**: `main` @ `2c21ab3d7447e3c3033830f347516eb459183e54` (`--no-ff`, 0 conflicts)
+- **Status**: **DONE & CLOSED** — Final Persistence Acceptance passed (`APPROVE`); post-merge workspace check, `-D warnings` clippy, session persistence regressions (real `qioqio-harness` binary), Desktop UI automation, and live Wayland GPUI Desktop launch all passed.
+- **Next Priority**: **Resume M5 R&D Plan** (no further broad governance review or refactor loop).
+- **Retained Open Follow-Up Technical Debt (NOT resolved in this merge)**:
+  1. Unified Daemon restart recovery
+  2. Gateway SSE Cancel
+  3. Rustls Feature / Fixture
+  4. `e2e_v060_integration`
+  5. Legacy embedded-history `UserInput`
+  6. Gateway / Daemon large-file governance
+
+---
+
 ## Queued Future Milestone Note — M4 Unified Desktop Product Design & Tauri Removal Gate
 
 > **Status**: Recorded for future M4 phase only (2026-12-05). **Does NOT change current R&D priority and does NOT trigger any standalone UI refactoring task right now.**
