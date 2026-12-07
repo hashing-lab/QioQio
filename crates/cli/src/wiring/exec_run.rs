@@ -182,11 +182,13 @@ pub(super) async fn exec_run_inner(
     std::fs::create_dir_all(&session_dir_raw)?;
     let session_dir = std::fs::canonicalize(&session_dir_raw).unwrap_or(session_dir_raw);
 
-    let log_path = session_dir.join("events.jsonl");
-    let event_log: Arc<dyn EventLog> = Arc::new(JsonlTreeEventLog::open_exclusive(
-        &log_path,
+    let raw_log_path = session_dir.join("events.jsonl");
+    let concrete_log = JsonlTreeEventLog::open_exclusive(
+        &raw_log_path,
         SessionOwnerInfo::current("cli-run", Some(session_id.as_str())),
-    )?);
+    )?;
+    let log_path = concrete_log.path().to_path_buf();
+    let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
     let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         session_id.clone(),
         Arc::clone(&event_log),
@@ -308,7 +310,7 @@ pub(super) async fn exec_run_inner(
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
     let restored_history = if let Some(rlog_path) = resume_log.as_ref().filter(|p| p.is_file()) {
-        let canonical_rlog = std::fs::canonicalize(rlog_path).unwrap_or_else(|_| rlog_path.clone());
+        let canonical_rlog = qioqio_core::canonical_event_log_path(rlog_path, false)?;
         let restored = if canonical_rlog == log_path {
             crate::interactive::history::restore_session_from_log(
                 event_log.as_ref(),

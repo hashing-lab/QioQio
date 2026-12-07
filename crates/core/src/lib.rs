@@ -41,8 +41,8 @@ pub use session::{
     DefaultSessionState, FollowUpTask, SessionState, SessionStatus, SteeringMessage,
 };
 pub use session_lock::{
-    SessionLockConflict, SessionOwnerInfo, SessionWriteLock, canonical_lock_path,
-    probe_active_session_owner,
+    SessionLockConflict, SessionOwnerInfo, SessionWriteLock, canonical_event_log_path,
+    canonical_lock_path, probe_active_session_owner,
 };
 pub use tool::{
     DefaultToolDispatcher, DispatchedToolResult, RegisteredTool, RegistryToolRunner,

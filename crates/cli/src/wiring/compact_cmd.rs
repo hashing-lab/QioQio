@@ -141,7 +141,7 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
             log_path_raw.display()
         );
     }
-    let log_path = std::fs::canonicalize(&log_path_raw).unwrap_or(log_path_raw);
+    let log_path = qioqio_core::canonical_event_log_path(&log_path_raw, false)?;
     let session_dir = if let Some(sdir) = args.session_dir {
         std::fs::canonicalize(&sdir).unwrap_or(sdir)
     } else {

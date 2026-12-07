@@ -129,6 +129,7 @@ async fn spawn_controller_with_role_llms(
         &log_path,
         qioqio_core::SessionOwnerInfo::current("cli-interactive", Some(session_id.as_str())),
     )?;
+    let log_path = concrete_log.path().to_path_buf();
     let shared_write_lock = Arc::new(StdRwLock::new(concrete_log.write_lock().cloned()));
     let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
     if is_resumed {

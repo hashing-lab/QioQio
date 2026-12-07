@@ -14,7 +14,9 @@ use tokio::sync::RwLock;
 use crate::blackboard::{BlackboardLayer, BlackboardOp};
 use crate::error::{CoreError, CoreResult};
 use crate::model::{ChatMessage, FinishReason, ToolCallSpec};
-use crate::session_lock::{SessionOwnerInfo, SessionWriteLock, canonical_lock_path};
+use crate::session_lock::{
+    SessionOwnerInfo, SessionWriteLock, canonical_event_log_path, canonical_lock_path,
+};
 use crate::tool::ToolOutput;
 use crate::types::{
     AgentId, EventId, ExecutorKind, HookStage, ReasoningEffort, TokenUsage, ToolCallId,
@@ -305,7 +307,15 @@ impl JsonlTreeEventLog {
 
     fn write_head_atomic(head_path: &Path, head: Option<&EventId>) -> CoreResult<()> {
         let tmp_suffix = format!(".tmp.{}", std::process::id());
-        let tmp_path = Self::sidecar_path(head_path, &tmp_suffix);
+        Self::write_head_with_suffix(head_path, head, &tmp_suffix)
+    }
+
+    fn write_head_with_suffix(
+        head_path: &Path,
+        head: Option<&EventId>,
+        tmp_suffix: &str,
+    ) -> CoreResult<()> {
+        let tmp_path = Self::sidecar_path(head_path, tmp_suffix);
         let payload = serde_json::to_vec(&HeadSidecar {
             head: head.cloned(),
         })?;
@@ -318,12 +328,50 @@ impl JsonlTreeEventLog {
             file.write_all(&payload)?;
             file.sync_all()?;
         }
-        std::fs::rename(&tmp_path, head_path)?;
+        if let Err(err) = std::fs::rename(&tmp_path, head_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(err));
+        }
         #[cfg(unix)]
         if let Some(parent) = head_path.parent().filter(|p| !p.as_os_str().is_empty())
             && let Ok(dir) = File::open(parent)
         {
             let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Validates that a headless (legacy pre-sidecar) log forms a single unambiguous linear chain.
+    /// Rejects dangling parent references and branched trees (multiple roots or any fork) so an
+    /// abnormally missing `.head` never silently selects an arbitrary branch.
+    fn validate_headless_legacy_chain(state: &EventLogState, path: &Path, head_path: &Path) -> CoreResult<()> {
+        let mut root_count = 0usize;
+        let mut children_per_parent: HashMap<&EventId, usize> = HashMap::new();
+        for ev in &state.events {
+            match &ev.parent_id {
+                None => {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return Err(CoreError::EventLog(format!(
+                            "head sidecar '{}' missing for multi-root event log '{}'; refusing ambiguous tail recovery",
+                            head_path.display(),
+                            path.display()
+                        )));
+                    }
+                }
+                Some(pid) => {
+                    let count = children_per_parent.entry(pid).or_insert(0);
+                    *count += 1;
+                    if *count > 1 {
+                        return Err(CoreError::EventLog(format!(
+                            "head sidecar '{}' missing for branched event log '{}' (parent '{}' has multiple children); refusing ambiguous tail recovery",
+                            head_path.display(),
+                            path.display(),
+                            pid
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -386,13 +434,7 @@ impl JsonlTreeEventLog {
         read_only: bool,
         write_lock: Option<Arc<SessionWriteLock>>,
     ) -> CoreResult<Self> {
-        let path = raw_path.to_path_buf();
-        if !read_only
-            && let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+        let path = canonical_event_log_path(raw_path, !read_only)?;
         let head_path = Self::sidecar_path(&path, ".head");
 
         let mut state = EventLogState::default();
@@ -498,7 +540,19 @@ impl JsonlTreeEventLog {
                 Some(None) => None,
                 None => None,
             }
+        } else if state.events.is_empty() {
+            // Brand-new or empty log: materialize an explicit empty `.head` (`{"head": null}`)
+            // BEFORE any first event can be appended so a crash/SIGKILL after the first JSONL
+            // fsync and before the first head commit never promotes the uncommitted event.
+            if !read_only {
+                let init_suffix = format!(".init.{}", std::process::id());
+                Self::write_head_with_suffix(&head_path, None, &init_suffix)?;
+            }
+            None
         } else {
+            // Existing non-empty log without `.head` (legacy pre-sidecar format): accept only an
+            // unambiguous single linear chain; fail closed on branched or dangling logs.
+            Self::validate_headless_legacy_chain(&state, &path, &head_path)?;
             state.events.last().map(|e| e.id.clone())
         };
 
@@ -561,6 +615,13 @@ impl EventLog for JsonlTreeEventLog {
             )));
         }
         guard.log.validate_append(&event)?;
+
+        // Ensure `.head` already records the prior committed head (`null` for new sessions, or the
+        // recovered legacy tip for pre-sidecar logs) BEFORE writing the new event to `events.jsonl`.
+        if !self.head_path.exists() {
+            let init_suffix = format!(".init.{}", std::process::id());
+            Self::write_head_with_suffix(&self.head_path, guard.log.head.as_ref(), &init_suffix)?;
+        }
 
         let mut line = String::new();
         if !guard.ends_with_newline {

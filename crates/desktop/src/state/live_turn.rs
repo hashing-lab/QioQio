@@ -825,17 +825,25 @@ pub struct SessionEventSummary {
 /// (single source of truth per Contract D12), annotated with active `HEAD` and branch depth.
 #[must_use]
 pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary> {
-    let log_path = session_dir.join("events.jsonl");
+    let raw_log_path = session_dir.join("events.jsonl");
+    let log_path =
+        qioqio_core::canonical_event_log_path(&raw_log_path, false).unwrap_or(raw_log_path);
     let Ok(raw) = std::fs::read_to_string(&log_path) else {
         return Vec::new();
     };
-    let sidecar_head: Option<String> = {
+    let head_path = {
         let mut os = log_path.as_os_str().to_os_string();
         os.push(".head");
-        std::fs::read_to_string(PathBuf::from(os))
+        PathBuf::from(os)
+    };
+    let has_head_sidecar = head_path.exists();
+    let sidecar_head: Option<String> = if has_head_sidecar {
+        std::fs::read_to_string(&head_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.get("head").and_then(Value::as_str).map(str::to_owned))
+    } else {
+        None
     };
     let mut parent_of: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
@@ -902,7 +910,11 @@ pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary
             depth: branch_depth,
         });
     }
-    let resolved_head = sidecar_head.or(last_event_id);
+    let resolved_head = if has_head_sidecar {
+        sidecar_head
+    } else {
+        last_event_id
+    };
     if let Some(ref head_id) = resolved_head {
         for item in &mut out {
             if item.event_id == *head_id {

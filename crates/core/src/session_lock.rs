@@ -85,29 +85,65 @@ fn held_locks() -> &'static Mutex<HashSet<PathBuf>> {
     PROCESS_HELD_LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Resolves the single authoritative canonical filesystem path for an event log file.
+///
+/// - Resolves directory and file symlinks (including dangling file symlinks whose target has not
+///   yet been created).
+/// - Creates missing parent directories only when `create_parent_if_missing` is `true`, preserving
+///   strictly non-mutating semantics for read-only callers.
+pub fn canonical_event_log_path(
+    log_path: &Path,
+    create_parent_if_missing: bool,
+) -> CoreResult<PathBuf> {
+    let mut current = log_path.to_path_buf();
+    for _ in 0..16 {
+        if current.exists() {
+            return Ok(std::fs::canonicalize(&current)?);
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+            }
+            _ => break,
+        }
+    }
+    let parent = current
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if create_parent_if_missing {
+        std::fs::create_dir_all(parent)?;
+    }
+    let canonical_parent = if parent.exists() {
+        std::fs::canonicalize(parent)?
+    } else {
+        parent.to_path_buf()
+    };
+    let name = current.file_name().ok_or_else(|| {
+        CoreError::EventLog(format!(
+            "invalid event log path without filename: {}",
+            log_path.display()
+        ))
+    })?;
+    Ok(canonical_parent.join(name))
+}
+
 /// Resolves the canonical, alias-immune lock file path for an event log (`<canonical_log>.lock`).
 ///
-/// Resolves symlinks on both parent directory and existing target file so path aliases
+/// Resolves symlinks on both parent directory and existing/dangling target file so path aliases
 /// (`.`, `..`, symlinked directories, or symlinked `events.jsonl`) always share the exact same
 /// lock inode.
 pub fn canonical_lock_path(log_path: &Path) -> CoreResult<PathBuf> {
-    let canonical_log = if log_path.exists() {
-        std::fs::canonicalize(log_path)?
-    } else {
-        let parent = log_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let canonical_parent = std::fs::canonicalize(parent)?;
-        let name = log_path.file_name().ok_or_else(|| {
-            CoreError::EventLog(format!(
-                "invalid event log path without filename: {}",
-                log_path.display()
-            ))
-        })?;
-        canonical_parent.join(name)
-    };
+    let canonical_log = canonical_event_log_path(log_path, true)?;
     let mut os: OsString = canonical_log.into_os_string();
     os.push(".lock");
     Ok(PathBuf::from(os))
@@ -284,7 +320,10 @@ impl Drop for SessionWriteLock {
 /// Does not unlink or modify the lock file.
 #[must_use]
 pub fn probe_active_session_owner(log_path: &Path) -> Option<SessionOwnerInfo> {
-    let lock_path = canonical_lock_path(log_path).ok()?;
+    let canonical_log = canonical_event_log_path(log_path, false).ok()?;
+    let mut os: OsString = canonical_log.into_os_string();
+    os.push(".lock");
+    let lock_path = PathBuf::from(os);
     if !lock_path.exists() {
         return None;
     }
