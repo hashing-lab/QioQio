@@ -844,7 +844,7 @@ fn fs_list_dir_impl(
             continue;
         };
         let mut children: Vec<fs::DirEntry> = read_dir.filter_map(Result::ok).collect();
-        children.sort_by_key(|e| e.file_name());
+        children.sort_by_key(fs::DirEntry::file_name);
 
         for child in children {
             let name = child.file_name().to_string_lossy().to_string();
@@ -947,7 +947,7 @@ fn fs_find_files_impl(args: &Value, roots: &[String]) -> Result<Value, String> {
             continue;
         };
         let mut children: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
-        children.sort_by_key(|e| e.file_name());
+        children.sort_by_key(fs::DirEntry::file_name);
         for child in children {
             visited += 1;
             if visited >= MAX_WALK_VISITS {
@@ -1170,7 +1170,7 @@ fn fs_search_impl(args: &Value, roots: &[String]) -> Result<Value, String> {
                 continue;
             };
             let mut children: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
-            children.sort_by_key(|e| e.file_name());
+            children.sort_by_key(fs::DirEntry::file_name);
             for child in children {
                 visited += 1;
                 if visited >= MAX_WALK_VISITS {
@@ -1711,7 +1711,7 @@ impl ToolHandler for ClipboardReadHandler {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (args, ctx);
-                return Err("qioqio.clipboard.read 目前仅支持 macOS".to_string());
+                Err("qioqio.clipboard.read 目前仅支持 macOS".to_string())
             }
             #[cfg(target_os = "macos")]
             {
@@ -1752,7 +1752,7 @@ impl ToolHandler for ClipboardWriteHandler {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (args, ctx);
-                return Err("qioqio.clipboard.write 目前仅支持 macOS".to_string());
+                Err("qioqio.clipboard.write 目前仅支持 macOS".to_string())
             }
             #[cfg(target_os = "macos")]
             {

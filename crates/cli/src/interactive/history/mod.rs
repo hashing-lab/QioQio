@@ -454,13 +454,19 @@ pub fn resolve_resume_paths(resume: &Path, explicit_session_dir: Option<&Path>, 
     }
     let (session_dir, log_path) = if resume.is_dir() {
         let dir = std::fs::canonicalize(resume).unwrap_or_else(|_| resume.to_path_buf());
-        let log = dir.join("events.jsonl");
-        if !log.is_file() {
+        let raw_log = dir.join("events.jsonl");
+        if !raw_log.is_file() {
             bail!("--resume directory '{}' does not contain events.jsonl", dir.display());
         }
-        (dir, log)
+        let log = qioqio_core::canonical_event_log_path(&raw_log, false)?;
+        let canonical_dir = log
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or(dir);
+        (canonical_dir, log)
     } else if resume.is_file() {
-        let log = std::fs::canonicalize(resume).unwrap_or_else(|_| resume.to_path_buf());
+        let log = qioqio_core::canonical_event_log_path(resume, false)?;
         let dir = match explicit_session_dir {
             Some(explicit) => {
                 std::fs::create_dir_all(explicit)?;
@@ -495,10 +501,12 @@ pub(crate) fn resolve_session_paths(
     });
     std::fs::create_dir_all(&raw_dir)?;
     let dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+    let raw_log = dir.join("events.jsonl");
+    let log_path = qioqio_core::canonical_event_log_path(&raw_log, true)?;
     let env_bb = std::env::var_os("QIOQIO_BLACKBOARD_PATH").map(PathBuf::from);
     let raw_bb = crate::wiring::resolve_blackboard_path(env_bb, &dir, bb_backend);
     let bb = if raw_bb.is_relative() { std::env::current_dir()?.join(raw_bb) } else { raw_bb };
-    Ok((dir.clone(), dir.join("events.jsonl"), bb, false))
+    Ok((dir, log_path, bb, false))
 }
 
 pub async fn validate_event_log_integrity(event_log: &dyn EventLog, log_path: &Path) -> Result<()> {

@@ -463,6 +463,11 @@ pub(super) async fn run_actor(
             "Sandbox teardown error: {err}"
         )));
     }
+    if let Ok(mut lock_slot) = state.shared_write_lock.write()
+        && let Some(lock) = lock_slot.take()
+    {
+        lock.release();
+    }
     let _ = state.shutdown_tx.send(true);
     state.emit(ControllerEvent::ShutdownComplete);
 }
@@ -656,6 +661,28 @@ async fn handle_actor_msg(
                 other => state.run_slash(other, active_turn.is_some()).await,
             };
             state.drain_observed(obs_rx).await;
+            let _ = reply.send(res);
+            false
+        }
+        ActorMessage::CompactStructured {
+            target_tokens,
+            keep_recent,
+            request_id,
+            reply,
+        } => {
+            let res = if active_turn.is_some() {
+                Err(anyhow!(
+                    "cannot compact context while a turn is running; wait for idle or cancel the active turn first"
+                ))
+            } else {
+                state
+                    .run_compact_structured(target_tokens, keep_recent, request_id)
+                    .await
+            };
+            state.drain_observed(obs_rx).await;
+            if matches!(&res, Ok(out) if out.compacted) {
+                state.emit(ControllerEvent::StatusChanged(RunUiState::Idle));
+            }
             let _ = reply.send(res);
             false
         }

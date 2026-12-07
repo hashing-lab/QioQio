@@ -541,6 +541,7 @@ pub fn parse_stream_json_line(
                     detail_output: String::new(),
                     expanded: false,
                     diff_stats: None,
+                    delegated_agent: None,
                 },
             })
         }
@@ -617,6 +618,7 @@ pub struct LiveTurnRequest {
     pub prompt: String,
     pub provider: Option<String>,
     pub model_id: Option<String>,
+    pub effort: Option<String>,
     pub executor: Option<String>,
     pub session_dir: Option<PathBuf>,
     pub mock_script: Option<PathBuf>,
@@ -637,6 +639,7 @@ pub fn spawn_live_harness_turn(
         prompt,
         provider,
         model_id,
+        effort,
         executor,
         session_dir,
         mock_script,
@@ -674,6 +677,9 @@ pub fn spawn_live_harness_turn(
         }
         if let Some(m) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--model").arg(m);
+        }
+        if let Some(eff) = effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--effort").arg(eff);
         }
         if let Some(exec) = executor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--executor").arg(exec);
@@ -819,17 +825,25 @@ pub struct SessionEventSummary {
 /// (single source of truth per Contract D12), annotated with active `HEAD` and branch depth.
 #[must_use]
 pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary> {
-    let log_path = session_dir.join("events.jsonl");
+    let raw_log_path = session_dir.join("events.jsonl");
+    let log_path =
+        qioqio_core::canonical_event_log_path(&raw_log_path, false).unwrap_or(raw_log_path);
     let Ok(raw) = std::fs::read_to_string(&log_path) else {
         return Vec::new();
     };
-    let sidecar_head: Option<String> = {
+    let head_path = {
         let mut os = log_path.as_os_str().to_os_string();
         os.push(".head");
-        std::fs::read_to_string(PathBuf::from(os))
+        PathBuf::from(os)
+    };
+    let has_head_sidecar = head_path.exists();
+    let sidecar_head: Option<String> = if has_head_sidecar {
+        std::fs::read_to_string(&head_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.get("head").and_then(Value::as_str).map(str::to_owned))
+    } else {
+        None
     };
     let mut parent_of: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
@@ -896,7 +910,11 @@ pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary
             depth: branch_depth,
         });
     }
-    let resolved_head = sidecar_head.or(last_event_id);
+    let resolved_head = if has_head_sidecar {
+        sidecar_head
+    } else {
+        last_event_id
+    };
     if let Some(ref head_id) = resolved_head {
         for item in &mut out {
             if item.event_id == *head_id {
@@ -929,8 +947,11 @@ pub fn rollback_thread_session_to(
     if !log_path.is_file() {
         return Err(format!("No events.jsonl at {}", log_path.display()));
     }
-    let log = qioqio_core::JsonlTreeEventLog::open(&log_path)
-        .map_err(|e| format!("open event log failed: {e}"))?;
+    let log = qioqio_core::JsonlTreeEventLog::open_exclusive(
+        &log_path,
+        qioqio_core::SessionOwnerInfo::current("desktop-rollback", None),
+    )
+    .map_err(|e| format!("open event log failed: {e}"))?;
     let target = qioqio_core::EventId::from_string(target_event_id.to_owned());
     rt.block_on(async { qioqio_core::EventLog::set_head(&log, Some(target)).await })
         .map_err(|e| format!("rollback failed: {e}"))
@@ -1134,189 +1155,268 @@ pub fn run_harness_doctor_blocking() -> Result<HarnessDoctorSnapshot, String> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Structured result parsed from `qioqio-harness compact --json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct HarnessCompactOutcome {
+    pub compacted: bool,
+    pub checkpoint_event_id: Option<String>,
+    pub pruned_up_to: Option<String>,
+    pub summary: Option<String>,
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub kept_messages_count: usize,
+    pub before_estimated_tokens: u64,
+    pub after_estimated_tokens: u64,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+}
 
-    #[test]
-    fn loads_and_rolls_back_real_jsonl_tree_event_log() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let rt = tokio::runtime::Runtime::new().expect("rt");
-        let log_path = dir.path().join("events.jsonl");
-        let log = qioqio_core::JsonlTreeEventLog::open(&log_path).expect("open");
-        let e1 = qioqio_core::EventEnvelope::new(
-            None,
-            qioqio_core::AgentId::new(),
-            qioqio_core::ExecutorKind::Native,
-            qioqio_core::EventPayload::UserInput {
-                content: "First question".to_owned(),
-                metadata: std::collections::BTreeMap::new(),
-            },
-        );
-        let e1_id = e1.id.clone();
-        let e2 = qioqio_core::EventEnvelope::new(
-            Some(e1_id.clone()),
-            qioqio_core::AgentId::new(),
-            qioqio_core::ExecutorKind::Native,
-            qioqio_core::EventPayload::ModelResponse {
-                content: "First answer".to_owned(),
-                tool_calls: Vec::new(),
-                usage: qioqio_core::TokenUsage::default(),
-                model: "test".to_owned(),
-                finish_reason: qioqio_core::FinishReason::Stop,
-            },
-        );
-        rt.block_on(async {
-            qioqio_core::EventLog::append(&log, e1).await.unwrap();
-            qioqio_core::EventLog::append(&log, e2).await.unwrap();
-        });
+/// Classifies a local `qioqio-harness compact` invocation error so Desktop can distinguish
+/// definitive pre-commit rejection from an unconfirmed/unknown outcome (e.g. lost stdout JSON or
+/// signal termination) and retain the original `request_id` for idempotent retry/reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompactionInvokeError {
+    DefinitiveRejection(String),
+    UnknownOutcome(String),
+}
 
-        let events = load_thread_session_events(dir.path());
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].kind, "user");
-        assert!(!events[0].is_head);
-        assert_eq!(events[1].kind, "assistant");
-        assert!(events[1].is_head);
-
-        rollback_thread_session_to(&rt, dir.path(), e1_id.as_str()).expect("rollback");
-        let after = load_thread_session_events(dir.path());
-        assert!(after[0].is_head);
-        assert!(!after[1].is_head);
-        let reopened = qioqio_core::JsonlTreeEventLog::open(&log_path).expect("reopen");
-        let head = rt
-            .block_on(async { qioqio_core::EventLog::head(&reopened).await })
-            .expect("head");
-        assert_eq!(head, Some(e1_id));
-    }
-
-    #[test]
-    fn parses_stream_json_reasoning_text_tool_and_final_result() {
-        let r = parse_stream_json_line(
-            r#"{"type":"reasoning_delta","request_id":"r1","attempt":0,"delta":"step 1"}"#,
-            "t1",
-            "turn1",
-        )
-        .expect("reasoning");
-        assert!(matches!(r, LiveTurnEvent::ThinkingDelta { delta, .. } if delta == "step 1"));
-
-        let t = parse_stream_json_line(
-            r#"{"type":"text_delta","request_id":"r1","attempt":0,"delta":"hello"}"#,
-            "t1",
-            "turn1",
-        )
-        .expect("text");
-        assert!(matches!(t, LiveTurnEvent::MarkdownChunk { chunk, .. } if chunk == "hello"));
-
-        let tool = parse_stream_json_line(
-            r#"{"type":"tool_call_delta","call_id":"c1","name":"read"}"#,
-            "t1",
-            "turn1",
-        )
-        .expect("tool");
-        assert!(
-            matches!(tool, LiveTurnEvent::ToolUpdate { entry, .. } if entry.title == "read" && entry.kind == ToolKind::Read)
-        );
-
-        let done = parse_stream_json_line(
-            r#"{"type":"final_result","result":{"final_response":"ALL DONE","total_input_tokens":50,"total_output_tokens":12}}"#,
-            "t1",
-            "turn1",
-        )
-        .expect("final");
-        assert!(matches!(
-            done,
-            LiveTurnEvent::TurnComplete {
-                final_text: Some(txt),
-                tokens_in: 50,
-                tokens_out: 12,
-                ..
-            } if txt == "ALL DONE"
-        ));
-    }
-
-    #[test]
-    fn loads_blackboard_jsonl_entries_with_latest_key_winning() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let bb_path = dir.path().join("blackboard.jsonl");
-        std::fs::write(
-            &bb_path,
-            concat!(
-                r#"{"key":"plan/step1","owner":"agent-a","status":"claimed","value":"draft"}"#,
-                "\n",
-                r#"{"key":"plan/step1","owner":"agent-a","status":"done","value":"verified"}"#,
-                "\n",
-                r#"{"key":"finding/bug1","author":"auditor","layer":"semantic","content":"reentrancy guard missing"}"#,
-                "\n"
-            ),
-        )
-        .expect("write blackboard");
-
-        let entries = load_workspace_blackboard_entries(None, Some(dir.path()));
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].key, "finding/bug1");
-        assert_eq!(entries[0].owner, "auditor");
-        assert_eq!(entries[0].status, "semantic");
-        assert_eq!(entries[0].preview, "reentrancy guard missing");
-
-        assert_eq!(entries[1].key, "plan/step1");
-        assert_eq!(entries[1].status, "done");
-        assert_eq!(entries[1].preview, "verified");
-
-        let written = append_workspace_blackboard_entry(
-            None,
-            Some(dir.path()),
-            "note/review",
-            "Check macOS keychain roundtrip",
-        )
-        .expect("append bb");
-        assert_eq!(written, bb_path);
-        let after = load_workspace_blackboard_entries(None, Some(dir.path()));
-        assert_eq!(after.len(), 3);
-        let note = after
-            .iter()
-            .find(|e| e.key == "note/review")
-            .expect("appended note");
-        assert_eq!(note.owner, "user");
-        assert_eq!(note.preview, "Check macOS keychain roundtrip");
-    }
-
-    #[test]
-    fn parse_acp_config_options_supports_config_options_and_models_fallback() {
-        // 1. Standard ACP v1 configOptions (Codex ACP shape)
-        let codex_caps = json!({
-            "configOptions": [{
-                "id": "model",
-                "name": "Model",
-                "category": "model",
-                "currentValue": "gpt-6-luna",
-                "options": [
-                    {"value": "gpt-6.2-sol", "name": "6.2 Sol", "description": "Fast coding model"},
-                    {"value": "gpt-6-luna", "name": "6 Luna", "description": "Fast affordable model"}
-                ]
-            }]
-        });
-        let opts = parse_acp_config_options(&codex_caps);
-        assert_eq!(opts.len(), 1);
-        assert_eq!(opts[0].id, "model");
-        assert_eq!(opts[0].current_value.as_deref(), Some("gpt-6-luna"));
-        assert_eq!(opts[0].choices.len(), 2);
-        assert_eq!(opts[0].choices[0].value, "gpt-6.2-sol");
-        assert_eq!(opts[0].choices[0].label, "6.2 Sol");
-
-        // 2. Fallback models.availableModels when configOptions lacks a model entry
-        let legacy_caps = json!({
-            "models": {
-                "currentModelId": "gemini-4-neon",
-                "availableModels": [
-                    {"modelId": "gemini-4-neon", "name": "Gemini 4 Neon"},
-                    {"modelId": "claude-opus-5-5", "name": "Claude Opus 5.5"}
-                ]
-            }
-        });
-        let fallback = parse_acp_config_options(&legacy_caps);
-        assert_eq!(fallback.len(), 1);
-        assert_eq!(fallback[0].current_value.as_deref(), Some("gemini-4-neon"));
-        assert_eq!(fallback[0].choices.len(), 2);
-        assert_eq!(fallback[0].choices[1].value, "claude-opus-5-5");
+impl CompactionInvokeError {
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::DefinitiveRejection(m) | Self::UnknownOutcome(m) => m.as_str(),
+        }
     }
 }
+
+/// Runs authoritative `qioqio-harness compact --session-dir <dir> --json` against the active
+/// session event log without mutating historical records.
+pub fn run_harness_compact_blocking(
+    harness_bin: &Path,
+    session_dir: &Path,
+    workdir: &Path,
+    target_tokens: Option<usize>,
+    request_id: Option<&str>,
+    extra_env: &[(String, String)],
+) -> Result<HarnessCompactOutcome, CompactionInvokeError> {
+    let mut cmd = std::process::Command::new(harness_bin);
+    cmd.env("PATH", enriched_gui_path());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.arg("compact")
+        .arg("--session-dir")
+        .arg(session_dir)
+        .arg("--workdir")
+        .arg(workdir)
+        .arg("--json");
+    if let Some(target) = target_tokens {
+        cmd.arg("--target-tokens").arg(target.to_string());
+    }
+    if let Some(req_id) = request_id {
+        cmd.arg("--request-id").arg(req_id);
+    }
+    let out = cmd.output().map_err(|e| {
+        CompactionInvokeError::DefinitiveRejection(format!(
+            "failed launching {}: {e}",
+            harness_bin.display()
+        ))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // Signal termination (no exit code) or silent exit cannot guarantee whether runtime
+        // committed before exit -> treat as unknown outcome so retry reuses `request_id`.
+        if out.status.code().is_none() || stderr.is_empty() {
+            return Err(CompactionInvokeError::UnknownOutcome(if stderr.is_empty() {
+                format!(
+                    "qioqio-harness compact terminated without diagnostic (status {:?})",
+                    out.status.code()
+                )
+            } else {
+                stderr
+            }));
+        }
+        return Err(CompactionInvokeError::DefinitiveRejection(stderr));
+    }
+    serde_json::from_slice::<HarnessCompactOutcome>(&out.stdout).map_err(|e| {
+        CompactionInvokeError::UnknownOutcome(format!(
+            "compaction response could not be parsed (outcome unconfirmed): {e}"
+        ))
+    })
+}
+
+/// Authoritative compaction checkpoint record projected from `<session_dir>/events.jsonl` active lineage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCompactionRecord {
+    pub checkpoint_event_id: String,
+    pub request_id: Option<String>,
+    pub summary: String,
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_estimated_tokens: Option<u64>,
+    pub after_estimated_tokens: Option<u64>,
+    pub timestamp: String,
+}
+
+/// Read-only authoritative runtime projection recovered from `<session_dir>/events.jsonl` active lineage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionLineageProjection {
+    pub compactions: Vec<SessionCompactionRecord>,
+    pub active_context_tokens_est: Option<u64>,
+    /// Prompt input tokens from the single latest model request in active lineage.
+    pub last_request_input_tokens: Option<u64>,
+    /// Cumulative prompt input tokens summed across all model requests in the latest turn.
+    pub last_turn_input_tokens: Option<u64>,
+}
+
+/// Reads active lineage from `<session_dir>/events.jsonl` strictly read-only to recover committed
+/// runtime compaction checkpoints and truthful active-context / request-vs-turn token usage.
+#[must_use]
+pub fn read_session_lineage_projection(
+    rt: &tokio::runtime::Runtime,
+    session_dir: &Path,
+) -> Option<SessionLineageProjection> {
+    let log_path = session_dir.join("events.jsonl");
+    if !log_path.is_file() {
+        return None;
+    }
+    let log = qioqio_core::JsonlTreeEventLog::open_read_only(&log_path).ok()?;
+    let lineage = rt.block_on(async {
+        let head = qioqio_core::EventLog::head(&log).await.ok()??;
+        qioqio_core::EventLog::lineage(&log, &head).await.ok()
+    })?;
+    if lineage.is_empty() {
+        return Some(SessionLineageProjection::default());
+    }
+    let mut active: Vec<qioqio_core::ChatMessage> = Vec::new();
+    let mut compactions = Vec::new();
+    for (idx, env) in lineage.iter().enumerate() {
+        match &env.payload {
+            qioqio_core::EventPayload::CompactionCheckpoint {
+                summary,
+                pruned_up_to,
+                kept_messages,
+                request_id,
+                ..
+            } => {
+                let before_messages = active.len();
+                let before_estimated_tokens = (!active.is_empty())
+                    .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
+                active.clear();
+                active.push(qioqio_core::ChatMessage::system(format!(
+                    "Compaction summary:\n{summary}"
+                )));
+                if !kept_messages.is_empty() {
+                    active.extend(kept_messages.iter().cloned());
+                } else if let Some(pos) = lineage[..idx].iter().position(|e| &e.id == pruned_up_to) {
+                    for ev in &lineage[pos + 1..idx] {
+                        push_active_msg_from_event(&ev.payload, &mut active);
+                    }
+                }
+                let after_messages = active.len();
+                let after_estimated_tokens = (!active.is_empty())
+                    .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
+                compactions.push(SessionCompactionRecord {
+                    checkpoint_event_id: env.id.as_str().to_owned(),
+                    request_id: request_id.clone(),
+                    summary: summary.clone(),
+                    before_messages,
+                    after_messages,
+                    before_estimated_tokens,
+                    after_estimated_tokens,
+                    timestamp: env.timestamp.format("%H:%M").to_string(),
+                });
+            }
+            other => push_active_msg_from_event(other, &mut active),
+        }
+    }
+    let active_context_tokens_est = (!active.is_empty())
+        .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
+    let last_request_input_tokens = lineage.iter().rev().find_map(|env| match &env.payload {
+        qioqio_core::EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
+            Some(usage.input_tokens)
+        }
+        _ => None,
+    });
+    let last_user_idx = lineage
+        .iter()
+        .rposition(|env| matches!(env.payload, qioqio_core::EventPayload::UserInput { .. }))
+        .unwrap_or(0);
+    let turn_input_sum: u64 = lineage[last_user_idx..]
+        .iter()
+        .filter_map(|env| match &env.payload {
+            qioqio_core::EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
+                Some(usage.input_tokens)
+            }
+            _ => None,
+        })
+        .sum();
+    let last_turn_input_tokens = (turn_input_sum > 0).then_some(turn_input_sum);
+    Some(SessionLineageProjection {
+        compactions,
+        active_context_tokens_est,
+        last_request_input_tokens,
+        last_turn_input_tokens,
+    })
+}
+
+/// Estimates active model-context tokens from `<session_dir>/events.jsonl` lineage,
+/// respecting the latest `CompactionCheckpoint` (`summary` + `kept_messages`).
+#[must_use]
+pub fn estimate_session_active_context_tokens(
+    rt: &tokio::runtime::Runtime,
+    session_dir: &Path,
+) -> Option<u64> {
+    read_session_lineage_projection(rt, session_dir).and_then(|p| p.active_context_tokens_est)
+}
+
+fn push_active_msg_from_event(
+    payload: &qioqio_core::EventPayload,
+    out: &mut Vec<qioqio_core::ChatMessage>,
+) {
+    match payload {
+        qioqio_core::EventPayload::UserInput { content, .. }
+        | qioqio_core::EventPayload::SteeringInject { content, .. } => {
+            out.push(qioqio_core::ChatMessage::user(content.clone()));
+        }
+        qioqio_core::EventPayload::ModelResponse {
+            content,
+            tool_calls,
+            ..
+        } => {
+            if tool_calls.is_empty() {
+                out.push(qioqio_core::ChatMessage::assistant(content.clone()));
+            } else {
+                out.push(qioqio_core::ChatMessage::assistant_tool_calls(
+                    content.clone(),
+                    tool_calls.clone(),
+                ));
+            }
+        }
+        qioqio_core::EventPayload::ToolResult {
+            call_id,
+            tool_name,
+            output,
+            ..
+        } => {
+            out.push(qioqio_core::ChatMessage::tool_result(
+                call_id.clone(),
+                tool_name.clone(),
+                output.content.clone(),
+            ));
+        }
+        qioqio_core::EventPayload::ExternalAgentOutput {
+            stream,
+            content,
+            is_final: true,
+            ..
+        } if stream == "stdout" && !content.trim().is_empty() => {
+            out.push(qioqio_core::ChatMessage::assistant(content.clone()));
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests;

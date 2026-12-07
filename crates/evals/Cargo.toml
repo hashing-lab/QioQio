@@ -10,11 +10,6 @@ workspace = true
 
 [dependencies]
 qioqio-core = { workspace = true }
-qioqio-llm = { workspace = true }
-qioqio-sandbox = { workspace = true }
-qioqio-tools = { workspace = true }
-qioqio-adapters = { workspace = true }
-qioqio-plugins = { workspace = true }
 qioqio-profiles = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

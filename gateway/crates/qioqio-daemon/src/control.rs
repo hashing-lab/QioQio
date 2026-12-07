@@ -1961,7 +1961,7 @@ async fn takeover_dry_run(
             cors,
         );
     }
-    let conflicts = takeover_conflicts(&resolved, &ports, socks_taken_over);
+    let conflicts = takeover_conflicts(resolved, &ports, socks_taken_over);
     let frontend_port = if resolved.frontend > 0 {
         resolved.frontend
     } else {
@@ -2005,7 +2005,7 @@ async fn takeover_dry_run(
 /// - 环防护保留端口（gateway / control，supervisor.rs `reserved_ports`）：
 ///   被其他进程占用才冲突（保留位空闲不阻塞接管）。
 fn takeover_conflicts(
-    resolved: &ResolvedPorts,
+    resolved: ResolvedPorts,
     ports: &PortsConfig,
     socks_taken_over: bool,
 ) -> Vec<PortConflict> {

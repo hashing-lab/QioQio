@@ -287,6 +287,49 @@ pub struct AuthStatusArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct CompactArgs {
+    /// Session directory containing `events.jsonl`
+    #[arg(long = "session-dir")]
+    pub session_dir: Option<PathBuf>,
+
+    /// Direct path to `events.jsonl`
+    #[arg(long)]
+    pub log: Option<PathBuf>,
+
+    /// Workspace directory
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Scenario profile name or TOML path
+    #[arg(long, default_value = "minimal")]
+    pub profile: String,
+
+    /// Optional model profile name or TOML path
+    #[arg(long)]
+    pub model_profile: Option<String>,
+
+    /// Optional one-shot target token budget for this compaction
+    #[arg(long = "target-tokens")]
+    pub target_tokens: Option<usize>,
+
+    /// Optional keep-recent message count override for this compaction
+    #[arg(long = "keep-recent")]
+    pub keep_recent: Option<usize>,
+
+    /// Optional idempotency request ID (retrying with the same ID returns the committed checkpoint)
+    #[arg(long = "request-id")]
+    pub request_id: Option<String>,
+
+    /// Optional Bearer auth token when routing compaction through an authenticated live daemon
+    #[arg(long, env = "QIOQIO_DAEMON_TOKEN")]
+    pub token: Option<String>,
+
+    /// Emit structured JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct AuthMigrateGatewayArgs {
     /// Preview only (default when neither flag is given): nothing is written
     #[arg(long = "dry-run", conflicts_with = "apply")]

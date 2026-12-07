@@ -1,7 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -9,8 +8,10 @@ use gpui_kit::{
 };
 
 use crate::domain::{ApprovalDecision, ApprovalTier};
+use crate::i18n::{Locale, tr};
 use crate::state::{AppState, PrimaryMode, SettingsTab};
 use crate::theme::T3Palette;
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 /// Flat, non-blocking right Approvals Drawer uniting Harness Tool HITL and Gateway Capability
 /// approvals while strictly preserving their distinct scope, TTL, and execution semantics.
@@ -24,6 +25,7 @@ pub fn render_approvals_drawer(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let harness_items = store.pending_harness_approvals();
     let gateway_items = store.live_gateway_approvals.clone();
     let confirm_id = store.high_risk_confirm_id.clone();
@@ -59,26 +61,31 @@ pub fn render_approvals_drawer(
                                 .text_size(palette.fs(13.0))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child("Approvals"),
+                                .child(tr(locale, "Approvals", "审批中心")),
                         )
                         .child(
                             div()
                                 .text_size(palette.fs(12.0))
                                 .text_color(palette.text_muted)
-                                .child(format!("{total} pending")),
+                                .child(match locale {
+                                    Locale::ZhCn => format!("{total} 项待审批"),
+                                    Locale::EnUs => format!("{total} pending"),
+                                }),
                         ),
                 )
                 .child(
-                    Button::new("appr-drawer-close")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(LucideIcon::X))
-                        .on_click(move |_, _, cx| {
-                            st_close.update(cx, |s, cx| {
-                                s.store.approvals_drawer_open = false;
-                                cx.notify();
-                            });
-                        }),
+                    icon_button(
+                        "appr-drawer-close",
+                        LucideIcon::X,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_close.update(cx, |s, cx| {
+                            s.store.approvals_drawer_open = false;
+                            cx.notify();
+                        });
+                    }),
                 ),
         )
         // Scrollable flat list with hairline separators
@@ -100,13 +107,17 @@ pub fn render_approvals_drawer(
                                     .text_size(palette.fs(13.0))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
-                                    .child("No pending approvals"),
+                                    .child(tr(locale, "No pending approvals", "暂无待处理审批")),
                             )
                             .child(
                                 div()
                                     .text_size(palette.fs(12.0))
                                     .text_color(palette.text_muted)
-                                    .child("Harness tool confirmations and Gateway capability asks will appear here."),
+                                    .child(tr(
+                                        locale,
+                                        "Harness tool confirmations and Gateway capability asks will appear here.",
+                                        "Harness 工具确认与网关权限审批请求都会集中显示在这里。",
+                                    )),
                             ),
                     )
                 })
@@ -164,9 +175,17 @@ pub fn render_approvals_drawer(
                                                         palette.text_secondary
                                                     })
                                                     .child(if is_high {
-                                                        "High-Risk · Harness HITL"
+                                                        tr(
+                                                            locale,
+                                                            "High-Risk · Harness HITL",
+                                                            "高危 · Harness HITL",
+                                                        )
                                                     } else {
-                                                        "Harness · Tool HITL"
+                                                        tr(
+                                                            locale,
+                                                            "Harness · Tool HITL",
+                                                            "Harness · 工具人工确认",
+                                                        )
                                                     }),
                                             ),
                                     )
@@ -179,9 +198,13 @@ pub fn render_approvals_drawer(
                                                 palette.warning
                                             })
                                             .child(if is_high {
-                                                "M10 safety gate"
+                                                tr(locale, "M10 safety gate", "M10 安全拦截")
                                             } else {
-                                                "Blocks active turn"
+                                                tr(
+                                                    locale,
+                                                    "Blocks active turn",
+                                                    "阻塞当前轮次",
+                                                )
                                             }),
                                     ),
                             )
@@ -197,7 +220,10 @@ pub fn render_approvals_drawer(
                                         div()
                                             .text_size(palette.fs(11.0))
                                             .text_color(palette.text_muted)
-                                            .child(format!("Tool: {tool_name}")),
+                                            .child(match locale {
+                                                Locale::ZhCn => format!("工具: {tool_name}"),
+                                                Locale::EnUs => format!("Tool: {tool_name}"),
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -228,12 +254,15 @@ pub fn render_approvals_drawer(
                                             .gap_2()
                                             .items_center()
                                             .child(
-                                                Button::new(ElementId::Name(
-                                                    format!("drw-h-deny-{cid}").into(),
-                                                ))
-                                                .outline()
-                                                .small()
-                                                .label("Deny (Default)")
+                                                action_button(
+                                                    ElementId::Name(
+                                                        format!("drw-h-deny-{cid}").into(),
+                                                    ),
+                                                    tr(locale, "Deny (Default)", "拒绝（默认）"),
+                                                    ControlTone::Secondary,
+                                                    ControlSize::Compact,
+                                                    palette,
+                                                )
                                                 .on_click(move |_, _, cx| {
                                                     let id = cid_deny.clone();
                                                     st_deny.update(cx, |s, cx| {
@@ -248,12 +277,15 @@ pub fn render_approvals_drawer(
                                             )
                                             .when(!confirming, |row| {
                                                 row.child(
-                                                    Button::new(ElementId::Name(
-                                                        format!("drw-h-arm-{cid}").into(),
-                                                    ))
-                                                    .ghost()
-                                                    .small()
-                                                    .label("Allow Once…")
+                                                    action_button(
+                                                        ElementId::Name(
+                                                            format!("drw-h-arm-{cid}").into(),
+                                                        ),
+                                                        tr(locale, "Allow Once…", "仅允许本次…"),
+                                                        ControlTone::Ghost,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
                                                     .on_click(move |_, _, cx| {
                                                         let id = cid_arm.clone();
                                                         st_arm.update(cx, |s, cx| {
@@ -283,7 +315,7 @@ pub fn render_approvals_drawer(
                                                             cx.notify();
                                                         });
                                                     })
-                                                    .child("Thread"),
+                                                    .child(tr(locale, "Thread", "跳转对话")),
                                             ),
                                     )
                                     .when(confirming, |col| {
@@ -299,15 +331,22 @@ pub fn render_approvals_drawer(
                                                         .flex_1()
                                                         .text_size(palette.fs(11.0))
                                                         .text_color(palette.danger)
-                                                        .child("Confirm destructive action once?"),
+                                                        .child(tr(
+                                                            locale,
+                                                            "Confirm destructive action once?",
+                                                            "确认仅本次放行该高危操作？",
+                                                        )),
                                                 )
                                                 .child(
-                                                    Button::new(ElementId::Name(
-                                                        format!("drw-h-confirm-{cid}").into(),
-                                                    ))
-                                                    .danger()
-                                                    .small()
-                                                    .label("Confirm Allow")
+                                                    action_button(
+                                                        ElementId::Name(
+                                                            format!("drw-h-confirm-{cid}").into(),
+                                                        ),
+                                                        tr(locale, "Confirm Allow", "确认允许"),
+                                                        ControlTone::Danger,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
                                                     .on_click(move |_, _, cx| {
                                                         let id = cid_allow.clone();
                                                         st_allow.update(cx, |s, cx| {
@@ -321,12 +360,15 @@ pub fn render_approvals_drawer(
                                                     }),
                                                 )
                                                 .child(
-                                                    Button::new(ElementId::Name(
-                                                        format!("drw-h-cancel-{cid}").into(),
-                                                    ))
-                                                    .ghost()
-                                                    .small()
-                                                    .label("Cancel")
+                                                    action_button(
+                                                        ElementId::Name(
+                                                            format!("drw-h-cancel-{cid}").into(),
+                                                        ),
+                                                        tr(locale, "Cancel", "取消"),
+                                                        ControlTone::Ghost,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
                                                     .on_click(move |_, _, cx| {
                                                         st_cancel.update(cx, |s, cx| {
                                                             s.store.high_risk_confirm_id = None;
@@ -342,12 +384,15 @@ pub fn render_approvals_drawer(
                                     .gap_2()
                                     .items_center()
                                     .child(
-                                        Button::new(ElementId::Name(
-                                            format!("drw-h-allow-{cid}").into(),
-                                        ))
-                                        .primary()
-                                        .small()
-                                        .label("Allow Once")
+                                        action_button(
+                                            ElementId::Name(
+                                                format!("drw-h-allow-{cid}").into(),
+                                            ),
+                                            tr(locale, "Allow Once", "仅允许本次"),
+                                            ControlTone::Primary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
                                         .on_click(move |_, _, cx| {
                                             let id = cid_allow.clone();
                                             st_allow.update(cx, |s, cx| {
@@ -360,12 +405,15 @@ pub fn render_approvals_drawer(
                                         }),
                                     )
                                     .child(
-                                        Button::new(ElementId::Name(
-                                            format!("drw-h-sess-{cid}").into(),
-                                        ))
-                                        .outline()
-                                        .small()
-                                        .label("Session")
+                                        action_button(
+                                            ElementId::Name(
+                                                format!("drw-h-sess-{cid}").into(),
+                                            ),
+                                            tr(locale, "Session", "本会话允许"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
                                         .on_click(move |_, _, cx| {
                                             let id = cid_sess.clone();
                                             st_sess.update(cx, |s, cx| {
@@ -378,12 +426,15 @@ pub fn render_approvals_drawer(
                                         }),
                                     )
                                     .child(
-                                        Button::new(ElementId::Name(
-                                            format!("drw-h-deny-{cid}").into(),
-                                        ))
-                                        .danger()
-                                        .small()
-                                        .label("Deny")
+                                        action_button(
+                                            ElementId::Name(
+                                                format!("drw-h-deny-{cid}").into(),
+                                            ),
+                                            tr(locale, "Deny", "拒绝"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
                                         .on_click(move |_, _, cx| {
                                             let id = cid_deny.clone();
                                             st_deny.update(cx, |s, cx| {
@@ -411,7 +462,7 @@ pub fn render_approvals_drawer(
                                                     cx.notify();
                                                 });
                                             })
-                                            .child("Open thread"),
+                                            .child(tr(locale, "Open thread", "打开对话")),
                                     )
                                     .into_any_element()
                             })
@@ -450,17 +501,21 @@ pub fn render_approvals_drawer(
                                                 .text_size(palette.fs(11.5))
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(palette.text_secondary)
-                                                .child(format!(
-                                                    "Gateway · {}",
-                                                    appr.capability_kind
-                                                )),
+                                                .child(match locale {
+                                                    Locale::ZhCn => {
+                                                        format!("网关 · {}", appr.capability_kind)
+                                                    }
+                                                    Locale::EnUs => {
+                                                        format!("Gateway · {}", appr.capability_kind)
+                                                    }
+                                                }),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .text_size(palette.fs(11.0))
                                         .text_color(palette.text_muted)
-                                        .child("Fail-closed TTL"),
+                                        .child(tr(locale, "Fail-closed TTL", "默认关闭 TTL")),
                                 ),
                         )
                         .child(
@@ -483,12 +538,15 @@ pub fn render_approvals_drawer(
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Button::new(ElementId::Name(
-                                        format!("drw-gw-once-{}", appr.approval_id).into(),
-                                    ))
-                                    .primary()
-                                    .small()
-                                    .label("Allow Once")
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("drw-gw-once-{}", appr.approval_id).into(),
+                                        ),
+                                        tr(locale, "Allow Once", "仅允许本次"),
+                                        ControlTone::Primary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
                                     .on_click(move |_, _, cx| {
                                         let id = aid_once.clone();
                                         st_once.update(cx, |s, cx| {
@@ -497,12 +555,15 @@ pub fn render_approvals_drawer(
                                     }),
                                 )
                                 .child(
-                                    Button::new(ElementId::Name(
-                                        format!("drw-gw-sess-{}", appr.approval_id).into(),
-                                    ))
-                                    .outline()
-                                    .small()
-                                    .label("Allow Session")
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("drw-gw-sess-{}", appr.approval_id).into(),
+                                        ),
+                                        tr(locale, "Allow Session", "本会话允许"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
                                     .on_click(move |_, _, cx| {
                                         let id = aid_sess.clone();
                                         st_sess.update(cx, |s, cx| {
@@ -511,12 +572,15 @@ pub fn render_approvals_drawer(
                                     }),
                                 )
                                 .child(
-                                    Button::new(ElementId::Name(
-                                        format!("drw-gw-deny-{}", appr.approval_id).into(),
-                                    ))
-                                    .danger()
-                                    .small()
-                                    .label("Deny")
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("drw-gw-deny-{}", appr.approval_id).into(),
+                                        ),
+                                        tr(locale, "Deny", "拒绝"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
                                     .on_click(move |_, _, cx| {
                                         let id = aid_deny.clone();
                                         st_deny.update(cx, |s, cx| {
@@ -540,7 +604,7 @@ pub fn render_approvals_drawer(
                     div()
                         .text_size(palette.fs(11.5))
                         .text_color(palette.text_muted)
-                        .child("Full approval audit log"),
+                        .child(tr(locale, "Full approval audit log", "完整审批审计日志")),
                 )
                 .child(
                     div()
@@ -556,7 +620,7 @@ pub fn render_approvals_drawer(
                                 cx.notify();
                             });
                         })
-                        .child("View history →"),
+                        .child(tr(locale, "View history →", "查看历史 →")),
                 ),
         )
 }

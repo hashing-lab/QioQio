@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{PresetId, RightDockTab};
-use crate::i18n::{LanguagePreference, UiText, t};
+use crate::i18n::{LanguagePreference, UiText, t, tr};
 use crate::infra::config::DesktopConfig;
 use crate::state::AppState;
 use crate::theme::{T3Palette, apply_t3_theme};
@@ -125,13 +125,17 @@ pub fn render_command_palette(
                                         .text_size(palette.fs(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
-                                        .child("Sources"),
+                                        .child(tr(locale, "Sources", "项目来源")),
                                 )
                                 .child(rich_row(
                                     "src-new",
                                     LucideIcon::FolderPlus,
-                                    "New Git project",
-                                    "Type a project name above and click to run `git init` in ~/qioqio-projects/",
+                                    tr(locale, "New Git project", "新建 Git 项目"),
+                                    tr(
+                                        locale,
+                                        "Type a project name above and click to run `git init` in ~/qioqio-projects/",
+                                        "在上方输入项目名称并点击，于 ~/qioqio-projects/ 初始化 Git 仓库",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_new_proj.update(cx, |s, cx| {
@@ -146,15 +150,17 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "src-local",
                                     LucideIcon::Folder,
-                                    "Local folder",
-                                    "Browse a folder on disk",
+                                    tr(locale, "Local folder", "本地文件夹"),
+                                    tr(locale, "Browse a folder on disk", "浏览磁盘上的文件夹"),
                                     palette,
                                     move |cx| {
+                                        let prompt_label =
+                                            tr(locale, "Select project folder", "选择项目文件夹");
                                         let rx = cx.prompt_for_paths(PathPromptOptions {
                                             files: false,
                                             directories: true,
                                             multiple: false,
-                                            prompt: Some("Select project folder".into()),
+                                            prompt: Some(prompt_label.into()),
                                         });
                                         let weak = st_local_dir.downgrade();
                                         st_local_dir.update(cx, |s, cx| {
@@ -179,8 +185,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "src-git-url",
                                     LucideIcon::Link,
-                                    "Clone Git URL / GitHub Repo",
-                                    "Type https://..., git@..., or owner/repo above and click to clone",
+                                    tr(locale, "Clone Git URL / GitHub Repo", "克隆 Git URL / GitHub 仓库"),
+                                    tr(
+                                        locale,
+                                        "Type https://..., git@..., or owner/repo above and click to clone",
+                                        "在上方输入 https://...、git@... 或 owner/repo 后点击克隆",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_git_url.update(cx, |s, cx| {
@@ -203,13 +213,17 @@ pub fn render_command_palette(
                                         .text_size(palette.fs(11.0))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
-                                        .child("Actions"),
+                                        .child(tr(locale, "Actions", "快捷操作")),
                                 )
                                 .child(rich_row(
                                     "act-env-check",
                                     LucideIcon::Activity,
-                                    "Environment Self-Check & Repair",
-                                    "Audit runtime binaries, API keys, ACP agents & CLI tools with one-click fix",
+                                    tr(locale, "Environment Self-Check & Repair", "环境自检与修复"),
+                                    tr(
+                                        locale,
+                                        "Audit runtime binaries, API keys, ACP agents & CLI tools with one-click fix",
+                                        "检查运行时依赖、API 密钥、ACP Agent 与 CLI 工具并一键修复",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_env.update(cx, |s, cx| {
@@ -224,8 +238,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-welcome",
                                     LucideIcon::Sparkles,
-                                    "Open Welcome & Agent Setup",
-                                    "Configure Claude, Codex, ACP Registry & project import",
+                                    tr(locale, "Open Welcome & Agent Setup", "打开欢迎页与 Agent 配置"),
+                                    tr(
+                                        locale,
+                                        "Configure Claude, Codex, ACP Registry & project import",
+                                        "配置 Claude、Codex、ACP Registry 与项目导入",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_welcome.update(cx, |s, cx| {
@@ -238,8 +256,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-diff",
                                     LucideIcon::Diff,
-                                    "Toggle Diff Review Panel",
-                                    "Inspect Tree-sitter highlighted unified/split hunks",
+                                    tr(locale, "Toggle Diff Review Panel", "切换 Diff 变更审查面板"),
+                                    tr(
+                                        locale,
+                                        "Inspect Tree-sitter highlighted unified/split hunks",
+                                        "查看带 Tree-sitter 高亮的统一或分栏代码差异",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_diff.update(cx, |s, cx| {
@@ -257,8 +279,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-tree",
                                     LucideIcon::GitBranch,
-                                    "Toggle Event Tree & Blackboard",
-                                    "Inspect thread events.jsonl with Rewind and shared BlackboardStore entries",
+                                    tr(locale, "Toggle Event Tree & Blackboard", "切换事件树与共享黑板"),
+                                    tr(
+                                        locale,
+                                        "Inspect thread events.jsonl with Rewind and shared BlackboardStore entries",
+                                        "查看线程 events.jsonl（支持回退）以及 BlackboardStore 共享条目",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_tree.update(cx, |s, cx| {
@@ -271,8 +297,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-compare",
                                     LucideIcon::GitPullRequest,
-                                    "Compare 2 Agents in Parallel Worktrees",
-                                    "Type a task prompt above and click to dispatch 2 isolated worktree threads",
+                                    tr(locale, "Compare 2 Agents in Parallel Worktrees", "双 Agent 并行 Worktree 对比"),
+                                    tr(
+                                        locale,
+                                        "Type a task prompt above and click to dispatch 2 isolated worktree threads",
+                                        "在上方输入任务提示词并点击，派发 2 个隔离 Worktree 线程并行执行",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_compare.update(cx, |s, cx| {
@@ -286,8 +316,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-term",
                                     LucideIcon::Terminal,
-                                    "Toggle Terminal Drawer",
-                                    "Open integrated Alacritty VT100 terminal",
+                                    tr(locale, "Toggle Terminal Drawer", "切换终端抽屉"),
+                                    tr(
+                                        locale,
+                                        "Open integrated Alacritty VT100 terminal",
+                                        "打开内置 Alacritty VT100 终端",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_term.update(cx, |s, cx| {
@@ -300,8 +334,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-dev",
                                     LucideIcon::Bug,
-                                    "Toggle Developer Panel",
-                                    "Inspect SQLite/TOML/Tracing, Gateway endpoints & live qioqiod",
+                                    tr(locale, "Toggle Developer Panel", "切换开发者面板"),
+                                    tr(
+                                        locale,
+                                        "Inspect SQLite/TOML/Tracing, Gateway endpoints & live qioqiod",
+                                        "检查 SQLite/TOML/Tracing、网关端点与实时 qioqiod 状态",
+                                    ),
                                     palette,
                                     move |cx| {
                                         st_dev.update(cx, |s, cx| {
@@ -342,8 +380,12 @@ pub fn render_command_palette(
                                 .child(rich_row(
                                     "act-theme",
                                     LucideIcon::Sun,
-                                    "Switch Light / Dark Theme",
-                                    "Toggle between T3 Code light zinc & true-black obsidian",
+                                    tr(locale, "Switch Light / Dark Theme", "切换浅色 / 深色主题"),
+                                    tr(
+                                        locale,
+                                        "Toggle between Cream / Light and Midnight / Night themes",
+                                        "在 Cream / 浅色 与 Midnight / 深色 主题间切换",
+                                    ),
                                     palette,
                                     move |cx| {
                                         let next = st_theme.update(cx, |s, cx| {
@@ -369,9 +411,9 @@ pub fn render_command_palette(
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
                                         .child(if DesktopConfig::dev_mock_enabled() {
-                                            "Threads & Dev Presets"
+                                            tr(locale, "Threads & Dev Presets", "对话与开发预设")
                                         } else {
-                                            "Threads"
+                                            tr(locale, "Threads", "对话列表")
                                         }),
                                 )
                                 .children(
@@ -391,8 +433,8 @@ pub fn render_command_palette(
                                                 &t.title,
                                                 &format!(
                                                     "{} · {}",
-                                                    t.status.label(),
-                                                    t.workspace_strategy.short_badge()
+                                                    t.status.label_for(locale),
+                                                    t.workspace_strategy.short_badge_for(locale)
                                                 ),
                                                 palette,
                                                 move |cx| {
@@ -413,6 +455,9 @@ pub fn render_command_palette(
                                             .filter(|p| {
                                                 query.is_empty()
                                                     || p.title().to_ascii_lowercase().contains(&query)
+                                                    || p.title_for(locale)
+                                                        .to_ascii_lowercase()
+                                                        .contains(&query)
                                             })
                                             .take(5)
                                             .map(|preset| {
@@ -420,8 +465,8 @@ pub fn render_command_palette(
                                                 rich_row(
                                                     &format!("cp-pre-{preset:?}"),
                                                     LucideIcon::SlidersHorizontal,
-                                                    preset.title(),
-                                                    preset.description(),
+                                                    preset.title_for(locale),
+                                                    preset.description_for(locale),
                                                     palette,
                                                     move |cx| {
                                                         st.update(cx, |s, cx| {
@@ -446,9 +491,9 @@ pub fn render_command_palette(
                         .border_t_1()
                         .border_color(palette.border_subtle)
                         .bg(palette.bg_surface)
-                        .child(kbd_hint("↑↓", "Navigate", palette))
-                        .child(kbd_hint("Enter", "Select", palette))
-                        .child(kbd_hint("Esc", "Close", palette)),
+                        .child(kbd_hint("↑↓", tr(locale, "Navigate", "移动"), palette))
+                        .child(kbd_hint("Enter", tr(locale, "Select", "选择"), palette))
+                        .child(kbd_hint("Esc", tr(locale, "Close", "关闭"), palette)),
                 )
                 .test_support(),
             "anim-cmd-palette-card",

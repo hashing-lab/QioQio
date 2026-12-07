@@ -322,7 +322,7 @@ async fn sse_backpressure_slow_client_receives_all_bytes_in_order() {
     for piece in text.split("data: ") {
         let trimmed = piece.trim().trim_end_matches('\n');
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && let Some(n) = value.get("n").and_then(|v| v.as_i64())
+            && let Some(n) = value.get("n").and_then(serde_json::Value::as_i64)
         {
             assert!(n > last_n, "order must be preserved: {n} after {last_n}");
             last_n = n;
@@ -1277,7 +1277,7 @@ async fn llm_gemini_route_rewrites_path_model_strips_query_key_and_parses_usage(
                         .into_body()
                         .collect()
                         .await
-                        .map(|c| c.to_bytes())
+                        .map(http_body_util::Collected::to_bytes)
                         .unwrap_or_default();
                     let body: serde_json::Value =
                         serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
@@ -2323,7 +2323,7 @@ async fn spilled_llm_json_rewrites_model_adjusts_content_length_and_cleans_spool
     // 等待异步 feeder task 退出并确认 .spool 已被清理。
     for _ in 0..20 {
         let count = std::fs::read_dir(&spool_dir)
-            .map(|rd| rd.count())
+            .map(Iterator::count)
             .unwrap_or(0);
         if count == 0 {
             break;
@@ -2331,7 +2331,7 @@ async fn spilled_llm_json_rewrites_model_adjusts_content_length_and_cleans_spool
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let leftover = std::fs::read_dir(&spool_dir)
-        .map(|rd| rd.count())
+        .map(Iterator::count)
         .unwrap_or(0);
     assert_eq!(leftover, 0, "spool files must be cleaned up");
     let _ = std::fs::remove_dir_all(&spool_dir);

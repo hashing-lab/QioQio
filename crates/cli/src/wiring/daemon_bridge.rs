@@ -4,11 +4,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use async_trait::async_trait;
-use qioqio_core::{EventId, SessionId, SessionStatus};
+use qioqio_core::{
+    EventId, EventPayload, SessionId, SessionOwnerInfo, SessionStatus, estimate_input_tokens,
+};
 use qioqio_daemon::{
-    BackendNotification, DaemonError, DaemonHostConfig, DaemonResult, DaemonRunOptions,
-    DaemonSessionBackend, DefaultSecretRedactor, IpcEndpoint, OutboundRedactor, PendingHitlItem,
-    WebhookConfig, WsServerConfig, start_daemon,
+    BackendNotification, DaemonCompactOutcome, DaemonError, DaemonHostConfig, DaemonResult,
+    DaemonRunOptions, DaemonSessionBackend, DefaultSecretRedactor, IpcEndpoint, OutboundRedactor,
+    PendingHitlItem, SessionCapability, SessionContextSnapshot, WebhookConfig, WsServerConfig,
+    start_daemon,
 };
 use qioqio_profiles::{CliOverrides, QioqioHome};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -295,6 +298,74 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
         Ok(())
     }
 
+    async fn compact(
+        &self,
+        target_tokens: Option<usize>,
+        keep_recent: Option<usize>,
+        request_id: Option<String>,
+    ) -> DaemonResult<DaemonCompactOutcome> {
+        self.ctrl
+            .compact_structured(target_tokens, keep_recent, request_id)
+            .await
+            .map_err(|e| DaemonError::Backend(e.to_string()))
+    }
+
+    async fn compaction_capability(&self) -> SessionCapability {
+        if self.ctrl.supports_local_compaction() {
+            SessionCapability::Supported
+        } else {
+            SessionCapability::Unsupported
+        }
+    }
+
+    async fn context_snapshot(&self) -> SessionContextSnapshot {
+        let hist = self.ctrl.history_plugin().history_handle();
+        let msgs = hist.read().await;
+        let active_context_tokens_est = Some(if msgs.is_empty() {
+            0
+        } else {
+            estimate_input_tokens("", &msgs, std::iter::empty())
+        });
+        let (last_input_tokens, last_turn_input_tokens) = match self.ctrl.event_log().head().await {
+            Ok(Some(head)) => self
+                .ctrl
+                .event_log()
+                .lineage(&head)
+                .await
+                .ok()
+                .map(|lineage| {
+                    let last_req = lineage.iter().rev().find_map(|ev| match &ev.payload {
+                        EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
+                            Some(usage.input_tokens)
+                        }
+                        _ => None,
+                    });
+                    let last_user_idx = lineage
+                        .iter()
+                        .rposition(|ev| matches!(ev.payload, EventPayload::UserInput { .. }))
+                        .unwrap_or(0);
+                    let turn_sum: u64 = lineage[last_user_idx..]
+                        .iter()
+                        .filter_map(|ev| match &ev.payload {
+                            EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
+                                Some(usage.input_tokens)
+                            }
+                            _ => None,
+                        })
+                        .sum();
+                    (last_req, (turn_sum > 0).then_some(turn_sum))
+                })
+                .unwrap_or((None, None)),
+            _ => (None, None),
+        };
+        SessionContextSnapshot {
+            active_context_tokens_est,
+            last_input_tokens,
+            last_turn_input_tokens,
+            context_limit_tokens: self.ctrl.context_window_tokens(),
+        }
+    }
+
     async fn shutdown(&self) -> DaemonResult<()> {
         self.ctrl
             .shutdown()
@@ -434,6 +505,7 @@ pub async fn exec_daemon(args: DaemonArgs) -> anyhow::Result<()> {
         w
     });
 
+    let has_auth_token = args.token.is_some();
     let options = DaemonRunOptions {
         ipc_endpoint,
         ws_config,
@@ -447,6 +519,16 @@ pub async fn exec_daemon(args: DaemonArgs) -> anyhow::Result<()> {
     };
 
     let running = start_daemon(backend, notify_rx, options).await?;
+    if let Some(lock) = ctrl.write_lock() {
+        let mut owner_info =
+            SessionOwnerInfo::current("daemon", Some(running.host.session_id().as_str()));
+        if let Some(ep) = running.ipc_endpoint.as_ref() {
+            owner_info = owner_info.with_ipc(ep.to_target_string(), has_auth_token);
+        }
+        if let Err(err) = lock.update_owner_info(&owner_info) {
+            tracing::warn!(error = %err, "failed updating daemon owner metadata in session lock");
+        }
+    }
     if !args.stdio {
         eprintln!(
             "qioqio-daemon listening session={} ipc={:?} ws={:?}",

@@ -397,7 +397,7 @@ pub fn response_has_reasoning_trace(adapter: AdapterKind, json: &serde_json::Val
             let thinking_tokens = json
                 .get("usage")
                 .and_then(|u| u.get("thinking_tokens"))
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             has_block || thinking_tokens > 0
         }
@@ -415,7 +415,7 @@ pub fn response_has_reasoning_trace(adapter: AdapterKind, json: &serde_json::Val
                 .get("usage")
                 .and_then(|u| u.get("completion_tokens_details"))
                 .and_then(|d| d.get("reasoning_tokens"))
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             has_rc || rtok > 0
         }
@@ -432,7 +432,7 @@ pub fn response_has_reasoning_trace(adapter: AdapterKind, json: &serde_json::Val
                 .get("usage")
                 .and_then(|u| u.get("output_tokens_details"))
                 .and_then(|d| d.get("reasoning_tokens"))
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             has_item || rtok > 0
         }
@@ -440,7 +440,7 @@ pub fn response_has_reasoning_trace(adapter: AdapterKind, json: &serde_json::Val
             let rtok = json
                 .get("usageMetadata")
                 .and_then(|u| u.get("thoughtsTokenCount"))
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             rtok > 0
         }

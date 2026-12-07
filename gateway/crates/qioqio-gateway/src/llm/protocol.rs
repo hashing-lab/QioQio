@@ -128,7 +128,7 @@ impl AdapterKind {
     #[must_use]
     pub fn is_stream_request(&self, body: &serde_json::Value) -> bool {
         body.get("stream")
-            .and_then(|v| v.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     }
 
@@ -250,12 +250,12 @@ impl UsageAccumulator {
         let cached = usage
             .get("prompt_tokens_details")
             .and_then(|d| d.get("cached_tokens"))
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .or_else(|| {
                 usage
                     .get("input_tokens_details")
                     .and_then(|d| d.get("cached_tokens"))
-                    .and_then(|v| v.as_u64())
+                    .and_then(serde_json::Value::as_u64)
             });
         if let Some(cached) = cached {
             self.cached = Some(cached);
@@ -303,7 +303,7 @@ impl UsageAccumulator {
 fn get_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
     keys.iter()
         .find_map(|key| value.get(*key))
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
 }
 
 #[cfg(test)]

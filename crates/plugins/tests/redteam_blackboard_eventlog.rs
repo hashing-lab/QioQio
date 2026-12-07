@@ -94,6 +94,7 @@ async fn eventlog_recovers_from_every_truncation_of_a_multibyte_tail_and_keeps_a
     let path = tmp.path().join("events.jsonl");
     let events = seed(&path, &["first", "second", "状态：✅ 全部通过 👨‍👩‍👧‍👦"]).await;
     let durable = std::fs::read(&path).unwrap();
+    let durable_head = std::fs::read(sidecar(&path)).unwrap();
     let tail = String::from_utf8(durable.clone()).unwrap();
     let tail_line = tail.lines().last().unwrap().to_owned();
     let head_id = events.last().unwrap().id.clone();
@@ -106,6 +107,7 @@ async fn eventlog_recovers_from_every_truncation_of_a_multibyte_tail_and_keeps_a
         let mut bytes = durable.clone();
         bytes.extend_from_slice(&next[..cut.min(next.len())]);
         std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(sidecar(&path), &durable_head).unwrap();
         let log = JsonlTreeEventLog::open(&path).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         let all = log.all_events().await.unwrap();
         assert_eq!(all.len(), 3, "cut {cut}: recovered event count");
@@ -182,24 +184,32 @@ async fn eventlog_head_sidecar_missing_corrupt_null_and_forked_tip_recovery() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("events.jsonl");
     let events = seed(&path, &["e1", "e2", "e3"]).await;
+    let durable_log = std::fs::read(&path).unwrap();
     let (e1, e2, e3) = (&events[0].id, &events[1].id, &events[2].id);
 
-    // (a) Sidecar points at an id that does not exist: fall back to the last event.
+    // (a) Sidecar points at an id that does not exist: fail closed without adopting tail or rewriting log.
     set_sidecar(&path, &format!("{{\"head\":\"{}\"}}", EventId::new()));
-    let log = JsonlTreeEventLog::open(&path).unwrap();
-    assert_eq!(log.head().await.unwrap(), Some(e3.clone()));
-    // (b) Corrupt / truncated / non-JSON sidecar.
+    assert!(
+        matches!(JsonlTreeEventLog::open(&path), Err(CoreError::EventLog(_))),
+        "dangling head sidecar must fail closed"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), durable_log);
+
+    // (b) Corrupt / truncated / non-JSON sidecar: fail closed without touching the log.
     for junk in ["", "{", "not json", "{\"head\":", "[]", "{\"head\":42}", "\u{fffd}\u{fffd}"] {
         set_sidecar(&path, junk);
-        let log = JsonlTreeEventLog::open(&path).unwrap_or_else(|e| panic!("{junk:?}: {e}"));
-        assert_eq!(log.head().await.unwrap(), Some(e3.clone()), "{junk:?}");
+        assert!(
+            matches!(JsonlTreeEventLog::open(&path), Err(CoreError::EventLog(_))),
+            "corrupt head sidecar {junk:?} must fail closed"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), durable_log, "{junk:?}");
     }
     // (c) Explicit null head = lineage root, even though events exist.
     set_sidecar(&path, "{\"head\":null}");
     let log = JsonlTreeEventLog::open(&path).unwrap();
     assert_eq!(log.head().await.unwrap(), None);
     assert_eq!(log.all_events().await.unwrap().len(), 3, "events are not lost by a null head");
-    // (d) Missing sidecar: last event.
+    // (d) Missing sidecar on a valid linear legacy chain recovers the linear tip.
     std::fs::remove_file(sidecar(&path)).unwrap();
     assert_eq!(JsonlTreeEventLog::open(&path).unwrap().head().await.unwrap(), Some(e3.clone()));
 
@@ -220,6 +230,16 @@ async fn eventlog_head_sidecar_missing_corrupt_null_and_forked_tip_recovery() {
     let reopened = JsonlTreeEventLog::open(&path).unwrap();
     assert_eq!(reopened.head().await.unwrap(), Some(e4.id.clone()), "append persists the new tip");
     assert_eq!(reopened.all_events().await.unwrap().len(), 4);
+
+    // Missing sidecar on a forked/branched tree must fail closed instead of guessing a branch tip.
+    let saved_fork_head = std::fs::read(sidecar(&path)).unwrap();
+    std::fs::remove_file(sidecar(&path)).unwrap();
+    assert!(
+        matches!(JsonlTreeEventLog::open(&path), Err(CoreError::EventLog(_))),
+        "missing sidecar on branched tree must fail closed"
+    );
+    std::fs::write(sidecar(&path), &saved_fork_head).unwrap();
+    let reopened = JsonlTreeEventLog::open(&path).unwrap();
 
     // (f) `set_head` validates ids; None rewinds to the root; rollback then re-extends.
     assert!(matches!(

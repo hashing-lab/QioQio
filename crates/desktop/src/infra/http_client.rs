@@ -6,6 +6,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::i18n::{Locale, tr};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MockHttpMode {
@@ -25,11 +27,15 @@ impl MockHttpMode {
     ];
 
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Online => "Online (200 OK)",
-            Self::Slow => "Slow (1200ms)",
-            Self::RateLimited429 => "Rate Limited (429)",
-            Self::Offline => "Offline (Err)",
+            Self::Online => tr(locale, "Online (200 OK)", "在线 (200 OK)"),
+            Self::Slow => tr(locale, "Slow (1200ms)", "慢速响应 (1200ms)"),
+            Self::RateLimited429 => tr(locale, "Rate Limited (429)", "限流 (429)"),
+            Self::Offline => tr(locale, "Offline (Err)", "离线报错"),
         }
     }
 }

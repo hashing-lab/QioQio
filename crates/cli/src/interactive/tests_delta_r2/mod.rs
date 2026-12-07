@@ -468,7 +468,7 @@ async fn fts5_history_index_en_cjk_bm25_sanitization_and_corrupt_jsonl_resilienc
     seed_session_events(&s2, vec![
         EventPayload::UserInput { content: "修复数据库连接池泄漏问题".to_owned(), metadata: BTreeMap::new() },
         EventPayload::SteeringInject { content: "请优先排查 tokio 互斥锁".to_owned(), source: "user".to_owned() },
-        EventPayload::CompactionCheckpoint { summary: "阶段总结：连接池阈值调整完成".to_owned(), pruned_up_to: EventId::from_string("e0"), pinned_constraints_hash: "h".to_owned(), kept_messages: Vec::new() },
+        EventPayload::CompactionCheckpoint { summary: "阶段总结：连接池阈值调整完成".to_owned(), pruned_up_to: EventId::from_string("e0"), pinned_constraints_hash: "h".to_owned(), kept_messages: Vec::new(), request_id: None },
         EventPayload::ExternalAgentOutput { executor_id: "codex".to_owned(), stream: "stdout".to_owned(), content: "外部审计结论：内存安全通过".to_owned(), is_final: true },
     ]).await;
 

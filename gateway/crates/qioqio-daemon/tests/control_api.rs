@@ -1615,7 +1615,7 @@ async fn tunnel_connect_surfaces_in_requests_and_skips_usage() {
         .await;
         assert_eq!(response.status, 200, "{}", response.body);
         let body = response.json();
-        if body["requests"].as_array().map(|a| a.len()).unwrap_or(0) >= 1 {
+        if body["requests"].as_array().map(Vec::len).unwrap_or(0) >= 1 {
             page = Some(body);
             break;
         }

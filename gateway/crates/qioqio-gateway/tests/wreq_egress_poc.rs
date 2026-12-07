@@ -389,7 +389,7 @@ impl PocServer {
         } else {
             let ca = Arc::new(LeafCertAuthority::generate().expect("generate test CA"));
             let mut server_cfg = (*Arc::clone(&ca).server_config().expect("server config")).clone();
-            server_cfg.alpn_protocols = alpn_protocols.into_iter().map(|p| p.to_vec()).collect();
+            server_cfg.alpn_protocols = alpn_protocols.into_iter().map(<[u8]>::to_vec).collect();
             (ca.ca_cert_der().clone(), Arc::new(server_cfg))
         };
 
@@ -513,7 +513,7 @@ impl Service<http::Request<hyper::body::Incoming>> for PocHttpService {
                 .into_body()
                 .collect()
                 .await
-                .map(|c| c.to_bytes())
+                .map(http_body_util::Collected::to_bytes)
                 .unwrap_or_default();
 
             requests.lock().unwrap().push(ObservedRequest {

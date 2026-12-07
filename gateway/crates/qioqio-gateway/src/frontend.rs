@@ -708,7 +708,7 @@ impl FrontendService {
             );
             let ws_capable = endpoint_match
                 .as_ref()
-                .and_then(|m| m.capability())
+                .and_then(qioqio_policy::EndpointMatch::capability)
                 .map(|capability| capability.websocket)
                 .unwrap_or(false);
             if endpoint_match.is_some() && !ws_capable {

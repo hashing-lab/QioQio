@@ -222,7 +222,7 @@ pub async fn read_frame<S: AsyncRead + Unpin>(
     let mut payload = vec![0u8; payload_len as usize];
     read_exact_or_eof(stream, &mut payload).await?;
     if let Some(key) = mask_key {
-        mask_in_place(&mut payload, &key);
+        mask_in_place(&mut payload, key);
     }
     Ok(Frame {
         fin,
@@ -271,7 +271,7 @@ pub async fn write_frame<S: AsyncWrite + Unpin>(
             .expect("uuid has ≥4 bytes");
         buf.extend_from_slice(&key);
         let mut masked = frame.payload.to_vec();
-        mask_in_place(&mut masked, &key);
+        mask_in_place(&mut masked, key);
         buf.extend_from_slice(&masked);
     } else {
         buf.extend_from_slice(&frame.payload);
@@ -281,7 +281,7 @@ pub async fn write_frame<S: AsyncWrite + Unpin>(
 }
 
 /// RFC 6455 掩码（原地；`key` 4 字节）。
-fn mask_in_place(payload: &mut [u8], key: &[u8; 4]) {
+fn mask_in_place(payload: &mut [u8], key: [u8; 4]) {
     for (index, byte) in payload.iter_mut().enumerate() {
         *byte ^= key[index % 4];
     }

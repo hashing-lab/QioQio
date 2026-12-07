@@ -12,7 +12,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `crates/daemon/` (`qioqio-daemon`): Background session daemon server, local IPC (`.sock`/Named Pipe), `--stdio`, WebSocket, outbound redactor, webhook notifier, incremental attach/detach client.
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
-- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 13 CLI subcommands (incl. headless `curate`), `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
+- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 14 CLI subcommands (incl. headless `compact` & `curate`), `src/{commands/,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
 - `crates/desktop/` (`qioqio-desktop` -> `qioqio-desktop`): GPUI + `gpui-kit` desktop client replicating the T3 Code UI (`TitleBar`, `Sidebar`, `ChatView`, `MessagesTimeline`, `ChatComposer`, `DiffPanel`, `ThreadTerminalDrawer`, `CommandPalette`, `SettingsModal`, `GitModal`) with a 5-tab Developer Panel, 10 mock presets, `rusqlite` WAL persistence, TOML config, `reqwest` mock transport, `tracing` ring logs, `pulldown-cmark`, `tree-sitter`, and `alacritty_terminal`.
 
 ## Profiles, Evals & Fixtures
@@ -29,6 +29,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--untrusted-repo] [--session-dir <d>] [--json]`
 - `chat [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--profiles-dir <d>] [--workdir <d>] [--session-dir <d>] [--resume <p>] [--ui auto|tui|plain] [--prompt <t>] [--mock-script <j>] [--disable-scaffolds] [--model <id>] [--provider <p>] [--sandbox <k>] [--untrusted-repo]`
 - `daemon [--workdir <d>] [--session-id <id>] [--profile <p>] [--ipc-path <p>] [--stdio] [--ws <addr>] [--token <t>] [--webhook <url>]`
+- `compact <--session-dir <d> | --log <p>> [--target-tokens <n>] [--keep-recent <n>] [--request-id <id>] [--token <t>] [--json]`
 - `attach <target> [--token <t>] [--from-seq <n>] [--ui auto|tui|plain] [--prompt <t>]`
 - `recommend --task <t> [--mode deterministic|llm] [--mock-script <j>] [--json]`
 - `replay --log <events.jsonl> [--head <event_id>] [--stats] [--json]`
@@ -40,11 +41,18 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 
 ## Verification Commands
 ```bash
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --locked -p qioqio-daemon --tests
+cargo test --locked -p qioqio-cli --test e2e_real_compaction --test e2e_ux_tier1
 python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 ```
+
+## Architecture Discipline & Session Boundaries
+1. **Single Authoritative Session Owner**: Writers acquire persistent canonical `SessionWriteLock` (`<canonical_log>.lock`) before opening/restoring `events.jsonl` and hold through atomic `.head` commit; standalone `compact` routes to live Daemon IPC when owned (`--request-id` idempotent) and standalone `run`/`chat`/`tree --rollback` fail closed on ownership conflict.
+2. **Three-Layer Data Separation**: Keep `Conversation History` (`events.jsonl` append-only), `Active Context` (`CompactionCheckpoint`-based window; fail-closed `.head` recovery), and `Timeline Projection` (`TimelineItem::ContextCompaction` keyed by full `checkpoint_event_id`, single-tx SQLite commit, read-only lineage reconciliation on reopen/select/turn-complete/rollback) strictly separate.
+3. **Truthful Accounting & Capabilities**: Separate single-request `last_input_tokens`, turn-total `last_turn_input_tokens`, owner `active_context_tokens_est` (live `ServerFrame::StatusUpdate`), and `Unknown` (`None`) windows (v5 migration clears legacy v3 placeholders preserving `timeline_items`); advertise compaction as `Supported | Unsupported | ProbeFailed | Unknown`.
+4. **Persistence-Verified Commit**: Reject compaction during active turns, queue Desktop turns during `compaction_in_flight`, and roll back uncommitted UI state on DB failure. Legacy pre-`a085b06` embedded-history `UserInput` records are preserved verbatim; Unified Daemon (`qioqiod`) restart recovery remains a tracked follow-up.
 
 ## Review & Edge-Case Policy
 - Keep security/policy guards (`m10_safety_guard/`, `policy/`, `acp.rs`) practical and aligned with stated requirements.
@@ -55,3 +63,17 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 - Forbidden for Antigravity: extracting/reusing local Antigravity IDE/CLI OAuth tokens, Keyring/SQLite/encrypted credential files, embedding hardcoded Antigravity `clientSecret`, spoofing official Antigravity client headers, or relaying Antigravity subscriptions into third-party API pools.
 - Allowed Antigravity channel: official local ACP protocol adapter (`agy acp`) only.
 - **UI Rule**: The Antigravity reverse-proxy entry may be shown in Desktop UI **strictly in `disabled` state** with hover tooltip `"QioQio 不支持滥用"` and zero enable/bypass controls.
+
+## Desktop Brand Themes & UI Design Principles (Locked — Pure Rust GPUI)
+- **Native-Only Rule**: `crates/desktop/` MUST use native Rust + GPUI + `gpui-kit = "=0.11.0"`. NEVER embed WebView/HTML/React/Tailwind or replace live business data with mock/demo fixtures.
+- **3-Family Theme System (Do NOT Overwrite or Delete QioQio Brand Themes)**:
+  - **Light**: `#FFFFFF` canvas, `#F5F5F5` sidebar, `#202124` ink, `#26282C` graphite accent.
+  - **Night**: `#08090A` canvas, `#101112` sidebar, `#151617` surface, `#F1F1F1` ink, `#E4E5E8` silver accent.
+  - **QioQio Signature (Default Family)** with `Cream` (`#FAF7F2` canvas, `#F1ECE5` sidebar, `#FFFCF8` surface, `#22252C` ink, `#326DA0` accent, `#E3EDF5` active row), `Midnight` (`#15181D` canvas, `#191C21` sidebar, `#20242B` surface, `#F3ECE3` ivory ink, `#78B4E5` accent, `#263748` active row), and `Follow System` (`System`).
+- **Locked Layout & Restraint**: Single persistent `264px` sidebar (brand + `New Thread`/`Providers`/`Agents` + underline `Threads`/`Projects` + bottom `Settings`), flat underline sub-tabs on secondary pages, capsule-free empty-thread quick actions below the centered Composer, silent immediate auto-save for appearance/language (no repetitive toast popups), and `./crates/desktop/scripts/run-ui-tests.sh --all` + `palette.fonts.*` (zero hardcoded font sizes).
+
+## Engineering Quality & Multi-Agent Governance
+- **File Scale & Audit**: Target `100–500` lines/file (`>800` review boundary, `>1,000` split by domain/ownership, `>2,000` high maintenance risk unless justified by protocol/fixture/generated code). Run `python3 scripts/audit_code_size.py` to track production vs test LOC without artificial splitting or visibility widening.
+- **Test Separation**: Inline `#[cfg(test)]` under `100` lines may stay inline; `>=200` lines should use `#[cfg(test)] mod tests;` child modules preserving 1:1 assertions and private-item access.
+- **Desktop Boundaries**: Keep shared controls in `crates/desktop/src/ui/controls.rs` and `ControlMetrics` in `theme/t3_theme.rs` (zero `.xsmall()`, zero hardcoded font sizes); keep split modules (`ui/{shell,sidebar,messages_timeline,composer,workspace_views}/`, `state/app_state/`) separated cleanly so parallel agents avoid merge hotspots.
+- **UI Gate**: Run `./crates/desktop/scripts/run-ui-tests.sh --all` and `./crates/desktop/scripts/capture-headless.sh` for control/layout changes.

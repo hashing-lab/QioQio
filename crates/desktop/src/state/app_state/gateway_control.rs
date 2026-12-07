@@ -1,0 +1,1294 @@
+use super::*;
+
+impl AppState {
+
+    pub fn run_http_probe(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.probe_health().await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(resp) => {
+                            let level = if resp.ok {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warning
+                            };
+                            this.store.last_http_error = None;
+                            this.store.push_toast(
+                                level,
+                                format!("HTTP {} ({}ms)", resp.status, resp.latency_ms),
+                                Some(resp.message.clone()),
+                            );
+                            this.store.last_http_probe = Some(resp);
+                        }
+                        Err(err) => {
+                            this.store.last_http_probe = None;
+                            this.store.last_http_error = Some(err.to_string());
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "HTTP Probe Failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_http_mode(&mut self, mode: MockHttpMode, cx: &mut Context<Self>) {
+        self.store.http_client.set_mode(mode);
+        self.store.push_toast(
+            ToastLevel::Info,
+            format!("Mock HTTP: {}", mode.label()),
+            None,
+        );
+        cx.notify();
+    }
+
+    /// Configures a live `qioqiod` Gateway Control API endpoint (`None` returns to mock mode).
+    pub fn configure_gateway_endpoint(
+        &mut self,
+        base_url: Option<String>,
+        token_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.config.gateway_base_url = base_url;
+        self.store.config.gateway_token_path = token_path;
+        let resolved = self.store.config.resolve_gateway_endpoint();
+        let label = resolved
+            .as_ref()
+            .map(|c| c.base_url.clone())
+            .unwrap_or_else(|| "Mock Transport".to_owned());
+        self.store.http_client.configure_gateway(resolved);
+        self.store.push_toast(
+            ToastLevel::Info,
+            format!("Gateway target: {label}"),
+            None,
+        );
+        cx.notify();
+    }
+
+    /// Refreshes live provider list, subscriptions, model catalog, typed usage report,
+    /// and recent request logs from `qioqiod` Gateway Control API.
+    pub fn refresh_gateway_providers(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let providers = client.list_providers().await;
+            let subscriptions = client.list_subscriptions().await;
+            let catalog = client.list_model_catalog().await;
+            let usage_report = client.fetch_usage_report().await;
+            let recent_requests = client.fetch_recent_requests(30).await;
+            let _ = tx.send((providers, subscriptions, catalog, usage_report, recent_requests));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((providers_res, subs_res, catalog_res, usage_res, requests_res)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match providers_res {
+                        Ok(list) => {
+                            if let Some(sel) = &this.store.selected_provider_id
+                                && !list.iter().any(|p| &p.id == sel)
+                            {
+                                this.store.selected_provider_id = None;
+                            }
+                            this.store.live_providers = list;
+                            this.store.live_providers_error = None;
+                        }
+                        Err(err) => {
+                            this.store.live_providers_error = Some(err.to_string());
+                        }
+                    }
+                    if let Ok(subs) = subs_res {
+                        this.store.live_subscriptions = subs;
+                    }
+                    if let Ok(models) = catalog_res {
+                        this.store.live_model_catalog = models;
+                    }
+                    match usage_res {
+                        Ok(report) => {
+                            this.store.live_usage = serde_json::to_value(&report).ok();
+                            this.store.live_usage_report = Some(report);
+                            this.store.live_usage_error = None;
+                        }
+                        Err(err) => {
+                            this.store.live_usage_error = Some(err.to_string());
+                        }
+                    }
+                    if let Ok(page) = requests_res {
+                        this.store.live_recent_requests = page.requests;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Switches to (or creates) a thread for a discovered `qioqiod` Harness session and attaches via local IPC.
+    pub fn attach_discovered_session(
+        &mut self,
+        session_id: String,
+        ipc_target: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.store.active_harness_bridge.take() {
+            let _ = prev.detach();
+        }
+        self.store.ensure_live_session_thread(&session_id);
+        self.store.config.harness_ipc_target = Some(ipc_target.clone());
+        cx.notify();
+        let endpoint = qioqio_daemon::IpcEndpoint::from_target_string(&ipc_target);
+        self.connect_harness_session(qioqio_daemon::AttachTarget::Ipc(endpoint), None, cx);
+    }
+
+    /// Refreshes Gateway runtime status, canonical routing rules, and pending capability approvals.
+    pub fn refresh_gateway_control(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let status = client.fetch_runtime_status().await;
+            let rules = client.list_rules().await;
+            let approvals = client.list_capability_approvals().await;
+            let _ = tx.send((status, rules, approvals));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((status_res, rules_res, approvals_res)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    let mut first_err: Option<String> = None;
+                    match status_res {
+                        Ok(st) => this.store.live_runtime_status = Some(st),
+                        Err(e) => first_err = Some(e.to_string()),
+                    }
+                    match rules_res {
+                        Ok(rules) => this.store.live_rules = rules,
+                        Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                        Err(_) => {}
+                    }
+                    match approvals_res {
+                        Ok(snap) => {
+                            this.store.live_gateway_approvals = snap.pending;
+                            this.store.live_gateway_approval_history = snap.recent;
+                        }
+                        Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                        Err(_) => {}
+                    }
+                    this.store.live_gateway_control_error = first_err;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Writes a provider API key directly to the daemon's OS Keychain (`PUT /api/providers/{id}/key`).
+    pub fn put_gateway_provider_key(&self, provider_id: String, key: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let pid = provider_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.put_provider_key(&pid, &key).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Stored API key for '{provider_id}' in Keychain"),
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Failed storing key for '{provider_id}'"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a provider API key from the daemon's OS Keychain (`DELETE /api/providers/{id}/key`).
+    pub fn delete_gateway_provider_key(&self, provider_id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let pid = provider_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_provider_key(&pid).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Info,
+                                format!("Cleared Keychain key for '{provider_id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Failed clearing key for '{provider_id}'"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Enables or disables a Gateway provider (`PATCH /api/providers/{id}`).
+    pub fn toggle_gateway_provider(
+        &self,
+        provider_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let pid = provider_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.set_provider_enabled(&pid, enabled).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => this.refresh_gateway_providers(cx),
+                        Err(err) => this.store.push_toast(
+                            ToastLevel::Error,
+                            format!("Failed updating '{provider_id}'"),
+                            Some(err.to_string()),
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Tests live upstream connectivity or discovers models for a provider.
+    pub fn test_gateway_provider(
+        &self,
+        provider_id: String,
+        discover_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let pid = provider_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = if discover_only {
+                client.discover_provider_models(&pid).await
+            } else {
+                client.test_provider(&pid, None).await
+            };
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(res) => {
+                            let ok = res.ok;
+                            let detail = res.error.clone().or_else(|| {
+                                res.latency_ms.map(|ms| format!("Latency {:.0} ms", ms))
+                            });
+                            this.store.provider_test_results.insert(provider_id.clone(), res);
+                            this.store.push_toast(
+                                if ok {
+                                    ToastLevel::Success
+                                } else {
+                                    ToastLevel::Warning
+                                },
+                                if ok {
+                                    format!("Provider '{provider_id}' reachable")
+                                } else {
+                                    format!("Provider '{provider_id}' test failed")
+                                },
+                                detail,
+                            );
+                            this.refresh_gateway_providers(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Provider '{provider_id}' test failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Runs live routing policy dry-run (`POST /api/rules/dry-run`).
+    pub fn run_gateway_dry_run(&self, host: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let clean_host = if host.trim().is_empty() {
+            "api.anthropic.com".to_owned()
+        } else {
+            host.trim().to_owned()
+        };
+        let input = qioqio_contract::api::DryRunInput {
+            app_stable_key: None,
+            host: clean_host,
+            port: 443,
+            path: Some("/v1/messages".to_owned()),
+            method: Some("POST".to_owned()),
+            ingress_mode: qioqio_contract::api::IngressMode::SystemProxy,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.dry_run_rule(&input).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(decision) => {
+                            this.store.live_dry_run_result = Some(decision);
+                            this.store.live_dry_run_error = None;
+                        }
+                        Err(err) => {
+                            this.store.live_dry_run_error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Refreshes all live Integrations surfaces (External Agents, Skills/MCP, Browser Extension, Endpoints/Bypass).
+    pub fn refresh_gateway_integrations(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let agents = client.list_discovered_agents().await;
+            let caps = client.fetch_capabilities_snapshot().await;
+            let pairs = client.list_extension_pair_pending().await;
+            let endpoints = client.list_endpoints().await;
+            let bypass = client.fetch_bypass().await;
+            let _ = tx.send((agents, caps, pairs, endpoints, bypass));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((agents_res, caps_res, pairs_res, endpoints_res, bypass_res)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    let mut first_err: Option<String> = None;
+                    match agents_res {
+                        Ok(v) => this.store.live_agents = v,
+                        Err(e) => first_err = Some(e.to_string()),
+                    }
+                    match caps_res {
+                        Ok(v) => this.store.live_capabilities = Some(v),
+                        Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                        Err(_) => {}
+                    }
+                    if let Ok(v) = pairs_res {
+                        this.store.live_extension_pairs = v;
+                    }
+                    if let Ok(v) = endpoints_res {
+                        this.store.live_endpoints = v;
+                    }
+                    if let Ok(v) = bypass_res {
+                        this.store.live_bypass = Some(v);
+                    }
+                    this.store.live_integrations_error = first_err;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Triggers a live Capabilities scan (`POST /api/capabilities/scan`).
+    pub fn scan_gateway_capabilities(&self, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.scan_capabilities().await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(snap) => {
+                            let count = snap.skills.len() + snap.mcp_servers.len();
+                            this.store.live_capabilities = Some(snap);
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Scanned {count} capabilities"),
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Capability scan failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Approves or rejects a Browser Extension pairing request.
+    pub fn decide_extension_pair(&self, pair_id: String, approve: bool, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let pid = pair_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.decide_extension_pair(&pid, approve).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                if approve {
+                                    "Browser extension paired"
+                                } else {
+                                    "Browser extension request rejected"
+                                },
+                                None,
+                            );
+                            this.refresh_gateway_integrations(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Extension pairing action failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Runs live `qioqio-harness doctor --json` and updates Desktop's unified diagnostics state.
+    pub fn run_harness_doctor(&mut self, cx: &mut Context<Self>) {
+        self.store.live_harness_doctor_error = None;
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(run_harness_doctor_blocking());
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(snap) => {
+                            this.store.live_harness_doctor = Some(snap);
+                        }
+                        Err(err) => {
+                            this.store.live_harness_doctor_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Attaches GPUI Desktop to a remote `qioqio-daemon --ws` / `qioqiod` WebSocket endpoint.
+    pub fn attach_remote_ws_session(
+        &mut self,
+        ws_url: String,
+        token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = ws_url.trim().to_owned();
+        if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "Invalid WebSocket URL",
+                Some("Expected ws://... or wss://... remote daemon endpoint".into()),
+            );
+            cx.notify();
+            return;
+        }
+        let target = qioqio_daemon::AttachTarget::WebSocket { url: trimmed };
+        let clean_token = token.filter(|t| !t.trim().is_empty());
+        self.connect_harness_session(target, clean_token, cx);
+    }
+
+    /// Runs live `qioqiod` self-diagnostics (`POST /api/diagnostics/checks`).
+    pub fn run_gateway_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.store.live_diagnostics_running = true;
+        self.store.live_diagnostics_error = None;
+        cx.notify();
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.run_diagnostics_checks().await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.live_diagnostics_running = false;
+                    match result {
+                        Ok(checks) => {
+                            this.store.live_diagnostics_checks = checks;
+                        }
+                        Err(err) => {
+                            this.store.live_diagnostics_error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Executes an explicit system proxy action (`restore` or `retake`) via live `qioqiod`.
+    pub fn run_gateway_proxy_action(&self, restore: bool, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.proxy_action(restore).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(_) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                if restore {
+                                    "System proxy restored"
+                                } else {
+                                    "System proxy applied"
+                                },
+                                None,
+                            );
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "System proxy action failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Executes offline emergency system-proxy recovery directly from the local recovery journal
+    /// (works even when `qioqiod` is stopped or unreachable).
+    pub fn emergency_restore_proxy_offline(&self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = crate::infra::service::emergency_restore_local_guarded(false);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(res) => {
+                            let level = if res.external_change {
+                                ToastLevel::Warning
+                            } else if res.proxy_restored {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warning
+                            };
+                            this.store.push_toast(
+                                level,
+                                format!("Offline Proxy Recovery: {}", res.status),
+                                Some(res.detail),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Offline Proxy Recovery failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Re-scans local host PATH / Homebrew / nvm for all 5 ACP coding agent binaries.
+    pub fn refresh_local_acp_backends(&mut self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(probe_local_acp_backends());
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(statuses) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.local_acp_backends = statuses;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Starts (or connects to) a local unified `qioqiod` daemon, discovers its Gateway endpoint
+    /// and hosted Harness sessions, and refreshes Desktop live state.
+    pub fn start_or_connect_qioqiod(&self, cx: &mut Context<Self>) {
+        self.start_or_connect_qioqiod_inner(false, cx);
+    }
+
+    /// Quiet startup variant: auto-detects or launches `qioqiod` on desktop boot without noisy
+    /// warning toasts if `qioqiod` is unavailable (falls back cleanly to `--resume` local harness).
+    pub fn start_or_connect_qioqiod_silent(&self, cx: &mut Context<Self>) {
+        self.start_or_connect_qioqiod_inner(true, cx);
+    }
+
+    fn start_or_connect_qioqiod_inner(&self, silent: bool, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = crate::infra::service::start_local_qioqiod_blocking();
+            let discovered = crate::infra::service::discover_local_gateway_endpoint();
+            let _ = tx.send((res, discovered));
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((res, discovered)) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(ep) = discovered {
+                        this.store.http_client.configure_gateway(Some(ep));
+                        this.refresh_gateway_providers(cx);
+                        this.refresh_gateway_control(cx);
+                        this.refresh_gateway_integrations(cx);
+                    }
+                    this.store.refresh_discovered_sessions();
+                    if !silent {
+                        this.store.push_toast(
+                            if res.ok {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warning
+                            },
+                            if res.ok {
+                                "Local qioqiod connected"
+                            } else {
+                                "Could not start qioqiod"
+                            },
+                            Some(res.detail),
+                        );
+                    } else if res.ok {
+                        tracing::info!(detail = %res.detail, "auto-connected local qioqiod");
+                    } else {
+                        tracing::warn!(detail = %res.detail, "auto-start qioqiod skipped; using local --resume harness fallback");
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Initializes the local Gateway Root CA certificate via `qioqio-cli ca init`.
+    pub fn init_local_ca(&self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(crate::infra::service::init_local_ca_blocking());
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.push_toast(
+                        if res.ok {
+                            ToastLevel::Success
+                        } else {
+                            ToastLevel::Warning
+                        },
+                        if res.ok {
+                            "Local Root CA Initialized"
+                        } else {
+                            "Root CA Initialization Failed"
+                        },
+                        Some(res.detail),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Restarts the managed background `qioqiod` service (macOS launchd / Linux systemd --user).
+    pub fn restart_local_daemon(&self, cx: &mut Context<Self>) {
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = crate::infra::service::restart_daemon_blocking();
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.push_toast(
+                        if res.ok {
+                            ToastLevel::Success
+                        } else {
+                            ToastLevel::Warning
+                        },
+                        if res.ok {
+                            "Background service restarted"
+                        } else {
+                            "Service restart unavailable"
+                        },
+                        Some(res.detail),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles a Gateway routing rule's `enabled` state and refreshes the rule list.
+    pub fn toggle_gateway_rule(
+        &self,
+        rule_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let rid = rule_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.set_rule_enabled(&rid, enabled).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "Rule '{rule_id}' {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                                None,
+                            );
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Toggle rule '{rule_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a Gateway routing rule (`DELETE /api/rules/{id}`) and refreshes control state.
+    pub fn delete_gateway_rule(&self, rule_id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let rid = rule_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_rule(&rid).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Deleted rule '{rule_id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Delete rule '{rule_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles an LLM endpoint (`PATCH /api/endpoints/{id}`) and refreshes Integrations state.
+    pub fn toggle_gateway_endpoint(
+        &self,
+        endpoint_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let eid = endpoint_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.set_endpoint_enabled(&eid, enabled).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!(
+                                    "Endpoint '{endpoint_id}' {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                                None,
+                            );
+                            this.refresh_gateway_integrations(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Update endpoint '{endpoint_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a custom LLM endpoint (`DELETE /api/endpoints/{id}`) and refreshes Integrations.
+    pub fn delete_gateway_endpoint(&self, endpoint_id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let eid = endpoint_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_endpoint(&eid).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Deleted endpoint '{endpoint_id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_integrations(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Delete endpoint '{endpoint_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a custom bypass rule (`DELETE /api/bypass/{id}`) and refreshes Integrations.
+    pub fn delete_gateway_bypass_rule(&self, bypass_id: String, cx: &mut Context<Self>) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let bid = bypass_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client.delete_bypass_rule(&bid).await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Removed bypass rule '{bypass_id}'"),
+                                None,
+                            );
+                            this.refresh_gateway_integrations(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Remove bypass '{bypass_id}' failed"),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Submits a user decision (`allow_once` / `deny_once`) on a pending Gateway capability approval.
+    pub fn decide_gateway_approval(
+        &self,
+        approval_id: String,
+        decision: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let aid = approval_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let res = client
+                .decide_capability_approval(&aid, decision, Some("decided in qioqio-desktop"))
+                .await;
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Gateway approval '{approval_id}' -> {decision}"),
+                                None,
+                            );
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Gateway approval decision failed",
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Creates a provider on live `qioqiod` Gateway Control API and refreshes the provider list.
+    pub fn create_gateway_provider(
+        &mut self,
+        req: CreateGatewayProviderRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_gateway_provider_with_key(req, None, false, cx);
+    }
+
+    /// One-step provider creation:
+    /// 1. Auto-discovers or launches local `qioqiod` if disconnected.
+    /// 2. Creates the provider via `POST /api/providers`.
+    /// 3. If `api_key` is provided, immediately stores it in OS Keychain via `PUT /api/providers/{id}/key`.
+    /// 4. Automatically runs a connectivity test when a key (or local provider) is present.
+    /// 5. Only closes the Add Provider form on success; preserves form inputs and displays inline error on failure.
+    pub fn create_gateway_provider_with_key(
+        &mut self,
+        req: CreateGatewayProviderRequest,
+        api_key: Option<String>,
+        from_add_form: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if from_add_form {
+            self.store.add_provider_submitting = true;
+            self.store.add_provider_error = None;
+            cx.notify();
+        }
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let provider_id = req.id.clone();
+        let provider_id_ui = req.id.clone();
+        let is_local = req.local;
+        let clean_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            if client.gateway_config().is_none() {
+                let discovered = tokio::task::spawn_blocking(|| {
+                    crate::infra::service::discover_local_gateway_endpoint().or_else(|| {
+                        let res = crate::infra::service::start_local_qioqiod_blocking();
+                        if res.ok {
+                            crate::infra::service::discover_local_gateway_endpoint()
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(ep) = discovered {
+                    client.configure_gateway(Some(ep));
+                }
+            }
+
+            let create_res = client.create_provider(&req).await;
+            let created_or_exists = match create_res {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    // If importing a key for an already-registered provider, proceed to save key cleanly.
+                    if clean_key.is_some()
+                        && (msg.to_ascii_lowercase().contains("already exists")
+                            || msg.contains("409"))
+                    {
+                        Ok(())
+                    } else {
+                        Err(msg)
+                    }
+                }
+            };
+            if let Err(err_msg) = created_or_exists {
+                let _ = tx.send(Err(err_msg));
+                return;
+            }
+
+            let mut key_saved = false;
+            if let Some(ref key) = clean_key {
+                if let Err(err) = client.put_provider_key(&provider_id, key).await {
+                    let _ = tx.send(Err(format!(
+                        "Provider created, but saving API key to OS Keychain failed: {err}"
+                    )));
+                    return;
+                }
+                key_saved = true;
+            }
+
+            let test_res = if key_saved || is_local {
+                client.test_provider(&provider_id, None).await.ok()
+            } else {
+                None
+            };
+            let _ = tx.send(Ok((key_saved, test_res)));
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if from_add_form {
+                        this.store.add_provider_submitting = false;
+                    }
+                    if this.store.importing_credential_id.as_deref()
+                        == Some(provider_id_ui.as_str())
+                    {
+                        this.store.importing_credential_id = None;
+                    }
+                    match result {
+                        Ok((key_saved, test_res)) => {
+                            if from_add_form {
+                                this.store.add_provider_open = false;
+                                this.store.editing_provider_id = None;
+                                this.store.provider_modal_test_result = None;
+                                this.store.add_provider_error = None;
+                            }
+                            this.store.selected_provider_id = Some(provider_id_ui.clone());
+                            if let Some(tr) = test_res {
+                                this.store
+                                    .provider_test_results
+                                    .insert(provider_id_ui.clone(), tr);
+                            }
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                if key_saved {
+                                    format!("Added '{provider_id_ui}' & saved key to OS Keychain")
+                                } else {
+                                    format!("Added provider '{provider_id_ui}'")
+                                },
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            if from_add_form {
+                                this.store.add_provider_error = Some(err.clone());
+                            }
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Create provider '{provider_id_ui}' failed"),
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Updates an existing gateway provider's metadata and optionally replaces its OS Keychain API key.
+    pub fn update_gateway_provider_and_key(
+        &mut self,
+        provider_id: String,
+        req: UpdateGatewayProviderRequest,
+        api_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.add_provider_submitting = true;
+        self.store.add_provider_error = None;
+        cx.notify();
+
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let pid_bg = provider_id.clone();
+        let pid_ui = provider_id;
+        let clean_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            if let Err(err) = client.update_provider_metadata(&pid_bg, &req).await {
+                let _ = tx.send(Err(err.to_string()));
+                return;
+            }
+            if let Some(ref key) = clean_key
+                && let Err(err) = client.put_provider_key(&pid_bg, key).await
+            {
+                let _ = tx.send(Err(format!("Metadata saved, but Keychain update failed: {err}")));
+                return;
+            }
+            let test_res = client.test_provider(&pid_bg, None).await.ok();
+            let _ = tx.send(Ok(test_res));
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.add_provider_submitting = false;
+                    match result {
+                        Ok(test_res) => {
+                            this.store.add_provider_open = false;
+                            this.store.editing_provider_id = None;
+                            this.store.provider_modal_test_result = None;
+                            this.store.add_provider_error = None;
+                            this.store.selected_provider_id = Some(pid_ui.clone());
+                            if let Some(tr) = test_res {
+                                this.store.provider_test_results.insert(pid_ui.clone(), tr);
+                            }
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                format!("Updated provider '{pid_ui}'"),
+                                None,
+                            );
+                            this.refresh_gateway_providers(cx);
+                            this.refresh_gateway_control(cx);
+                        }
+                        Err(err) => {
+                            this.store.add_provider_error = Some(err.clone());
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                format!("Update provider '{pid_ui}' failed"),
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+}

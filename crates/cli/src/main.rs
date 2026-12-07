@@ -132,19 +132,6 @@ async fn run_chat_or_print(
             .map(|d| d.join("events.jsonl"))
             .filter(|p| p.is_file())
     };
-    if let Some(log_path) = resume_log
-        && let Ok(log) = qioqio_core::JsonlTreeEventLog::open(&log_path)
-        && let Ok(Some(head)) = qioqio_core::EventLog::head(&log).await
-        && let Ok(lineage) = qioqio_core::EventLog::lineage(&log, &head).await
-    {
-        let history =
-            qioqio_cli::interactive::history::rebuild_messages_from_lineage(&lineage, &[]);
-        if !history.is_empty() {
-            resolved = qioqio_cli::interactive::history::format_external_history_prompt(
-                &history, &resolved,
-            );
-        }
-    }
     if let Some(extra) = args
         .append_system_prompt
         .as_deref()
@@ -155,9 +142,9 @@ async fn run_chat_or_print(
     }
     run_args.prompt = resolved;
     let outcome = if matches!(args.output_format, commands::PrintOutputFormat::StreamJson) {
-        wiring::exec_run_stream_json(run_args).await?
+        wiring::exec_run_stream_json_with_resume(run_args, resume_log).await?
     } else {
-        let outcome = wiring::exec_run(run_args).await?;
+        let outcome = wiring::exec_run_with_resume(run_args, resume_log).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         } else {
@@ -248,6 +235,29 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("<none>");
                 println!("head={head}");
+            }
+        }
+        Some(Commands::Compact(args)) => {
+            let as_json = args.json;
+            let out = wiring::exec_compact(*args).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if out.compacted {
+                println!(
+                    "Compacted context {} -> {} messages (est. {} -> {} tokens, checkpoint={}).",
+                    out.before_messages,
+                    out.after_messages,
+                    out.before_estimated_tokens,
+                    out.after_estimated_tokens,
+                    out.checkpoint_event_id.as_deref().unwrap_or("<none>")
+                );
+            } else {
+                println!(
+                    "{}",
+                    out.reason
+                        .as_deref()
+                        .unwrap_or("Nothing to compact.")
+                );
             }
         }
         Some(Commands::Agents(args)) => {

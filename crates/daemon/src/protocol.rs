@@ -26,7 +26,53 @@ pub struct AttachmentRef {
     pub label: Option<String>,
 }
 
-/// Point-in-time session summary returned in `Welcome`.
+/// Authoritative per-session runtime capability status advertised over daemon IPC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionCapability {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+/// Point-in-time context token metrics reported by an authoritative session owner.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContextSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context_tokens_est: Option<u64>,
+    /// Prompt input tokens from the single latest model request in active lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_input_tokens: Option<u64>,
+    /// Cumulative prompt input tokens summed across all model requests in the latest turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit_tokens: Option<u64>,
+}
+
+/// Structured outcome returned by an authoritative session owner for `ClientFrame::Compact`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonCompactOutcome {
+    pub compacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned_up_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub kept_messages_count: usize,
+    pub before_estimated_tokens: u64,
+    pub after_estimated_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+}
+
+/// Point-in-time session summary returned in `Welcome` and `StatusUpdate`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatusSnapshot {
     pub status: SessionStatus,
@@ -39,6 +85,16 @@ pub struct SessionStatusSnapshot {
     pub active_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub compaction_capability: SessionCapability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context_tokens_est: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit_tokens: Option<u64>,
 }
 
 /// OS-neutral client-to-daemon NDJSON/WebSocket control frame.
@@ -78,6 +134,14 @@ pub enum ClientFrame {
         #[serde(default)]
         include_workspace: bool,
     },
+    Compact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_recent: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
     Detach,
     ShutdownDaemon,
     Ping {
@@ -95,6 +159,10 @@ pub enum ServerFrame {
         current_head_seq: u64,
         status_snapshot: SessionStatusSnapshot,
     },
+    StatusUpdate {
+        status_snapshot: SessionStatusSnapshot,
+    },
+    CompactResult(DaemonCompactOutcome),
     EventDelta {
         seq: u64,
         event: EventEnvelope,

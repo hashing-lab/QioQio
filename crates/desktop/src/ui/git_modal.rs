@@ -1,5 +1,4 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -8,8 +7,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
 };
 
+use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::T3Palette;
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 pub fn render_git_modal(
     app_state: &Entity<AppState>,
@@ -19,6 +20,7 @@ pub fn render_git_modal(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
     let is_real_repo = store.active_workdir().is_some();
     let active_worktree = store.active_thread().and_then(|t| match &t.workspace_strategy {
         crate::domain::WorkspaceStrategy::Worktree { branch, path } => {
@@ -32,7 +34,7 @@ pub fn render_git_modal(
         .or_else(|| {
             store
                 .active_thread()
-                .map(|t| t.workspace_strategy.short_badge())
+                .map(|t| t.workspace_strategy.short_badge_for(locale))
         })
         .unwrap_or_else(|| "main".to_string());
     let files = store.active_diffs().to_vec();
@@ -90,20 +92,25 @@ pub fn render_git_modal(
                                         .text_size(palette.fonts.sm)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
-                                        .child(format!("Git Actions · {branch}")),
+                                        .child(match locale {
+                                            Locale::ZhCn => format!("Git 操作 · {branch}"),
+                                            Locale::EnUs => format!("Git Actions · {branch}"),
+                                        }),
                                 ),
                         )
                         .child(
-                            Button::new("git-modal-close")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(LucideIcon::X))
-                                .on_click(move |_, _, cx| {
-                                    st_close.update(cx, |s, cx| {
-                                        s.store.git_modal_open = false;
-                                        cx.notify();
-                                    });
-                                }),
+                            icon_button(
+                                "git-modal-close",
+                                LucideIcon::X,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_close.update(cx, |s, cx| {
+                                    s.store.git_modal_open = false;
+                                    cx.notify();
+                                });
+                            }),
                         ),
                 )
                 .when_some(active_worktree, |card, (wt_branch, wt_path)| {
@@ -129,7 +136,14 @@ pub fn render_git_modal(
                                             .text_size(palette.fonts.xs)
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_primary)
-                                            .child(format!("Isolated Worktree · {wt_branch}")),
+                                            .child(match locale {
+                                                Locale::ZhCn => {
+                                                    format!("隔离 Worktree · {wt_branch}")
+                                                }
+                                                Locale::EnUs => {
+                                                    format!("Isolated Worktree · {wt_branch}")
+                                                }
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -144,26 +158,32 @@ pub fn render_git_modal(
                                     .gap_1p5()
                                     .flex_shrink_0()
                                     .child(
-                                        Button::new("git-wt-merge")
-                                            .outline()
-                                            .xsmall()
-                                            .label("Merge to Base")
-                                            .on_click(move |_, _, cx| {
-                                                st_merge.update(cx, |s, cx| {
-                                                    s.merge_active_worktree_live(cx);
-                                                });
-                                            }),
+                                        action_button(
+                                            "git-wt-merge",
+                                            tr(locale, "Merge to Base", "合并到主分支"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_merge.update(cx, |s, cx| {
+                                                s.merge_active_worktree_live(cx);
+                                            });
+                                        }),
                                     )
                                     .child(
-                                        Button::new("git-wt-remove")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Remove")
-                                            .on_click(move |_, _, cx| {
-                                                st_rm.update(cx, |s, cx| {
-                                                    s.remove_active_worktree_live(cx);
-                                                });
-                                            }),
+                                        action_button(
+                                            "git-wt-remove",
+                                            tr(locale, "Remove", "移除"),
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_rm.update(cx, |s, cx| {
+                                                s.remove_active_worktree_live(cx);
+                                            });
+                                        }),
                                     ),
                             ),
                     )
@@ -177,7 +197,12 @@ pub fn render_git_modal(
                                 div()
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_muted)
-                                    .child(format!("Local branches ({})", branches.len())),
+                                    .child(match locale {
+                                        Locale::ZhCn => format!("本地分支 ({})", branches.len()),
+                                        Locale::EnUs => {
+                                            format!("Local branches ({})", branches.len())
+                                        }
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -231,10 +256,16 @@ pub fn render_git_modal(
                             div()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_muted)
-                                .child(format!(
-                                    "Changed files ({staged_count}/{} staged)",
-                                    files.len()
-                                )),
+                                .child(match locale {
+                                    Locale::ZhCn => format!(
+                                        "变更文件（已暂存 {staged_count}/{}）",
+                                        files.len()
+                                    ),
+                                    Locale::EnUs => format!(
+                                        "Changed files ({staged_count}/{} staged)",
+                                        files.len()
+                                    ),
+                                }),
                         )
                         .children(files.into_iter().map(|f| {
                             let fid = f.id.clone();
@@ -263,7 +294,11 @@ pub fn render_git_modal(
                                         } else {
                                             palette.text_muted
                                         })
-                                        .child(if f.staged { "Staged" } else { "Unstaged" }),
+                                        .child(if f.staged {
+                                            tr(locale, "Staged", "已暂存")
+                                        } else {
+                                            tr(locale, "Unstaged", "未暂存")
+                                        }),
                                 )
                         })),
                 )
@@ -274,7 +309,7 @@ pub fn render_git_modal(
                             div()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
-                                .child("Commit / PR Title"),
+                                .child(tr(locale, "Commit / PR Title", "提交信息 / PR 标题")),
                         )
                         .child(Input::new(commit_input).small()),
                 )
@@ -283,37 +318,43 @@ pub fn render_git_modal(
                         .justify_end()
                         .gap_2()
                         .child(
-                            Button::new("git-commit-go")
-                                .primary()
-                                .small()
-                                .label("Commit")
-                                .on_click(move |_, window, cx| {
-                                    let msg = inp_commit.read(cx).value().to_string();
-                                    inp_commit.update(cx, |i, cx| i.set_value("", window, cx));
-                                    st_commit.update(cx, |s, cx| {
-                                        s.commit_active_project_live(msg, cx);
-                                    });
-                                }),
+                            action_button(
+                                "git-commit-go",
+                                tr(locale, "Commit", "提交"),
+                                ControlTone::Secondary,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .on_click(move |_, window, cx| {
+                                let msg = inp_commit.read(cx).value().to_string();
+                                inp_commit.update(cx, |i, cx| i.set_value("", window, cx));
+                                st_commit.update(cx, |s, cx| {
+                                    s.commit_active_project_live(msg, cx);
+                                });
+                            }),
                         )
                         .child(
-                            Button::new("git-pr-go")
-                                .primary()
-                                .small()
-                                .icon(Icon::new(LucideIcon::GitPullRequest))
-                                .label("Push & Create PR")
-                                .on_click(move |_, _, cx| {
-                                    let msg = inp_pr.read(cx).value().to_string();
-                                    let title = if msg.trim().is_empty() {
-                                        format!("feat: {branch_pr}")
-                                    } else {
-                                        msg
-                                    };
-                                    st_pr.update(cx, |s, cx| {
-                                        s.store.git_modal_open = false;
-                                        s.push_and_create_pr_live(title, cx);
-                                        cx.notify();
-                                    });
-                                }),
+                            action_button(
+                                "git-pr-go",
+                                tr(locale, "Push & Create PR", "推送并创建 PR"),
+                                ControlTone::Primary,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::GitPullRequest))
+                            .on_click(move |_, _, cx| {
+                                let msg = inp_pr.read(cx).value().to_string();
+                                let title = if msg.trim().is_empty() {
+                                    format!("feat: {branch_pr}")
+                                } else {
+                                    msg
+                                };
+                                st_pr.update(cx, |s, cx| {
+                                    s.store.git_modal_open = false;
+                                    s.push_and_create_pr_live(title, cx);
+                                    cx.notify();
+                                });
+                            }),
                         ),
                 ),
             "anim-git-modal-card",

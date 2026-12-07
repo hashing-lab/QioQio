@@ -10,6 +10,7 @@ use std::process::Command;
 use chrono::Utc;
 use serde_json::Value;
 
+use crate::i18n::{Locale, tr};
 use crate::infra::service::{
     AgentBackend, find_tool_binary, inspect_local_ca_status, probe_local_acp_backends,
     qioqio_home_dir,
@@ -34,11 +35,16 @@ impl EnvCheckCategory {
 
     #[must_use]
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::CoreRuntime => "Core Runtime",
-            Self::Credentials => "Credentials & Model Access",
-            Self::AcpAgents => "ACP Coding Agents",
-            Self::WorkspaceTools => "Workspace & CLI Tools",
+            Self::CoreRuntime => tr(locale, "Core Runtime", "核心运行时"),
+            Self::Credentials => tr(locale, "Credentials & Model Access", "凭据与模型访问"),
+            Self::AcpAgents => tr(locale, "ACP Coding Agents", "ACP 编程智能体"),
+            Self::WorkspaceTools => tr(locale, "Workspace & CLI Tools", "工作区与 CLI 工具"),
         }
     }
 }
@@ -54,11 +60,16 @@ pub enum EnvCheckSeverity {
 impl EnvCheckSeverity {
     #[must_use]
     pub fn label(self) -> &'static str {
+        self.label_for(Locale::EnUs)
+    }
+
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Ready => "Ready",
-            Self::Blocking => "Blocking",
-            Self::Warning => "Attention",
-            Self::OptionalMissing => "Optional",
+            Self::Ready => tr(locale, "Ready", "就绪"),
+            Self::Blocking => tr(locale, "Blocking", "阻断"),
+            Self::Warning => tr(locale, "Attention", "需关注"),
+            Self::OptionalMissing => tr(locale, "Optional", "可选"),
         }
     }
 }
@@ -77,14 +88,21 @@ pub enum EnvFixAction {
 impl EnvFixAction {
     #[must_use]
     pub fn button_label(&self) -> String {
+        self.button_label_for(Locale::EnUs)
+    }
+
+    #[must_use]
+    pub fn button_label_for(&self, locale: Locale) -> String {
         match self {
-            Self::StartDaemon => "Start qioqiod".to_owned(),
-            Self::OpenProviders => "Add API Key".to_owned(),
-            Self::MigrateLegacyCredentials => "Migrate to Keychain".to_owned(),
-            Self::InstallNpmPackage { .. } => "Install via npm".to_owned(),
-            Self::InitLocalCa => "Init Root CA".to_owned(),
+            Self::StartDaemon => tr(locale, "Start qioqiod", "启动 qioqiod").to_owned(),
+            Self::OpenProviders => tr(locale, "Add API Key", "配置 API Key").to_owned(),
+            Self::MigrateLegacyCredentials => {
+                tr(locale, "Migrate to Keychain", "迁移至密钥库").to_owned()
+            }
+            Self::InstallNpmPackage { .. } => tr(locale, "Install via npm", "通过 npm 安装").to_owned(),
+            Self::InitLocalCa => tr(locale, "Init Root CA", "初始化根证书").to_owned(),
             Self::CopyInstallCommand { label, .. } => label.clone(),
-            Self::OpenAgentsTab => "Select Agent".to_owned(),
+            Self::OpenAgentsTab => tr(locale, "Select Agent", "选择智能体").to_owned(),
         }
     }
 }
@@ -606,10 +624,15 @@ pub enum DetectedCredentialKind {
 impl DetectedCredentialKind {
     #[must_use]
     pub fn badge_label(self) -> &'static str {
+        self.badge_label_for(Locale::EnUs)
+    }
+
+    #[must_use]
+    pub const fn badge_label_for(self, locale: Locale) -> &'static str {
         match self {
             Self::ApiKey => "API Key",
             Self::OAuthSubscription => "OAuth",
-            Self::LocalServer => "Local",
+            Self::LocalServer => tr(locale, "Local", "本地"),
         }
     }
 }

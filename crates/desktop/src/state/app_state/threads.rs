@@ -1,0 +1,972 @@
+use super::*;
+
+impl DesktopStore {
+    pub fn select_thread(&mut self, thread_id: &str) {
+        if self.threads.iter().any(|t| t.id == thread_id) {
+            self.active_thread_id = Some(thread_id.to_string());
+            self.primary_mode = PrimaryMode::Workspace;
+            self.page_nav_stack.clear();
+            if self.nav_history.get(self.nav_index).map(String::as_str) != Some(thread_id) {
+                if self.nav_index + 1 < self.nav_history.len() {
+                    self.nav_history.truncate(self.nav_index + 1);
+                }
+                self.nav_history.push(thread_id.to_string());
+                self.nav_index = self.nav_history.len().saturating_sub(1);
+            }
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                t.unread = false;
+                let _ = self.db.upsert_thread(t);
+            }
+            if !self.config.use_in_memory_db {
+                self.reconcile_thread_projection_from_runtime(thread_id);
+            }
+            self.active_agent_backend = self.thread_agent_backend(thread_id);
+            self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+            self.focused_timeline_item_id = None;
+            self.timeline_scrolled_up = false;
+            self.pending_scroll_to_bottom = true;
+            self.pending_restore_scroll_y = None;
+            self.sync_terminal_cwd_to_active_project();
+            self.refresh_local_skills();
+            self.refresh_db_stats();
+        }
+    }
+
+    /// Pushes current UI location & ephemeral picker/scroll context before navigating to a
+    /// secondary page (`Resources`, `Integrations`, `Settings`) without interrupting live runs.
+    pub fn navigate_to_mode(
+        &mut self,
+        mode: PrimaryMode,
+        timeline_scroll_offset_y: f32,
+        restore_model_picker: bool,
+    ) {
+        let already_there = self.primary_mode == mode && !restore_model_picker;
+        if !already_there {
+            self.page_nav_stack.push(NavSnapshot {
+                primary_mode: self.primary_mode,
+                resources_tab: self.resources_tab,
+                integrations_tab: self.integrations_tab,
+                settings_tab: self.settings_tab,
+                active_thread_id: self.active_thread_id.clone(),
+                timeline_scroll_offset_y,
+                restore_model_picker,
+                model_picker_provider: self.model_picker_provider.clone(),
+                model_picker_query: self.model_picker_query.clone(),
+            });
+            if self.page_nav_stack.len() > 24 {
+                self.page_nav_stack.remove(0);
+            }
+        }
+        self.model_picker_open = false;
+        self.context_popover_open = false;
+        self.composer_popup = None;
+        self.primary_mode = mode;
+    }
+
+    /// Navigates back to the previous page snapshot, preserving draft, model filter, scroll position,
+    /// and active runtime/thread without mutating config or interrupting running tasks.
+    pub fn navigate_page_back(&mut self) -> Option<NavSnapshot> {
+        let snap = self.page_nav_stack.pop()?;
+        self.primary_mode = snap.primary_mode;
+        self.resources_tab = snap.resources_tab;
+        self.integrations_tab = snap.integrations_tab;
+        self.settings_tab = snap.settings_tab;
+        if let Some(ref tid) = snap.active_thread_id
+            && self.threads.iter().any(|t| t.id == *tid)
+        {
+            self.active_thread_id = Some(tid.clone());
+            self.active_agent_backend = self.thread_agent_backend(tid);
+        }
+        self.model_picker_provider = snap.model_picker_provider.clone();
+        self.model_picker_query = snap.model_picker_query.clone();
+        if snap.restore_model_picker && self.primary_mode == PrimaryMode::Workspace {
+            self.model_picker_open = true;
+            self.model_picker_focus_index = None;
+        }
+        if self.primary_mode == PrimaryMode::Workspace {
+            self.pending_restore_scroll_y = Some(snap.timeline_scroll_offset_y);
+        }
+        Some(snap)
+    }
+
+    /// Returns the effective on-disk working directory for the active thread:
+    /// prefers an existing isolated Git Worktree directory when Worktree mode is active,
+    /// falling back to the active project's root directory.
+    #[must_use]
+    pub fn active_workdir(&self) -> Option<PathBuf> {
+        let project_root = self
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path));
+        if let Some(WorkspaceStrategy::Worktree { path, .. }) =
+            self.active_thread().map(|t| &t.workspace_strategy)
+        {
+            if let Some(abs) = resolve_existing_dir(path) {
+                return Some(abs);
+            }
+            if let Some(ref root) = project_root {
+                let joined = root.join(path);
+                if joined.is_dir() {
+                    return Some(joined);
+                }
+            }
+        }
+        project_root
+    }
+
+    pub(super) fn sync_terminal_cwd_to_active_project(&mut self) {
+        if let Some(dir) = self.active_workdir()
+            && let Some(term) = self.terminals.get_mut(self.active_terminal_idx)
+        {
+            let dir_str = dir.display().to_string();
+            if term.cwd != dir_str {
+                term.set_cwd(dir_str);
+            }
+        }
+    }
+
+    pub fn apply_git_snapshot(&mut self, thread_id: &str, snap: WorkspaceGitSnapshot) {
+        if !snap.is_git_repo {
+            return;
+        }
+        let proj_id = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.project_id.clone());
+        if let Some(pid) = proj_id
+            && let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+        {
+            p.default_branch = snap.branch.clone();
+        }
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.diff_added = snap.total_added;
+            t.diff_removed = snap.total_removed;
+            let _ = self.db.upsert_thread(t);
+        }
+        let keep_sel = self.selected_diff_file_id.as_deref().and_then(|sel| {
+            snap.files
+                .iter()
+                .find(|f| f.id == sel)
+                .map(|f| f.id.clone())
+        });
+        let first_id = snap.files.first().map(|f| f.id.clone());
+        self.diffs.insert(thread_id.to_owned(), snap.files);
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            self.selected_diff_file_id = keep_sel.or(first_id);
+        }
+    }
+
+    pub fn can_navigate_back(&self) -> bool {
+        self.nav_index > 0
+    }
+
+    pub fn can_navigate_forward(&self) -> bool {
+        self.nav_index + 1 < self.nav_history.len()
+    }
+
+    pub fn navigate_back(&mut self) {
+        if !self.page_nav_stack.is_empty() {
+            self.navigate_page_back();
+            return;
+        }
+        if self.nav_index > 0 {
+            self.nav_index -= 1;
+            if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
+                self.primary_mode = PrimaryMode::Workspace;
+                self.active_thread_id = Some(id.clone());
+                self.active_agent_backend = self.thread_agent_backend(&id);
+                self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+                self.sync_terminal_cwd_to_active_project();
+                self.refresh_local_skills();
+            }
+        }
+    }
+
+    pub fn navigate_forward(&mut self) {
+        if self.nav_index + 1 < self.nav_history.len() {
+            self.nav_index += 1;
+            if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
+                self.primary_mode = PrimaryMode::Workspace;
+                self.active_thread_id = Some(id.clone());
+                self.active_agent_backend = self.thread_agent_backend(&id);
+                self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+                self.sync_terminal_cwd_to_active_project();
+                self.refresh_local_skills();
+            }
+        }
+    }
+
+    pub fn add_project_from_path(&mut self, path: &std::path::Path) {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let root_str = canonical.display().to_string();
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local-project")
+            .to_string();
+        let detected_branch = detect_git_branch(&canonical).unwrap_or_else(|| "main".into());
+
+        let proj_id = if let Some(existing) =
+            self.projects.iter_mut().find(|p| p.root_path == root_str)
+        {
+            existing.default_branch = detected_branch.clone();
+            existing.collapsed = false;
+            existing.id.clone()
+        } else {
+            let id = format!("proj-{}", &Uuid::new_v4().to_string()[..8]);
+            self.projects.push(Project {
+                id: id.clone(),
+                name: name.clone(),
+                root_path: root_str.clone(),
+                default_branch: detected_branch.clone(),
+                git_remote: format!("origin/{detected_branch}"),
+                collapsed: false,
+            });
+            id
+        };
+
+        let tid = self.create_thread(Some(proj_id), Some("New thread".into()));
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+            t.workspace_strategy = WorkspaceStrategy::Local;
+            let _ = self.db.upsert_thread(t);
+        }
+
+        // Re-initialize active terminal inside the real local directory so `live shell` is ready immediately.
+        if let Some(slot) = self.terminals.get_mut(self.active_terminal_idx) {
+            *slot = EmbeddedTerminal::new(
+                slot.id.clone(),
+                format!("sh · {name}"),
+                root_str.clone(),
+            );
+        }
+
+        let snap = inspect_workspace_git(&canonical);
+        self.apply_git_snapshot(&tid, snap);
+        self.refresh_local_skills();
+
+        let _ = self.db.seed_snapshot(&self.current_snapshot());
+        self.refresh_db_stats();
+        self.push_toast(
+            ToastLevel::Success,
+            format!("Opened project `{name}`"),
+            Some(root_str),
+        );
+    }
+
+    pub fn toggle_onboarding_agent(&mut self, agent_name: &str) {
+        if let Some(pos) = self
+            .onboarding_enabled_agents
+            .iter()
+            .position(|a| a == agent_name)
+        {
+            self.onboarding_enabled_agents.remove(pos);
+        } else {
+            self.onboarding_enabled_agents.push(agent_name.to_string());
+        }
+    }
+
+    pub(super) fn is_default_draft_title(title: &str) -> bool {
+        matches!(title, "New thread" | "New agent thread")
+    }
+
+    fn is_empty_draft_thread(&self, thread: &Thread) -> bool {
+        Self::is_default_draft_title(&thread.title)
+            && thread.status == SessionStatus::Idle
+            && !thread.pinned
+            && self.timelines.get(&thread.id).is_none_or(Vec::is_empty)
+            && thread.diff_added == 0
+            && thread.diff_removed == 0
+    }
+
+    pub(super) fn deduplicate_empty_draft_threads(&mut self) {
+        let draft_ids: Vec<ThreadId> = self
+            .threads
+            .iter()
+            .filter(|t| self.is_empty_draft_thread(t))
+            .map(|t| t.id.clone())
+            .collect();
+
+        if draft_ids.is_empty() {
+            return;
+        }
+
+        let keep_id = self
+            .active_thread_id
+            .as_ref()
+            .filter(|active| draft_ids.iter().any(|id| id == *active))
+            .cloned()
+            .unwrap_or_else(|| draft_ids[0].clone());
+
+        let mut changed = false;
+        for dup_id in draft_ids {
+            if dup_id == keep_id {
+                continue;
+            }
+            self.threads.retain(|t| t.id != dup_id);
+            self.timelines.remove(&dup_id);
+            self.diffs.remove(&dup_id);
+            self.queued_messages.remove(&dup_id);
+            let _ = self.db.delete_thread(&dup_id);
+            changed = true;
+        }
+
+        if let Some(kept) = self.threads.iter_mut().find(|t| t.id == keep_id)
+            && kept.title != "New thread"
+        {
+            kept.title = "New thread".to_string();
+            let _ = self.db.upsert_thread(kept);
+            changed = true;
+        }
+
+        if changed {
+            self.refresh_db_stats();
+        }
+    }
+
+    pub fn create_thread(&mut self, project_id: Option<String>, title: Option<String>) -> ThreadId {
+        let is_draft_request = title.as_deref().is_none_or(Self::is_default_draft_title);
+
+        if is_draft_request
+            && let Some(existing_id) = self
+                .threads
+                .iter()
+                .find(|t| self.is_empty_draft_thread(t))
+                .map(|t| t.id.clone())
+        {
+            let target_proj_id = project_id.clone();
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == existing_id) {
+                if let Some(pid) = target_proj_id {
+                    t.project_id = pid;
+                }
+                t.title = "New thread".to_string();
+                t.updated_at = "just now".to_string();
+                t.last_activity_ms = Utc::now().timestamp_millis();
+                let proj_to_expand = t.project_id.clone();
+                let _ = self.db.upsert_thread(t);
+                if let Some(proj) = self.projects.iter_mut().find(|p| p.id == proj_to_expand) {
+                    proj.collapsed = false;
+                }
+            }
+            self.select_thread(&existing_id);
+            tracing::info!(thread_id = %existing_id, "reused existing empty draft thread");
+            return existing_id;
+        }
+
+        let proj_id = project_id
+            .or_else(|| self.active_thread().map(|t| t.project_id.clone()))
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+            .unwrap_or_else(|| "proj-qioqio".to_string());
+
+        let id = format!("th-{}", &Uuid::new_v4().to_string()[..8]);
+        let slug = &id[3..];
+        let initial_model_id = if self.active_agent_backend == AgentBackend::Native {
+            self.config.default_model_id.clone()
+        } else {
+            self.effective_turn_model_id(&id, self.active_agent_backend)
+        };
+        let initial_limit = self.known_model_context_limit(&initial_model_id);
+        let thread = Thread {
+            id: id.clone(),
+            project_id: proj_id,
+            title: title.unwrap_or_else(|| "New thread".to_string()),
+            pinned: false,
+            status: SessionStatus::Idle,
+            work_mode: self.config.default_work_mode,
+            workspace_strategy: WorkspaceStrategy::Worktree {
+                branch: format!("{}{slug}", self.config.worktree_prefix),
+                path: format!(".worktrees/{slug}"),
+            },
+            model_id: initial_model_id,
+            agent_backend: self.active_agent_backend,
+            reasoning_effort: self.config.default_reasoning_effort,
+            context_used_tokens: 0,
+            context_limit_tokens: initial_limit,
+            last_input_tokens: None,
+            last_turn_input_tokens: None,
+            active_context_tokens_est: None,
+            pending_compaction_request_id: None,
+            diff_added: 0,
+            diff_removed: 0,
+            updated_at: "just now".to_string(),
+            last_activity_ms: Utc::now().timestamp_millis(),
+            pinned_at_ms: 0,
+            unread: false,
+        };
+        let _ = self.db.upsert_thread(&thread);
+        if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {
+            proj.collapsed = false;
+        }
+        self.threads.insert(0, thread);
+        self.timelines.insert(id.clone(), Vec::new());
+        self.diffs.insert(id.clone(), Vec::new());
+        self.thread_backends
+            .insert(id.clone(), self.active_agent_backend);
+        self.select_thread(&id);
+        tracing::info!(thread_id = %id, "created new thread");
+        id
+    }
+
+    pub fn toggle_pin_thread(&mut self, thread_id: &str) {
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.pinned = !t.pinned;
+            t.pinned_at_ms = if t.pinned {
+                Utc::now().timestamp_millis()
+            } else {
+                0
+            };
+            let _ = self.db.upsert_thread(t);
+            self.refresh_db_stats();
+        }
+    }
+
+    /// Returns the actual Agent Runtime bound to `thread_id` (never derived from `model_id`).
+    #[must_use]
+    pub fn thread_agent_backend(&self, thread_id: &str) -> AgentBackend {
+        if let Some(&backend) = self.thread_backends.get(thread_id) {
+            return backend;
+        }
+        self.threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.agent_backend)
+            .unwrap_or_default()
+    }
+
+    /// Binds `thread_id` to `backend` across in-memory map, `Thread`, and SQLite persistence.
+    pub fn set_thread_agent_backend(&mut self, thread_id: &str, backend: AgentBackend) {
+        self.thread_backends.insert(thread_id.to_owned(), backend);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
+            && t.agent_backend != backend
+        {
+            t.agent_backend = backend;
+            let _ = self.db.upsert_thread(t);
+        }
+    }
+
+    pub fn delete_thread(&mut self, thread_id: &str) {
+        self.threads.retain(|t| t.id != thread_id);
+        self.timelines.remove(thread_id);
+        self.diffs.remove(thread_id);
+        self.queued_messages.remove(thread_id);
+        self.thread_backends.remove(thread_id);
+        self.nav_history.retain(|id| id != thread_id);
+        if self.nav_index >= self.nav_history.len() {
+            self.nav_index = self.nav_history.len().saturating_sub(1);
+        }
+        for snap in &mut self.page_nav_stack {
+            if snap.active_thread_id.as_deref() == Some(thread_id) {
+                snap.active_thread_id = None;
+            }
+        }
+        let _ = self.db.delete_thread(thread_id);
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            self.active_thread_id = self.threads.first().map(|t| t.id.clone());
+            if let Some(ref next_id) = self.active_thread_id {
+                self.active_agent_backend = self.thread_agent_backend(next_id);
+            }
+        }
+        self.refresh_db_stats();
+    }
+
+    pub fn toggle_project_collapsed(&mut self, project_id: &str) {
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            p.collapsed = !p.collapsed;
+            let _ = self.db.upsert_project(p);
+        }
+    }
+
+    /// Removes a project and its sessions cleanly (refusing if any session in the project is active).
+    pub fn remove_project(&mut self, project_id: &str) -> Result<(), String> {
+        if self.projects.len() <= 1 {
+            return Err("At least one project must remain in the workspace".to_owned());
+        }
+        if self
+            .threads
+            .iter()
+            .any(|t| t.project_id == project_id && t.status.is_active_work())
+        {
+            return Err("Stop active sessions in this project before removing it".to_owned());
+        }
+        let removed_ids: Vec<ThreadId> = self
+            .threads
+            .iter()
+            .filter(|t| t.project_id == project_id)
+            .map(|t| t.id.clone())
+            .collect();
+        for tid in removed_ids {
+            self.delete_thread(&tid);
+        }
+        self.projects.retain(|p| p.id != project_id);
+        if self.sidebar_project_filter.as_deref() == Some(project_id) {
+            self.sidebar_project_filter = None;
+        }
+        let _ = self.db.delete_project(project_id);
+        self.refresh_db_stats();
+        Ok(())
+    }
+
+    pub fn add_mock_project(&mut self) {
+        let idx = self.projects.len() + 1;
+        let id = format!("proj-custom-{idx}");
+        let name = format!("service-repo-{idx}");
+        self.projects.push(Project {
+            id: id.clone(),
+            name: name.clone(),
+            root_path: format!("~/workspace/{name}"),
+            default_branch: "main".into(),
+            git_remote: "origin/main".into(),
+            collapsed: false,
+        });
+        let _ = self.db.seed_snapshot(&self.current_snapshot());
+        self.refresh_db_stats();
+        self.push_toast(
+            ToastLevel::Success,
+            format!("Added project `{name}`"),
+            Some("Mock repository attached to sidebar".into()),
+        );
+    }
+
+    pub(super) fn update_active_thread(&mut self, f: impl FnOnce(&mut Thread)) {
+        if let Some(id) = self.active_thread_id.as_deref()
+            && let Some(t) = self.threads.iter_mut().find(|t| t.id == id)
+        {
+            f(t);
+            let _ = self.db.upsert_thread(t);
+        }
+    }
+
+    pub fn set_active_status(&mut self, status: SessionStatus) {
+        self.update_active_thread(|t| t.status = status);
+        self.refresh_db_stats();
+    }
+
+    pub fn set_active_work_mode(&mut self, mode: WorkMode) {
+        self.update_active_thread(|t| t.work_mode = mode);
+        self.refresh_db_stats();
+    }
+
+    pub fn cycle_work_mode(&mut self) {
+        self.update_active_thread(|t| t.work_mode = t.work_mode.next());
+        self.refresh_db_stats();
+    }
+
+    pub fn set_active_model(&mut self, model_id: &str) {
+        self.set_active_model_with_close(model_id, true);
+    }
+
+    pub(super) fn set_active_model_with_close(&mut self, model_id: &str, close_picker: bool) {
+        let limit = self.known_model_context_limit(model_id);
+        let model_owned = model_id.to_string();
+        self.update_active_thread(|t| {
+            t.model_id = model_owned;
+            t.context_limit_tokens = limit;
+        });
+        self.reconcile_active_reasoning_effort();
+        if close_picker {
+            self.model_picker_open = false;
+            self.model_picker_focus_index = None;
+        }
+        self.refresh_db_stats();
+    }
+
+    pub fn set_active_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        self.update_active_thread(|t| t.reasoning_effort = effort);
+    }
+
+    pub fn cycle_reasoning_effort(&mut self) {
+        self.update_active_thread(|t| t.reasoning_effort = t.reasoning_effort.next());
+    }
+
+    pub fn toggle_workspace_strategy(&mut self) {
+        let prefix = self.config.worktree_prefix.clone();
+        self.update_active_thread(|t| {
+            t.workspace_strategy = match &t.workspace_strategy {
+                WorkspaceStrategy::Local => WorkspaceStrategy::Worktree {
+                    branch: format!("{prefix}{}", &t.id[..t.id.len().min(8)]),
+                    path: format!(".worktrees/{}", t.id),
+                },
+                WorkspaceStrategy::Worktree { .. } => WorkspaceStrategy::Local,
+            };
+        });
+    }
+
+    pub fn set_context_usage_percent(&mut self, percent: u8) {
+        let clamped = percent.min(100);
+        self.update_active_thread(|t| {
+            t.context_used_tokens = (t.context_limit_tokens * clamped as u64) / 100;
+        });
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemePreference) {
+        self.config.theme_mode = mode;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.config.theme_mode = self.config.theme_mode.toggle();
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub fn toggle_density(&mut self) {
+        self.config.density = self.config.density.toggle();
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub fn set_auto_checkpoint(&mut self, enabled: bool) {
+        self.config.auto_checkpoint = enabled;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub fn set_show_developer_tools(&mut self, enabled: bool) {
+        self.config.show_developer_tools = enabled;
+        if !enabled && self.right_dock_tab == RightDockTab::DevPanel {
+            self.right_dock_open = false;
+        }
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Returns `true` when developer / mock tools are explicitly enabled (Dev Panel mock toggle,
+    /// Settings → Advanced "Show Developer Panel controls", or `QIOQIO_DEV_MOCK=1`).
+    #[must_use]
+    pub fn is_dev_mode(&self) -> bool {
+        self.dev_mock_mode
+            || self.config.show_developer_tools
+            || DesktopConfig::dev_mock_enabled()
+    }
+
+    pub fn toggle_right_dock(&mut self, tab: RightDockTab) {
+        if self.right_dock_open && self.right_dock_tab == tab {
+            self.right_dock_open = false;
+        } else {
+            self.right_dock_open = true;
+            self.right_dock_tab = tab;
+        }
+    }
+
+    pub fn toggle_thinking_expanded(&mut self, item_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn {
+                    id,
+                    thinking: Some(tb),
+                    ..
+                } = item
+                    && id == item_id
+                {
+                    tb.expanded = !tb.expanded;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_handoff_expanded(&mut self, item_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items.iter_mut() {
+                if let TimelineItem::SessionHandoff { id, expanded, .. } = item
+                    && id == item_id
+                {
+                    *expanded = !*expanded;
+                }
+            }
+            let _ = self.db.replace_thread_timeline(&tid, items);
+        }
+    }
+
+    pub fn toggle_compaction_card_expanded(&mut self, item_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items.iter_mut() {
+                if let TimelineItem::ContextCompaction { id, expanded, .. } = item
+                    && id == item_id
+                {
+                    *expanded = !*expanded;
+                }
+            }
+            let _ = self.db.replace_thread_timeline(&tid, items);
+        }
+    }
+
+    pub fn toggle_work_log_collapsed(&mut self, turn_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn {
+                    id,
+                    work_log_collapsed,
+                    ..
+                } = item
+                    && id == turn_id
+                {
+                    *work_log_collapsed = !*work_log_collapsed;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_work_log_entry_expanded(&mut self, turn_id: &str, entry_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                    && id == turn_id
+                {
+                    for entry in work_log {
+                        if entry.id == entry_id {
+                            entry.expanded = !entry.expanded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn resolve_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::ApprovalCard { id, resolution, .. } = item
+                    && id == card_id
+                {
+                    *resolution = Some(decision);
+                }
+            }
+        }
+        let next_status = match decision {
+            ApprovalDecision::Deny => SessionStatus::Idle,
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
+                SessionStatus::Completed
+            }
+        };
+        if let Some(bridge) = &self.active_harness_bridge {
+            let approved = !matches!(decision, ApprovalDecision::Deny);
+            let _ = bridge.resolve_hitl(card_id, approved, Some(decision.label().to_owned()));
+        }
+        self.set_active_status(next_status);
+        self.push_toast(
+            match decision {
+                ApprovalDecision::Deny => ToastLevel::Warning,
+                _ => ToastLevel::Success,
+            },
+            format!("Approval: {}", decision.label()),
+            None,
+        );
+    }
+
+    pub fn toggle_ask_user_option(&mut self, card_id: &str, option_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AskUserCard {
+                    id,
+                    multi_select,
+                    selected_ids,
+                    submitted,
+                    ..
+                } = item
+                    && id == card_id
+                    && !*submitted
+                {
+                    if *multi_select {
+                        if let Some(pos) = selected_ids.iter().position(|x| x == option_id) {
+                            selected_ids.remove(pos);
+                        } else {
+                            selected_ids.push(option_id.to_string());
+                        }
+                    } else {
+                        selected_ids.clear();
+                        selected_ids.push(option_id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn submit_ask_user(&mut self, card_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                    && id == card_id
+                {
+                    *submitted = true;
+                }
+            }
+        }
+        self.set_active_status(SessionStatus::Completed);
+        self.push_toast(ToastLevel::Success, "Submitted answer to agent", None);
+    }
+
+    pub fn resolve_plan(&mut self, card_id: &str, approve: bool) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::ProposedPlanCard {
+                    id, status, steps, ..
+                } = item
+                    && id == card_id
+                {
+                    if approve {
+                        *status = PlanStatus::Approved;
+                        for step in steps {
+                            step.completed = true;
+                        }
+                    } else {
+                        *status = PlanStatus::Rejected;
+                    }
+                }
+            }
+        }
+        if approve {
+            self.set_active_work_mode(WorkMode::Act);
+            self.set_active_status(SessionStatus::Completed);
+            self.push_toast(
+                ToastLevel::Success,
+                "Plan approved — switched to Act mode",
+                None,
+            );
+        } else {
+            self.set_active_status(SessionStatus::Idle);
+            self.push_toast(ToastLevel::Info, "Requested plan revision", None);
+        }
+    }
+
+    /// Forks the active thread up through `item_id` into a brand-new branch thread and switches to it.
+    pub fn fork_thread_at_item(&mut self, item_id: &str) -> Option<String> {
+        let src_tid = self.active_thread_id.clone()?;
+        let src_thread = self.threads.iter().find(|t| t.id == src_tid)?.clone();
+        let src_items = self.timelines.get(&src_tid)?.clone();
+        let cut_idx = src_items.iter().position(|item| item.id() == item_id)?;
+        let forked_items = src_items[..=cut_idx].to_vec();
+        let new_tid = format!("th-fork-{}", &Uuid::new_v4().to_string()[..8]);
+        let title = if src_thread.title.starts_with("Fork · ") {
+            src_thread.title.clone()
+        } else {
+            format!("Fork · {}", src_thread.title)
+        };
+        let mut forked = src_thread;
+        forked.id = new_tid.clone();
+        forked.title = title;
+        forked.status = SessionStatus::Idle;
+        forked.pinned = false;
+        forked.pinned_at_ms = 0;
+        forked.unread = false;
+        forked.updated_at = Utc::now().format("%H:%M").to_string();
+        forked.last_activity_ms = Utc::now().timestamp_millis();
+
+        let parent_backend = self.thread_agent_backend(&src_tid);
+        forked.agent_backend = parent_backend;
+        let _ = self.db.upsert_thread(&forked);
+        self.threads.insert(0, forked);
+        self.timelines.insert(new_tid.clone(), forked_items);
+        self.thread_backends.insert(new_tid.clone(), parent_backend);
+        self.select_thread(&new_tid);
+        self.push_toast(
+            ToastLevel::Success,
+            "Forked thread",
+            Some("Branched conversation from selected reply".to_owned()),
+        );
+        Some(new_tid)
+    }
+
+    /// Returns true if the currently active thread already contains conversation messages.
+    #[must_use]
+    pub fn active_thread_has_messages(&self) -> bool {
+        self.active_timeline().iter().any(|item| {
+            matches!(
+                item,
+                TimelineItem::UserMessage { .. }
+                    | TimelineItem::SessionHandoff { .. }
+                    | TimelineItem::AssistantTurn { .. }
+            )
+        })
+    }
+
+    /// Requests switching execution agent to `target`.
+    /// - If the active thread is empty (no messages yet), switches immediately and returns `true`.
+    /// - If the active thread already has conversation messages, does NOT mutate the active session's
+    ///   agent; instead populates `pending_agent_switch` so the UI opens the secondary confirmation
+    ///   dialog explaining that switching starts a new session with auto-compressed context.
+    pub fn request_agent_backend_switch(&mut self, target: AgentBackend) -> bool {
+        if target == self.active_agent_backend {
+            self.pending_agent_switch = None;
+            return true;
+        }
+        if !self.active_thread_has_messages() {
+            self.active_agent_backend = target;
+            if let Some(tid) = self.active_thread_id.clone() {
+                self.set_thread_agent_backend(&tid, target);
+                let resolved_model = self.effective_turn_model_id(&tid, target);
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+                    && t.model_id != resolved_model
+                {
+                    t.model_id = resolved_model;
+                    let _ = self.db.upsert_thread(t);
+                }
+            }
+            if target != AgentBackend::Native {
+                self.model_picker_provider = None;
+                self.sync_active_thread_model_for_acp(target);
+            } else {
+                self.reconcile_active_reasoning_effort();
+            }
+            self.pending_agent_switch = None;
+            self.push_toast(
+                ToastLevel::Info,
+                format!("Agent -> {}", target.display_name()),
+                None,
+            );
+            return true;
+        }
+
+        let Some(src_tid) = self.active_thread_id.clone() else {
+            self.active_agent_backend = target;
+            if target != AgentBackend::Native {
+                self.model_picker_provider = None;
+                self.sync_active_thread_model_for_acp(target);
+            }
+            return true;
+        };
+        let src_title = self
+            .active_thread()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Current session".to_owned());
+        let timeline = self.active_timeline();
+        let mut message_count = 0usize;
+        let mut turn_count = 0usize;
+        for item in timeline {
+            match item {
+                TimelineItem::UserMessage { .. } => {
+                    message_count += 1;
+                    turn_count += 1;
+                }
+                TimelineItem::AssistantTurn { .. } => {
+                    message_count += 1;
+                }
+                _ => {}
+            }
+        }
+        let preview_summary =
+            self.build_session_handoff_prompt(&src_tid, self.active_agent_backend, target);
+        self.pending_agent_switch = Some(PendingAgentSwitch {
+            from_backend: self.active_agent_backend,
+            to_backend: target,
+            source_thread_id: src_tid,
+            source_title: src_title,
+            message_count,
+            turn_count,
+            preview_summary,
+        });
+        false
+    }
+}

@@ -179,6 +179,16 @@ pub fn t(locale: Locale, key: UiText) -> &'static str {
     catalog_for(locale).lookup(key)
 }
 
+/// Concise inline bilingual selector for UI copy that doesn't require a dedicated [`UiText`] key.
+#[inline]
+#[must_use]
+pub const fn tr(locale: Locale, en: &'static str, zh: &'static str) -> &'static str {
+    match locale {
+        Locale::EnUs => en,
+        Locale::ZhCn => zh,
+    }
+}
+
 /// Strongly-typed UI message keys for QioQio Desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiText {
@@ -339,6 +349,14 @@ pub enum UiText {
     // Settings -> General & Appearance
     SettingsGeneralTitle,
     SettingsGeneralSub,
+    SettingsThemeSectionTitle,
+    SettingsThemeClassicLight,
+    SettingsThemeClassicNight,
+    SettingsThemeQioQio,
+    SettingsBrandVariantLabel,
+    SettingsBrandVariantDesc,
+    SettingsAutoSaveLabel,
+    SettingsAutoSaveDesc,
     SettingsThemeSystem,
     SettingsThemeSystemDesc,
     SettingsThemeCream,
@@ -352,6 +370,10 @@ pub enum UiText {
     SettingsFontSizeDesc,
     SettingsCloseBehaviorLabel,
     SettingsCloseBehaviorDesc,
+    SettingsCompactRowsLabel,
+    SettingsCompactRowsDesc,
+    SettingsAutoCheckpointLabel,
+    SettingsAutoCheckpointDesc,
     SettingsCloseQuit,
     SettingsCloseHide,
     SettingsAutoStartLabel,
@@ -414,255 +436,40 @@ pub enum UiText {
     SettingsResetConfig,
     SettingsRestoreProxy,
     SettingsOfflineRestore,
+
+    // Visual-reference alignment & toast controls
+    HeroWelcomeTitle,
+    SidebarGroupActive,
+    SidebarGroupPinned,
+    SidebarGroupRecent,
+    SidebarGroupCompleted,
+    SidebarPinHint,
+    SidebarAllProjects,
+    SidebarManageProjects,
+    ActionBack,
+    SettingsCodeSectionTitle,
+    SettingsCodeThemeLabel,
+    SettingsCodeThemeDesc,
+    SettingsCodeThemeAuto,
+    SettingsCodeFontLabel,
+    SettingsCodeFontSizeLabel,
+    SettingsCodePreviewLabel,
+    ModelPickerAll,
+    ModelPickerFavorites,
+    ModelPickerEmpty,
+    ThinkingEffortLabel,
+    ThinkingEffortDefault,
+    AgentSwitchTitle,
+    AgentSwitchManage,
+    NativeRoutingLabel,
+    StatusServiceOnline,
+    StatusServiceOffline,
+    StatusContextLabel,
+    ProvidersSearchPlaceholder,
+    ToastClearAll,
+    ToastCopyDetail,
+    ToastDismiss,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ALL_KEYS: &[UiText] = &[
-        UiText::ModeWorkspace,
-        UiText::ModeResources,
-        UiText::ModeIntegrations,
-        UiText::ModeSettings,
-        UiText::TabProviders,
-        UiText::TabModelsRouting,
-        UiText::TabUsageCost,
-        UiText::TabExternalAgents,
-        UiText::TabSkillsMcp,
-        UiText::TabRemoteExtensions,
-        UiText::TabGeneral,
-        UiText::TabEnvironment,
-        UiText::TabSecurityAudit,
-        UiText::TabSystemProxy,
-        UiText::SidebarThreads,
-        UiText::SidebarProjects,
-        UiText::SidebarNewThread,
-        UiText::SidebarAddProject,
-        UiText::SidebarSearchPlaceholder,
-        UiText::SidebarNoThreads,
-        UiText::SidebarNoProjects,
-        UiText::SidebarGitTooltip,
-        UiText::SidebarThemeTooltip,
-        UiText::SidebarSettingsTooltip,
-        UiText::HeaderApprovals,
-        UiText::HeaderFiles,
-        UiText::HeaderDiff,
-        UiText::HeaderTerminal,
-        UiText::HeaderDevTools,
-        UiText::HeaderNewThread,
-        UiText::HeroGreetingPrefix,
-        UiText::HeroStarterEnvCheck,
-        UiText::HeroStarterExplainRepo,
-        UiText::HeroStarterRunTests,
-        UiText::HeroStarterReviewDiff,
-        UiText::HeroStarterOpenProject,
-        UiText::HeroQuickMockLabel,
-        UiText::ScrollToBottom,
-        UiText::SidebarNavProviders,
-        UiText::SidebarNavAgents,
-        UiText::BackToWorkspace,
-        UiText::StatusGwOnline,
-        UiText::StatusGwOffline,
-        UiText::StatusDev,
-        UiText::ComposerPlaceholder,
-        UiText::ComposerSend,
-        UiText::ComposerStop,
-        UiText::ComposerModelPickerModels,
-        UiText::ComposerModelPickerReasoning,
-        UiText::ComposerModelPickerRouting,
-        UiText::ComposerModelPickerDone,
-        UiText::ComposerModeAuto,
-        UiText::ComposerModeAsk,
-        UiText::ComposerModePlan,
-        UiText::ComposerModeAutoDesc,
-        UiText::ComposerModeAskDesc,
-        UiText::ComposerModePlanDesc,
-        UiText::ActionCopy,
-        UiText::ActionRevert,
-        UiText::ActionFork,
-        UiText::ActionRetry,
-        UiText::ActionAddApiKey,
-        UiText::ActionSelfCheck,
-        UiText::ActionDismiss,
-        UiText::HandoffTitle,
-        UiText::HandoffCancel,
-        UiText::HandoffConfirm,
-        UiText::ProvidersTitle,
-        UiText::ProvidersConnectedSub,
-        UiText::ProvidersDisconnectedSub,
-        UiText::ProvidersStartDaemon,
-        UiText::ProvidersScanCredentials,
-        UiText::ProvidersScanning,
-        UiText::ProvidersRefresh,
-        UiText::ProvidersAddProvider,
-        UiText::ProvidersDetectedTitle,
-        UiText::ProvidersDetectedSub,
-        UiText::ProvidersImportAll,
-        UiText::ProvidersImportOAuth,
-        UiText::ProvidersImportKeychain,
-        UiText::ProvidersConnectLocal,
-        UiText::ProvidersImported,
-        UiText::ProvidersImporting,
-        UiText::ProvidersDisplayName,
-        UiText::ProvidersBaseUrl,
-        UiText::ProvidersProtocol,
-        UiText::ProvidersApiKeyOptional,
-        UiText::ProvidersApiKeyKeychain,
-        UiText::ProvidersCancel,
-        UiText::ProvidersCreateAndSave,
-        UiText::ProvidersSaving,
-        UiText::ProvidersEmptyHint,
-        UiText::ProvidersSubscriptionsTitle,
-        UiText::ProvidersSubscriptionsSub,
-        UiText::ProvidersSubscriptionsEmpty,
-        UiText::ProvidersOAuthCodexDevice,
-        UiText::ProvidersOAuthCodexBrowser,
-        UiText::ProvidersOAuthClaude,
-        UiText::ProvidersOAuthCopyUrl,
-        UiText::ProvidersOAuthPollDevice,
-        UiText::ProvidersOAuthComplete,
-        UiText::ProvidersOAuthCompleting,
-        UiText::ProvidersSubModels,
-        UiText::ProvidersSubRefresh,
-        UiText::ProvidersSubRemove,
-        UiText::ProvidersLocalProxyTitle,
-        UiText::ProvidersLocalProxySub,
-        UiText::ProvidersProxyCopyOpenAi,
-        UiText::ProvidersProxyCopyAnthropic,
-        UiText::ProvidersProxyCopyCurl,
-        UiText::ProvidersUnsupportedTitle,
-        UiText::ProvidersDisabled,
-        UiText::ModalEditProvider,
-        UiText::ModalTabApiKey,
-        UiText::ModalTabLocalServer,
-        UiText::ModalTabOAuth,
-        UiText::ModalTestConnection,
-        UiText::ModalTesting,
-        UiText::ModalProbeLocal,
-        UiText::ModalLocalHint,
-        UiText::ModalKeyKeepHint,
-        UiText::ModalOAuthWizardTitle,
-        UiText::ModalScanTitle,
-        UiText::ModalReviewAndImport,
-        UiText::ModalDeleteTitle,
-        UiText::ModalDeleteConfirm,
-        UiText::ModalClose,
-        UiText::ProvidersEdit,
-        UiText::ProvidersDelete,
-        UiText::ProvidersTest,
-        UiText::SettingsGeneralTitle,
-        UiText::SettingsGeneralSub,
-        UiText::SettingsThemeSystem,
-        UiText::SettingsThemeSystemDesc,
-        UiText::SettingsThemeCream,
-        UiText::SettingsThemeCreamDesc,
-        UiText::SettingsThemeMidnight,
-        UiText::SettingsThemeMidnightDesc,
-        UiText::SettingsLanguageLabel,
-        UiText::SettingsLanguageDesc,
-        UiText::SettingsLanguageSystem,
-        UiText::SettingsFontSizeLabel,
-        UiText::SettingsFontSizeDesc,
-        UiText::SettingsCloseBehaviorLabel,
-        UiText::SettingsCloseBehaviorDesc,
-        UiText::SettingsCloseQuit,
-        UiText::SettingsCloseHide,
-        UiText::SettingsAutoStartLabel,
-        UiText::SettingsAutoStartDesc,
-        UiText::SettingsDevToolsLabel,
-        UiText::SettingsDevToolsDesc,
-        UiText::WelcomeTitle,
-        UiText::WelcomeSub,
-        UiText::WelcomeAgentsLabel,
-        UiText::WelcomeReady,
-        UiText::WelcomeSkip,
-        UiText::WelcomeStart,
-        UiText::PaletteSwitchLangZh,
-        UiText::PaletteSwitchLangEn,
-        UiText::PaletteSwitchLangSystem,
-        UiText::ToastLangSwitched,
-        UiText::FileTreeModeName,
-        UiText::FileTreeModeContent,
-        UiText::FileTreeSearchPlaceholder,
-        UiText::FileTreeEmptyHint,
-        UiText::FileTreeMentionBtn,
-        UiText::FileTreePreviewEmpty,
-        UiText::FileTreeMatches,
-        UiText::DiffEmptyTitle,
-        UiText::DiffEmptySub,
-        UiText::DiffFilterPlaceholder,
-        UiText::DiffRefreshTooltip,
-        UiText::DiffCommitBtn,
-        UiText::DiffUnified,
-        UiText::DiffSplit,
-        UiText::DiffStaged,
-        UiText::DiffStage,
-        UiText::DevQuickMockToggleLabel,
-        UiText::DevQuickMockToggleDesc,
-        UiText::DevPresetsTitle,
-        UiText::DevLoadShowcase,
-        UiText::DevResetClean,
-        UiText::AcpAgentsTitle,
-        UiText::AcpAgentsSub,
-        UiText::AcpRescanPath,
-        UiText::AcpReprobeModels,
-        UiText::AcpModelsReady,
-        UiText::AcpActive,
-        UiText::AcpUse,
-        UiText::RoutingTitle,
-        UiText::RoutingSub,
-        UiText::UsageTitle,
-        UiText::UsageRequests,
-        UiText::UsageInputTokens,
-        UiText::UsageOutputTokens,
-        UiText::UsageErrors,
-        UiText::UsageRecentRequests,
-        UiText::UsageEmpty,
-        UiText::SettingsResetConfig,
-        UiText::SettingsRestoreProxy,
-        UiText::SettingsOfflineRestore,
-    ];
-
-    #[test]
-    fn locale_parse_and_resolution_follow_precedence_and_fallback() {
-        assert_eq!(Locale::parse("zh"), Some(Locale::ZhCn));
-        assert_eq!(Locale::parse("zh-CN"), Some(Locale::ZhCn));
-        assert_eq!(Locale::parse("zh_CN.UTF-8"), Some(Locale::ZhCn));
-        assert_eq!(Locale::parse("en"), Some(Locale::EnUs));
-        assert_eq!(Locale::parse("en_US.UTF-8"), Some(Locale::EnUs));
-        assert_eq!(Locale::parse("ja_JP.UTF-8"), None);
-
-        assert_eq!(
-            LanguagePreference::EnUs.resolve_with_env(Some("zh-CN"), None, None, None),
-            Locale::EnUs
-        );
-        assert_eq!(
-            LanguagePreference::ZhCn.resolve_with_env(Some("en"), None, None, None),
-            Locale::ZhCn
-        );
-        assert_eq!(
-            LanguagePreference::System.resolve_with_env(None, None, None, Some("zh_CN.UTF-8")),
-            Locale::ZhCn
-        );
-        assert_eq!(
-            LanguagePreference::System.resolve_with_env(None, None, None, Some("fr_FR.UTF-8")),
-            Locale::EnUs
-        );
-    }
-
-    #[test]
-    fn all_catalogs_provide_non_empty_strings_for_every_key() {
-        for &loc in &Locale::ALL {
-            assert_eq!(catalog_for(loc).locale(), loc);
-            for &key in ALL_KEYS {
-                let s = t(loc, key);
-                assert!(!s.trim().is_empty(), "empty translation for {loc:?}::{key:?}");
-            }
-        }
-        assert_ne!(
-            t(Locale::EnUs, UiText::SettingsGeneralTitle),
-            t(Locale::ZhCn, UiText::SettingsGeneralTitle)
-        );
-    }
-}
+mod tests;

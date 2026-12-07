@@ -1,10 +1,16 @@
-use gpui_kit::component::{Theme, ThemeMode};
+use std::sync::{Mutex, OnceLock};
+
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, px, rgb, rgba};
 
-use crate::domain::{SessionStatus, ThemePreference};
-use crate::infra::config::{UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
+use crate::domain::{ResolvedTheme, SessionStatus, ThemePreference};
+use crate::infra::config::{
+    CODE_FONT_SIZE_DEFAULT, CODE_FONT_SIZE_MAX, CODE_FONT_SIZE_MIN, UI_FONT_SIZE_DEFAULT,
+    UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN,
+};
 use crate::infra::syntax::TokenScope;
 use crate::infra::terminal::TerminalColor;
+use crate::theme::{CodeThemePalette, CodeThemePreference};
 
 /// Single source of truth for all desktop typography sizes, derived strictly from the active
 /// `font_size_ui` setting (`14 / 16 / 18 / 20`, default `16.0px`).
@@ -63,11 +69,153 @@ impl UiTypography {
     }
 }
 
+const DEFAULT_MONO_FONT_FALLBACK: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(target_os = "windows") {
+    "Consolas"
+} else {
+    "DejaVu Sans Mono"
+};
+
+const PREFERRED_MONO_CANDIDATES: &[&str] = &[
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "SF Mono",
+    "Hack",
+    "Menlo",
+    "Fira Code",
+    "Source Code Pro",
+    "Adwaita Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Consolas",
+    "Noto Sans Mono",
+    "Noto Sans Mono CJK SC",
+];
+
+const PREFERRED_UI_CANDIDATES: &[&str] = &[
+    "Inter",
+    "SF Pro Text",
+    "Segoe UI",
+    "Noto Sans",
+    "Adwaita Sans",
+    "Noto Sans CJK SC",
+];
+
+fn installed_font_list(cx: &App) -> &'static [String] {
+    static INSTALLED: OnceLock<Vec<String>> = OnceLock::new();
+    INSTALLED.get_or_init(|| cx.text_system().all_font_names())
+}
+
+fn find_static_installed_font(name: &str, installed: &'static [String]) -> Option<&'static str> {
+    installed
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case(name))
+        .map(String::as_str)
+}
+
+/// Returns all installed monospace font candidates on the current OS, ordered cleanly by quality.
+#[must_use]
+pub fn available_mono_fonts(cx: &App) -> Vec<&'static str> {
+    let installed = installed_font_list(cx);
+    let mut out = Vec::new();
+    for &cand in PREFERRED_MONO_CANDIDATES {
+        if let Some(exact) = find_static_installed_font(cand, installed)
+            && !out.contains(&exact)
+        {
+            out.push(exact);
+        }
+    }
+    if out.is_empty()
+        && let Some(exact) = find_static_installed_font(".SystemUIFont", installed)
+    {
+        out.push(exact);
+    }
+    out
+}
+
+/// Resolves an installed monospace font family for code blocks, diffs, file previews, and terminals.
+/// Never returns an uninstalled family name (prevents GPUI text layout panics).
+#[must_use]
+pub fn resolve_mono_font_family(preferred: Option<&str>, cx: &App) -> &'static str {
+    let installed = installed_font_list(cx);
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(exact) = find_static_installed_font(pref, installed)
+    {
+        return exact;
+    }
+    if let Some(&first) = available_mono_fonts(cx).first() {
+        return first;
+    }
+    static FALLBACK_CACHE: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let fallback = cx.theme().mono_font_family.to_string();
+    let mut guard = FALLBACK_CACHE
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap();
+    if let Some(&existing) = guard.iter().find(|s| **s == fallback) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(fallback.into_boxed_str());
+    guard.push(leaked);
+    leaked
+}
+
+/// Probes preferred system UI fonts (`Inter`, `SF Pro Text`, `Segoe UI`, `Noto Sans CJK SC`, ...)
+/// and returns one only if explicitly installed on the machine.
+#[must_use]
+pub fn resolve_preferred_ui_font(cx: &App) -> Option<&'static str> {
+    let installed = installed_font_list(cx);
+    PREFERRED_UI_CANDIDATES
+        .iter()
+        .find_map(|cand| find_static_installed_font(cand, installed))
+}
+
+/// Shared control dimensions that scale gently with the active UI font size (`font_size_ui`)
+/// so compact toolbars (`28px` @ 16px), default buttons/selects/steppers (`32px`), and large
+/// dialog CTAs (`38px`) stay balanced at every zoom/font preset (`14..=20px`).
+#[derive(Clone, Copy, Debug)]
+pub struct ControlMetrics {
+    pub compact_h: Pixels,
+    pub default_h: Pixels,
+    pub large_h: Pixels,
+    pub radius_sm: Pixels,
+    pub radius_md: Pixels,
+    pub radius_lg: Pixels,
+    pub icon_sm: Pixels,
+    pub icon_md: Pixels,
+    pub chevron_sz: Pixels,
+}
+
+impl ControlMetrics {
+    #[must_use]
+    pub fn from_ui_scale(ui_scale: f32) -> Self {
+        let gentle = 1.0 + (ui_scale - 1.0) * 0.55;
+        let round_px = |base: f32| px((base * gentle).round());
+        Self {
+            compact_h: round_px(26.0),
+            default_h: round_px(30.0),
+            large_h: round_px(36.0),
+            radius_sm: px(5.0),
+            radius_md: px(6.0),
+            radius_lg: px(8.0),
+            icon_sm: round_px(13.5),
+            icon_md: round_px(15.0),
+            chevron_sz: round_px(12.0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct T3Palette {
+    pub theme: ResolvedTheme,
     pub is_dark: bool,
     pub ui_scale: f32,
     pub fonts: UiTypography,
+    pub controls: ControlMetrics,
+    pub code_theme: CodeThemePalette,
+    pub mono_font_family: &'static str,
+    pub code_font_size: Pixels,
     pub bg_canvas: Hsla,
     pub bg_sidebar: Hsla,
     pub bg_titlebar: Hsla,
@@ -77,6 +225,7 @@ pub struct T3Palette {
     pub bg_row_hover: Hsla,
     pub bg_row_active: Hsla,
     pub bg_code: Hsla,
+    pub bg_code_inline: Hsla,
     pub bg_terminal: Hsla,
     pub border: Hsla,
     pub border_subtle: Hsla,
@@ -87,6 +236,7 @@ pub struct T3Palette {
     pub accent: Hsla,
     pub on_accent: Hsla,
     pub accent_soft: Hsla,
+    pub status_running: Hsla,
     pub brand_peach: Hsla,
     pub brand_mocha: Hsla,
     pub success: Hsla,
@@ -105,14 +255,27 @@ pub struct T3Palette {
 
 impl T3Palette {
     pub fn for_mode(mode: ThemePreference) -> Self {
-        Self::for_resolved_dark(mode.resolve_dark(false))
+        Self::for_preference(mode, false)
+    }
+
+    pub fn for_preference(mode: ThemePreference, system_is_dark: bool) -> Self {
+        Self::for_resolved(mode.resolve(system_is_dark))
+    }
+
+    pub fn for_resolved(theme: ResolvedTheme) -> Self {
+        match theme {
+            ResolvedTheme::Light => Self::classic_light(),
+            ResolvedTheme::Night => Self::classic_night(),
+            ResolvedTheme::QioQioCream => Self::qioqio_cream(),
+            ResolvedTheme::QioQioMidnight => Self::qioqio_midnight(),
+        }
     }
 
     pub fn for_resolved_dark(is_dark: bool) -> Self {
         if is_dark {
-            Self::dark()
+            Self::qioqio_midnight()
         } else {
-            Self::light()
+            Self::qioqio_cream()
         }
     }
 
@@ -123,6 +286,31 @@ impl T3Palette {
         let fonts = UiTypography::from_ui_font_size(font_size_ui);
         self.ui_scale = fonts.scale;
         self.fonts = fonts;
+        self.controls = ControlMetrics::from_ui_scale(fonts.scale);
+        self
+    }
+
+    /// Applies independent code syntax highlighting theme, monospace family, and code font size
+    /// decoupled from the application UI theme.
+    #[must_use]
+    pub fn with_code_appearance(
+        mut self,
+        code_theme_pref: CodeThemePreference,
+        mono_font_family: &'static str,
+        font_size_code: f32,
+    ) -> Self {
+        let resolved_id = code_theme_pref.resolve(self.theme);
+        let code_theme = resolved_id.palette();
+        let clamped_code = if font_size_code.is_finite() {
+            font_size_code.clamp(CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX)
+        } else {
+            CODE_FONT_SIZE_DEFAULT
+        };
+        self.code_theme = code_theme;
+        self.bg_code = code_theme.bg;
+        self.mono_font_family = mono_font_family;
+        self.code_font_size = px((clamped_code * 2.0).round() / 2.0);
+        self.fonts.code = self.code_font_size;
         self
     }
 
@@ -139,94 +327,230 @@ impl T3Palette {
         px((base_px * gentle).round())
     }
 
-    /// QioQio Obsidian (Orca × Antigravity refined dark workbench palette):
-    /// `#121215` canvas, `#18181C` sidebar/drawer, `#1F1F24` elevated card surface,
-    /// subtle low-opacity hairlines (`6%`/`9%`), `#EDEDEF` crisp neutral text, `#5EA2F8` primary accent.
-    pub fn dark() -> Self {
+    /// QioQio Midnight (Signature Dark): warm graphite `#15181D` canvas, `#191C21` sidebar,
+    /// `#20242B` card surface, `#292E36` elevated, `#F3ECE3` ivory text, `#78B4E5` Qio Blue accent.
+    pub fn qioqio_midnight() -> Self {
         let fonts = UiTypography::from_ui_font_size(UI_FONT_SIZE_DEFAULT);
+        let controls = ControlMetrics::from_ui_scale(fonts.scale);
+        let code_theme = CodeThemePreference::Auto
+            .resolve(ResolvedTheme::QioQioMidnight)
+            .palette();
         Self {
+            theme: ResolvedTheme::QioQioMidnight,
             is_dark: true,
             ui_scale: fonts.scale,
             fonts,
-            bg_canvas: rgb(0x121215).into(),
-            bg_sidebar: rgb(0x18181C).into(),
-            bg_titlebar: rgb(0x121215).into(),
-            bg_surface: rgb(0x1F1F24).into(),
-            bg_surface_elevated: rgb(0x26262C).into(),
-            bg_message_user: rgb(0x23232A).into(),
-            bg_row_hover: rgba(0xFFFFFF0D).into(),
-            bg_row_active: rgba(0xFFFFFF16).into(),
-            bg_code: rgb(0x0E0E11).into(),
-            bg_terminal: rgb(0x0E0E11).into(),
-            border: rgba(0xFFFFFF17).into(),
-            border_subtle: rgba(0xFFFFFF0F).into(),
-            border_focus: rgb(0x5EA2F8).into(),
-            text_primary: rgb(0xEDEDEF).into(),
-            text_secondary: rgb(0xB4B4BC).into(),
-            text_muted: rgb(0x7C7C86).into(),
-            accent: rgb(0x5EA2F8).into(),
-            on_accent: rgb(0x0D1117).into(),
-            accent_soft: rgba(0x5EA2F824).into(),
+            controls,
+            code_theme,
+            mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
+            code_font_size: px(CODE_FONT_SIZE_DEFAULT),
+            bg_canvas: rgb(0x15181D).into(),
+            bg_sidebar: rgb(0x191C21).into(),
+            bg_titlebar: rgb(0x15181D).into(),
+            bg_surface: rgb(0x20242B).into(),
+            bg_surface_elevated: rgb(0x292E36).into(),
+            bg_message_user: rgb(0x252A31).into(),
+            bg_row_hover: rgb(0x252A31).into(),
+            bg_row_active: rgb(0x263748).into(),
+            bg_code: code_theme.bg,
+            bg_code_inline: rgb(0x272D37).into(),
+            bg_terminal: rgb(0x111419).into(),
+            border: rgb(0x3D424B).into(),
+            border_subtle: rgb(0x2B3037).into(),
+            border_focus: rgb(0x78B4E5).into(),
+            text_primary: rgb(0xF3ECE3).into(),
+            text_secondary: rgb(0xBFC1C6).into(),
+            text_muted: rgb(0x969BA3).into(),
+            accent: rgb(0x78B4E5).into(),
+            on_accent: rgb(0x141A20).into(),
+            accent_soft: rgb(0x263748).into(),
+            status_running: rgb(0x78B4E5).into(),
             brand_peach: rgb(0xEAB0A3).into(),
             brand_mocha: rgb(0xB39583).into(),
-            success: rgb(0x4ADE80).into(),
-            success_soft: rgba(0x4ADE8020).into(),
-            warning: rgb(0xFBBF24).into(),
-            warning_soft: rgba(0xFBBF2422).into(),
-            danger: rgb(0xF87171).into(),
-            danger_soft: rgba(0xF8717122).into(),
+            success: rgb(0x77C7A0).into(),
+            success_soft: rgba(0x77C7A022).into(),
+            warning: rgb(0xE6BA6D).into(),
+            warning_soft: rgba(0xE6BA6D22).into(),
+            danger: rgb(0xF08B91).into(),
+            danger_soft: rgba(0xF08B9122).into(),
             purple: rgb(0xC084FC).into(),
             purple_soft: rgba(0xC084FC22).into(),
-            diff_add_bg: rgba(0x16A34A22).into(),
-            diff_add_fg: rgb(0x4ADE80).into(),
-            diff_del_bg: rgba(0xDC262622).into(),
-            diff_del_fg: rgb(0xF87171).into(),
+            diff_add_bg: rgba(0x16A34A24).into(),
+            diff_add_fg: rgb(0x77C7A0).into(),
+            diff_del_bg: rgba(0xDC262624).into(),
+            diff_del_fg: rgb(0xF08B91).into(),
         }
     }
 
-    /// QioQio Studio Light (clean neutral-white workbench palette):
-    /// `#FFFFFF` crisp canvas, `#F6F7F8` cool gray sidebar/drawer, `#F9FAFB` elevated surface,
-    /// neutral ink `#141519`, `#2563EB` primary accent, zero warm paper/yellow cast.
-    pub fn light() -> Self {
+    /// QioQio Cream (Signature Light): warm paper `#FAF7F2` canvas, `#F1ECE5` sidebar,
+    /// `#FFFCF8` card surface, `#FFFFFF` elevated, `#22252C` ink text, `#326DA0` Qio Blue accent.
+    pub fn qioqio_cream() -> Self {
         let fonts = UiTypography::from_ui_font_size(UI_FONT_SIZE_DEFAULT);
+        let controls = ControlMetrics::from_ui_scale(fonts.scale);
+        let code_theme = CodeThemePreference::Auto
+            .resolve(ResolvedTheme::QioQioCream)
+            .palette();
         Self {
+            theme: ResolvedTheme::QioQioCream,
             is_dark: false,
             ui_scale: fonts.scale,
             fonts,
-            bg_canvas: rgb(0xFFFFFF).into(),
-            bg_sidebar: rgb(0xF6F7F8).into(),
-            bg_titlebar: rgb(0xFFFFFF).into(),
-            bg_surface: rgb(0xFFFFFF).into(),
-            bg_surface_elevated: rgb(0xF9FAFB).into(),
-            bg_message_user: rgb(0xF2F4F7).into(),
-            bg_row_hover: rgba(0x0000000A).into(),
-            bg_row_active: rgba(0x00000012).into(),
-            bg_code: rgb(0xF6F8FA).into(),
-            bg_terminal: rgb(0x141519).into(),
-            border: rgba(0x00000018).into(),
-            border_subtle: rgba(0x00000010).into(),
-            border_focus: rgb(0x2563EB).into(),
-            text_primary: rgb(0x141519).into(),
-            text_secondary: rgb(0x4B5563).into(),
-            text_muted: rgb(0x6B7280).into(),
-            accent: rgb(0x2563EB).into(),
+            controls,
+            code_theme,
+            mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
+            code_font_size: px(CODE_FONT_SIZE_DEFAULT),
+            bg_canvas: rgb(0xFAF7F2).into(),
+            bg_sidebar: rgb(0xF1ECE5).into(),
+            bg_titlebar: rgb(0xFAF7F2).into(),
+            bg_surface: rgb(0xFFFCF8).into(),
+            bg_surface_elevated: rgb(0xFFFFFF).into(),
+            bg_message_user: rgb(0xEAE5DD).into(),
+            bg_row_hover: rgb(0xEAE5DD).into(),
+            bg_row_active: rgb(0xE3EDF5).into(),
+            bg_code: code_theme.bg,
+            bg_code_inline: rgb(0xF0EBE4).into(),
+            bg_terminal: rgb(0x15181D).into(),
+            border: rgb(0xDCD3C9).into(),
+            border_subtle: rgb(0xE9E2D9).into(),
+            border_focus: rgb(0x326DA0).into(),
+            text_primary: rgb(0x22252C).into(),
+            text_secondary: rgb(0x545B65).into(),
+            text_muted: rgb(0x62666C).into(),
+            accent: rgb(0x326DA0).into(),
             on_accent: rgb(0xFFFFFF).into(),
-            accent_soft: rgba(0x2563EB18).into(),
+            accent_soft: rgb(0xE3EDF5).into(),
+            status_running: rgb(0x326DA0).into(),
             brand_peach: rgb(0xF1B1A4).into(),
             brand_mocha: rgb(0x805D50).into(),
-            success: rgb(0x15803D).into(),
-            success_soft: rgba(0x15803D1A).into(),
-            warning: rgb(0xB45309).into(),
-            warning_soft: rgba(0xB453091A).into(),
-            danger: rgb(0xDC2626).into(),
-            danger_soft: rgba(0xDC26261A).into(),
+            success: rgb(0x26734F).into(),
+            success_soft: rgba(0x26734F1A).into(),
+            warning: rgb(0x8B5B12).into(),
+            warning_soft: rgba(0x8B5B121A).into(),
+            danger: rgb(0xB33E45).into(),
+            danger_soft: rgba(0xB33E451A).into(),
             purple: rgb(0x7E22CE).into(),
             purple_soft: rgba(0x7E22CE1A).into(),
-            diff_add_bg: rgba(0x15803D1A).into(),
-            diff_add_fg: rgb(0x15803D).into(),
-            diff_del_bg: rgba(0xDC26261A).into(),
-            diff_del_fg: rgb(0xB91C1C).into(),
+            diff_add_bg: rgba(0x26734F18).into(),
+            diff_add_fg: rgb(0x26734F).into(),
+            diff_del_bg: rgba(0xB33E4518).into(),
+            diff_del_fg: rgb(0xB33E45).into(),
         }
+    }
+
+    /// Classic Light: `#FFFFFF` crisp canvas, `#F5F5F5` sidebar, `#202124` text, `#26282C` graphite accent.
+    pub fn classic_light() -> Self {
+        let fonts = UiTypography::from_ui_font_size(UI_FONT_SIZE_DEFAULT);
+        let controls = ControlMetrics::from_ui_scale(fonts.scale);
+        let code_theme = CodeThemePreference::Auto
+            .resolve(ResolvedTheme::Light)
+            .palette();
+        Self {
+            theme: ResolvedTheme::Light,
+            is_dark: false,
+            ui_scale: fonts.scale,
+            fonts,
+            controls,
+            code_theme,
+            mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
+            code_font_size: px(CODE_FONT_SIZE_DEFAULT),
+            bg_canvas: rgb(0xFFFFFF).into(),
+            bg_sidebar: rgb(0xF5F5F5).into(),
+            bg_titlebar: rgb(0xFFFFFF).into(),
+            bg_surface: rgb(0xFFFFFF).into(),
+            bg_surface_elevated: rgb(0xFFFFFF).into(),
+            bg_message_user: rgb(0xEBECEE).into(),
+            bg_row_hover: rgb(0xEBECEE).into(),
+            bg_row_active: rgb(0xE7E8EA).into(),
+            bg_code: code_theme.bg,
+            bg_code_inline: rgb(0xF3F4F5).into(),
+            bg_terminal: rgb(0x101112).into(),
+            border: rgb(0xDADCE0).into(),
+            border_subtle: rgb(0xEAEAEA).into(),
+            border_focus: rgb(0x26282C).into(),
+            text_primary: rgb(0x202124).into(),
+            text_secondary: rgb(0x50545B).into(),
+            text_muted: rgb(0x686D75).into(),
+            accent: rgb(0x26282C).into(),
+            on_accent: rgb(0xFFFFFF).into(),
+            accent_soft: rgb(0xE7E8EA).into(),
+            status_running: rgb(0x326DA0).into(),
+            brand_peach: rgb(0xF1B1A4).into(),
+            brand_mocha: rgb(0x805D50).into(),
+            success: rgb(0x26734F).into(),
+            success_soft: rgba(0x26734F1A).into(),
+            warning: rgb(0x8B5B12).into(),
+            warning_soft: rgba(0x8B5B121A).into(),
+            danger: rgb(0xB33E45).into(),
+            danger_soft: rgba(0xB33E451A).into(),
+            purple: rgb(0x7E22CE).into(),
+            purple_soft: rgba(0x7E22CE1A).into(),
+            diff_add_bg: rgba(0x26734F18).into(),
+            diff_add_fg: rgb(0x26734F).into(),
+            diff_del_bg: rgba(0xB33E4518).into(),
+            diff_del_fg: rgb(0xB33E45).into(),
+        }
+    }
+
+    /// Classic Night: `#08090A` canvas, `#101112` sidebar, `#151617` surface, `#202123` elevated, `#E4E5E8` silver accent.
+    pub fn classic_night() -> Self {
+        let fonts = UiTypography::from_ui_font_size(UI_FONT_SIZE_DEFAULT);
+        let controls = ControlMetrics::from_ui_scale(fonts.scale);
+        let code_theme = CodeThemePreference::Auto
+            .resolve(ResolvedTheme::Night)
+            .palette();
+        Self {
+            theme: ResolvedTheme::Night,
+            is_dark: true,
+            ui_scale: fonts.scale,
+            fonts,
+            controls,
+            code_theme,
+            mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
+            code_font_size: px(CODE_FONT_SIZE_DEFAULT),
+            bg_canvas: rgb(0x08090A).into(),
+            bg_sidebar: rgb(0x101112).into(),
+            bg_titlebar: rgb(0x08090A).into(),
+            bg_surface: rgb(0x151617).into(),
+            bg_surface_elevated: rgb(0x202123).into(),
+            bg_message_user: rgb(0x202123).into(),
+            bg_row_hover: rgb(0x202123).into(),
+            bg_row_active: rgb(0x26272A).into(),
+            bg_code: code_theme.bg,
+            bg_code_inline: rgb(0x1D1E22).into(),
+            bg_terminal: rgb(0x101112).into(),
+            border: rgb(0x353638).into(),
+            border_subtle: rgb(0x242527).into(),
+            border_focus: rgb(0xE4E5E8).into(),
+            text_primary: rgb(0xF1F1F1).into(),
+            text_secondary: rgb(0xBFC0C2).into(),
+            text_muted: rgb(0x9C9DA1).into(),
+            accent: rgb(0xE4E5E8).into(),
+            on_accent: rgb(0x101112).into(),
+            accent_soft: rgb(0x26272A).into(),
+            status_running: rgb(0x86B7E7).into(),
+            brand_peach: rgb(0xEAB0A3).into(),
+            brand_mocha: rgb(0xB39583).into(),
+            success: rgb(0x77C7A0).into(),
+            success_soft: rgba(0x77C7A022).into(),
+            warning: rgb(0xE6BA6D).into(),
+            warning_soft: rgba(0xE6BA6D22).into(),
+            danger: rgb(0xF08B91).into(),
+            danger_soft: rgba(0xF08B9122).into(),
+            purple: rgb(0xC084FC).into(),
+            purple_soft: rgba(0xC084FC22).into(),
+            diff_add_bg: rgba(0x16A34A24).into(),
+            diff_add_fg: rgb(0x77C7A0).into(),
+            diff_del_bg: rgba(0xDC262624).into(),
+            diff_del_fg: rgb(0xF08B91).into(),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self::qioqio_midnight()
+    }
+
+    pub fn light() -> Self {
+        Self::qioqio_cream()
     }
 
     pub fn status_color(&self, status: SessionStatus) -> Hsla {
@@ -241,34 +565,24 @@ impl T3Palette {
         }
     }
 
-    pub fn syntax_color(&self, scope: TokenScope) -> Hsla {
-        if self.is_dark {
-            match scope {
-                TokenScope::Plain => rgb(0xe4e4ec).into(),
-                TokenScope::Keyword => rgb(0xc084fc).into(),
-                TokenScope::Type => rgb(0x38bdf8).into(),
-                TokenScope::Function => rgb(0x60a5fa).into(),
-                TokenScope::String => rgb(0x86efac).into(),
-                TokenScope::Number => rgb(0xfdba74).into(),
-                TokenScope::Comment => rgb(0x6b7280).into(),
-                TokenScope::Operator => rgb(0x94a3b8).into(),
-                TokenScope::Property => rgb(0xf9a8d4).into(),
-                TokenScope::Macro => rgb(0xfde047).into(),
-            }
-        } else {
-            match scope {
-                TokenScope::Plain => rgb(0x1f2937).into(),
-                TokenScope::Keyword => rgb(0x7c3aed).into(),
-                TokenScope::Type => rgb(0x0284c7).into(),
-                TokenScope::Function => rgb(0x2563eb).into(),
-                TokenScope::String => rgb(0x15803d).into(),
-                TokenScope::Number => rgb(0xc2410c).into(),
-                TokenScope::Comment => rgb(0x6b7280).into(),
-                TokenScope::Operator => rgb(0x475569).into(),
-                TokenScope::Property => rgb(0xbe185d).into(),
-                TokenScope::Macro => rgb(0xa16207).into(),
-            }
+    /// Sidebar session list dot color for active/attention/error sessions.
+    /// Ordinary history sessions (`Idle`, `Completed`) show only relative timestamps (no dot).
+    #[must_use]
+    pub fn session_dot_color(&self, status: SessionStatus) -> Option<Hsla> {
+        match status {
+            SessionStatus::Thinking
+            | SessionStatus::Streaming
+            | SessionStatus::RunningTools => Some(self.status_running),
+            SessionStatus::PendingApproval
+            | SessionStatus::WaitingUserInput
+            | SessionStatus::PlanReview => Some(self.warning),
+            SessionStatus::Error => Some(self.danger),
+            SessionStatus::Idle | SessionStatus::Completed => None,
         }
+    }
+
+    pub fn syntax_color(&self, scope: TokenScope) -> Hsla {
+        self.code_theme.color(scope)
     }
 
     pub fn terminal_fg(&self, color: TerminalColor) -> Hsla {
@@ -316,6 +630,30 @@ pub fn apply_ui_font_size(font_size_ui: f32, cx: &mut App) {
     });
 }
 
+/// Synchronizes UI font size, monospace code font size & family, and preferred system UI family.
+pub fn apply_typography_to_gpui_theme(
+    font_size_ui: f32,
+    font_size_code: f32,
+    mono_family: &'static str,
+    ui_family: Option<&'static str>,
+    cx: &mut App,
+) {
+    let fonts = UiTypography::from_ui_font_size(font_size_ui);
+    let clamped_code = if font_size_code.is_finite() {
+        font_size_code.clamp(CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX)
+    } else {
+        CODE_FONT_SIZE_DEFAULT
+    };
+    Theme::update(cx, |theme| {
+        theme.font_size = fonts.body;
+        theme.mono_font_size = px((clamped_code * 2.0).round() / 2.0);
+        theme.mono_font_family = mono_family.into();
+        if let Some(ui) = ui_family {
+            theme.font_family = ui.into();
+        }
+    });
+}
+
 /// Computes the GPUI `window.set_rem_size(...)` value for `font_size_ui`:
 /// anchored at standard `16.0px` at default `16.0px` so Tailwind spacing stays balanced across
 /// `14 / 16 / 18 / 20`, scaling gently as the user steps font size up or down.
@@ -327,43 +665,82 @@ pub fn rem_size_for_ui_font(font_size_ui: f32) -> Pixels {
     px((gentle_rem * 2.0).round() / 2.0)
 }
 
-/// Synchronizes `gpui-kit 0.11.0`'s native global `Theme` tokens with QioQio Midnight
-/// (dark) or QioQio Cream (light) so every built-in button, input, switch, sidebar, and
-/// title bar shares one authoritative Warm Native Tech palette.
+/// Synchronizes `gpui-kit 0.11.0`'s native global `Theme` tokens with the active resolved theme
+/// (`QioQioCream`, `QioQioMidnight`, `Light`, or `Night`).
 pub fn apply_t3_theme(mode: ThemePreference, cx: &mut App) {
-    let is_dark = mode.resolve_dark(false);
-    apply_t3_theme_resolved(is_dark, cx);
+    apply_t3_theme_resolved(mode.resolve(false), cx);
 }
 
-pub fn apply_t3_theme_resolved(is_dark: bool, cx: &mut App) {
-    let gpui_mode = if is_dark {
+pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
+    let p = T3Palette::for_resolved(resolved);
+    let gpui_mode = if p.is_dark {
         ThemeMode::Dark
     } else {
         ThemeMode::Light
     };
     Theme::change(gpui_mode, None, cx);
 
-    let p = T3Palette::for_resolved_dark(is_dark);
-    let (primary_hover, primary_active, danger_bg, danger_hover, danger_fg) = if p.is_dark {
-        (
-            rgb(0x7CB5FA).into(),
-            rgb(0x478CE6).into(),
-            rgba(0xF8717126).into(),
-            rgba(0xF8717138).into(),
-            rgb(0xFCA5A5).into(),
-        )
-    } else {
-        (
-            rgb(0x1D4ED8).into(),
-            rgb(0x1E40AF).into(),
-            rgba(0xDC26261A).into(),
-            rgba(0xDC262629).into(),
-            rgb(0xB91C1C).into(),
-        )
+    let (
+        primary_hover,
+        primary_active,
+        secondary_bg,
+        secondary_hover,
+        secondary_active,
+        switch_off,
+        danger_bg,
+        danger_hover,
+        danger_fg,
+    ) = match resolved {
+        ResolvedTheme::QioQioMidnight => (
+            rgb(0x8DC0EA).into(),
+            rgb(0x62A3DA).into(),
+            rgb(0x272C34).into(),
+            rgb(0x303640).into(),
+            rgb(0x38404B).into(),
+            rgb(0x363C46).into(),
+            rgba(0xF08B9124).into(),
+            rgba(0xF08B9136).into(),
+            rgb(0xF08B91).into(),
+        ),
+        ResolvedTheme::Night => (
+            rgb(0xF2F3F5).into(),
+            rgb(0xCFD1D5).into(),
+            rgb(0x202225).into(),
+            rgb(0x282A2E).into(),
+            rgb(0x313338).into(),
+            rgb(0x323439).into(),
+            rgba(0xF08B9124).into(),
+            rgba(0xF08B9136).into(),
+            rgb(0xF08B91).into(),
+        ),
+        ResolvedTheme::QioQioCream => (
+            rgb(0x2B5F8D).into(),
+            rgb(0x25537B).into(),
+            rgb(0xEFEAE2).into(),
+            rgb(0xE6E0D6).into(),
+            rgb(0xDDD5C9).into(),
+            rgb(0xD6CEC3).into(),
+            rgba(0xB33E4518).into(),
+            rgba(0xB33E4528).into(),
+            rgb(0xB33E45).into(),
+        ),
+        ResolvedTheme::Light => (
+            rgb(0x373A40).into(),
+            rgb(0x1D1E22).into(),
+            rgb(0xF0F1F3).into(),
+            rgb(0xE5E7EB).into(),
+            rgb(0xDBDDE2).into(),
+            rgb(0xD4D7DD).into(),
+            rgba(0xB33E4518).into(),
+            rgba(0xB33E4528).into(),
+            rgb(0xB33E45).into(),
+        ),
     };
+    let switch_thumb: Hsla = rgb(0xFFFFFF).into();
     Theme::update(cx, |theme| {
         theme.radius = px(6.0);
         theme.window_radius = px(10.0);
+        theme.shadow = false;
         theme.colors.background = p.bg_canvas;
         theme.colors.foreground = p.text_primary;
         theme.colors.sidebar = p.bg_sidebar;
@@ -374,6 +751,8 @@ pub fn apply_t3_theme_resolved(is_dark: bool, cx: &mut App) {
         theme.colors.border = p.border;
         theme.colors.window_border = p.border;
         theme.colors.input = p.border;
+        theme.colors.caret = p.accent;
+        theme.colors.selection = p.accent_soft;
         theme.colors.title_bar = p.bg_titlebar;
         theme.colors.title_bar_border = p.border_subtle;
         theme.colors.group_box = p.bg_surface;
@@ -384,9 +763,18 @@ pub fn apply_t3_theme_resolved(is_dark: bool, cx: &mut App) {
         theme.colors.muted_foreground = p.text_muted;
         theme.colors.accent = p.bg_row_hover;
         theme.colors.accent_foreground = p.text_primary;
-        theme.colors.secondary = p.bg_surface;
-        theme.colors.secondary_hover = p.bg_row_hover;
+        theme.colors.secondary = secondary_bg;
+        theme.colors.secondary_hover = secondary_hover;
+        theme.colors.secondary_active = secondary_active;
         theme.colors.secondary_foreground = p.text_primary;
+        theme.colors.button = p.bg_surface;
+        theme.colors.button_hover = p.bg_row_hover;
+        theme.colors.button_active = p.bg_row_active;
+        theme.colors.button_foreground = p.text_primary;
+        theme.colors.button_secondary = secondary_bg;
+        theme.colors.button_secondary_hover = secondary_hover;
+        theme.colors.button_secondary_active = secondary_active;
+        theme.colors.button_secondary_foreground = p.text_primary;
         theme.colors.primary = p.accent;
         theme.colors.primary_hover = primary_hover;
         theme.colors.primary_active = primary_active;
@@ -395,6 +783,19 @@ pub fn apply_t3_theme_resolved(is_dark: bool, cx: &mut App) {
         theme.colors.button_primary_hover = primary_hover;
         theme.colors.button_primary_active = primary_active;
         theme.colors.button_primary_foreground = p.on_accent;
+        theme.colors.list = p.bg_surface_elevated;
+        theme.colors.list_hover = p.bg_row_hover;
+        theme.colors.list_active = p.bg_row_active;
+        theme.colors.list_active_border = p.border_subtle;
+        theme.colors.switch = switch_off;
+        theme.colors.switch_thumb = switch_thumb;
+        theme.colors.tab_bar = p.bg_surface;
+        theme.colors.tab_bar_segmented = p.bg_row_hover;
+        theme.colors.tab = p.bg_surface;
+        theme.colors.tab_active = p.bg_surface_elevated;
+        theme.colors.tab_foreground = p.text_secondary;
+        theme.colors.tab_active_foreground = p.text_primary;
+        theme.colors.progress_bar = p.accent;
         theme.colors.ring = p.accent;
         theme.colors.success = p.success;
         theme.colors.warning = p.warning;
@@ -430,5 +831,50 @@ mod tests {
         }
         assert_eq!(f32::from(t16.body), 16.0);
         assert_eq!(f32::from(rem_size_for_ui_font(16.0)), 16.0);
+    }
+
+    #[test]
+    fn session_dot_color_uses_blue_for_running_across_all_themes() {
+        for theme in [
+            ResolvedTheme::Light,
+            ResolvedTheme::Night,
+            ResolvedTheme::QioQioCream,
+            ResolvedTheme::QioQioMidnight,
+        ] {
+            let p = T3Palette::for_resolved(theme);
+            let run = p
+                .session_dot_color(SessionStatus::Streaming)
+                .expect("running status dot color");
+            // Hue for #326DA0 / #78B4E5 / #86B7E7 sits around ~207deg..210deg (~0.57..0.59) and has chroma > 0.2.
+            assert!(run.s > 0.25, "expected non-grayscale blue in {theme:?}");
+            assert!(
+                (0.50..=0.66).contains(&run.h),
+                "expected blue hue in {theme:?}, got {}",
+                run.h
+            );
+            assert_eq!(
+                p.session_dot_color(SessionStatus::Thinking),
+                Some(p.status_running)
+            );
+            assert_eq!(
+                p.session_dot_color(SessionStatus::RunningTools),
+                Some(p.status_running)
+            );
+            assert_eq!(
+                p.session_dot_color(SessionStatus::PendingApproval),
+                Some(p.warning)
+            );
+            assert_eq!(
+                p.session_dot_color(SessionStatus::WaitingUserInput),
+                Some(p.warning)
+            );
+            assert_eq!(
+                p.session_dot_color(SessionStatus::PlanReview),
+                Some(p.warning)
+            );
+            assert_eq!(p.session_dot_color(SessionStatus::Error), Some(p.danger));
+            assert_eq!(p.session_dot_color(SessionStatus::Idle), None);
+            assert_eq!(p.session_dot_color(SessionStatus::Completed), None);
+        }
     }
 }

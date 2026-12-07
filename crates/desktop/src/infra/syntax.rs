@@ -79,7 +79,7 @@ impl SyntaxHighlighter {
 
     fn highlight_uncached(&self, language: &str, source: &str) -> Vec<HighlightedLine> {
         let Some(ts_lang) = Self::resolve_language(language) else {
-            return Self::plain_lines(source);
+            return Self::fallback_lexical_lines(language, source);
         };
 
         let mut parser = Parser::new();
@@ -155,6 +155,41 @@ impl SyntaxHighlighter {
         result
     }
 
+    /// Highlights `source` into sorted non-overlapping byte ranges `(start..end, scope)`
+    /// relative to `source`, suitable for `gpui_kit::base::text::TextView::code_block_highlighter`.
+    #[must_use]
+    pub fn highlight_byte_ranges(
+        &self,
+        language: &str,
+        source: &str,
+    ) -> Vec<(std::ops::Range<usize>, TokenScope)> {
+        if source.is_empty() {
+            return Vec::new();
+        }
+        let lines = self.highlight(language, source);
+        let mut ranges = Vec::new();
+        let mut line_start = 0usize;
+        for (line_idx, raw_line) in source.split('\n').enumerate() {
+            let line_end = line_start + raw_line.len();
+            if let Some(hl_line) = lines.get(line_idx) {
+                let mut cursor = line_start;
+                for tok in &hl_line.tokens {
+                    let next = (cursor + tok.text.len()).min(line_end);
+                    if next > cursor
+                        && tok.scope != TokenScope::Plain
+                        && source.is_char_boundary(cursor)
+                        && source.is_char_boundary(next)
+                    {
+                        ranges.push((cursor..next, tok.scope));
+                    }
+                    cursor = next;
+                }
+            }
+            line_start = (line_end + 1).min(source.len());
+        }
+        ranges
+    }
+
     fn plain_lines(source: &str) -> Vec<HighlightedLine> {
         source
             .split('\n')
@@ -167,6 +202,155 @@ impl SyntaxHighlighter {
                         scope: TokenScope::Plain,
                     }]
                 },
+            })
+            .collect()
+    }
+
+    /// Lightweight pure-Rust lexical fallback for languages without a bundled Tree-sitter grammar
+    /// (`toml`, `yaml`, `sql`, `go`, `c`/`cpp`, `html`, `css`, `diff`, `sol`, `md`).
+    fn fallback_lexical_lines(language: &str, source: &str) -> Vec<HighlightedLine> {
+        let lang = language.trim().to_ascii_lowercase();
+        let supported = matches!(
+            lang.as_str(),
+            "toml"
+                | "yaml"
+                | "yml"
+                | "sql"
+                | "go"
+                | "c"
+                | "cpp"
+                | "cc"
+                | "h"
+                | "hpp"
+                | "html"
+                | "xml"
+                | "css"
+                | "scss"
+                | "sol"
+                | "solidity"
+                | "md"
+                | "markdown"
+        );
+        if !supported {
+            return Self::plain_lines(source);
+        }
+
+        let is_hash_comment = matches!(lang.as_str(), "toml" | "yaml" | "yml");
+        let is_sql = lang == "sql";
+        let is_c_like = matches!(
+            lang.as_str(),
+            "go" | "c" | "cpp" | "cc" | "h" | "hpp" | "sol" | "solidity" | "css" | "scss"
+        );
+        let keywords: &[&str] = if is_sql {
+            &[
+                "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
+                "CREATE", "TABLE", "ALTER", "DROP", "JOIN", "LEFT", "RIGHT", "INNER", "ON", "AND",
+                "OR", "NOT", "NULL", "ORDER", "BY", "ASC", "DESC", "LIMIT", "AS", "PRAGMA",
+                "select", "from", "where", "insert", "into", "values", "update", "set", "delete",
+                "create", "table", "alter", "drop", "join", "left", "right", "inner", "on", "and",
+                "or", "not", "null", "order", "by", "asc", "desc", "limit", "as", "pragma",
+            ]
+        } else {
+            &[
+                "fn", "func", "package", "import", "return", "if", "else", "for", "switch", "case",
+                "struct", "interface", "type", "const", "var", "let", "defer", "go", "select",
+                "pragma", "contract", "function", "event", "mapping", "public", "private",
+                "external", "internal", "view", "pure", "returns", "require", "emit", "true",
+                "false", "null", "nil", "void", "int", "uint", "uint256", "address", "bool",
+                "string", "static", "inline", "class", "template", "namespace", "using",
+            ]
+        };
+
+        source
+            .split('\n')
+            .map(|line| {
+                let mut tokens = Vec::new();
+                let bytes = line.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if is_hash_comment && bytes[i] == b'#'
+                        || is_c_like && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/'
+                        || is_sql && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-'
+                    {
+                        push_or_merge(&mut tokens, &line[i..], TokenScope::Comment);
+                        break;
+                    }
+                    if bytes[i] == b'"' || bytes[i] == b'\'' {
+                        let q = bytes[i];
+                        let start = i;
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                                continue;
+                            }
+                            if bytes[i] == q {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        push_or_merge(&mut tokens, &line[start..i], TokenScope::String);
+                        continue;
+                    }
+                    if bytes[i] == b'[' && lang == "toml" && i == 0 {
+                        push_or_merge(&mut tokens, line, TokenScope::Type);
+                        break;
+                    }
+                    if bytes[i].is_ascii_digit() {
+                        let start = i;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                        push_or_merge(&mut tokens, &line[start..i], TokenScope::Number);
+                        continue;
+                    }
+                    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                        let start = i;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+                        {
+                            i += 1;
+                        }
+                        let word = &line[start..i];
+                        let after = line[i..].trim_start();
+                        let scope = if keywords.contains(&word) {
+                            if matches!(word, "true" | "false" | "null" | "nil") {
+                                TokenScope::Number
+                            } else {
+                                TokenScope::Keyword
+                            }
+                        } else if after.starts_with('(') {
+                            TokenScope::Function
+                        } else if (is_hash_comment && after.starts_with('='))
+                            || (matches!(lang.as_str(), "yaml" | "yml" | "css" | "scss")
+                                && after.starts_with(':'))
+                        {
+                            TokenScope::Property
+                        } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                            TokenScope::Type
+                        } else {
+                            TokenScope::Plain
+                        };
+                        push_or_merge(&mut tokens, word, scope);
+                        continue;
+                    }
+                    let ch_len = line[i..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+                    let ch = &line[i..i + ch_len];
+                    let scope = if matches!(ch, "=" | ":" | "+" | "-" | "*" | "/" | "<" | ">" | "!") {
+                        TokenScope::Operator
+                    } else {
+                        TokenScope::Plain
+                    };
+                    push_or_merge(&mut tokens, ch, scope);
+                    i += ch_len;
+                }
+                HighlightedLine { tokens }
             })
             .collect()
     }
@@ -243,7 +427,10 @@ fn classify_node(node: Node<'_>) -> TokenScope {
         || kind.contains("float")
         || kind == "number"
         || kind == "boolean_literal"
-        || matches!(kind, "true" | "false" | "null" | "none")
+        || matches!(
+            kind,
+            "true" | "false" | "null" | "none" | "True" | "False" | "None" | "undefined" | "NaN"
+        )
     {
         return TokenScope::Number;
     }
@@ -257,6 +444,26 @@ fn classify_node(node: Node<'_>) -> TokenScope {
     if kind == "macro_invocation" || parent_kind == "macro_invocation" || kind == "attribute_item" {
         return TokenScope::Macro;
     }
+    let grandparent_kind = node
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|g| g.kind())
+        .unwrap_or("");
+    if matches!(
+        kind,
+        "identifier" | "property_identifier" | "field_identifier"
+    ) && (matches!(
+        parent_kind,
+        "function_item"
+            | "function_declaration"
+            | "function_definition"
+            | "call_expression"
+            | "method_definition"
+    ) || (grandparent_kind == "call_expression"
+        && matches!(parent_kind, "field_expression" | "member_expression" | "attribute")))
+    {
+        return TokenScope::Function;
+    }
     if matches!(
         kind,
         "property_identifier" | "field_identifier" | "shorthand_property_identifier"
@@ -265,33 +472,34 @@ fn classify_node(node: Node<'_>) -> TokenScope {
         return TokenScope::Property;
     }
     if matches!(
-        parent_kind,
-        "function_item"
-            | "function_declaration"
-            | "function_definition"
-            | "call_expression"
-            | "method_definition"
-    ) && matches!(kind, "identifier" | "property_identifier")
-    {
-        return TokenScope::Function;
-    }
-    if matches!(
         kind,
         "fn" | "pub"
             | "let"
             | "mut"
+            | "ref"
+            | "move"
+            | "dyn"
             | "const"
+            | "static"
+            | "type"
+            | "unsafe"
+            | "as"
+            | "break"
+            | "continue"
             | "struct"
             | "enum"
             | "impl"
             | "trait"
             | "use"
             | "mod"
+            | "super"
+            | "crate"
             | "async"
             | "await"
             | "return"
             | "if"
             | "else"
+            | "elif"
             | "match"
             | "for"
             | "while"
@@ -299,11 +507,35 @@ fn classify_node(node: Node<'_>) -> TokenScope {
             | "in"
             | "where"
             | "export"
+            | "default"
             | "import"
             | "from"
             | "function"
+            | "interface"
+            | "extends"
+            | "implements"
+            | "readonly"
+            | "keyof"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
             | "def"
             | "class"
+            | "with"
+            | "lambda"
+            | "pass"
+            | "raise"
+            | "yield"
+            | "then"
+            | "fi"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
             | "self"
             | "Self"
     ) {
@@ -317,6 +549,25 @@ fn classify_node(node: Node<'_>) -> TokenScope {
     }
 
     TokenScope::Plain
+}
+
+/// Wraps raw source in a dynamically sized Markdown backtick fence with no info string
+/// so `gpui-base::TextView` renders a selectable `CodeBlock` safely even if `code` contains `` ``` ``.
+#[must_use]
+pub fn wrap_in_markdown_fence(code: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for b in code.bytes() {
+        if b == b'`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    let body = code.strip_suffix('\n').unwrap_or(code);
+    format!("{fence}\n{body}\n{fence}")
 }
 
 #[cfg(test)]
@@ -348,5 +599,20 @@ mod tests {
 
         let plain = hl.highlight("unknown_lang", "hello world");
         assert_eq!(plain[0].tokens[0].scope, TokenScope::Plain);
+    }
+
+    #[test]
+    fn highlight_byte_ranges_handles_cjk_and_dynamic_fences() {
+        let hl = SyntaxHighlighter::new();
+        let code = "let msg = \"你好\";\nlet n = 42;";
+        let ranges = hl.highlight_byte_ranges("rust", code);
+        assert!(ranges.iter().any(|(r, s)| *s == TokenScope::String && &code[r.clone()] == "\"你好\""));
+        assert!(ranges.iter().any(|(r, s)| *s == TokenScope::Number && &code[r.clone()] == "42"));
+        for w in ranges.windows(2) {
+            assert!(w[0].0.end <= w[1].0.start, "ranges must not overlap");
+        }
+
+        let fenced = wrap_in_markdown_fence("```rust\nlet x = 1;\n```");
+        assert!(fenced.starts_with("````\n") && fenced.ends_with("\n````"));
     }
 }

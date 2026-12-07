@@ -360,6 +360,7 @@ async fn m05_rollback_at_compaction_checkpoint_preserves_kept_recent_messages() 
                 pruned_up_to: e2,
                 pinned_constraints_hash: "h".to_owned(),
                 kept_messages: Vec::new(),
+                request_id: None,
             },
         ))
         .await

@@ -113,6 +113,28 @@ fn format_server_frame(frame: &ServerFrame) -> Option<String> {
                 Some(format!("[alert:{kind}] {message} [{}]", options.join(" | ")))
             }
         }
+        ServerFrame::StatusUpdate { status_snapshot } => Some(format!(
+            "[status={:?} seq={} active_ctx_est={:?}]",
+            status_snapshot.status,
+            status_snapshot.current_seq,
+            status_snapshot.active_context_tokens_est
+        )),
+        ServerFrame::CompactResult(out) => {
+            if out.compacted {
+                Some(format!(
+                    "[compact{} {} -> {} msgs, checkpoint={}]",
+                    if out.idempotent_replay { " (replay)" } else { "" },
+                    out.before_messages,
+                    out.after_messages,
+                    out.checkpoint_event_id.as_deref().unwrap_or("<none>")
+                ))
+            } else {
+                Some(format!(
+                    "[compact noop] {}",
+                    out.reason.as_deref().unwrap_or("Nothing to compact.")
+                ))
+            }
+        }
         ServerFrame::Error { code, message } => Some(format!("[error:{code}] {message}")),
         ServerFrame::Pong { .. } => None,
     }
@@ -189,6 +211,17 @@ async fn handle_attach_line(
                 })
                 .await?;
         }
+        return Ok(false);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/compact") {
+        let target_tokens = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        session
+            .send(&ClientFrame::Compact {
+                target_tokens,
+                keep_recent: None,
+                request_id: None,
+            })
+            .await?;
         return Ok(false);
     }
     if let Some(after_at) = trimmed.strip_prefix('@')

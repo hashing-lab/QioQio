@@ -1,8 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex};
+use gpui_kit::component::{Icon, TitleBar, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -10,9 +9,10 @@ use gpui_kit::{
 };
 
 use crate::domain::RightDockTab;
-use crate::i18n::{UiText, t};
+use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::T3Palette;
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 use crate::ui::motion;
 use crate::ui::rail::brand_logo_path;
 use crate::ui::sidebar::project_folder_icon;
@@ -31,21 +31,22 @@ pub fn render_chat_header(
     let locale = store.active_locale();
     let primary_mode = store.primary_mode;
     let sidebar_open = store.sidebar_open;
-    let can_back = store.can_navigate_back();
+    let has_page_back = !store.page_nav_stack.is_empty();
+    let can_back = store.can_navigate_back() || has_page_back;
     let can_fwd = store.can_navigate_forward();
     let unified_top = use_unified_top_titlebar();
     let viewport_w = f32::from(window.viewport_size().width);
     let left_chrome_w = if unified_top {
         0.0
-    } else if primary_mode == PrimaryMode::Workspace && sidebar_open {
-        252.0
+    } else if sidebar_open {
+        264.0
     } else {
         0.0
     };
     let window_controls_reserve = if cfg!(target_os = "macos") {
         if window.is_fullscreen() { 24.0 } else { 88.0 }
     } else {
-        164.0
+        112.0
     };
     let bar_max_w = (viewport_w - left_chrome_w - window_controls_reserve).max(260.0);
     let mod_key = if cfg!(target_os = "macos") {
@@ -54,9 +55,15 @@ pub fn render_chat_header(
         "Ctrl+"
     };
     let sb_toggle_tip = if sidebar_open {
-        format!("Hide Sidebar ({mod_key}B)")
+        match locale {
+            Locale::EnUs => format!("Hide Sidebar ({mod_key}B)"),
+            Locale::ZhCn => format!("隐藏侧边栏 ({mod_key}B)"),
+        }
     } else {
-        format!("Show Sidebar ({mod_key}B)")
+        match locale {
+            Locale::EnUs => format!("Show Sidebar ({mod_key}B)"),
+            Locale::ZhCn => format!("显示侧边栏 ({mod_key}B)"),
+        }
     };
     let files_tip = t(locale, UiText::HeaderFiles);
     let diff_tip = format!("{} ({mod_key}D)", t(locale, UiText::HeaderDiff));
@@ -84,14 +91,22 @@ pub fn render_chat_header(
         .map(|th| {
             (
                 th.title.clone(),
-                th.workspace_strategy.short_badge(),
+                th.workspace_strategy.short_badge_for(locale),
                 th.diff_added,
                 th.diff_removed,
             )
         })
-        .unwrap_or_else(|| ("New thread".to_string(), "local".to_string(), 0, 0));
+        .unwrap_or_else(|| {
+            (
+                t(locale, UiText::HeaderNewThread).to_owned(),
+                tr(locale, "local", "本地").to_owned(),
+                0,
+                0,
+            )
+        });
 
     let st_sb = app_state.clone();
+    let st_page_back = app_state.clone();
     let st_back = app_state.clone();
     let st_fwd = app_state.clone();
     let st_new_in_proj = app_state.clone();
@@ -103,13 +118,13 @@ pub fn render_chat_header(
     let logo_path = brand_logo_path();
 
     TitleBar::new()
-        .h(px(44.0))
+        .h(px(48.0))
         .w_full()
         .min_w_0()
         .overflow_hidden()
         .bg(palette.bg_titlebar)
         .when(
-            !unified_top && primary_mode == PrimaryMode::Workspace && sidebar_open,
+            !unified_top && sidebar_open,
             |this| this.rounded_tl(px(0.0)),
         )
         .border_b_1()
@@ -239,24 +254,65 @@ pub fn render_chat_header(
                             )
                         })
                         .when(
-                            !unified_top && primary_mode == PrimaryMode::Workspace && !sidebar_open,
+                            !unified_top && !sidebar_open,
                             |this| {
                                 let st_sb_open = app_state.clone();
                                 this.child(
-                                    Button::new("hdr-open-sb")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::PanelLeftOpen))
-                                        .tooltip(sb_toggle_tip.clone())
-                                        .on_click(move |_, _, cx| {
-                                            st_sb_open.update(cx, |s, cx| {
-                                                s.store.sidebar_open = true;
-                                                cx.notify();
-                                            });
-                                        }),
+                                    icon_button(
+                                        "hdr-open-sb",
+                                        LucideIcon::PanelLeftOpen,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .tooltip(sb_toggle_tip.clone())
+                                    .on_click(move |_, _, cx| {
+                                        st_sb_open.update(cx, |s, cx| {
+                                            s.store.sidebar_open = true;
+                                            cx.notify();
+                                        });
+                                    }),
                                 )
                             },
                         )
+                        .when(has_page_back, |this| {
+                            let st_pb = st_page_back.clone();
+                            let back_tip = if cfg!(target_os = "macos") {
+                                tr(locale, "Back (⌘[ / Alt+←)", "返回上一页 (⌘[ / Alt+←)")
+                            } else {
+                                tr(locale, "Back (Alt+←)", "返回上一页 (Alt+←)")
+                            };
+                            this.child(
+                                action_button(
+                                    "hdr-page-back",
+                                    t(locale, UiText::ActionBack),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::ArrowLeft))
+                                .tooltip(back_tip)
+                                .on_click(move |_, _, cx| {
+                                    st_pb.update(cx, |s, cx| {
+                                        let leaving_resources =
+                                            s.store.primary_mode == PrimaryMode::Resources;
+                                        s.store.navigate_page_back();
+                                        if leaving_resources
+                                            && s.store.http_client.gateway_config().is_some()
+                                        {
+                                            s.refresh_gateway_providers(cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(1.0))
+                                    .h(px(14.0))
+                                    .bg(palette.border_subtle),
+                            )
+                        })
                         .when(primary_mode == PrimaryMode::Workspace, |this| {
                             this.child(
                                 h_flex()
@@ -281,6 +337,9 @@ pub fn render_chat_header(
                                     .child(project_folder_icon(false, palette))
                                     .child(
                                         div()
+                                            .when(bar_max_w < 680.0, |d| {
+                                                d.max_w(px(136.0)).truncate()
+                                            })
                                             .text_size(palette.fonts.sm)
                                             .text_color(palette.text_muted)
                                             .child(project_name.clone()),
@@ -296,7 +355,7 @@ pub fn render_chat_header(
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(72.0))
                                     .text_size(palette.fonts.sm)
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
@@ -313,7 +372,6 @@ pub fn render_chat_header(
                                     .gap_1()
                                     .items_center()
                                     .rounded_sm()
-                                    .bg(palette.bg_surface)
                                     .hover(|s| s.bg(palette.bg_row_hover))
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
@@ -331,6 +389,9 @@ pub fn render_chat_header(
                                     )
                                     .child(
                                         div()
+                                            .when(bar_max_w < 680.0, |d| {
+                                                d.max_w(px(116.0)).truncate()
+                                            })
                                             .text_size(palette.fonts.micro)
                                             .text_color(palette.text_muted)
                                             .child(branch_label),

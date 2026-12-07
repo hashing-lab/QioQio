@@ -2,7 +2,6 @@ use std::collections::HashSet;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -14,12 +13,15 @@ use gpui_kit::{
 };
 
 use crate::domain::ToastLevel;
-use crate::i18n::{Locale, UiText, t};
+use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::env_check::{DetectedCredentialKind, DetectedLocalCredential};
 use crate::infra::http_client::{CreateGatewayProviderRequest, UpdateGatewayProviderRequest};
 use crate::state::{AppState, DeleteConfirmTarget, ProviderModalTab};
 use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
+use crate::ui::controls::{
+    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
+};
 use crate::ui::motion;
 
 /// Mandatory hover tooltip for all vendor-prohibited / abuse-blocked proxy entries.
@@ -33,6 +35,16 @@ pub struct ProviderTemplate {
     pub protocol: &'static str,
     pub local: bool,
     pub abuse_blocked: bool,
+}
+
+impl ProviderTemplate {
+    pub fn label_for(&self, locale: Locale) -> &'static str {
+        match (self.id, locale) {
+            ("custom-provider", Locale::ZhCn) => "自定义",
+            ("antigravity-reverse-proxy", Locale::ZhCn) => "Antigravity（反代）",
+            _ => self.label,
+        }
+    }
 }
 
 pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
@@ -358,19 +370,21 @@ pub fn render_provider_modal(
                                     ),
                             )
                             .child(
-                                Button::new("add-prov-close-x")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::X))
-                                    .on_click(move |_, _, cx| {
-                                        st_close_x.update(cx, |s, cx| {
-                                            s.store.add_provider_open = false;
-                                            s.store.editing_provider_id = None;
-                                            s.store.add_provider_error = None;
-                                            s.store.provider_modal_test_result = None;
-                                            cx.notify();
-                                        });
-                                    }),
+                                icon_button(
+                                    "add-prov-close-x",
+                                    LucideIcon::X,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_close_x.update(cx, |s, cx| {
+                                        s.store.add_provider_open = false;
+                                        s.store.editing_provider_id = None;
+                                        s.store.add_provider_error = None;
+                                        s.store.provider_modal_test_result = None;
+                                        cx.notify();
+                                    });
+                                }),
                             ),
                     )
                     // Segmented Tab Switcher (API Key | Local Server | OAuth Login)
@@ -416,7 +430,7 @@ pub fn render_provider_modal(
                             // Tab 1 & Edit Mode: Brand Template Grid + Name + URL + Protocol + API Key
                             .when(active_tab == ProviderModalTab::ApiKey || is_editing, |body| {
                                 let protocols: &[(&str, &str)] = &[
-                                    ("openai-compat", "OpenAI Compat"),
+                                    ("openai-compat", tr(locale, "OpenAI Compat", "OpenAI 兼容")),
                                     ("anthropic", "Anthropic"),
                                     ("gemini", "Gemini"),
                                 ];
@@ -462,7 +476,7 @@ pub fn render_provider_modal(
                                                                 palette.icon(13.0),
                                                                 palette,
                                                             ))
-                                                            .child(tpl_item.label)
+                                                            .child(tpl_item.label_for(locale))
                                                             .test_support()
                                                             .into_any_element();
                                                     }
@@ -526,7 +540,7 @@ pub fn render_provider_modal(
                                                             palette.icon(13.0),
                                                             palette,
                                                         ))
-                                                        .child(tpl_item.label)
+                                                        .child(tpl_item.label_for(locale))
                                                         .when(already_cfg, |chip| {
                                                             chip.child(
                                                                 div()
@@ -572,27 +586,41 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_secondary)
                                                 .child(t(locale, UiText::ProvidersProtocol)),
                                         )
-                                        .child(h_flex().gap_1p5().children(protocols.iter().map(
-                                            |(proto_val, proto_lbl)| {
-                                                let is_sel = current_proto == *proto_val;
-                                                let st_p = app_state.clone();
-                                                let pv = (*proto_val).to_owned();
-                                                Button::new(ElementId::Name(
-                                                    format!("add-prov-proto-{proto_val}").into(),
-                                                ))
-                                                .outline()
-                                                .xsmall()
-                                                .when(is_sel, |b| b.bg(palette.bg_row_active))
-                                                .label(*proto_lbl)
-                                                .on_click(move |_, _, cx| {
-                                                    let next = pv.clone();
-                                                    st_p.update(cx, |s, cx| {
-                                                        s.store.add_provider_protocol = next;
-                                                        cx.notify();
-                                                    });
-                                                })
-                                            },
-                                        ))),
+                                        .child({
+                                            let selected_idx = protocols
+                                                .iter()
+                                                .position(|(pv, _)| *pv == current_proto)
+                                                .unwrap_or(0);
+                                            let st_p = app_state.clone();
+                                            let proto_vals: Vec<&'static str> =
+                                                protocols.iter().map(|(pv, _)| *pv).collect();
+                                            segmented_control(
+                                                "add-prov-proto-seg",
+                                                protocols
+                                                    .iter()
+                                                    .map(|(proto_val, proto_lbl)| SegmentedOption {
+                                                        id: ElementId::Name(
+                                                            format!("add-prov-proto-{proto_val}")
+                                                                .into(),
+                                                        ),
+                                                        label: (*proto_lbl).into(),
+                                                        icon: None,
+                                                    })
+                                                    .collect(),
+                                                selected_idx,
+                                                ControlSize::Compact,
+                                                palette,
+                                                move |idx, _, cx| {
+                                                    if let Some(&pv) = proto_vals.get(idx) {
+                                                        st_p.update(cx, |s, cx| {
+                                                            s.store.add_provider_protocol =
+                                                                pv.to_owned();
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                },
+                                            )
+                                        }),
                                 )
                                 .child(
                                     v_flex()
@@ -623,7 +651,11 @@ pub fn render_provider_modal(
                                 let local_presets = [
                                     ("local-ollama", "Ollama", "http://127.0.0.1:11434/v1"),
                                     ("local-lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
-                                    ("local-vllm", "vLLM Local", "http://127.0.0.1:8000/v1"),
+                                    (
+                                        "local-vllm",
+                                        tr(locale, "vLLM Local", "本地 vLLM"),
+                                        "http://127.0.0.1:8000/v1",
+                                    ),
                                 ];
                                 body.child(
                                     h_flex().gap_2().flex_wrap().children(
@@ -631,20 +663,25 @@ pub fn render_provider_modal(
                                             let n_in = provider_name.clone();
                                             let u_in = provider_url.clone();
                                             let st_l = app_state.clone();
-                                            Button::new(ElementId::Name(format!("add-prov-local-{pid}").into()))
-                                                .outline()
-                                                .xsmall()
-                                                .label(format!("{label} · {url}"))
-                                                .on_click(move |_, window, cx| {
-                                                    n_in.update(cx, |i, cx| i.set_value(label, window, cx));
-                                                    u_in.update(cx, |i, cx| i.set_value(url, window, cx));
-                                                    st_l.update(cx, |s, cx| {
-                                                        s.store.add_provider_protocol =
-                                                            "openai-compat".to_owned();
-                                                        s.store.provider_modal_test_result = None;
-                                                        cx.notify();
-                                                    });
-                                                })
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!("add-prov-local-{pid}").into(),
+                                                ),
+                                                format!("{label} · {url}"),
+                                                ControlTone::Secondary,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                n_in.update(cx, |i, cx| i.set_value(label, window, cx));
+                                                u_in.update(cx, |i, cx| i.set_value(url, window, cx));
+                                                st_l.update(cx, |s, cx| {
+                                                    s.store.add_provider_protocol =
+                                                        "openai-compat".to_owned();
+                                                    s.store.provider_modal_test_result = None;
+                                                    cx.notify();
+                                                });
+                                            })
                                         }),
                                     ),
                                 )
@@ -702,52 +739,64 @@ pub fn render_provider_modal(
                                                     v_flex()
                                                         .gap_2()
                                                         .child(
-                                                            Button::new("modal-oauth-codex-device")
-                                                                .outline()
-                                                                .small()
-                                                                .label(t(locale, UiText::ProvidersOAuthCodexDevice))
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_codex_dev.update(cx, |s, cx| {
-                                                                        s.start_oauth_login(
-                                                                            "openai_chatgpt",
-                                                                            "Codex / ChatGPT OAuth",
-                                                                            "device_auth",
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }),
+                                                            action_button(
+                                                                "modal-oauth-codex-device",
+                                                                t(locale, UiText::ProvidersOAuthCodexDevice),
+                                                                ControlTone::Secondary,
+                                                                ControlSize::Default,
+                                                                palette,
+                                                            )
+                                                            .w_full()
+                                                            .on_click(move |_, _, cx| {
+                                                                st_codex_dev.update(cx, |s, cx| {
+                                                                    s.start_oauth_login(
+                                                                        "openai_chatgpt",
+                                                                        "Codex / ChatGPT OAuth",
+                                                                        "device_auth",
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
                                                         )
                                                         .child(
-                                                            Button::new("modal-oauth-codex-pkce")
-                                                                .outline()
-                                                                .small()
-                                                                .label(t(locale, UiText::ProvidersOAuthCodexBrowser))
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_codex_pkce.update(cx, |s, cx| {
-                                                                        s.start_oauth_login(
-                                                                            "openai_chatgpt",
-                                                                            "Codex / ChatGPT OAuth",
-                                                                            "oauth_pkce",
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }),
+                                                            action_button(
+                                                                "modal-oauth-codex-pkce",
+                                                                t(locale, UiText::ProvidersOAuthCodexBrowser),
+                                                                ControlTone::Secondary,
+                                                                ControlSize::Default,
+                                                                palette,
+                                                            )
+                                                            .w_full()
+                                                            .on_click(move |_, _, cx| {
+                                                                st_codex_pkce.update(cx, |s, cx| {
+                                                                    s.start_oauth_login(
+                                                                        "openai_chatgpt",
+                                                                        "Codex / ChatGPT OAuth",
+                                                                        "oauth_pkce",
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
                                                         )
                                                         .child(
-                                                            Button::new("modal-oauth-claude-pkce")
-                                                                .outline()
-                                                                .small()
-                                                                .label(t(locale, UiText::ProvidersOAuthClaude))
-                                                                .on_click(move |_, _, cx| {
-                                                                    st_claude_pkce.update(cx, |s, cx| {
-                                                                        s.start_oauth_login(
-                                                                            "claude_oauth",
-                                                                            "Claude Code OAuth",
-                                                                            "oauth_pkce",
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }),
+                                                            action_button(
+                                                                "modal-oauth-claude-pkce",
+                                                                t(locale, UiText::ProvidersOAuthClaude),
+                                                                ControlTone::Secondary,
+                                                                ControlSize::Default,
+                                                                palette,
+                                                            )
+                                                            .w_full()
+                                                            .on_click(move |_, _, cx| {
+                                                                st_claude_pkce.update(cx, |s, cx| {
+                                                                    s.start_oauth_login(
+                                                                        "claude_oauth",
+                                                                        "Claude Code OAuth",
+                                                                        "oauth_pkce",
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
                                                         ),
                                                 )
                                         })
@@ -796,16 +845,19 @@ pub fn render_provider_modal(
                                                                     ),
                                                             )
                                                             .child(
-                                                                Button::new("res-oauth-cancel")
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .label(t(locale, UiText::ProvidersCancel))
-                                                                    .on_click(move |_, _, cx| {
-                                                                        st_oauth_cancel.update(cx, |s, cx| {
-                                                                            s.store.pending_oauth_flow = None;
-                                                                            cx.notify();
-                                                                        });
-                                                                    }),
+                                                                action_button(
+                                                                    "res-oauth-cancel",
+                                                                    t(locale, UiText::ProvidersCancel),
+                                                                    ControlTone::Ghost,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_oauth_cancel.update(cx, |s, cx| {
+                                                                        s.store.pending_oauth_flow = None;
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
                                                             ),
                                                     )
                                                     .when_some(flow.user_code.clone(), |p, code| {
@@ -817,7 +869,11 @@ pub fn render_provider_modal(
                                                                     div()
                                                                         .text_size(palette.fonts.xs)
                                                                         .text_color(palette.text_secondary)
-                                                                        .child("Step 1 · Device Code:"),
+                                                                        .child(tr(
+                                                                            locale,
+                                                                            "Step 1 · Device Code:",
+                                                                            "第 1 步 · 设备码:",
+                                                                        )),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -847,25 +903,32 @@ pub fn render_provider_modal(
                                                                         .child(url),
                                                                 )
                                                                 .child(
-                                                                    Button::new("res-oauth-copy-url")
-                                                                        .outline()
-                                                                        .xsmall()
-                                                                        .label(t(locale, UiText::ProvidersOAuthCopyUrl))
-                                                                        .on_click(move |_, _, cx| {
-                                                                            cx.write_to_clipboard(
-                                                                                ClipboardItem::new_string(
-                                                                                    copy_url_val.clone(),
-                                                                                ),
-                                                                            );
-                                                                            st_oauth_copy.update(cx, |s, cx| {
-                                                                                s.store.push_toast(
-                                                                                    ToastLevel::Info,
+                                                                    action_button(
+                                                                        "res-oauth-copy-url",
+                                                                        t(locale, UiText::ProvidersOAuthCopyUrl),
+                                                                        ControlTone::Secondary,
+                                                                        ControlSize::Compact,
+                                                                        palette,
+                                                                    )
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                copy_url_val.clone(),
+                                                                            ),
+                                                                        );
+                                                                        st_oauth_copy.update(cx, |s, cx| {
+                                                                            s.store.push_toast(
+                                                                                ToastLevel::Info,
+                                                                                tr(
+                                                                                    locale,
                                                                                     "Copied OAuth URL to clipboard",
-                                                                                    None,
-                                                                                );
-                                                                                cx.notify();
-                                                                            });
-                                                                        }),
+                                                                                    "已复制 OAuth 链接到剪贴板",
+                                                                                ),
+                                                                                None,
+                                                                            );
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
                                                                 ),
                                                         )
                                                     })
@@ -882,26 +945,29 @@ pub fn render_provider_modal(
                                                     })
                                                     .child(
                                                         h_flex().justify_end().child(
-                                                            Button::new("res-oauth-complete")
-                                                                .primary()
-                                                                .small()
-                                                                .disabled(flow.busy)
-                                                                .label(if flow.busy {
+                                                            action_button(
+                                                                "res-oauth-complete",
+                                                                if flow.busy {
                                                                     t(locale, UiText::ProvidersOAuthCompleting)
                                                                 } else if is_device {
                                                                     t(locale, UiText::ProvidersOAuthPollDevice)
                                                                 } else {
                                                                     t(locale, UiText::ProvidersOAuthComplete)
-                                                                })
-                                                                .on_click(move |_, _, cx| {
-                                                                    let raw = oauth_in_sub
-                                                                        .read(cx)
-                                                                        .value()
-                                                                        .to_string();
-                                                                    st_oauth_complete.update(cx, |s, cx| {
-                                                                        s.complete_oauth_login(raw, cx);
-                                                                    });
-                                                                }),
+                                                                },
+                                                                ControlTone::Primary,
+                                                                ControlSize::Default,
+                                                                palette,
+                                                            )
+                                                            .disabled(flow.busy)
+                                                            .on_click(move |_, _, cx| {
+                                                                let raw = oauth_in_sub
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_string();
+                                                                st_oauth_complete.update(cx, |s, cx| {
+                                                                    s.complete_oauth_login(raw, cx);
+                                                                });
+                                                            }),
                                                         ),
                                                     )
                                                     .test_support(),
@@ -995,11 +1061,9 @@ pub fn render_provider_modal(
                                         || active_tab == ProviderModalTab::LocalServer,
                                     |slot| {
                                         slot.child(
-                                            Button::new("add-prov-test")
-                                                .outline()
-                                                .small()
-                                                .disabled(testing)
-                                                .label(if testing {
+                                            action_button(
+                                                "add-prov-test",
+                                                if testing {
                                                     t(locale, UiText::ModalTesting)
                                                 } else if active_tab
                                                     == ProviderModalTab::LocalServer
@@ -1007,17 +1071,22 @@ pub fn render_provider_modal(
                                                     t(locale, UiText::ModalProbeLocal)
                                                 } else {
                                                     t(locale, UiText::ModalTestConnection)
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    let url_val =
-                                                        url_for_test.read(cx).value().to_string();
-                                                    let eid = edit_id_for_test.clone();
-                                                    st_test.update(cx, |s, cx| {
-                                                        s.probe_provider_modal_connection(
-                                                            eid, url_val, cx,
-                                                        );
-                                                    });
-                                                }),
+                                                },
+                                                ControlTone::Secondary,
+                                                ControlSize::Default,
+                                                palette,
+                                            )
+                                            .disabled(testing)
+                                            .on_click(move |_, _, cx| {
+                                                let url_val =
+                                                    url_for_test.read(cx).value().to_string();
+                                                let eid = edit_id_for_test.clone();
+                                                st_test.update(cx, |s, cx| {
+                                                    s.probe_provider_modal_connection(
+                                                        eid, url_val, cx,
+                                                    );
+                                                });
+                                            }),
                                         )
                                     },
                                 ),
@@ -1027,35 +1096,41 @@ pub fn render_provider_modal(
                                     .gap_2()
                                     .items_center()
                                     .child(
-                                        Button::new("add-prov-cancel")
-                                            .ghost()
-                                            .small()
-                                            .disabled(submitting)
-                                            .label(t(locale, UiText::ProvidersCancel))
-                                            .on_click(move |_, _, cx| {
-                                                st_cancel.update(cx, |s, cx| {
-                                                    s.store.add_provider_open = false;
-                                                    s.store.editing_provider_id = None;
-                                                    s.store.add_provider_error = None;
-                                                    s.store.provider_modal_test_result = None;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        action_button(
+                                            "add-prov-cancel",
+                                            t(locale, UiText::ProvidersCancel),
+                                            ControlTone::Ghost,
+                                            ControlSize::Default,
+                                            palette,
+                                        )
+                                        .disabled(submitting)
+                                        .on_click(move |_, _, cx| {
+                                            st_cancel.update(cx, |s, cx| {
+                                                s.store.add_provider_open = false;
+                                                s.store.editing_provider_id = None;
+                                                s.store.add_provider_error = None;
+                                                s.store.provider_modal_test_result = None;
+                                                cx.notify();
+                                            });
+                                        }),
                                     )
                                     .when(
                                         is_editing || active_tab != ProviderModalTab::OAuth,
                                         |right| {
                                             right.child(
-                                                Button::new("add-prov-submit")
-                                                    .primary()
-                                                    .small()
-                                                    .disabled(submitting)
-                                                    .label(if submitting {
+                                                action_button(
+                                                    "add-prov-submit",
+                                                    if submitting {
                                                         t(locale, UiText::ProvidersSaving)
                                                     } else {
                                                         t(locale, UiText::ProvidersCreateAndSave)
-                                                    })
-                                                    .on_click(move |_, window, cx| {
+                                                    },
+                                                    ControlTone::Primary,
+                                                    ControlSize::Default,
+                                                    palette,
+                                                )
+                                                .disabled(submitting)
+                                                .on_click(move |_, window, cx| {
                                                         let raw_name = name_for_sub
                                                             .read(cx)
                                                             .value()
@@ -1083,8 +1158,12 @@ pub fn render_provider_modal(
                                                         {
                                                             st_submit.update(cx, |s, cx| {
                                                                 s.store.add_provider_error = Some(
-                                                                    "Please enter a valid API Base URL starting with http:// or https://"
-                                                                        .to_owned(),
+                                                                    tr(
+                                                                        locale,
+                                                                        "Please enter a valid API Base URL starting with http:// or https://",
+                                                                        "请输入以 http:// 或 https:// 开头的有效 API Base URL",
+                                                                    )
+                                                                    .to_owned(),
                                                                 );
                                                                 cx.notify();
                                                             });
@@ -1252,33 +1331,38 @@ pub fn render_credential_scan_modal(
                                     .items_center()
                                     .gap_1p5()
                                     .child(
-                                        Button::new("cred-modal-rescan")
-                                            .outline()
-                                            .xsmall()
-                                            .disabled(scanning)
-                                            .icon(Icon::new(LucideIcon::RefreshCw))
-                                            .label(if scanning {
+                                        action_button(
+                                            "cred-modal-rescan",
+                                            if scanning {
                                                 t(locale, UiText::ProvidersScanning)
                                             } else {
                                                 t(locale, UiText::ProvidersRefresh)
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                st_rescan.update(cx, |s, cx| {
-                                                    s.scan_local_credentials(cx);
-                                                });
-                                            }),
+                                            },
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .disabled(scanning)
+                                        .icon(Icon::new(LucideIcon::RefreshCw))
+                                        .on_click(move |_, _, cx| {
+                                            st_rescan.update(cx, |s, cx| {
+                                                s.scan_local_credentials(cx);
+                                            });
+                                        }),
                                     )
                                     .child(
-                                        Button::new("cred-modal-close-x")
-                                            .ghost()
-                                            .small()
-                                            .icon(Icon::new(LucideIcon::X))
-                                            .on_click(move |_, _, cx| {
-                                                st_close_x.update(cx, |s, cx| {
-                                                    s.store.credential_scan_modal_open = false;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        icon_button(
+                                            "cred-modal-close-x",
+                                            LucideIcon::X,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_close_x.update(cx, |s, cx| {
+                                                s.store.credential_scan_modal_open = false;
+                                                cx.notify();
+                                            });
+                                        }),
                                     ),
                             ),
                     )
@@ -1340,38 +1424,51 @@ pub fn render_credential_scan_modal(
                                 div()
                                     .text_size(palette.fonts.micro)
                                     .text_color(palette.text_muted)
-                                    .child(format!("{unimported_count} pending import")),
+                                    .child(match locale {
+                                        Locale::ZhCn => {
+                                            format!("{unimported_count} 项待导入")
+                                        }
+                                        Locale::EnUs => {
+                                            format!("{unimported_count} pending import")
+                                        }
+                                    }),
                             )
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .items_center()
                                     .child(
-                                        Button::new("cred-modal-close")
-                                            .ghost()
-                                            .small()
-                                            .label(t(locale, UiText::ModalClose))
-                                            .on_click(move |_, _, cx| {
-                                                st_close_btn.update(cx, |s, cx| {
-                                                    s.store.credential_scan_modal_open = false;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        action_button(
+                                            "cred-modal-close",
+                                            t(locale, UiText::ModalClose),
+                                            ControlTone::Ghost,
+                                            ControlSize::Default,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_close_btn.update(cx, |s, cx| {
+                                                s.store.credential_scan_modal_open = false;
+                                                cx.notify();
+                                            });
+                                        }),
                                     )
                                     .when(unimported_count > 1, |row| {
                                         row.child(
-                                            Button::new("res-import-all-creds")
-                                                .primary()
-                                                .small()
-                                                .label(format!(
+                                            action_button(
+                                                "res-import-all-creds",
+                                                format!(
                                                     "{} ({unimported_count})",
                                                     t(locale, UiText::ProvidersImportAll)
-                                                ))
-                                                .on_click(move |_, _, cx| {
-                                                    st_import_all.update(cx, |s, cx| {
-                                                        s.import_all_detected_credentials(cx);
-                                                    });
-                                                }),
+                                                ),
+                                                ControlTone::Primary,
+                                                ControlSize::Default,
+                                                palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                st_import_all.update(cx, |s, cx| {
+                                                    s.import_all_detected_credentials(cx);
+                                                });
+                                            }),
                                         )
                                     }),
                             ),
@@ -1455,7 +1552,7 @@ fn render_detected_credential_row(
                                                 palette.text_secondary
                                             },
                                         )
-                                        .child(cred.kind.badge_label()),
+                                        .child(cred.kind.badge_label_for(locale)),
                                 )
                                 .child(
                                     div()
@@ -1492,21 +1589,22 @@ fn render_detected_credential_row(
                 )
                 .into_any_element()
         } else {
-            Button::new(ElementId::Name(
-                format!("res-import-cred-{}", cred.provider_id).into(),
-            ))
-            .outline()
-            .xsmall()
+            action_button(
+                ElementId::Name(format!("res-import-cred-{}", cred.provider_id).into()),
+                if is_busy {
+                    t(locale, UiText::ProvidersImporting)
+                } else if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                    t(locale, UiText::ProvidersImportOAuth)
+                } else if cred.local {
+                    t(locale, UiText::ProvidersConnectLocal)
+                } else {
+                    t(locale, UiText::ProvidersImportKeychain)
+                },
+                ControlTone::Secondary,
+                ControlSize::Compact,
+                palette,
+            )
             .disabled(is_busy)
-            .label(if is_busy {
-                t(locale, UiText::ProvidersImporting)
-            } else if cred.kind == DetectedCredentialKind::OAuthSubscription {
-                t(locale, UiText::ProvidersImportOAuth)
-            } else if cred.local {
-                t(locale, UiText::ProvidersConnectLocal)
-            } else {
-                t(locale, UiText::ProvidersImportKeychain)
-            })
             .on_click(move |_, _, cx| {
                 let c = cred_clone.clone();
                 st_imp.update(cx, |s, cx| {
@@ -1528,19 +1626,39 @@ pub fn render_delete_confirm_modal(
     let (subject, detail) = match target {
         DeleteConfirmTarget::Provider { id, name } => (
             name.clone(),
-            format!("Delete provider '{id}' and remove its stored Keychain API key?"),
+            match locale {
+                Locale::ZhCn => {
+                    format!("删除供应商 '{id}' 并移除保存在系统密钥链中的 API Key？")
+                }
+                Locale::EnUs => {
+                    format!("Delete provider '{id}' and remove its stored Keychain API key?")
+                }
+            },
         ),
         DeleteConfirmTarget::Subscription { id, label } => (
             label.clone(),
-            format!("Remove OAuth subscription account '{id}' from qioqiod?"),
+            match locale {
+                Locale::ZhCn => format!("从 qioqiod 移除 OAuth 订阅账号 '{id}'？"),
+                Locale::EnUs => format!("Remove OAuth subscription account '{id}' from qioqiod?"),
+            },
         ),
         DeleteConfirmTarget::ResetConfig => (
-            "Desktop Config".to_owned(),
-            "Reset Desktop UI preferences back to defaults?".to_owned(),
+            tr(locale, "Desktop Config", "桌面端配置").to_owned(),
+            tr(
+                locale,
+                "Reset Desktop UI preferences back to defaults?",
+                "确定将桌面端界面偏好重置为默认值吗？",
+            )
+            .to_owned(),
         ),
         DeleteConfirmTarget::RestoreProxy => (
-            "System Proxy".to_owned(),
-            "Run emergency system proxy restore now?".to_owned(),
+            tr(locale, "System Proxy", "系统代理").to_owned(),
+            tr(
+                locale,
+                "Run emergency system proxy restore now?",
+                "立即执行系统代理紧急恢复吗？",
+            )
+            .to_owned(),
         ),
     };
     let target_ok = target.clone();
@@ -1615,23 +1733,29 @@ pub fn render_delete_confirm_modal(
                             .border_t_1()
                             .border_color(palette.border_subtle)
                             .child(
-                                Button::new("delete-confirm-cancel")
-                                    .ghost()
-                                    .small()
-                                    .label(t(locale, UiText::ProvidersCancel))
-                                    .on_click(move |_, _, cx| {
-                                        st_cancel.update(cx, |s, cx| {
-                                            s.store.delete_confirm_modal = None;
-                                            cx.notify();
-                                        });
-                                    }),
+                                action_button(
+                                    "delete-confirm-cancel",
+                                    t(locale, UiText::ProvidersCancel),
+                                    ControlTone::Ghost,
+                                    ControlSize::Default,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_cancel.update(cx, |s, cx| {
+                                        s.store.delete_confirm_modal = None;
+                                        cx.notify();
+                                    });
+                                }),
                             )
                             .child(
-                                Button::new("delete-confirm-ok")
-                                    .danger()
-                                    .small()
-                                    .label(t(locale, UiText::ModalDeleteConfirm))
-                                    .on_click(move |_, _, cx| {
+                                action_button(
+                                    "delete-confirm-ok",
+                                    t(locale, UiText::ModalDeleteConfirm),
+                                    ControlTone::Danger,
+                                    ControlSize::Default,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
                                         let tgt = target_ok.clone();
                                         st_ok.update(cx, |s, cx| {
                                             s.store.delete_confirm_modal = None;
@@ -1647,7 +1771,11 @@ pub fn render_delete_confirm_modal(
                                                     s.store.save_config();
                                                     s.store.push_toast(
                                                         ToastLevel::Info,
-                                                        "Desktop preferences reset",
+                                                        tr(
+                                                            locale,
+                                                            "Desktop preferences reset",
+                                                            "桌面端偏好已重置",
+                                                        ),
                                                         None,
                                                     );
                                                 }

@@ -947,7 +947,7 @@ fn is_significant_identifier(tok: &str) -> bool {
     if tok.contains('-') && tok.chars().any(|c| c.is_ascii_uppercase()) {
         return true;
     }
-    let upper_count = tok.chars().filter(|c| c.is_ascii_uppercase()).count();
+    let upper_count = tok.chars().filter(char::is_ascii_uppercase).count();
     let has_lower = tok.chars().any(|c| c.is_ascii_lowercase());
     let all_upper_or_digit = tok
         .chars()

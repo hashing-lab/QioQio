@@ -1,0 +1,317 @@
+use gpui_kit::Focusable as _;
+
+use super::*;
+use crate::domain::{ContextUsageSource, ContextUsageView};
+use crate::state::{CompactionSupport, SessionCompactionCapability};
+
+fn format_token_count(tok: u64) -> String {
+    if tok >= 1_000 {
+        format!("{:.1}k", tok as f64 / 1000.0)
+    } else {
+        tok.to_string()
+    }
+}
+
+/// Circular ring indicator for context window utilization, with concise read-only hover
+/// Tooltip and interactive click Popover showing truthful actual/estimated/unknown token usage
+/// and session-scoped context compaction capability.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_context_ring_popover(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    is_open: bool,
+    usage: ContextUsageView,
+    compaction: SessionCompactionCapability,
+    locale: Locale,
+    palette: T3Palette,
+) -> Popover {
+    let pct_val = usage.percent.unwrap_or(0);
+    let ring_color = if usage.percent.is_none() {
+        palette.text_muted
+    } else if pct_val >= 90 {
+        palette.danger
+    } else if pct_val >= 70 {
+        palette.warning
+    } else if pct_val > 0 {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    let app_action = app_state.clone();
+    let app_toggle = app_state.clone();
+    let composer_on_close = composer_input.clone();
+
+    let ring_pct = (pct_val as f32).clamp(0.0, 100.0);
+    let primary_tokens = usage.active_context_est_tokens.or(usage.last_input_tokens);
+    let pct_label = match usage.percent {
+        Some(p) => format!("{p}%"),
+        None => tr(locale, "Unknown", "未知").to_owned(),
+    };
+    let active_est_label = match (usage.active_context_est_tokens, usage.source) {
+        (Some(tok), ContextUsageSource::PresetFixture) => match locale {
+            Locale::EnUs => format!("Fixture sample: {} tokens", format_token_count(tok)),
+            Locale::ZhCn => format!("演示样例：{} tokens", format_token_count(tok)),
+        },
+        (Some(tok), _) => match locale {
+            Locale::EnUs => format!("Active context (est.): {} tokens", format_token_count(tok)),
+            Locale::ZhCn => format!("活动上下文（估算）：{} tokens", format_token_count(tok)),
+        },
+        (None, _) => tr(
+            locale,
+            "Active context (est.): Unknown",
+            "活动上下文（估算）：未知",
+        )
+        .to_owned(),
+    };
+    let last_input_label = match usage.last_input_tokens {
+        Some(tok) => match locale {
+            Locale::EnUs => format!("Last request input: {} tokens", format_token_count(tok)),
+            Locale::ZhCn => format!("最近单次请求输入：{} tokens", format_token_count(tok)),
+        },
+        None => tr(
+            locale,
+            "Last request input: Unavailable",
+            "最近单次请求输入：暂无实际统计",
+        )
+        .to_owned(),
+    };
+    let last_turn_input_label = usage.last_turn_input_tokens.and_then(|turn_tok| {
+        let distinct_from_request = usage.last_input_tokens != Some(turn_tok);
+        (distinct_from_request || usage.last_input_tokens.is_none()).then(|| match locale {
+            Locale::EnUs => format!("Last turn total input: {} tokens", format_token_count(turn_tok)),
+            Locale::ZhCn => format!("最近整轮累计输入：{} tokens", format_token_count(turn_tok)),
+        })
+    });
+    let limit_label = match (usage.limit_tokens, primary_tokens) {
+        (Some(lim), Some(used)) => {
+            let rem = lim.saturating_sub(used) as f64 / 1000.0;
+            match locale {
+                Locale::EnUs => format!("Window: {}k ({rem:.1}k remaining)", lim / 1000),
+                Locale::ZhCn => format!("模型窗口：{}k（剩余 {rem:.1}k）", lim / 1000),
+            }
+        }
+        (Some(lim), None) => match locale {
+            Locale::EnUs => format!("Window: {}k tokens", lim / 1000),
+            Locale::ZhCn => format!("模型窗口：{}k tokens", lim / 1000),
+        },
+        (None, _) => tr(
+            locale,
+            "Window: Unknown (not reported)",
+            "模型窗口：未知（未上报容量）",
+        )
+        .to_owned(),
+    };
+    let tooltip_text = format!("{pct_label}\n{active_est_label}\n{limit_label}");
+
+    Popover::new("cmp-ctx-ring-popover")
+        .anchor(Anchor::BottomRight)
+        .offset(px(6.0))
+        .p_3()
+        .open(is_open)
+        .on_open_change(move |open, window, cx| {
+            app_toggle.update(cx, |s, cx| {
+                s.store.context_popover_open = *open;
+                cx.notify();
+            });
+            if !*open {
+                composer_on_close.update(cx, |ta, cx| {
+                    ta.focus_handle(cx).focus(window, cx);
+                });
+            }
+        })
+        .trigger(
+            Button::new("cmp-ctx-ring-btn")
+                .ghost()
+                .with_size(gpui_kit::component::Size::Small)
+                .rounded(ButtonRounded::Size(palette.controls.radius_sm))
+                .p_0()
+                .size(palette.controls.compact_h)
+                .tooltip(tooltip_text)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size_full()
+                        .child(
+                            ProgressCircle::new("cmp-ctx-circle")
+                                .value(ring_pct)
+                                .size(palette.icon(17.0))
+                                .color(ring_color),
+                        ),
+                ),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let st_compact = app_action.clone();
+            let comp = compaction.clone();
+            motion::animate_popover(
+                v_flex()
+                    .id("cmp-ctx-popover-body")
+                    .w(px(276.0))
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.sm)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child(tr(locale, "Context Window", "上下文窗口")),
+                            )
+                            .child(
+                                div()
+                                    .id("cmp-ctx-pct-label")
+                                    .text_size(palette.fonts.xs)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(ring_color)
+                                    .child(pct_label.clone())
+                                    .test_support(),
+                            ),
+                    )
+                    .when(usage.percent.is_some(), |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(palette.border_subtle)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui_kit::relative((ring_pct / 100.0).max(0.02)))
+                                        .rounded_full()
+                                        .bg(ring_color),
+                                ),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("cmp-ctx-active-est")
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(palette.text_secondary)
+                                    .child(active_est_label.clone())
+                                    .test_support(),
+                            )
+                            .child(
+                                div()
+                                    .id("cmp-ctx-last-input")
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(last_input_label.clone())
+                                    .test_support(),
+                            )
+                            .when_some(last_turn_input_label.clone(), |col, label| {
+                                col.child(
+                                    div()
+                                        .id("cmp-ctx-last-turn-input")
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(label)
+                                        .test_support(),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("cmp-ctx-limit-label")
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(limit_label.clone())
+                                    .test_support(),
+                            ),
+                    )
+                    .child(match comp.support {
+                        CompactionSupport::Supported => {
+                            use gpui_kit::component::Disableable as _;
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    action_button(
+                                        "ctx-compact-btn",
+                                        tr(
+                                            locale,
+                                            "Compact Context (/compact)",
+                                            "压缩上下文 (/compact)",
+                                        ),
+                                        ControlTone::Secondary,
+                                        ControlSize::Default,
+                                        &palette,
+                                    )
+                                    .w_full()
+                                    .icon(Icon::new(LucideIcon::Minimize2))
+                                    .disabled(!comp.can_run_now)
+                                    .on_click(move |_, window, cx| {
+                                        st_compact.update(cx, |s, cx| {
+                                            s.store.context_popover_open = false;
+                                            s.request_context_compaction(None, cx);
+                                        });
+                                        pop.update(cx, |p, cx| p.dismiss(window, cx));
+                                    })
+                                    .into_any_element(),
+                                )
+                                .when_some(comp.blocked_reason.clone(), |c, blocked| {
+                                    c.child(
+                                        div()
+                                            .id("ctx-compact-blocked")
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .child(blocked)
+                                            .test_support(),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                        CompactionSupport::Unsupported => div()
+                            .id("ctx-compact-unsupported")
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(palette.controls.radius_sm)
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(comp.reason.clone())
+                            .test_support()
+                            .into_any_element(),
+                        CompactionSupport::ProbeFailed => div()
+                            .id("ctx-compact-probe-failed")
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(palette.controls.radius_sm)
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.warning)
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_secondary)
+                            .child(comp.reason.clone())
+                            .test_support()
+                            .into_any_element(),
+                        CompactionSupport::Unknown => div()
+                            .id("ctx-compact-unknown")
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(palette.controls.radius_sm)
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(comp.reason.clone())
+                            .test_support()
+                            .into_any_element(),
+                    })
+                    .test_support(),
+                "anim-pop-ctx-ring",
+            )
+        })
+}
