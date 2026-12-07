@@ -84,7 +84,7 @@ pub enum HarnessUiDelta {
 #[derive(Clone)]
 pub struct HarnessSessionBridge {
     session_id: SessionId,
-    compaction_capability: SessionCapability,
+    compaction_capability: std::sync::Arc<std::sync::RwLock<SessionCapability>>,
     cmd_tx: mpsc::UnboundedSender<ClientFrame>,
 }
 
@@ -102,7 +102,9 @@ impl HarnessSessionBridge {
         let session_id = attached.session_id().clone();
         let head_seq = attached.welcome.current_head_seq;
         let snap = attached.welcome.status_snapshot.clone();
-        let compaction_capability = snap.compaction_capability;
+        let compaction_capability =
+            std::sync::Arc::new(std::sync::RwLock::new(snap.compaction_capability));
+        let cap_for_task = std::sync::Arc::clone(&compaction_capability);
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientFrame>();
         let (delta_tx, delta_rx) = mpsc::unbounded_channel::<HarnessUiDelta>();
@@ -110,7 +112,7 @@ impl HarnessSessionBridge {
         let _ = delta_tx.send(HarnessUiDelta::Connected {
             session_id: session_id.clone(),
             head_seq,
-            compaction_capability,
+            compaction_capability: snap.compaction_capability,
             active_context_tokens_est: snap.active_context_tokens_est,
             last_input_tokens: snap.last_input_tokens,
             last_turn_input_tokens: snap.last_turn_input_tokens,
@@ -146,6 +148,11 @@ impl HarnessSessionBridge {
                     recv_res = attached.recv() => {
                         match recv_res {
                             Ok(Some(frame)) => {
+                                if let ServerFrame::StatusUpdate { ref status_snapshot } = frame
+                                    && let Ok(mut g) = cap_for_task.write()
+                                {
+                                    *g = status_snapshot.compaction_capability;
+                                }
                                 for delta in translate_server_frame(frame, &thread_id, &turn_id) {
                                     if delta_tx.send(delta).is_err() {
                                         return;
@@ -186,6 +193,9 @@ impl HarnessSessionBridge {
 
     pub fn compaction_capability(&self) -> SessionCapability {
         self.compaction_capability
+            .read()
+            .map(|g| *g)
+            .unwrap_or(SessionCapability::Unknown)
     }
 
     pub fn compact(&self, target_tokens: Option<usize>, request_id: Option<String>) -> Result<()> {

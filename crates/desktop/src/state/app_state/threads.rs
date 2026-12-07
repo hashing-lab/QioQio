@@ -382,6 +382,7 @@ impl DesktopStore {
             context_used_tokens: 0,
             context_limit_tokens: initial_limit,
             last_input_tokens: None,
+            last_turn_input_tokens: None,
             active_context_tokens_est: None,
             diff_added: 0,
             diff_removed: 0,

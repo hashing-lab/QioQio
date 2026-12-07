@@ -439,12 +439,15 @@ pub enum ContextUsageSource {
     Unknown,
 }
 
-/// Truthful separation of latest actual request input tokens, active context estimate,
-/// and known model context window capacity.
+/// Truthful separation of latest single-request input tokens, cumulative turn input tokens,
+/// active context estimate, and known model context window capacity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextUsageView {
     pub source: ContextUsageSource,
+    /// Prompt input tokens from the single latest model request.
     pub last_input_tokens: Option<u64>,
+    /// Cumulative prompt input tokens summed across all model requests in the latest turn.
+    pub last_turn_input_tokens: Option<u64>,
     pub active_context_est_tokens: Option<u64>,
     pub limit_tokens: Option<u64>,
     pub percent: Option<u8>,
@@ -467,6 +470,8 @@ pub struct Thread {
     pub context_limit_tokens: u64,
     #[serde(default)]
     pub last_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub last_turn_input_tokens: Option<u64>,
     #[serde(default)]
     pub active_context_tokens_est: Option<u64>,
     pub diff_added: usize,
@@ -501,6 +506,7 @@ impl Thread {
                 ),
                 (None, None) => (ContextUsageSource::Unknown, None, None),
             };
+        let last_turn_input_tokens = self.last_turn_input_tokens;
         let primary_tokens = active_context_est_tokens.or(last_input_tokens);
         let percent = match (primary_tokens, limit_tokens) {
             (Some(used), Some(limit)) if limit > 0 => {
@@ -511,6 +517,7 @@ impl Thread {
         ContextUsageView {
             source,
             last_input_tokens,
+            last_turn_input_tokens,
             active_context_est_tokens,
             limit_tokens,
             percent,

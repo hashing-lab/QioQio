@@ -13,7 +13,7 @@ use crate::domain::{
 };
 use crate::infra::service::AgentBackend;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +88,7 @@ impl DesktopDb {
             let mut has_activity_col = false;
             let mut has_pinned_at_col = false;
             let mut has_last_input_col = false;
+            let mut has_last_turn_input_col = false;
             let mut has_active_est_col = false;
             {
                 let mut stmt = conn.prepare("PRAGMA table_info(threads);")?;
@@ -99,6 +100,7 @@ impl DesktopDb {
                         "last_activity_ms" => has_activity_col = true,
                         "pinned_at_ms" => has_pinned_at_col = true,
                         "last_input_tokens" => has_last_input_col = true,
+                        "last_turn_input_tokens" => has_last_turn_input_col = true,
                         "active_context_tokens_est" => has_active_est_col = true,
                         _ => {}
                     }
@@ -128,17 +130,35 @@ impl DesktopDb {
                 )
                 .context("failed adding last_input_tokens column to threads")?;
             }
+            if !has_last_turn_input_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN last_turn_input_tokens INTEGER;",
+                )
+                .context("failed adding last_turn_input_tokens column to threads")?;
+            }
             if !has_active_est_col {
                 conn.execute_batch(
                     "ALTER TABLE threads ADD COLUMN active_context_tokens_est INTEGER;",
                 )
                 .context("failed adding active_context_tokens_est column to threads")?;
             }
+            // Legacy v1..v4 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
+            // and hardcoded `context_limit_tokens` (e.g. 200_000) without runtime telemetry. Clear
+            // those unverified placeholders so reopened sessions report truthful Unknown/runtime
+            // metrics while preserving every `timeline_items` row byte-for-byte.
+            if version > 0 && version < 5 {
+                conn.execute_batch(
+                    "UPDATE threads
+                     SET context_used_tokens = 0, context_limit_tokens = 0
+                     WHERE last_input_tokens IS NULL AND active_context_tokens_est IS NULL;",
+                )
+                .context("failed clearing unverified legacy context placeholders during v5 migration")?;
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated threads schema to v4 (agent_backend_json, last_activity_ms, pinned_at_ms, last_input_tokens, active_context_tokens_est)",
+                "Migrated threads schema to v5 (last_turn_input_tokens + legacy placeholder cleanup)",
             );
         }
         Ok(())
@@ -194,8 +214,8 @@ impl DesktopDb {
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                     updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
-                    last_input_tokens, active_context_tokens_est
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -217,6 +237,7 @@ impl DesktopDb {
                     thread.last_activity_ms,
                     thread.pinned_at_ms,
                     thread.last_input_tokens.map(|v| v as i64),
+                    thread.last_turn_input_tokens.map(|v| v as i64),
                     thread.active_context_tokens_est.map(|v| v as i64),
                 ],
             )?;
@@ -293,7 +314,7 @@ impl DesktopDb {
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                     updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms,
-                    last_input_tokens, active_context_tokens_est
+                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
@@ -322,6 +343,7 @@ impl DesktopDb {
                     row.get::<_, i64>(17)?,
                     row.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
                     row.get::<_, Option<i64>>(19)?.map(|v| v.max(0) as u64),
+                    row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
                 ),
             ))
         })?;
@@ -350,6 +372,7 @@ impl DesktopDb {
                     last_activity_ms,
                     pinned_at_ms,
                     last_input_tokens,
+                    last_turn_input_tokens,
                     active_context_tokens_est,
                 ),
             ) = row?;
@@ -369,6 +392,7 @@ impl DesktopDb {
                 context_used_tokens,
                 context_limit_tokens,
                 last_input_tokens,
+                last_turn_input_tokens,
                 active_context_tokens_est,
                 diff_added,
                 diff_removed,
@@ -461,8 +485,8 @@ impl DesktopDb {
                 workspace_strategy_json, model_id, reasoning_effort_json,
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
-                last_input_tokens, active_context_tokens_est
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20)
+                last_input_tokens, last_turn_input_tokens, active_context_tokens_est
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -481,6 +505,7 @@ impl DesktopDb {
                 last_activity_ms = excluded.last_activity_ms,
                 pinned_at_ms = excluded.pinned_at_ms,
                 last_input_tokens = excluded.last_input_tokens,
+                last_turn_input_tokens = excluded.last_turn_input_tokens,
                 active_context_tokens_est = excluded.active_context_tokens_est",
             params![
                 thread.id,
@@ -502,6 +527,7 @@ impl DesktopDb {
                 thread.last_activity_ms,
                 thread.pinned_at_ms,
                 thread.last_input_tokens.map(|v| v as i64),
+                thread.last_turn_input_tokens.map(|v| v as i64),
                 thread.active_context_tokens_est.map(|v| v as i64),
             ],
         )?;
@@ -552,8 +578,8 @@ impl DesktopDb {
                 workspace_strategy_json, model_id, reasoning_effort_json,
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
-                last_input_tokens, active_context_tokens_est
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20)
+                last_input_tokens, last_turn_input_tokens, active_context_tokens_est
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -572,6 +598,7 @@ impl DesktopDb {
                 last_activity_ms = excluded.last_activity_ms,
                 pinned_at_ms = excluded.pinned_at_ms,
                 last_input_tokens = excluded.last_input_tokens,
+                last_turn_input_tokens = excluded.last_turn_input_tokens,
                 active_context_tokens_est = excluded.active_context_tokens_est",
             params![
                 thread.id,
@@ -593,6 +620,7 @@ impl DesktopDb {
                 thread.last_activity_ms,
                 thread.pinned_at_ms,
                 thread.last_input_tokens.map(|v| v as i64),
+                thread.last_turn_input_tokens.map(|v| v as i64),
                 thread.active_context_tokens_est.map(|v| v as i64),
             ],
         )?;
@@ -879,5 +907,83 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn v3_sqlite_migration_clears_unverified_placeholders_while_preserving_timeline_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v3.db");
+        let raw_payload = serde_json::to_string(&TimelineItem::UserMessage {
+            id: "u-legacy-1".into(),
+            text: "Legacy v3 user prompt must remain untouched".into(),
+            chips: Vec::new(),
+            timestamp: "09:15".into(),
+        })
+        .expect("serialize payload");
+        {
+            let conn = Connection::open(&db_path).expect("open v3 db");
+            conn.execute_batch(MIGRATION_0001).expect("seed v1");
+            conn.execute_batch(
+                "ALTER TABLE threads ADD COLUMN agent_backend_json TEXT NOT NULL DEFAULT '\"Native\"';
+                 ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN pinned_at_ms INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 3;",
+            )
+            .expect("upgrade to v3");
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+                 VALUES ('p-v3', 'LegacyProj', '/tmp/legacy', 'main', '', 0, 0)",
+                [],
+            )
+            .expect("insert project");
+            let strategy_json =
+                serde_json::to_string(&WorkspaceStrategy::Local).expect("serialize strategy");
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms
+                 ) VALUES ('t-v3', 'p-v3', 'Legacy v3 thread', 0, '\"idle\"', '\"act\"',
+                           ?1, 'custom/local-unknown-model', '\"medium\"',
+                           4200, 200000, 0, 0, '2d', 0, 0, '\"Native\"', 1000, 0)",
+                params![strategy_json],
+            )
+            .expect("insert v3 thread with placeholder 4200/200000");
+            conn.execute(
+                "INSERT INTO timeline_items (id, thread_id, position, payload_json)
+                 VALUES ('t-v3::u-legacy-1', 't-v3', 0, ?1)",
+                params![raw_payload],
+            )
+            .expect("insert v3 timeline row");
+        }
+
+        let db = DesktopDb::open_file(&db_path).expect("migrate v3 -> v5");
+        let loaded = db.load_workspace().expect("load").expect("non-empty");
+        let th = loaded
+            .threads
+            .iter()
+            .find(|t| t.id == "t-v3")
+            .expect("migrated thread");
+        assert_eq!(th.context_used_tokens, 0, "placeholder 4200 must be cleared");
+        assert_eq!(th.context_limit_tokens, 0, "placeholder 200000 must be cleared");
+        assert_eq!(th.last_input_tokens, None);
+        assert_eq!(th.last_turn_input_tokens, None);
+        assert_eq!(th.active_context_tokens_est, None);
+        let usage = th.context_usage_view();
+        assert_eq!(usage.source, crate::domain::ContextUsageSource::Unknown);
+        assert_eq!(usage.limit_tokens, None);
+        assert_eq!(usage.percent, None);
+
+        // Verify original timeline_items payload JSON is preserved byte-for-byte
+        let conn = Connection::open(&db_path).expect("reopen raw conn");
+        let stored_payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM timeline_items WHERE id = 't-v3::u-legacy-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("select raw payload");
+        assert_eq!(stored_payload, raw_payload);
     }
 }

@@ -110,6 +110,7 @@ pub fn render_composer(
                 crate::domain::ContextUsageView {
                     source: crate::domain::ContextUsageSource::Unknown,
                     last_input_tokens: None,
+                    last_turn_input_tokens: None,
                     active_context_est_tokens: None,
                     limit_tokens: None,
                     percent: None,

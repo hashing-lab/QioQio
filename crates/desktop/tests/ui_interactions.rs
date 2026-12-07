@@ -2037,8 +2037,24 @@ fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestApp
     ui.press(cx, "escape");
     ui.assert_absent(cx, "cmp-ctx-popover-body");
 
-    // Probed ACP backend -> popover transitions from Unknown to honest Unsupported state
+    // Failed ACP probe -> popover shows honest ProbeFailed state distinct from Unsupported/Unknown
     ui.store_update(cx, |s| {
+        s.acp_probe_errors.insert(
+            AgentBackend::AcpClaudeCode,
+            "ACP initialize timed out".to_owned(),
+        );
+    });
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    ui.assert_absent(cx, "ctx-compact-btn");
+    ui.assert_visible(cx, "ctx-compact-probe-failed");
+    ui.assert_absent(cx, "ctx-compact-unsupported");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-ctx-popover-body");
+
+    // Probed ACP backend -> popover transitions from ProbeFailed/Unknown to honest Unsupported state
+    ui.store_update(cx, |s| {
+        s.acp_probe_errors.remove(&AgentBackend::AcpClaudeCode);
         s.acp_config_options.insert(AgentBackend::AcpClaudeCode, Vec::new());
     });
     ui.click(cx, "cmp-ctx-ring-btn");

@@ -456,8 +456,7 @@ impl DesktopStore {
 
         if self.active_agent_backend != AgentBackend::Native {
             let discovered = self.acp_config_options.contains_key(&self.active_agent_backend);
-            let probe_errored = self.acp_probe_errors.contains_key(&self.active_agent_backend);
-            if discovered || probe_errored {
+            if discovered {
                 return SessionCompactionCapability {
                     support: CompactionSupport::Unsupported,
                     reason: match locale {
@@ -467,6 +466,23 @@ impl DesktopStore {
                         ),
                         Locale::ZhCn => format!(
                             "{} ACP 运行时远程管理上下文窗口，未暴露本地压缩命令。",
+                            self.active_agent_backend.display_name()
+                        ),
+                    },
+                    can_run_now: false,
+                    blocked_reason: None,
+                };
+            }
+            if let Some(probe_err) = self.acp_probe_errors.get(&self.active_agent_backend) {
+                return SessionCompactionCapability {
+                    support: CompactionSupport::ProbeFailed,
+                    reason: match locale {
+                        Locale::EnUs => format!(
+                            "{} capability probe failed ({probe_err}); compaction support is unverified.",
+                            self.active_agent_backend.display_name()
+                        ),
+                        Locale::ZhCn => format!(
+                            "{} 能力探测失败（{probe_err}），暂无法确认是否支持压缩。",
                             self.active_agent_backend.display_name()
                         ),
                     },
@@ -1434,7 +1450,7 @@ impl DesktopStore {
                 compaction_capability: _,
                 active_context_tokens_est,
                 last_input_tokens,
-                last_turn_input_tokens: _,
+                last_turn_input_tokens,
                 context_limit_tokens,
             } => {
                 if let Some(tid) = self.active_thread_id.clone() {
@@ -1444,6 +1460,9 @@ impl DesktopStore {
                         }
                         if let Some(lin) = last_input_tokens {
                             t.last_input_tokens = Some(lin);
+                        }
+                        if let Some(ltin) = last_turn_input_tokens {
+                            t.last_turn_input_tokens = Some(ltin);
                         }
                         if let Some(lim) = context_limit_tokens {
                             t.context_limit_tokens = lim;
@@ -1466,7 +1485,7 @@ impl DesktopStore {
                 compaction_capability: _,
                 active_context_tokens_est,
                 last_input_tokens,
-                last_turn_input_tokens: _,
+                last_turn_input_tokens,
                 context_limit_tokens,
             } => {
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -1475,6 +1494,9 @@ impl DesktopStore {
                     }
                     if let Some(lin) = last_input_tokens {
                         t.last_input_tokens = Some(lin);
+                    }
+                    if let Some(ltin) = last_turn_input_tokens {
+                        t.last_turn_input_tokens = Some(ltin);
                     }
                     if let Some(lim) = context_limit_tokens {
                         t.context_limit_tokens = lim;
@@ -1873,14 +1895,20 @@ impl DesktopStore {
                     if let Some(ref proj) = projection {
                         if let Some(req_in) = proj.last_request_input_tokens {
                             t.last_input_tokens = Some(req_in);
-                        } else if tokens_in > 0 {
-                            t.last_input_tokens = Some(tokens_in);
+                        }
+                        if let Some(turn_in) = proj
+                            .last_turn_input_tokens
+                            .or((tokens_in > 0).then_some(tokens_in))
+                        {
+                            t.last_turn_input_tokens = Some(turn_in);
                         }
                         if let Some(est) = proj.active_context_tokens_est {
                             t.active_context_tokens_est = Some(est);
                         }
                     } else if tokens_in > 0 {
-                        t.last_input_tokens = Some(tokens_in);
+                        // `tokens_in` from `qioqio-harness run` is cumulative across the turn;
+                        // do not mislabel it as a single HTTP request when no lineage log exists.
+                        t.last_turn_input_tokens = Some(tokens_in);
                     }
                     let thread_clone = t.clone();
                     let items_slice = self
@@ -2142,6 +2170,9 @@ impl DesktopStore {
         if let Some(req_in) = proj.last_request_input_tokens {
             next_thread.last_input_tokens = Some(req_in);
         }
+        if let Some(turn_in) = proj.last_turn_input_tokens {
+            next_thread.last_turn_input_tokens = Some(turn_in);
+        }
 
         let timeline_changed = next_timeline != prev_timeline;
         let thread_changed = next_thread != prev_thread;
@@ -2163,6 +2194,31 @@ impl DesktopStore {
         }
         self.refresh_db_stats();
         true
+    }
+
+    /// Recomputes known catalog context window limits for persisted threads whose limit was
+    /// cleared during legacy schema migration (leaving unknown models at `0` / `Unknown`).
+    pub fn refresh_persisted_thread_context_limits(&mut self) {
+        let updates: Vec<(usize, u64)> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| {
+                if t.context_limit_tokens == 0 {
+                    let known = self.known_model_context_limit(&t.model_id);
+                    (known > 0).then_some((idx, known))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (idx, lim) in updates {
+            if let Some(t) = self.threads.get_mut(idx) {
+                t.context_limit_tokens = lim;
+                let clone = t.clone();
+                let _ = self.db.upsert_thread(&clone);
+            }
+        }
     }
 
     pub fn reconcile_all_persisted_threads_from_runtime(&mut self) {

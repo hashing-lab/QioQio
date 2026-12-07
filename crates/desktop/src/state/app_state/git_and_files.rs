@@ -695,6 +695,7 @@ impl AppState {
                 context_used_tokens: 0,
                 context_limit_tokens: compare_limit,
                 last_input_tokens: None,
+                last_turn_input_tokens: None,
                 active_context_tokens_est: None,
                 updated_at: now.clone(),
                 last_activity_ms: Utc::now().timestamp_millis(),

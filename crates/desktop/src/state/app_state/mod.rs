@@ -89,6 +89,7 @@ pub struct PendingOAuthFlow {
 pub enum CompactionSupport {
     Supported,
     Unsupported,
+    ProbeFailed,
     Unknown,
 }
 

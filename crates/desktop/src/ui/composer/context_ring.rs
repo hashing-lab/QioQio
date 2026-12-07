@@ -4,6 +4,14 @@ use super::*;
 use crate::domain::{ContextUsageSource, ContextUsageView};
 use crate::state::{CompactionSupport, SessionCompactionCapability};
 
+fn format_token_count(tok: u64) -> String {
+    if tok >= 1_000 {
+        format!("{:.1}k", tok as f64 / 1000.0)
+    } else {
+        tok.to_string()
+    }
+}
+
 /// Circular ring indicator for context window utilization, with concise read-only hover
 /// Tooltip and interactive click Popover showing truthful actual/estimated/unknown token usage
 /// and session-scoped context compaction capability.
@@ -41,12 +49,12 @@ pub(super) fn build_context_ring_popover(
     };
     let active_est_label = match (usage.active_context_est_tokens, usage.source) {
         (Some(tok), ContextUsageSource::PresetFixture) => match locale {
-            Locale::EnUs => format!("Fixture sample: {:.1}k tokens", tok as f64 / 1000.0),
-            Locale::ZhCn => format!("演示样例：{:.1}k tokens", tok as f64 / 1000.0),
+            Locale::EnUs => format!("Fixture sample: {} tokens", format_token_count(tok)),
+            Locale::ZhCn => format!("演示样例：{} tokens", format_token_count(tok)),
         },
         (Some(tok), _) => match locale {
-            Locale::EnUs => format!("Active context (est.): {:.1}k tokens", tok as f64 / 1000.0),
-            Locale::ZhCn => format!("活动上下文（估算）：{:.1}k tokens", tok as f64 / 1000.0),
+            Locale::EnUs => format!("Active context (est.): {} tokens", format_token_count(tok)),
+            Locale::ZhCn => format!("活动上下文（估算）：{} tokens", format_token_count(tok)),
         },
         (None, _) => tr(
             locale,
@@ -57,16 +65,23 @@ pub(super) fn build_context_ring_popover(
     };
     let last_input_label = match usage.last_input_tokens {
         Some(tok) => match locale {
-            Locale::EnUs => format!("Last request input: {:.1}k tokens", tok as f64 / 1000.0),
-            Locale::ZhCn => format!("最近请求输入：{:.1}k tokens", tok as f64 / 1000.0),
+            Locale::EnUs => format!("Last request input: {} tokens", format_token_count(tok)),
+            Locale::ZhCn => format!("最近单次请求输入：{} tokens", format_token_count(tok)),
         },
         None => tr(
             locale,
             "Last request input: Unavailable",
-            "最近请求输入：暂无实际统计",
+            "最近单次请求输入：暂无实际统计",
         )
         .to_owned(),
     };
+    let last_turn_input_label = usage.last_turn_input_tokens.and_then(|turn_tok| {
+        let distinct_from_request = usage.last_input_tokens != Some(turn_tok);
+        (distinct_from_request || usage.last_input_tokens.is_none()).then(|| match locale {
+            Locale::EnUs => format!("Last turn total input: {} tokens", format_token_count(turn_tok)),
+            Locale::ZhCn => format!("最近整轮累计输入：{} tokens", format_token_count(turn_tok)),
+        })
+    });
     let limit_label = match (usage.limit_tokens, primary_tokens) {
         (Some(lim), Some(used)) => {
             let rem = lim.saturating_sub(used) as f64 / 1000.0;
@@ -192,6 +207,16 @@ pub(super) fn build_context_ring_popover(
                                     .child(last_input_label.clone())
                                     .test_support(),
                             )
+                            .when_some(last_turn_input_label.clone(), |col, label| {
+                                col.child(
+                                    div()
+                                        .id("cmp-ctx-last-turn-input")
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(label)
+                                        .test_support(),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("cmp-ctx-limit-label")
@@ -253,6 +278,20 @@ pub(super) fn build_context_ring_popover(
                             .border_color(palette.border_subtle)
                             .text_size(palette.fonts.micro)
                             .text_color(palette.text_muted)
+                            .child(comp.reason.clone())
+                            .test_support()
+                            .into_any_element(),
+                        CompactionSupport::ProbeFailed => div()
+                            .id("ctx-compact-probe-failed")
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(palette.controls.radius_sm)
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.warning)
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_secondary)
                             .child(comp.reason.clone())
                             .test_support()
                             .into_any_element(),

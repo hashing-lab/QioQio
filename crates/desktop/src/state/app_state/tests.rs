@@ -815,3 +815,159 @@ fn daemon_compaction_replay_is_idempotent_in_memory_and_sqlite_and_preserves_ful
         ]
     );
 }
+
+#[test]
+fn multi_request_turn_separates_last_request_from_turn_total_and_daemon_status_sync_updates_est() {
+    use qioqio_core::{
+        AgentId, EventEnvelope, EventLog, EventPayload, ExecutorKind, FinishReason,
+        JsonlTreeEventLog, TokenUsage,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("desktop.toml");
+    let db_path = dir.path().join("desktop.db");
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let mut store = DesktopStore::bootstrap(
+        Arc::clone(&rt),
+        cfg_path,
+        db_path,
+        false,
+        TracingRingBuffer::new(),
+    );
+    let proj_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    store.add_project_from_path(&proj_dir);
+    let tid = store.create_thread(None, Some("Usage Separation".into()));
+
+    // Write a multi-step tool turn with TWO HTTP requests of 321 input tokens each (turn total 642)
+    let session_dir = store.thread_session_dir(&tid);
+    std::fs::create_dir_all(&session_dir).expect("mkdir session");
+    let log_path = session_dir.join("events.jsonl");
+    rt.block_on(async {
+        let log = JsonlTreeEventLog::open(&log_path).expect("open log");
+        let u1 = log
+            .append(EventEnvelope::new(
+                None,
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "Run tool and answer".to_owned(),
+                    metadata: Default::default(),
+                },
+            ))
+            .await
+            .expect("u1");
+        let r1 = log
+            .append(EventEnvelope::new(
+                Some(u1),
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "gpt-4o-mini".to_owned(),
+                    content: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        input_tokens: 321,
+                        output_tokens: 20,
+                        ..TokenUsage::default()
+                    },
+                    finish_reason: FinishReason::ToolCalls,
+                },
+            ))
+            .await
+            .expect("r1");
+        log.append(EventEnvelope::new(
+            Some(r1),
+            AgentId::from_string("worker"),
+            ExecutorKind::Native,
+            EventPayload::ModelResponse {
+                model: "gpt-4o-mini".to_owned(),
+                content: "Tool finished".to_owned(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage {
+                    input_tokens: 321,
+                    output_tokens: 30,
+                    ..TokenUsage::default()
+                },
+                finish_reason: FinishReason::Stop,
+            },
+        ))
+        .await
+        .expect("r2");
+    });
+
+    // LiveTurnEvent::TurnComplete reports cumulative tokens_in = 642
+    store.apply_live_turn_event(LiveTurnEvent::TurnComplete {
+        thread_id: tid.clone(),
+        turn_id: "turn-1".to_owned(),
+        final_text: Some("Tool finished".to_owned()),
+        tokens_in: 642,
+        tokens_out: 50,
+    });
+    let view = store.active_thread().expect("thread").context_usage_view();
+    assert_eq!(
+        view.last_input_tokens,
+        Some(321),
+        "Last request input must reflect the single latest model request (321), not cumulative 642"
+    );
+    assert_eq!(
+        view.last_turn_input_tokens,
+        Some(642),
+        "Last turn total input must preserve the cumulative turn sum (642)"
+    );
+
+    // Daemon live StatusSynced immediately updates active_context_tokens_est (e.g. 355 -> 792)
+    store.apply_harness_delta(HarnessUiDelta::StatusSynced {
+        thread_id: tid.clone(),
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(355),
+        last_input_tokens: Some(321),
+        last_turn_input_tokens: Some(642),
+        context_limit_tokens: Some(128_000),
+    });
+    assert_eq!(
+        store.active_thread().expect("t").active_context_tokens_est,
+        Some(355)
+    );
+    store.apply_harness_delta(HarnessUiDelta::StatusSynced {
+        thread_id: tid,
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(792),
+        last_input_tokens: Some(780),
+        last_turn_input_tokens: Some(780),
+        context_limit_tokens: Some(128_000),
+    });
+    let updated = store.active_thread().expect("t").context_usage_view();
+    assert_eq!(updated.active_context_est_tokens, Some(792));
+    assert_eq!(updated.last_input_tokens, Some(780));
+    assert_eq!(updated.limit_tokens, Some(128_000));
+}
+
+#[test]
+fn acp_probe_failure_reports_probe_failed_distinct_from_unsupported() {
+    let mut store = test_store();
+    store.active_agent_backend = AgentBackend::AcpCodex;
+    store.acp_config_options.remove(&AgentBackend::AcpCodex);
+    store.acp_probe_errors.remove(&AgentBackend::AcpCodex);
+    assert_eq!(
+        store.active_compaction_capability().support,
+        CompactionSupport::Unknown
+    );
+
+    store.acp_probe_errors.insert(
+        AgentBackend::AcpCodex,
+        "codex-acp timed out during initialize".to_owned(),
+    );
+    let failed_cap = store.active_compaction_capability();
+    assert_eq!(failed_cap.support, CompactionSupport::ProbeFailed);
+    assert!(!failed_cap.can_run_now);
+    assert!(failed_cap.reason.contains("timed out"));
+
+    store
+        .acp_config_options
+        .insert(AgentBackend::AcpCodex, Vec::new());
+    assert_eq!(
+        store.active_compaction_capability().support,
+        CompactionSupport::Unsupported
+    );
+}

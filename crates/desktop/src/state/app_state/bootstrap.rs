@@ -333,6 +333,7 @@ impl DesktopStore {
         };
         store.deduplicate_empty_draft_threads();
         if !in_memory_db && !store.config.use_in_memory_db {
+            store.refresh_persisted_thread_context_limits();
             store.reconcile_all_persisted_threads_from_runtime();
         }
         if let Ok(raw_proj) = std::env::var("QIOQIO_DESKTOP_OPEN_PROJECT")
