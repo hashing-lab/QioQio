@@ -12,7 +12,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `crates/daemon/` (`qioqio-daemon`): Background session daemon server, local IPC (`.sock`/Named Pipe), `--stdio`, WebSocket, outbound redactor, webhook notifier, incremental attach/detach client.
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
-- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 13 CLI subcommands (incl. headless `curate`), `src/{commands.rs,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
+- `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 14 CLI subcommands (incl. headless `compact` & `curate`), `src/{commands/,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
 - `crates/desktop/` (`qioqio-desktop` -> `qioqio-desktop`): GPUI + `gpui-kit` desktop client replicating the T3 Code UI (`TitleBar`, `Sidebar`, `ChatView`, `MessagesTimeline`, `ChatComposer`, `DiffPanel`, `ThreadTerminalDrawer`, `CommandPalette`, `SettingsModal`, `GitModal`) with a 5-tab Developer Panel, 10 mock presets, `rusqlite` WAL persistence, TOML config, `reqwest` mock transport, `tracing` ring logs, `pulldown-cmark`, `tree-sitter`, and `alacritty_terminal`.
 
 ## Profiles, Evals & Fixtures
@@ -29,6 +29,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--untrusted-repo] [--session-dir <d>] [--json]`
 - `chat [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--profiles-dir <d>] [--workdir <d>] [--session-dir <d>] [--resume <p>] [--ui auto|tui|plain] [--prompt <t>] [--mock-script <j>] [--disable-scaffolds] [--model <id>] [--provider <p>] [--sandbox <k>] [--untrusted-repo]`
 - `daemon [--workdir <d>] [--session-id <id>] [--profile <p>] [--ipc-path <p>] [--stdio] [--ws <addr>] [--token <t>] [--webhook <url>]`
+- `compact <--session-dir <d> | --log <p>> [--target-tokens <n>] [--keep-recent <n>] [--json]`
 - `attach <target> [--token <t>] [--from-seq <n>] [--ui auto|tui|plain] [--prompt <t>]`
 - `recommend --task <t> [--mode deterministic|llm] [--mock-script <j>] [--json]`
 - `replay --log <events.jsonl> [--head <event_id>] [--stats] [--json]`
@@ -40,11 +41,18 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 
 ## Verification Commands
 ```bash
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --locked -p qioqio-daemon --tests
+cargo test --locked -p qioqio-cli --test e2e_real_compaction --test e2e_ux_tier1
 python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 ```
+
+## Architecture Discipline & Session Boundaries
+1. **Single Authoritative Session Owner**: Only the owning runtime (`qioqio-harness` / `qioqio-daemon`) mutates active LLM context; Desktop/CLI send commands (`ClientFrame::Compact` / `qioqio-harness compact`) and never delete/rewrite SQLite history locally.
+2. **Three-Layer Data Separation**: Keep `Conversation History` (`events.jsonl` append-only), `Active Context` (`CompactionCheckpoint`-based model window), and `Timeline Projection` (`TimelineItem::ContextCompaction` cards, never disguised `SessionHandoff`) strictly separate.
+3. **Truthful Accounting & Capabilities**: Separate actual `last_input_tokens`, estimated `active_context_tokens_est`, and `Unknown` (`None`) windows; advertise compaction strictly via session capability discovery (`Supported | Unsupported | Unknown`).
+4. **Persistence-Verified Commit**: Reject compaction during active streaming turns and roll back optimistic UI state on DB failure. Known follow-up: Unified Daemon (`qioqiod`) restart recovery for long-running interactive sessions.
 
 ## Review & Edge-Case Policy
 - Keep security/policy guards (`m10_safety_guard/`, `policy/`, `acp.rs`) practical and aligned with stated requirements.

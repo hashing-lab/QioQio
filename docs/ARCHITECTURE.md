@@ -120,3 +120,23 @@ External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with au
 - **5-Layer Merge**: `Core Defaults -> User ($QIOQIO_HOME/config.toml) -> Model (profiles/models/*.toml) -> Scenario (profiles/scenarios/*.toml) -> Project (.qioqio/*.toml) / CLI Overlay / --set / --unset`. Supports `"$unset"` / `"$append"` at every table depth, pre-extracted `UserAuxConfig`, and strict `#[serde(deny_unknown_fields)]` validation.
 - **4-D Recommender (`recommend`)**: Scores `verifiability`, `breadth_parallelism`, `write_coupling`, and `side_effect_risk` via deterministic rules or low-cost classifier LLM mode.
 - **Ablation (`eval`)**: Runs isolated per-repeat trials in fresh temp workspaces, computes `Pass@1`, `pass^k`, `total_tokens`, and `latency_ms`, and under `--disable-scaffolds` / `--compare-deletion` compares baseline vs scaffold-free runs.
+
+---
+
+## 8. Session Ownership, Context Compaction & Known Limitations
+
+### Core Architecture Discipline (Locked)
+1. **Single Authoritative Session Owner**: Only the owning runtime (`qioqio-harness` / `qioqio-daemon` + `HarnessEngine::compact_messages`) owns active LLM context compaction. Frontends (`qioqio-desktop`, CLI `attach`) issue runtime commands and render outcomes without maintaining a parallel shadow prompt context or deleting SQLite history.
+2. **History vs. Active Context vs. Timeline Projection**:
+   - *Conversation History*: `JsonlTreeEventLog` (`events.jsonl`) and stored user/assistant timeline records remain append-only and intact.
+   - *Active Context*: Native L2 compaction appends a `CompactionCheckpoint` (`pruned_up_to`, `summary`, `preserved_pinned`), and `restore_session_from_log` mounts the compacted active slice into `InteractiveHistoryPlugin` on `--resume`.
+   - *Timeline Projection*: UI renders an independent `TimelineItem::ContextCompaction` summary card (never misusing same-agent `SessionHandoff`).
+3. **Lifecycle Serialization & Fail-Safe Persistence**: Running/streaming turns reject concurrent compaction (`write_lock` / `SessionStatus::is_active_work()`), and UI/SQLite state commits only after both runtime compaction and SQLite persistence succeed (rolling back cleanly on DB error).
+4. **Truthful Context Accounting**: Separate last-turn actual `last_input_tokens` (`ModelResponse.usage.input_tokens`), current `active_context_tokens_est`, and `known_model_context_limit` — reporting `Unknown` (`None`) when capacity or telemetry is unavailable rather than fabricated defaults (`4_200` / `200_000`).
+5. **Session-Scoped Capability Discovery**: Compaction availability is resolved from actual session owner capabilities and lifecycle state as `Supported | Unsupported | Unknown` (never inferred solely from static backend enums).
+6. **Locked Workspace Quality Gates & Single-Source UI Constants**: CI enforces `--locked` compilation, `-D warnings` workspace clippy, `<=1000`-line hard limits (`>800` soft review), shared UI controls (`controls.rs` / `ControlMetrics`), and constant-derived UI copy (e.g. `format_font_reset_tooltip(..., CODE_FONT_SIZE_DEFAULT)`).
+
+### Current Support Boundaries & Tracked Follow-Up
+- **Native Runtime (`qioqio-harness` & `qioqio-daemon`)**: Supports authoritative L2 compaction via `qioqio-harness compact`, `/compact` over `ClientFrame::Compact`, and `qioqio-desktop` async subprocess/IPC wiring when persisted `events.jsonl` exists and no turn is running.
+- **External ACP / CLI Agents**: Advertise `Unknown` prior to capability discovery and `Unsupported` unless the adapter/protocol explicitly exposes a compaction command; Desktop never synthesizes fake client-side compaction for ACP backends.
+- **Remaining High-Priority Follow-Up**: Durable Unified Daemon (`qioqiod`) restart recovery for long-running interactive sessions (re-attaching/re-hydrating in-flight interactive daemon sessions cleanly across `qioqiod` process restarts) remains open as a high-priority milestone after this branch.
