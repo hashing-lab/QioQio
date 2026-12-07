@@ -2907,7 +2907,7 @@ fn is_sensitive_key_name(key: &str) -> bool {
         .trim_start_matches('-')
         .to_ascii_lowercase()
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .collect();
     matches!(
         norm.as_str(),

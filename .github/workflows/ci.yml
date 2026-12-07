@@ -25,16 +25,21 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace compilation
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets --locked
+      - name: Run workspace clippy gate
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run unified workspace library & unit tests
         run: |
-          cargo test -p qioqio-core -p qioqio-llm -p qioqio-profiles -p qioqio-evals -p qioqio-daemon -p qioqio-desktop -p qioqiod \
-            -p qioqio-contract -p qioqio-policy -p qioqio-platform -p qioqio-capture -p qioqio-gateway -p qioqio-gateway-cli
-      - name: Run CLI E2E suites
+          cargo test --locked -p qioqio-core -p qioqio-llm -p qioqio-profiles -p qioqio-evals -p qioqio-daemon -p qioqio-desktop -p qioqiod \
+            -p qioqio-contract -p qioqio-policy -p qioqio-platform -p qioqio-capture -p qioqio-gateway -p qioqio-gateway-cli -p qioqio-cli --lib
+      - name: Run daemon, desktop UI, and CLI E2E suites
         run: |
-          cargo test -p qioqio-cli --test e2e_delta_modes_swarm
-          cargo test -p qioqio-cli --test e2e_doctor_unified
-          cargo test -p qioqio-cli --test e2e_auth_gateway_live
+          cargo test --locked -p qioqio-daemon --tests
+          cargo test --locked -p qioqio-desktop --test ui_interactions
+          cargo test --locked -p qioqio-cli --test e2e_ux_tier1
+          cargo test --locked -p qioqio-cli --test e2e_delta_modes_swarm
+          cargo test --locked -p qioqio-cli --test e2e_doctor_unified
+          cargo test --locked -p qioqio-cli --test e2e_auth_gateway_live
 
   rust-macos:
     name: Rust Unified Workspace (macOS Apple Silicon)
@@ -45,11 +50,14 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check macOS GPUI Desktop, qioqiod, and CLI compilation
-        run: cargo check -p qioqio-desktop -p qioqiod -p qioqio-cli --all-targets
+        run: cargo check -p qioqio-desktop -p qioqiod -p qioqio-cli --all-targets --locked
+      - name: Check macOS clippy
+        run: cargo clippy -p qioqio-desktop -p qioqiod -p qioqio-cli --all-targets --locked -- -D warnings
       - name: Run macOS Desktop & Contract tests
-        run: cargo test -p qioqio-contract -p qioqio-desktop -q
+        run: cargo test -p qioqio-contract -p qioqio-desktop --locked -q
 
   acp-fixtures:
     name: Python ACP Offline Fixtures

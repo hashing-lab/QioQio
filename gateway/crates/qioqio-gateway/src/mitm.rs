@@ -634,7 +634,7 @@ impl OriginService {
         );
         let ws_capable = endpoint_match
             .as_ref()
-            .and_then(|m| m.capability())
+            .and_then(qioqio_policy::EndpointMatch::capability)
             .map(|capability| capability.websocket)
             .unwrap_or(false);
         // endpoint 身份一次解析（成功行/失败行/事件共用同一来源）。
@@ -2254,7 +2254,7 @@ fn finalize_dev_upstream(
             "{}://{}{}{}",
             if use_tls { "https" } else { "http" },
             target.authority_value(),
-            path_and_query.map(|pq| pq.path()).unwrap_or("/"),
+            path_and_query.map(http::uri::PathAndQuery::path).unwrap_or("/"),
             dev_query
                 .map(|query| format!("?{query}"))
                 .unwrap_or_default(),

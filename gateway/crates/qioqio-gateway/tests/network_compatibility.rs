@@ -538,7 +538,7 @@ async fn start_wire_inspect_tls_server(
                 let Ok(tls) = TlsAcceptor::from(cfg).accept(tcp).await else {
                     return;
                 };
-                let alpn = tls.get_ref().1.alpn_protocol().map(|b| b.to_vec());
+                let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
                 let io = TokioIo::new(tls);
                 if alpn.as_deref() == Some(b"h2") {
                     let _ = hyper::server::conn::http2::Builder::new(

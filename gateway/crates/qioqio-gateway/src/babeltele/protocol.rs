@@ -1916,7 +1916,10 @@ async fn decode_anthropic_sse(
                 message_start = Some(json);
             }
             Some("content_block_start") => {
-                let idx = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let idx = json
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
                 let cb = json
                     .get("content_block")
                     .cloned()
@@ -1942,7 +1945,10 @@ async fn decode_anthropic_sse(
                 );
             }
             Some("content_block_delta") => {
-                let idx = json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let idx = json
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
                 if let Some(block) = blocks.get_mut(&idx)
                     && let Some(delta) = json.get("delta")
                 {
@@ -2138,7 +2144,7 @@ async fn decode_openai_chat_sse(
         if let Some(v) = json.get("id").and_then(|v| v.as_str()) {
             id = v.to_string();
         }
-        if let Some(v) = json.get("created").and_then(|v| v.as_u64()) {
+        if let Some(v) = json.get("created").and_then(serde_json::Value::as_u64) {
             created = v;
         }
         if let Some(v) = json.get("model").and_then(|v| v.as_str()) {

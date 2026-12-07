@@ -79,7 +79,7 @@ impl Service<Request<Incoming>> for PlainSvc {
                 .into_body()
                 .collect()
                 .await
-                .map(|c| c.to_bytes())
+                .map(http_body_util::Collected::to_bytes)
                 .unwrap_or_default();
             let reply = format!(r#"{{"path":"{}","echo_len":{}}}"#, path, body.len());
             Ok(Response::builder()
@@ -219,7 +219,7 @@ fn tls_client_connector(ca: &LeafCertAuthority, alpn: Vec<&[u8]>) -> TlsConnecto
     let mut cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = alpn.into_iter().map(|p| p.to_vec()).collect();
+    cfg.alpn_protocols = alpn.into_iter().map(<[u8]>::to_vec).collect();
     TlsConnector::from(Arc::new(cfg))
 }
 

@@ -65,7 +65,7 @@ impl Service<Request<Incoming>> for StreamingOriginSvc {
                 .into_body()
                 .collect()
                 .await
-                .map(|c| c.to_bytes())
+                .map(http_body_util::Collected::to_bytes)
                 .unwrap_or_default();
             let parsed: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
             captured.reqs.lock().unwrap().push((hdrs, parsed));

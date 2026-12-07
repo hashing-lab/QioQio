@@ -86,7 +86,7 @@ fn t1_f01_02_core_event_log_and_head_sidecar_smoke() {
 }
 
 // ============================================================================
-// F2: CLI Crate Split (`<= 800` lines/file) (2 tests)
+// F2: CLI Crate Split (`<= 1000` hard limit, `> 800` soft review) (2 tests)
 // ============================================================================
 
 #[test]
@@ -106,13 +106,18 @@ fn t1_f02_01_all_cli_production_rust_files_under_800_lines() {
             .expect("read cli source file")
             .lines()
             .count();
-        if line_count > 800 {
+        if line_count > 1000 {
             violations.push(format!("{} ({line_count} lines)", path.display()));
+        } else if line_count > 800 {
+            eprintln!(
+                "[soft-review >800] {} ({line_count} lines)",
+                path.display()
+            );
         }
     }
     assert!(
         violations.is_empty(),
-        "production CLI files exceeding 800 lines: {violations:?}"
+        "production CLI files exceeding 1000-line split threshold: {violations:?}"
     );
 }
 

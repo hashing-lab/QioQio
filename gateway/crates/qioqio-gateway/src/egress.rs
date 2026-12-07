@@ -290,7 +290,7 @@ impl EgressTransportManager {
         let uri_str = format!(
             "https://{}{}",
             authority.authority_value(),
-            path_and_query.map(|pq| pq.as_str()).unwrap_or("/")
+            path_and_query.map(http::uri::PathAndQuery::as_str).unwrap_or("/")
         );
         let mut client_headers = headers;
         sanitize_request_headers(&mut client_headers);

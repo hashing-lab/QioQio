@@ -106,7 +106,7 @@ impl Service<http::Request<Incoming>> for CustomMockService {
                 .into_body()
                 .collect()
                 .await
-                .map(|c| c.to_bytes())
+                .map(http_body_util::Collected::to_bytes)
                 .unwrap_or_default();
             let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
             let captured = CapturedUpstreamReq {

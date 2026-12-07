@@ -13,7 +13,6 @@ qioqio-core = { workspace = true }
 qioqio-sandbox = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
-ignore = { workspace = true }
 globset = { workspace = true }
 regex = { workspace = true }
 rightkit-pty = "0.1.3"

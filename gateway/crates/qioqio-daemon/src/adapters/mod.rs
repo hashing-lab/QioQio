@@ -502,9 +502,9 @@ impl SubscriptionAdapter for GenericOAuthAdapter {
                         .map(ToOwned::to_owned);
                     let expires_in = val
                         .get("expires_in")
-                        .and_then(|v| v.as_u64())
+                        .and_then(serde_json::Value::as_u64)
                         .unwrap_or(600);
-                    let interval = val.get("interval").and_then(|v| v.as_u64());
+                    let interval = val.get("interval").and_then(serde_json::Value::as_u64);
                     Ok(AdapterAuthStart {
                         response: DeviceAuthStartResponse {
                             account_id: account.id.clone(),
@@ -991,7 +991,7 @@ pub fn parse_oauth_token_exchange_response(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let expires_in_secs = val.get("expires_in").and_then(|v| v.as_u64());
+    let expires_in_secs = val.get("expires_in").and_then(serde_json::Value::as_u64);
 
     Ok(AuthCompletion::Completed {
         tokens: Box::new(SubscriptionTokenSet {
@@ -1058,7 +1058,7 @@ pub fn parse_oauth_refresh_response(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| previous.id_token.clone());
-    let expires_in_secs = val.get("expires_in").and_then(|v| v.as_u64());
+    let expires_in_secs = val.get("expires_in").and_then(serde_json::Value::as_u64);
 
     Ok(RefreshOutcome::Refreshed {
         tokens: Box::new(SubscriptionTokenSet {

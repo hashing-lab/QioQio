@@ -15,10 +15,11 @@ use std::time::Duration;
 use qioqio_contract::RuntimePhase;
 use qioqio_gateway_daemon::supervisor::{ServeOptions, evaluate_watchdog_tick};
 use qioqio_platform::backend::SystemProxyBackend;
+#[cfg(target_os = "macos")]
+use qioqio_platform::ScProxySystemProxyBackend;
 use qioqio_platform::{
     BeginPlan, ExpectedProxy, FakeClock, FakeProcessControl, FakeProcessInfo,
-    FakeSystemProxyBackend, ScProxySystemProxyBackend, SystemContext, SystemProxyTransaction,
-    WatchdogDecision,
+    FakeSystemProxyBackend, SystemContext, SystemProxyTransaction, WatchdogDecision,
 };
 use serde_json::{Value, json};
 use support::{cleanup, http_request, temp_home};
