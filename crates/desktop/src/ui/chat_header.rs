@@ -1,7 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, TitleBar, h_flex};
+use gpui_kit::component::{Icon, TitleBar, h_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -36,6 +36,8 @@ pub fn render_chat_header(
     let can_fwd = store.can_navigate_forward();
     let unified_top = use_unified_top_titlebar();
     let viewport_w = f32::from(window.viewport_size().width);
+    let win_insets = window_paddings(window);
+    let content_w = viewport_w - f32::from(win_insets.left) - f32::from(win_insets.right);
     let left_chrome_w = if unified_top {
         0.0
     } else if sidebar_open {
@@ -46,9 +48,10 @@ pub fn render_chat_header(
     let window_controls_reserve = if cfg!(target_os = "macos") {
         if window.is_fullscreen() { 24.0 } else { 88.0 }
     } else {
-        112.0
+        // 12px left TitleBar inset + up to 3 * 34px Linux/Windows caption buttons
+        114.0
     };
-    let bar_max_w = (viewport_w - left_chrome_w - window_controls_reserve).max(260.0);
+    let approx_bar_w = (content_w - left_chrome_w - window_controls_reserve).max(260.0);
     let mod_key = if cfg!(target_os = "macos") {
         "⌘"
     } else {
@@ -130,17 +133,26 @@ pub fn render_chat_header(
         .border_b_1()
         .border_color(palette.border_subtle)
         .child(
-            h_flex()
-                .w(px(bar_max_w))
-                .max_w(px(bar_max_w))
+            // `gpui-component`'s inner `#bar` lacks `min_w_0()`, so placing the header row
+            // inside an `absolute().inset_0()` child of a `flex_1().min_w_0().relative()` slot
+            // prevents long breadcrumbs/titles from expanding `#bar` and clipping `WindowControls`
+            // (minimize / maximize / close) on Linux CSD or narrow/resized-sidebar layouts.
+            div()
+                .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_hidden()
-                .px_3()
-                .pr_2()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .relative()
+                .child(
+                    h_flex()
+                        .absolute()
+                        .inset_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_3()
+                        .pr_2()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                 // Left: Sidebar open toggle (when collapsed) + `[Folder] Project / Thread` + branch badge
                 .child(
                     h_flex()
@@ -337,7 +349,7 @@ pub fn render_chat_header(
                                     .child(project_folder_icon(false, palette))
                                     .child(
                                         div()
-                                            .when(bar_max_w < 680.0, |d| {
+                                            .when(approx_bar_w < 680.0, |d| {
                                                 d.max_w(px(136.0)).truncate()
                                             })
                                             .text_size(palette.fonts.sm)
@@ -389,7 +401,7 @@ pub fn render_chat_header(
                                     )
                                     .child(
                                         div()
-                                            .when(bar_max_w < 680.0, |d| {
+                                            .when(approx_bar_w < 680.0, |d| {
                                                 d.max_w(px(116.0)).truncate()
                                             })
                                             .text_size(palette.fonts.micro)
@@ -615,9 +627,10 @@ pub fn render_chat_header(
                                                 palette.text_muted
                                             }),
                                     )
-                                    .test_support(),
-                            )
-                        }),
+                                            .test_support(),
+                                    )
+                                }),
+                        ),
                 ),
         )
 }

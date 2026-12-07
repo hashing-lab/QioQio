@@ -2201,3 +2201,227 @@ fn ui_four_long_toasts_1024x680_20px_never_overlap_composer_and_keep_errors_visi
         "4 long toasts at 1024x680/20px must not overlap cmp-card: toast_bottom={toast_bottom}, card_top={card_top}"
     );
 }
+
+/// Regression: on Linux client-side decorated windows (`WindowDecorations::Client`, which adds
+/// 20px `WindowBorder` shadow + 1px border per side), `TitleBar` window controls (`minimize`,
+/// `maximize`, `close`) must stay completely inside `title-bar` (never clipped off the right edge)
+/// across both default (`1440×900`) and narrow (`1024×680`) viewports, long thread titles,
+/// `Settings` mode, and sidebar open/closed states — and `danger_foreground` must contrast strongly
+/// against `danger` / `danger_active` across all 4 themes so the hovered `×` icon stays visible.
+#[gpui_kit::test]
+fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    use qioqio_desktop::domain::ResolvedTheme;
+    use qioqio_desktop::theme::apply_t3_theme_resolved;
+
+    // 1. Verify Close button hover/active foreground contrast across all 4 themes
+    for resolved in [
+        ResolvedTheme::Light,
+        ResolvedTheme::Night,
+        ResolvedTheme::QioQioCream,
+        ResolvedTheme::QioQioMidnight,
+    ] {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_t3_theme_resolved(resolved, cx);
+            let theme = cx.theme();
+            let fg_l = theme.danger_foreground.l;
+            let bg_l = theme.danger.l;
+            let act_l = theme.danger_active.l;
+            assert!(
+                (fg_l - bg_l).abs() >= 0.35,
+                "{resolved:?}: danger_foreground (l={fg_l:.2}) must contrast with danger (l={bg_l:.2})"
+            );
+            assert!(
+                (fg_l - act_l).abs() >= 0.30,
+                "{resolved:?}: danger_foreground (l={fg_l:.2}) must contrast with danger_active (l={act_l:.2})"
+            );
+        });
+    }
+
+    // 2. Verify Linux CSD TitleBar geometry keeps minimize/maximize/close strictly inside title-bar
+    #[cfg(target_os = "linux")]
+    for (vw, vh) in [(1440.0, 900.0), (1024.0, 680.0)] {
+        let ui = UiDriver::launch_with_size(cx, size(px(vw), px(vh)));
+        cx.simulate_window_decorations_change(
+            ui.handle.into(),
+            gpui_kit::Decorations::Client {
+                tiling: gpui_kit::Tiling::default(),
+            },
+        );
+        ui.store_update(cx, |s| {
+            s.apply_preset(PresetId::IdleWorkspace);
+            s.clear_toasts();
+            s.sidebar_open = true;
+            if let Some(th) = s.active_thread_mut() {
+                th.title = "Very long engineering thread title verifying client-side decorated Linux title bar flex truncation never clips the close button off-screen".to_owned();
+            }
+        });
+
+        for (mode, sidebar_open) in [
+            (PrimaryMode::Workspace, true),
+            (PrimaryMode::Settings, true),
+            (PrimaryMode::Workspace, false),
+        ] {
+            ui.store_update(cx, |s| {
+                s.primary_mode = mode;
+                s.sidebar_open = sidebar_open;
+            });
+
+            let bar = ui.bounds(cx, "title-bar");
+            let min_btn = ui.bounds(cx, "minimize");
+            let max_btn = ui.bounds(cx, "maximize");
+            let close_btn = ui.bounds(cx, "close");
+
+            let bar_right = f32::from(bar.origin.x) + f32::from(bar.size.width);
+            let min_left = f32::from(min_btn.origin.x);
+            let max_left = f32::from(max_btn.origin.x);
+            let close_left = f32::from(close_btn.origin.x);
+            let close_w = f32::from(close_btn.size.width);
+            let close_right = close_left + close_w;
+
+            assert!(
+                close_w >= 30.0,
+                "{vw}x{vh} {mode:?} sb={sidebar_open}: close button width too small ({close_w})"
+            );
+            assert!(
+                min_left < max_left && max_left < close_left,
+                "{vw}x{vh} {mode:?} sb={sidebar_open}: expected min({min_left}) < max({max_left}) < close({close_left})"
+            );
+            assert!(
+                close_right <= bar_right + 0.5,
+                "{vw}x{vh} {mode:?} sb={sidebar_open}: close button right ({close_right}) clipped past title-bar right ({bar_right})"
+            );
+            if mode == PrimaryMode::Workspace {
+                let term = ui.bounds(cx, "hdr-term");
+                let term_right = f32::from(term.origin.x) + f32::from(term.size.width);
+                assert!(
+                    term_right <= min_left + 0.5,
+                    "{vw}x{vh} sb={sidebar_open}: hdr-term right ({term_right}) overlapped minimize left ({min_left})"
+                );
+            }
+        }
+    }
+
+    // 3. Exhaustive dynamic resize matrix: startup 1024 -> widen 1280/1440/1600/1920/2560/3440 ->
+    //    maximize -> restore across all 4 PrimaryModes, fractional scale factors, and sidebar toggle,
+    //    verifying sidebar stays fixed at ~264px and all 3 controls never clip or stretch.
+    #[cfg(target_os = "linux")]
+    for mode in [
+        PrimaryMode::Workspace,
+        PrimaryMode::Settings,
+        PrimaryMode::Resources,
+        PrimaryMode::Integrations,
+    ] {
+        let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+        cx.simulate_window_decorations_change(
+            ui.handle.into(),
+            gpui_kit::Decorations::Client {
+                tiling: gpui_kit::Tiling::default(),
+            },
+        );
+        ui.store_update(cx, |s| {
+            s.apply_preset(PresetId::IdleWorkspace);
+            s.clear_toasts();
+            s.primary_mode = mode;
+            s.sidebar_open = true;
+            if mode == PrimaryMode::Workspace {
+                s.right_dock_open = true;
+                s.terminal_open = true;
+            }
+        });
+
+        for (vw, vh, tiled, scale) in [
+            (1024.0, 680.0, false, 1.0_f32),
+            (1280.0, 760.0, false, 1.25),
+            (1440.0, 900.0, false, 1.0),
+            (1600.0, 960.0, false, 1.5),
+            (1920.0, 1080.0, false, 1.25),
+            (2560.0, 1200.0, false, 1.75),
+            (3440.0, 1440.0, false, 2.0),
+            (1920.0, 1080.0, true, 1.0),
+            (1440.0, 900.0, false, 1.0),
+        ] {
+            cx.simulate_window_scale_factor_change(ui.handle.into(), scale);
+            cx.simulate_window_decorations_change(
+                ui.handle.into(),
+                gpui_kit::Decorations::Client {
+                    tiling: if tiled {
+                        gpui_kit::Tiling::tiled()
+                    } else {
+                        gpui_kit::Tiling::default()
+                    },
+                },
+            );
+            cx.simulate_window_resize(ui.handle.into(), size(px(vw), px(vh)));
+
+            for pass in ["frame1", "settled"] {
+                ui.render(cx);
+                let status_bar = ui.bounds(cx, "global-status-bar");
+                let bar = ui.bounds(cx, "title-bar");
+                let min_btn = ui.bounds(cx, "minimize");
+                let max_btn = ui.bounds(cx, "maximize");
+                let close_btn = ui.bounds(cx, "close");
+
+                let sb_left = f32::from(status_bar.origin.x);
+                let sb_right = sb_left + f32::from(status_bar.size.width);
+                let bar_left = f32::from(bar.origin.x);
+                let bar_w = f32::from(bar.size.width);
+                let bar_right = bar_left + bar_w;
+                let sidebar_w = bar_left - sb_left;
+                let min_left = f32::from(min_btn.origin.x);
+                let max_left = f32::from(max_btn.origin.x);
+                let close_left = f32::from(close_btn.origin.x);
+                let close_w = f32::from(close_btn.size.width);
+                let close_right = close_left + close_w;
+                let min_w = f32::from(min_btn.size.width);
+                let max_w = f32::from(max_btn.size.width);
+
+                let expected_edge = if tiled { vw } else { vw - 21.0 };
+                assert!(
+                    (sb_right - expected_edge).abs() <= 1.5,
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: status_bar right ({sb_right}) != expected ({expected_edge})"
+                );
+                assert!(
+                    (sidebar_w - 264.0).abs() <= 2.0,
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: sidebar width ({sidebar_w}) drifted from fixed 264px"
+                );
+                assert!(
+                    bar_right <= expected_edge + 1.0,
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: title-bar right ({bar_right}) overflowed edge ({expected_edge})"
+                );
+                assert!(
+                    min_left < max_left && max_left < close_left,
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: control order broken min={min_left} max={max_left} close={close_left}"
+                );
+                assert!(
+                    close_right <= bar_right + 0.5 && close_right <= expected_edge + 1.0,
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: close right ({close_right}) clipped past bar ({bar_right}) / edge ({expected_edge})"
+                );
+                assert!(
+                    (close_w - 34.0).abs() <= 2.0
+                        && (max_w - 34.0).abs() <= 2.0
+                        && (min_w - 34.0).abs() <= 2.0,
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: controls stretched! min={min_w} max={max_w} close={close_w}"
+                );
+                if pass == "frame1" {
+                    cx.run_until_parked();
+                }
+            }
+        }
+
+        // Toggle sidebar off & on at wide viewport (2200px) and confirm controls stay anchored
+        cx.simulate_window_resize(ui.handle.into(), size(px(2200.0), px(1080.0)));
+        for sidebar_open in [false, true] {
+            ui.store_update(cx, |s| s.sidebar_open = sidebar_open);
+            let bar = ui.bounds(cx, "title-bar");
+            let close_btn = ui.bounds(cx, "close");
+            let bar_right = f32::from(bar.origin.x) + f32::from(bar.size.width);
+            let close_right = f32::from(close_btn.origin.x) + f32::from(close_btn.size.width);
+            assert!(
+                close_right <= bar_right + 0.5 && close_right <= 2200.0 - 20.0,
+                "{mode:?} 2200px sb={sidebar_open}: close right ({close_right}) exceeded bar ({bar_right})"
+            );
+        }
+    }
+}

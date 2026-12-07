@@ -1006,6 +1006,7 @@ impl Render for DesktopShell {
                     resizable_panel()
                         .size(px(230.0))
                         .size_range(px(140.0)..px(460.0))
+                        .fixed()
                         .child(
                             v_flex()
                                 .size_full()
@@ -1043,6 +1044,7 @@ impl Render for DesktopShell {
                         resizable_panel()
                             .size(px(410.0))
                             .size_range(px(300.0)..px(680.0))
+                            .fixed()
                             .child(right_dock),
                     )
                     .into_any_element()
@@ -1103,11 +1105,19 @@ impl Render for DesktopShell {
 
         let right_main_column = v_flex()
             .flex_1()
+            .w_full()
             .min_w_0()
             .h_full()
             .overflow_hidden()
             .when(!unified_top, |col| {
-                col.child(render_chat_header(&self.app_state, &palette, window, cx))
+                col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(render_chat_header(&self.app_state, &palette, window, cx)),
+                )
             })
             .child(
                 h_flex()
@@ -1135,6 +1145,7 @@ impl Render for DesktopShell {
                     resizable_panel()
                         .size(px(264.0))
                         .size_range(px(210.0)..px(380.0))
+                        .fixed()
                         .child(
                             v_flex()
                                 .size_full()
@@ -1339,7 +1350,14 @@ impl Render for DesktopShell {
                 window.zoom_window();
             })
             .when(unified_top, |this| {
-                this.child(render_chat_header(&self.app_state, &palette, window, cx))
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(render_chat_header(&self.app_state, &palette, window, cx)),
+                )
             })
             .child(workspace_row)
             .child(render_status_bar(&self.app_state, &palette, window, cx))

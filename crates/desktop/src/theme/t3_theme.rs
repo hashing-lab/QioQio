@@ -690,6 +690,9 @@ pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
         danger_bg,
         danger_hover,
         danger_fg,
+        solid_danger_hover,
+        solid_danger_active,
+        on_danger,
     ) = match resolved {
         ResolvedTheme::QioQioMidnight => (
             rgb(0x8DC0EA).into(),
@@ -701,6 +704,9 @@ pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
             rgba(0xF08B9124).into(),
             rgba(0xF08B9136).into(),
             rgb(0xF08B91).into(),
+            rgb(0xE67A81).into(),
+            rgb(0xD96970).into(),
+            rgb(0x141A20).into(),
         ),
         ResolvedTheme::Night => (
             rgb(0xF2F3F5).into(),
@@ -712,6 +718,9 @@ pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
             rgba(0xF08B9124).into(),
             rgba(0xF08B9136).into(),
             rgb(0xF08B91).into(),
+            rgb(0xE67A81).into(),
+            rgb(0xD96970).into(),
+            rgb(0x141A20).into(),
         ),
         ResolvedTheme::QioQioCream => (
             rgb(0x2B5F8D).into(),
@@ -723,6 +732,9 @@ pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
             rgba(0xB33E4518).into(),
             rgba(0xB33E4528).into(),
             rgb(0xB33E45).into(),
+            rgb(0x9E353B).into(),
+            rgb(0x8A2C32).into(),
+            rgb(0xFFFFFF).into(),
         ),
         ResolvedTheme::Light => (
             rgb(0x373A40).into(),
@@ -734,6 +746,9 @@ pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
             rgba(0xB33E4518).into(),
             rgba(0xB33E4528).into(),
             rgb(0xB33E45).into(),
+            rgb(0x9E353B).into(),
+            rgb(0x8A2C32).into(),
+            rgb(0xFFFFFF).into(),
         ),
     };
     let switch_thumb: Hsla = rgb(0xFFFFFF).into();
@@ -800,7 +815,9 @@ pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
         theme.colors.success = p.success;
         theme.colors.warning = p.warning;
         theme.colors.danger = p.danger;
-        theme.colors.danger_foreground = danger_fg;
+        theme.colors.danger_hover = solid_danger_hover;
+        theme.colors.danger_active = solid_danger_active;
+        theme.colors.danger_foreground = on_danger;
         theme.colors.button_danger = danger_bg;
         theme.colors.button_danger_hover = danger_hover;
         theme.colors.button_danger_active = danger_hover;
