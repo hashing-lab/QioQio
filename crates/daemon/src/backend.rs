@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::error::{DaemonError, DaemonResult};
-use crate::protocol::{AttachmentRef, SessionCapability};
+use crate::protocol::{
+    AttachmentRef, DaemonCompactOutcome, SessionCapability, SessionContextSnapshot,
+};
 
 /// Pending human-in-the-loop approval or question raised by the backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +87,12 @@ pub trait DaemonSessionBackend: Send + Sync {
     async fn rewind(&self, target_event_id: EventId, include_workspace: bool) -> DaemonResult<()>;
 
     /// Executes authoritative runtime L2 context compaction if supported by this session.
-    async fn compact(&self, _target_tokens: Option<usize>) -> DaemonResult<String> {
+    async fn compact(
+        &self,
+        _target_tokens: Option<usize>,
+        _keep_recent: Option<usize>,
+        _request_id: Option<String>,
+    ) -> DaemonResult<DaemonCompactOutcome> {
         Err(DaemonError::Backend(
             "context compaction is unsupported by this session backend".to_owned(),
         ))
@@ -96,9 +103,9 @@ pub trait DaemonSessionBackend: Send + Sync {
         SessionCapability::Unknown
     }
 
-    /// Returns `(active_context_tokens_est, last_input_tokens, context_limit_tokens)`.
-    async fn context_snapshot(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
-        (None, None, None)
+    /// Returns authoritative context usage metrics for this session.
+    async fn context_snapshot(&self) -> SessionContextSnapshot {
+        SessionContextSnapshot::default()
     }
 
     /// Gracefully shuts down the underlying session backend.

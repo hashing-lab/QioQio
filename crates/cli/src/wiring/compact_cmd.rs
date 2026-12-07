@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use qioqio_core::{
     AgentId, CoreError, CoreResult, DefaultSessionState, DefaultToolDispatcher, EventLog,
     EventPayload, ExecutorKind, ExecutorRegistry, HarnessEngine, JsonlTreeEventLog, LlmProvider,
-    LlmRequest, LlmResponse, PluginContext, SessionId, SessionState, ToolDispatcher,
-    estimate_input_tokens,
+    LlmRequest, LlmResponse, PluginContext, SessionId, SessionOwnerInfo, SessionState,
+    SessionWriteLock, ToolDispatcher, estimate_input_tokens,
+};
+use qioqio_daemon::{
+    AttachOptions, AttachTarget, ClientFrame, IpcEndpoint, ServerFrame, attach_session,
 };
 use serde::Serialize;
 
@@ -50,6 +54,75 @@ pub struct CompactOutcome {
     pub before_estimated_tokens: u64,
     pub after_estimated_tokens: u64,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+}
+
+async fn route_compact_to_daemon(
+    ipc_endpoint: &str,
+    auth_token: Option<String>,
+    target_tokens: Option<usize>,
+    keep_recent: Option<usize>,
+    request_id: Option<String>,
+    session_dir: PathBuf,
+    log_path: PathBuf,
+) -> Result<CompactOutcome> {
+    let endpoint = IpcEndpoint::from_target_string(ipc_endpoint);
+    let mut attached = attach_session(
+        AttachTarget::Ipc(endpoint),
+        AttachOptions {
+            subscribe_from_seq: u64::MAX,
+            auth_token,
+            ..AttachOptions::default()
+        },
+    )
+    .await
+    .map_err(|e| {
+            anyhow::anyhow!(
+                "failed routing compaction through active daemon at '{ipc_endpoint}': {e}"
+            )
+        })?;
+    attached
+        .send(&ClientFrame::Compact {
+            target_tokens,
+            keep_recent,
+            request_id,
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("failed sending compact frame to daemon: {e}"))?;
+
+    let reply = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match attached.recv().await {
+                Ok(Some(ServerFrame::CompactResult(outcome))) => return Ok(outcome),
+                Ok(Some(ServerFrame::Error { code, message })) => {
+                    bail!("daemon rejected compaction ({code}): {message}");
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => bail!("daemon closed IPC connection before compaction completed"),
+                Err(err) => bail!("daemon IPC receive failed during compaction: {err}"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for daemon compaction result"))?;
+    let _ = attached.detach().await;
+    let out = reply?;
+    Ok(CompactOutcome {
+        compacted: out.compacted,
+        session_dir,
+        log_path,
+        checkpoint_event_id: out.checkpoint_event_id,
+        pruned_up_to: out.pruned_up_to,
+        summary: out.summary,
+        before_messages: out.before_messages,
+        after_messages: out.after_messages,
+        kept_messages_count: out.kept_messages_count,
+        before_estimated_tokens: out.before_estimated_tokens,
+        after_estimated_tokens: out.after_estimated_tokens,
+        reason: out.reason,
+        idempotent_replay: out.idempotent_replay,
+    })
 }
 
 /// Executes authoritative L2 compaction against a persisted session event log without mutating
@@ -79,6 +152,41 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
             .ok_or_else(|| anyhow::anyhow!("cannot derive session dir from '{}'", log_path.display()))?
     };
 
+    // Acquire exclusive session write ownership BEFORE reading/restoring the event log.
+    // If a live Daemon owns this session over IPC, delegate compaction to the Daemon instead
+    // of bypassing it.
+    let write_lock = match SessionWriteLock::try_acquire_detailed(
+        &log_path,
+        SessionOwnerInfo::current("cli-compact", None),
+    ) {
+        Ok(lock) => Arc::new(lock),
+        Err(Ok(conflict)) => {
+            if let Some(owner) = conflict.owner.as_ref()
+                && owner.owner_kind == "daemon"
+                && let Some(ep) = owner.ipc_endpoint.as_deref()
+            {
+                if owner.ipc_requires_auth && args.token.is_none() {
+                    bail!(
+                        "session is owned by an authenticated daemon (pid={}, ipc={ep}); pass --token / QIOQIO_DAEMON_TOKEN or run /compact via `qioqio-harness attach`",
+                        owner.pid
+                    );
+                }
+                return route_compact_to_daemon(
+                    ep,
+                    args.token,
+                    args.target_tokens,
+                    args.keep_recent,
+                    args.request_id,
+                    session_dir,
+                    log_path,
+                )
+                .await;
+            }
+            return Err(conflict.into_core_error().into());
+        }
+        Err(Err(err)) => return Err(err.into()),
+    };
+
     if !args.workdir.exists() {
         bail!("--workdir '{}' does not exist", args.workdir.display());
     }
@@ -95,7 +203,8 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
     let profile = loaded.profile;
     let default_role = profile.scenario.default_role.clone();
 
-    let event_log: Arc<dyn EventLog> = Arc::new(JsonlTreeEventLog::open(&log_path)?);
+    let event_log: Arc<dyn EventLog> =
+        Arc::new(JsonlTreeEventLog::open_with_lock(&log_path, write_lock)?);
     validate_event_log_integrity(event_log.as_ref(), &log_path).await?;
     let session_id = session_dir
         .file_name()
@@ -139,10 +248,10 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
             before_estimated_tokens,
             after_estimated_tokens: 0,
             reason: Some("Nothing to compact (active history is empty).".to_owned()),
+            idempotent_replay: false,
         });
     }
 
-    let head_before = event_log.head().await?;
     let bb_backend = profile.plugins.config.m04_state_blackboard.backend;
     let raw_bb = resolve_blackboard_path(None, &session_dir, bb_backend);
     let blackboard = open_blackboard_store(bb_backend, &raw_bb)?;
@@ -201,12 +310,16 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
         sandbox_handle: None,
         metadata: BTreeMap::new(),
     };
-    engine
-        .compact_messages(&plugin_ctx, session.as_ref(), &mut msgs)
+    let (ckpt_id_opt, idempotent_replay) = engine
+        .compact_messages_with_request_id(
+            &plugin_ctx,
+            session.as_ref(),
+            &mut msgs,
+            args.request_id.clone(),
+        )
         .await?;
 
-    let head_after = event_log.head().await?;
-    if head_after == head_before {
+    let Some(ckpt_id) = ckpt_id_opt else {
         return Ok(CompactOutcome {
             compacted: false,
             session_dir,
@@ -222,29 +335,35 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
             reason: Some(format!(
                 "Nothing to compact (active history has {before_messages} message(s), keep_recent={keep_recent})."
             )),
+            idempotent_replay: false,
         });
+    };
+
+    if !idempotent_replay {
+        let head_after = event_log.head().await?;
+        if head_after.as_ref() != Some(&ckpt_id) {
+            bail!(
+                "compaction checkpoint '{}' was not committed as active head (head={:?})",
+                ckpt_id,
+                head_after
+            );
+        }
     }
 
-    let ckpt_id = head_after.as_ref().map(|e| e.as_str().to_owned());
     let mut summary = None;
     let mut pruned_up_to = None;
     let mut kept_messages_count = 0usize;
-    if let Some(ref hid) = head_after {
-        for ev in event_log.lineage(hid).await? {
-            if &ev.id == hid
-                && let EventPayload::CompactionCheckpoint {
-                    summary: s,
-                    pruned_up_to: p,
-                    kept_messages,
-                    ..
-                } = ev.payload
-            {
-                summary = Some(s);
-                pruned_up_to = Some(p.as_str().to_owned());
-                kept_messages_count = kept_messages.len();
-                break;
-            }
-        }
+    if let Some(ev) = event_log.get(&ckpt_id).await?
+        && let EventPayload::CompactionCheckpoint {
+            summary: s,
+            pruned_up_to: p,
+            kept_messages,
+            ..
+        } = ev.payload
+    {
+        summary = Some(s);
+        pruned_up_to = Some(p.as_str().to_owned());
+        kept_messages_count = kept_messages.len();
     }
 
     let after_messages = msgs.len();
@@ -257,7 +376,7 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
         compacted: true,
         session_dir,
         log_path,
-        checkpoint_event_id: ckpt_id,
+        checkpoint_event_id: Some(ckpt_id.as_str().to_owned()),
         pruned_up_to,
         summary,
         before_messages,
@@ -266,5 +385,6 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
         before_estimated_tokens,
         after_estimated_tokens,
         reason: None,
+        idempotent_replay,
     })
 }

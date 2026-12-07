@@ -54,6 +54,7 @@ pub enum LivePush {
         message: String,
         options: Vec<String>,
     },
+    StatusUpdate(SessionStatusSnapshot),
 }
 
 struct EventHistory {
@@ -189,6 +190,8 @@ impl DaemonSessionHost {
                 });
             }
             BackendNotification::StatusChanged(status) => {
+                let snapshot = self.status_snapshot().await;
+                let _ = self.live_tx.send(LivePush::StatusUpdate(snapshot));
                 if matches!(
                     status,
                     SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Cancelled
@@ -245,8 +248,7 @@ impl DaemonSessionHost {
         let status = self.backend.status().await;
         let head_event_id = self.backend.head_event_id().await;
         let compaction_capability = self.backend.compaction_capability().await;
-        let (active_context_tokens_est, last_input_tokens, context_limit_tokens) =
-            self.backend.context_snapshot().await;
+        let ctx_snap = self.backend.context_snapshot().await;
         SessionStatusSnapshot {
             status,
             head_event_id,
@@ -256,9 +258,10 @@ impl DaemonSessionHost {
             active_agent: None,
             summary: None,
             compaction_capability,
-            active_context_tokens_est,
-            last_input_tokens,
-            context_limit_tokens,
+            active_context_tokens_est: ctx_snap.active_context_tokens_est,
+            last_input_tokens: ctx_snap.last_input_tokens,
+            last_turn_input_tokens: ctx_snap.last_turn_input_tokens,
+            context_limit_tokens: ctx_snap.context_limit_tokens,
         }
     }
 
@@ -373,8 +376,7 @@ impl DaemonSessionHost {
         let status = self.backend.status().await;
         let head_event_id = self.backend.head_event_id().await;
         let compaction_capability = self.backend.compaction_capability().await;
-        let (active_context_tokens_est, last_input_tokens, context_limit_tokens) =
-            self.backend.context_snapshot().await;
+        let ctx_snap = self.backend.context_snapshot().await;
 
         let welcome = ServerFrame::Welcome {
             session_id: self.backend.session_id(),
@@ -389,9 +391,10 @@ impl DaemonSessionHost {
                 active_agent: None,
                 summary: None,
                 compaction_capability,
-                active_context_tokens_est,
-                last_input_tokens,
-                context_limit_tokens,
+                active_context_tokens_est: ctx_snap.active_context_tokens_est,
+                last_input_tokens: ctx_snap.last_input_tokens,
+                last_turn_input_tokens: ctx_snap.last_turn_input_tokens,
+                context_limit_tokens: ctx_snap.context_limit_tokens,
             },
         };
 
@@ -479,17 +482,22 @@ impl DaemonSessionHost {
                     })),
                 }
             }
-            ClientFrame::Compact { target_tokens } => {
+            ClientFrame::Compact {
+                target_tokens,
+                keep_recent,
+                request_id,
+            } => {
                 let _guard = self.write_lock.lock().await;
-                match self.backend.compact(target_tokens).await {
-                    Ok(msg) if msg.starts_with("Nothing to compact") => {
-                        CommandOutcome::Reply(Box::new(ServerFrame::ActionableAlert {
-                            kind: "compact_noop".to_owned(),
-                            message: msg,
-                            options: Vec::new(),
-                        }))
+                match self
+                    .backend
+                    .compact(target_tokens, keep_recent, request_id)
+                    .await
+                {
+                    Ok(outcome) => {
+                        let snapshot = self.status_snapshot().await;
+                        let _ = self.live_tx.send(LivePush::StatusUpdate(snapshot));
+                        CommandOutcome::Reply(Box::new(ServerFrame::CompactResult(outcome)))
                     }
-                    Ok(_) => CommandOutcome::None,
                     Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
                         code: "compact_failed".to_owned(),
                         message: err.to_string(),

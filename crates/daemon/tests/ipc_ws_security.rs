@@ -218,6 +218,7 @@ fn outbound_redactor_blocks_secrets_in_all_server_frames() {
                 compaction_capability: qioqio_daemon::SessionCapability::Unknown,
                 active_context_tokens_est: None,
                 last_input_tokens: None,
+                last_turn_input_tokens: None,
                 context_limit_tokens: None,
             },
         },

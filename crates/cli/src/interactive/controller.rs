@@ -181,6 +181,12 @@ pub enum ControllerEvent {
 pub(super) enum ActorMessage {
     Command(ControllerCommand),
     Slash { cmd: SlashCommand, reply: oneshot::Sender<Result<SlashOutcome>> },
+    CompactStructured {
+        target_tokens: Option<usize>,
+        keep_recent: Option<usize>,
+        request_id: Option<String>,
+        reply: oneshot::Sender<Result<qioqio_daemon::DaemonCompactOutcome>>,
+    },
     ResolveInterception {
         banner: InterceptionBanner,
         choice: InterceptionChoice,
@@ -215,6 +221,7 @@ pub struct InteractiveSessionController {
     pub(super) shared_redactor: SecretRedactor,
     pub(super) shared_compaction_supported: Arc<AtomicBool>,
     pub(super) shared_context_window: Arc<StdRwLock<Option<u64>>>,
+    pub(super) shared_write_lock: Arc<StdRwLock<Option<Arc<qioqio_core::SessionWriteLock>>>>,
     pub(super) qioqio_home: PathBuf,
     pub(super) workdir: PathBuf,
 }
@@ -267,6 +274,31 @@ impl InteractiveSessionController {
         let (reply, rx) = oneshot::channel();
         self.actor_tx.send(ActorMessage::Slash { cmd, reply }).map_err(|_| anyhow!("controller already shut down"))?;
         rx.await.map_err(|_| anyhow!("controller dropped slash reply"))?
+    }
+
+    pub async fn compact_structured(
+        &self,
+        target_tokens: Option<usize>,
+        keep_recent: Option<usize>,
+        request_id: Option<String>,
+    ) -> Result<qioqio_daemon::DaemonCompactOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.actor_tx
+            .send(ActorMessage::CompactStructured {
+                target_tokens,
+                keep_recent,
+                request_id,
+                reply,
+            })
+            .map_err(|_| anyhow!("controller already shut down"))?;
+        rx.await.map_err(|_| anyhow!("controller dropped compact reply"))?
+    }
+
+    pub fn write_lock(&self) -> Option<Arc<qioqio_core::SessionWriteLock>> {
+        self.shared_write_lock
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub async fn resolve_interception(&self, banner: InterceptionBanner, choice: InterceptionChoice) -> Result<String> {
@@ -450,6 +482,7 @@ pub(super) struct ActorState {
     pub(super) shared_explicit_untrusted: Arc<AtomicBool>,
     pub(super) shared_compaction_supported: Arc<AtomicBool>,
     pub(super) shared_context_window: Arc<StdRwLock<Option<u64>>>,
+    pub(super) shared_write_lock: Arc<StdRwLock<Option<Arc<qioqio_core::SessionWriteLock>>>>,
 }
 
 impl ActorState {

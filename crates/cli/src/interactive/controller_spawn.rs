@@ -125,7 +125,12 @@ async fn spawn_controller_with_role_llms(
         BTreeMap::new()
     };
 
-    let event_log: Arc<dyn EventLog> = Arc::new(JsonlTreeEventLog::open(&log_path)?);
+    let concrete_log = JsonlTreeEventLog::open_exclusive(
+        &log_path,
+        qioqio_core::SessionOwnerInfo::current("cli-interactive", Some(session_id.as_str())),
+    )?;
+    let shared_write_lock = Arc::new(StdRwLock::new(concrete_log.write_lock().cloned()));
+    let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
     if is_resumed {
         validate_event_log_integrity(event_log.as_ref(), &log_path).await?;
     }
@@ -528,6 +533,7 @@ async fn spawn_controller_with_role_llms(
         shared_explicit_untrusted: Arc::clone(&shared_explicit_untrusted),
         shared_compaction_supported: Arc::clone(&shared_compaction_supported),
         shared_context_window: Arc::clone(&shared_context_window),
+        shared_write_lock: Arc::clone(&shared_write_lock),
     };
     actor_state
         .backend_hook
@@ -584,6 +590,7 @@ async fn spawn_controller_with_role_llms(
         shared_redactor,
         shared_compaction_supported,
         shared_context_window,
+        shared_write_lock,
         qioqio_home,
         workdir: workspace_root,
     };

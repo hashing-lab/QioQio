@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -13,6 +14,7 @@ use tokio::sync::RwLock;
 use crate::blackboard::{BlackboardLayer, BlackboardOp};
 use crate::error::{CoreError, CoreResult};
 use crate::model::{ChatMessage, FinishReason, ToolCallSpec};
+use crate::session_lock::{SessionOwnerInfo, SessionWriteLock, canonical_lock_path};
 use crate::tool::ToolOutput;
 use crate::types::{
     AgentId, EventId, ExecutorKind, HookStage, ReasoningEffort, TokenUsage, ToolCallId,
@@ -107,6 +109,8 @@ pub enum EventPayload {
         pinned_constraints_hash: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         kept_messages: Vec<ChatMessage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     VerificationResult {
         verifier: String,
@@ -287,6 +291,8 @@ struct JsonlLogState {
 pub struct JsonlTreeEventLog {
     path: PathBuf,
     head_path: PathBuf,
+    read_only: bool,
+    write_lock: Option<Arc<SessionWriteLock>>,
     state: RwLock<JsonlLogState>,
 }
 
@@ -298,7 +304,8 @@ impl JsonlTreeEventLog {
     }
 
     fn write_head_atomic(head_path: &Path, head: Option<&EventId>) -> CoreResult<()> {
-        let tmp_path = Self::sidecar_path(head_path, ".tmp");
+        let tmp_suffix = format!(".tmp.{}", std::process::id());
+        let tmp_path = Self::sidecar_path(head_path, &tmp_suffix);
         let payload = serde_json::to_vec(&HeadSidecar {
             head: head.cloned(),
         })?;
@@ -312,12 +319,76 @@ impl JsonlTreeEventLog {
             file.sync_all()?;
         }
         std::fs::rename(&tmp_path, head_path)?;
+        #[cfg(unix)]
+        if let Some(parent) = head_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 
+    fn read_disk_head(head_path: &Path) -> CoreResult<Option<Option<EventId>>> {
+        if !head_path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read(head_path)?;
+        let sidecar: HeadSidecar = serde_json::from_slice(&raw).map_err(|err| {
+            CoreError::EventLog(format!(
+                "corrupt head sidecar '{}': {err}",
+                head_path.display()
+            ))
+        })?;
+        Ok(Some(sidecar.head))
+    }
+
+    /// Opens an event log strictly for read-only inspection (never acquires a write lock and
+    /// never truncates/modifies disk state; `append` and `set_head` fail closed).
+    pub fn open_read_only(path: impl AsRef<Path>) -> CoreResult<Self> {
+        Self::open_inner(path.as_ref(), true, None)
+    }
+
+    /// Opens an event log using an already-acquired [`SessionWriteLock`] (verified against the
+    /// canonical lock path of `path`).
+    pub fn open_with_lock(path: impl AsRef<Path>, lock: Arc<SessionWriteLock>) -> CoreResult<Self> {
+        if !lock.is_held() {
+            return Err(CoreError::InvalidState(format!(
+                "cannot open event log '{}' with a released session lock",
+                path.as_ref().display()
+            )));
+        }
+        let expected = canonical_lock_path(path.as_ref())?;
+        if lock.lock_path() != expected {
+            return Err(CoreError::InvalidState(format!(
+                "session lock mismatch: held '{}' != expected '{}'",
+                lock.lock_path().display(),
+                expected.display()
+            )));
+        }
+        Self::open_inner(path.as_ref(), false, Some(lock))
+    }
+
+    /// Acquires exclusive cross-process write ownership BEFORE reading the log or head, then opens
+    /// the event log holding that lock for its full lifetime.
+    pub fn open_exclusive(path: impl AsRef<Path>, owner: SessionOwnerInfo) -> CoreResult<Self> {
+        let lock = Arc::new(SessionWriteLock::try_acquire(path.as_ref(), owner)?);
+        Self::open_with_lock(path, lock)
+    }
+
+    /// Opens an event log for compatibility with local unit tests; any mutating `append` or
+    /// `set_head` still enforces cross-process locking via [`SessionWriteLock`].
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent()
+        Self::open_inner(path.as_ref(), false, None)
+    }
+
+    fn open_inner(
+        raw_path: &Path,
+        read_only: bool,
+        write_lock: Option<Arc<SessionWriteLock>>,
+    ) -> CoreResult<Self> {
+        let path = raw_path.to_path_buf();
+        if !read_only
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
@@ -401,9 +472,11 @@ impl JsonlTreeEventLog {
             }
 
             let effective_len = if let Some(len) = truncate_to {
-                let file = OpenOptions::new().write(true).open(&path)?;
-                file.set_len(u64::try_from(len).unwrap_or(u64::MAX))?;
-                file.sync_all()?;
+                if !read_only {
+                    let file = OpenOptions::new().write(true).open(&path)?;
+                    file.set_len(u64::try_from(len).unwrap_or(u64::MAX))?;
+                    file.sync_all()?;
+                }
                 len.min(bytes.len())
             } else {
                 bytes.len()
@@ -413,29 +486,17 @@ impl JsonlTreeEventLog {
         }
 
         let recovered_head = if head_path.exists() {
-            match std::fs::read(&head_path)
-                .ok()
-                .and_then(|raw| serde_json::from_slice::<HeadSidecar>(&raw).ok())
-            {
-                Some(sidecar) => match sidecar.head {
-                    Some(eid) if state.index.contains_key(&eid) => Some(eid),
-                    Some(missing) => {
-                        tracing::warn!(
-                            path = %head_path.display(),
-                            missing_head = %missing,
-                            "head sidecar points to missing event; recovering to last event"
-                        );
-                        state.events.last().map(|e| e.id.clone())
-                    }
-                    None => None,
-                },
-                None => {
-                    tracing::warn!(
-                        path = %head_path.display(),
-                        "corrupt head sidecar; recovering to last event"
-                    );
-                    state.events.last().map(|e| e.id.clone())
+            match Self::read_disk_head(&head_path)? {
+                Some(Some(eid)) if state.index.contains_key(&eid) => Some(eid),
+                Some(Some(missing)) => {
+                    return Err(CoreError::EventLog(format!(
+                        "head sidecar '{}' points to missing event '{}'; refusing to adopt uncommitted tail",
+                        head_path.display(),
+                        missing
+                    )));
                 }
+                Some(None) => None,
+                None => None,
             }
         } else {
             state.events.last().map(|e| e.id.clone())
@@ -446,6 +507,8 @@ impl JsonlTreeEventLog {
         Ok(Self {
             path,
             head_path,
+            read_only,
+            write_lock,
             state: RwLock::new(JsonlLogState {
                 log: state,
                 ends_with_newline,
@@ -456,12 +519,47 @@ impl JsonlTreeEventLog {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    #[must_use]
+    pub fn write_lock(&self) -> Option<&Arc<SessionWriteLock>> {
+        self.write_lock.as_ref()
+    }
 }
 
 #[async_trait]
 impl EventLog for JsonlTreeEventLog {
     async fn append(&self, event: EventEnvelope) -> CoreResult<EventId> {
+        if self.read_only {
+            return Err(CoreError::InvalidState(format!(
+                "cannot append to read-only event log '{}'",
+                self.path.display()
+            )));
+        }
+        let _transient_lock = match self.write_lock.as_ref() {
+            Some(lock) => {
+                if !lock.is_held() {
+                    return Err(CoreError::InvalidState(format!(
+                        "session write lock for '{}' has been released; refusing append",
+                        self.path.display()
+                    )));
+                }
+                None
+            }
+            None => Some(SessionWriteLock::try_acquire(
+                &self.path,
+                SessionOwnerInfo::current("event-log-append", None),
+            )?),
+        };
+
         let mut guard = self.state.write().await;
+        if let Some(disk_head) = Self::read_disk_head(&self.head_path)?
+            && disk_head != guard.log.head
+        {
+            return Err(CoreError::Conflict(format!(
+                "event log head drifted on disk (in-memory={:?}, on-disk={:?}); refusing stale append",
+                guard.log.head, disk_head
+            )));
+        }
         guard.log.validate_append(&event)?;
 
         let mut line = String::new();
@@ -480,8 +578,22 @@ impl EventLog for JsonlTreeEventLog {
         file.sync_data()?;
 
         guard.ends_with_newline = true;
-        let id = guard.log.push_committed(event);
-        Self::write_head_atomic(&self.head_path, guard.log.head.as_ref())?;
+        let id = event.id.clone();
+        let idx = guard.log.events.len();
+        guard.log.index.insert(id.clone(), idx);
+        guard.log.events.push(event);
+
+        // Deterministic fault-injection hook for crash-before-head-commit tests (debug builds only).
+        #[cfg(debug_assertions)]
+        if std::env::var_os("QIOQIO_TEST_FAIL_BEFORE_HEAD_COMMIT").is_some() {
+            return Err(CoreError::EventLog(
+                "injected failure after event append and before head commit".to_owned(),
+            ));
+        }
+
+        // Only advance in-memory `head` AFTER the atomic `.head` sidecar rename succeeds.
+        Self::write_head_atomic(&self.head_path, Some(&id))?;
+        guard.log.head = Some(id.clone());
         Ok(id)
     }
 
@@ -500,7 +612,36 @@ impl EventLog for JsonlTreeEventLog {
     }
 
     async fn set_head(&self, id: Option<EventId>) -> CoreResult<()> {
+        if self.read_only {
+            return Err(CoreError::InvalidState(format!(
+                "cannot set_head on read-only event log '{}'",
+                self.path.display()
+            )));
+        }
+        let _transient_lock = match self.write_lock.as_ref() {
+            Some(lock) => {
+                if !lock.is_held() {
+                    return Err(CoreError::InvalidState(format!(
+                        "session write lock for '{}' has been released; refusing set_head",
+                        self.path.display()
+                    )));
+                }
+                None
+            }
+            None => Some(SessionWriteLock::try_acquire(
+                &self.path,
+                SessionOwnerInfo::current("event-log-set-head", None),
+            )?),
+        };
         let mut guard = self.state.write().await;
+        if let Some(disk_head) = Self::read_disk_head(&self.head_path)?
+            && disk_head != guard.log.head
+        {
+            return Err(CoreError::Conflict(format!(
+                "event log head drifted on disk (in-memory={:?}, on-disk={:?}); refusing stale head update",
+                guard.log.head, disk_head
+            )));
+        }
         guard.log.validate_head(id.as_ref())?;
         Self::write_head_atomic(&self.head_path, id.as_ref())?;
         guard.log.head = id;

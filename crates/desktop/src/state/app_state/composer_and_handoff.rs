@@ -1109,8 +1109,12 @@ impl DesktopStore {
             None => self.create_thread(None, Some(text.chars().take(48).collect())),
         };
 
-        // If already streaming, queue the follow-up message (T3 Code UX!)
-        if self.active_thread().is_some_and(|t| t.status.is_active_work()) {
+        // If already streaming OR compacting, queue the follow-up message so a new turn cannot
+        // race with an in-flight context compaction on the same session log.
+        let compacting_this_thread =
+            self.compaction_in_flight.as_deref() == Some(thread_id.as_str());
+        if self.active_thread().is_some_and(|t| t.status.is_active_work()) || compacting_this_thread
+        {
             self.queued_messages
                 .entry(thread_id)
                 .or_default()
@@ -1119,7 +1123,21 @@ impl DesktopStore {
                     text: text.to_string(),
                     created_at: Utc::now().format("%H:%M").to_string(),
                 });
-            self.push_toast(ToastLevel::Info, "Queued follow-up message", None);
+            let locale = self.active_locale();
+            let toast_msg = if compacting_this_thread {
+                tr(
+                    locale,
+                    "Queued message until compaction finishes",
+                    "上下文压缩进行中，消息已排队等待执行",
+                )
+            } else {
+                tr(
+                    locale,
+                    "Queued follow-up message",
+                    "已将后续消息加入队列",
+                )
+            };
+            self.push_toast(ToastLevel::Info, toast_msg, None);
             return None;
         }
 
@@ -1416,6 +1434,7 @@ impl DesktopStore {
                 compaction_capability: _,
                 active_context_tokens_est,
                 last_input_tokens,
+                last_turn_input_tokens: _,
                 context_limit_tokens,
             } => {
                 if let Some(t) = self
@@ -1440,6 +1459,28 @@ impl DesktopStore {
                     format!("Attached to session {session_id}"),
                     Some(format!("head_seq={head_seq}")),
                 );
+            }
+            HarnessUiDelta::StatusSynced {
+                thread_id,
+                compaction_capability: _,
+                active_context_tokens_est,
+                last_input_tokens,
+                last_turn_input_tokens: _,
+                context_limit_tokens,
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    if let Some(est) = active_context_tokens_est {
+                        t.active_context_tokens_est = Some(est);
+                    }
+                    if let Some(lin) = last_input_tokens {
+                        t.last_input_tokens = Some(lin);
+                    }
+                    if let Some(lim) = context_limit_tokens {
+                        t.context_limit_tokens = lim;
+                    }
+                    let clone = t.clone();
+                    let _ = self.db.upsert_thread(&clone);
+                }
             }
             HarnessUiDelta::MarkdownChunk {
                 thread_id,
@@ -1518,6 +1559,9 @@ impl DesktopStore {
                 });
             }
             HarnessUiDelta::Notice { kind, message } => {
+                if kind == "compact_noop" || kind == "error:compact_failed" {
+                    self.compaction_in_flight = None;
+                }
                 let level = if kind.starts_with("error") {
                     ToastLevel::Error
                 } else {
@@ -1582,6 +1626,9 @@ impl DesktopStore {
                 kept_messages_count,
                 active_context_tokens_est,
             } => {
+                if self.compaction_in_flight.as_deref() == Some(thread_id.as_str()) {
+                    self.compaction_in_flight = None;
+                }
                 let locale = self.active_locale();
                 let before_est = self
                     .threads
@@ -1651,6 +1698,7 @@ impl DesktopStore {
                 }
             }
             HarnessUiDelta::Disconnected { reason } => {
+                self.compaction_in_flight = None;
                 self.push_toast(ToastLevel::Warning, "Harness Disconnected", Some(reason));
             }
         }
@@ -1893,6 +1941,31 @@ impl DesktopStore {
         }
     }
 
+    /// Pops the next queued follow-up message for `thread_id` once both compaction and active turn
+    /// work are idle.
+    pub fn pop_next_queued_message(&mut self, thread_id: &str) -> Option<String> {
+        if self.compaction_in_flight.as_deref() == Some(thread_id) {
+            return None;
+        }
+        if self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| t.status.is_active_work())
+        {
+            return None;
+        }
+        let list = self.queued_messages.get_mut(thread_id)?;
+        if list.is_empty() {
+            return None;
+        }
+        let next = list.remove(0);
+        if list.is_empty() {
+            self.queued_messages.remove(thread_id);
+        }
+        Some(next.text)
+    }
+
     pub(crate) fn apply_compaction_outcome(
         &mut self,
         tid: &str,
@@ -2026,8 +2099,14 @@ impl AppState {
             return;
         }
 
+        let request_id = format!("compact-req-{}", Uuid::new_v4());
         if let Some(bridge) = self.store.active_harness_bridge.clone() {
-            if let Err(err) = bridge.compact(target_tokens) {
+            let active_tid = self.store.active_thread_id.clone();
+            if let Some(tid) = active_tid.clone() {
+                self.store.compaction_in_flight = Some(tid);
+            }
+            if let Err(err) = bridge.compact(target_tokens, Some(request_id)) {
+                self.store.compaction_in_flight = None;
                 self.store.push_toast(
                     ToastLevel::Error,
                     tr(
@@ -2076,6 +2155,7 @@ impl AppState {
                 &session_dir,
                 &workdir,
                 target_tokens,
+                Some(request_id.as_str()),
             ));
         });
 
@@ -2084,12 +2164,24 @@ impl AppState {
             let Ok(res) = rx.await else {
                 let _ = weak.update(cx, |this, cx| {
                     this.store.compaction_in_flight = None;
+                    if this.store.active_thread_id.as_deref() == Some(tid.as_str())
+                        && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
+                    {
+                        this.submit_prompt_and_stream(next_prompt, cx);
+                        return;
+                    }
                     cx.notify();
                 });
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
                 this.store.apply_compaction_outcome(&tid, res);
+                if this.store.active_thread_id.as_deref() == Some(tid.as_str())
+                    && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
+                {
+                    this.submit_prompt_and_stream(next_prompt, cx);
+                    return;
+                }
                 cx.notify();
             });
         })

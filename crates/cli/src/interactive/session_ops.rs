@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Result, bail};
 use qioqio_core::{
     DefaultSessionState, EventEnvelope, EventLog, EventPayload, JsonlTreeEventLog, SessionId,
-    SessionState,
+    SessionOwnerInfo, SessionState, canonical_lock_path,
 };
 
 use crate::i18n::{Locale, TextKey, tr};
@@ -498,7 +498,23 @@ async fn rebind_actor_session(
     restore_existing: bool,
 ) -> Result<()> {
     ensure_session_dir_git_excluded(&state.workdir, &session_dir);
-    let event_log: Arc<dyn EventLog> = Arc::new(JsonlTreeEventLog::open(&log_path)?);
+    let target_lock_path = canonical_lock_path(&log_path)?;
+    let existing_lock = state.shared_write_lock.read().ok().and_then(|g| g.clone());
+    let (concrete_log, previous_lock_to_release) = match existing_lock {
+        Some(ref cur) if cur.is_held() && cur.lock_path() == target_lock_path => (
+            JsonlTreeEventLog::open_with_lock(&log_path, Arc::clone(cur))?,
+            None,
+        ),
+        other => (
+            JsonlTreeEventLog::open_exclusive(
+                &log_path,
+                SessionOwnerInfo::current("cli-interactive", Some(session_id.as_str())),
+            )?,
+            other,
+        ),
+    };
+    let new_lock = concrete_log.write_lock().cloned();
+    let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
     if restore_existing {
         validate_event_log_integrity(event_log.as_ref(), &log_path).await?;
     }
@@ -588,6 +604,12 @@ async fn rebind_actor_session(
     state.base_ctx.session_id = session_id;
     state.base_ctx.session = session;
     state.base_ctx.event_log = event_log;
+    if let Ok(mut lock_slot) = state.shared_write_lock.write() {
+        *lock_slot = new_lock;
+    }
+    if let Some(prev_lock) = previous_lock_to_release {
+        prev_lock.release();
+    }
     state.base_ctx.blackboard = blackboard;
     state.base_ctx.blackboard_path = Some(bb_path.clone());
     state

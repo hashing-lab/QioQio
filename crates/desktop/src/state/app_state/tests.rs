@@ -477,6 +477,7 @@ fn compaction_preserves_original_timeline_appends_card_and_rolls_back_on_db_erro
         before_estimated_tokens: 9_000,
         after_estimated_tokens: 1_850,
         reason: None,
+        idempotent_replay: false,
     };
     store.apply_compaction_outcome(&tid, Ok(ok_outcome));
 
@@ -516,6 +517,7 @@ fn compaction_preserves_original_timeline_appends_card_and_rolls_back_on_db_erro
         before_estimated_tokens: 1_850,
         after_estimated_tokens: 600,
         reason: None,
+        idempotent_replay: false,
     };
     store.apply_compaction_outcome(&tid, Ok(rollback_outcome));
     assert_eq!(store.active_timeline().len(), len_before_err);

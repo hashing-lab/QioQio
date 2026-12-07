@@ -316,6 +316,14 @@ pub struct CompactArgs {
     #[arg(long = "keep-recent")]
     pub keep_recent: Option<usize>,
 
+    /// Optional idempotency request ID (retrying with the same ID returns the committed checkpoint)
+    #[arg(long = "request-id")]
+    pub request_id: Option<String>,
+
+    /// Optional Bearer auth token when routing compaction through an authenticated live daemon
+    #[arg(long, env = "QIOQIO_DAEMON_TOKEN")]
+    pub token: Option<String>,
+
     /// Emit structured JSON output
     #[arg(long)]
     pub json: bool,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 use qioqio_core::{
     DefaultSessionState, EventEnvelope, EventId, EventLog, EventPayload, ExecutorKind,
-    ExecutorRegistry, JsonlTreeEventLog, SessionId, SessionState, TokenUsage,
+    ExecutorRegistry, JsonlTreeEventLog, SessionId, SessionOwnerInfo, SessionState, TokenUsage,
 };
 use qioqio_profiles::{CliOverrides, RecommendInput, TaskRecommender};
 use serde_json::{Value, json};
@@ -209,7 +209,7 @@ pub async fn exec_replay(args: ReplayArgs) -> Result<Value> {
     if !args.log.is_file() {
         bail!("event log '{}' does not exist", args.log.display());
     }
-    let log = JsonlTreeEventLog::open(&args.log)?;
+    let log = JsonlTreeEventLog::open_read_only(&args.log)?;
     let all = log.all_events().await?;
     // Validate parent_id referential integrity across all records (fail closed on dangling parent_id)
     let id_set: BTreeSet<&str> = all.iter().map(|e| e.id.as_str()).collect();
@@ -266,7 +266,14 @@ pub async fn exec_tree(args: TreeArgs) -> Result<Value> {
     if !args.log.is_file() {
         bail!("event log '{}' does not exist", args.log.display());
     }
-    let log = JsonlTreeEventLog::open(&args.log)?;
+    let log = if args.rollback.is_some() {
+        JsonlTreeEventLog::open_exclusive(
+            &args.log,
+            SessionOwnerInfo::current("cli-tree-rollback", None),
+        )?
+    } else {
+        JsonlTreeEventLog::open_read_only(&args.log)?
+    };
     if let Some(target_str) = &args.rollback {
         let target = EventId::from_string(target_str.clone());
         if log.get(&target).await?.is_none() {

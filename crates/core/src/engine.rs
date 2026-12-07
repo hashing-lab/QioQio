@@ -199,11 +199,36 @@ impl HarnessEngine {
         session: &dyn SessionState,
         messages: &mut Vec<ChatMessage>,
     ) -> CoreResult<()> {
+        let _ = self
+            .compact_messages_inner(
+                plugin_ctx,
+                session,
+                messages,
+                CompactionTrigger::Manual,
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Executes authoritative L2 compaction with optional logical `request_id` idempotency.
+    ///
+    /// If a `CompactionCheckpoint` carrying the same `request_id` is already committed on the
+    /// active lineage, returns `(Some(existing_event_id), true)` and aligns `messages` without
+    /// appending a duplicate checkpoint.
+    pub async fn compact_messages_with_request_id(
+        &self,
+        plugin_ctx: &PluginContext,
+        session: &dyn SessionState,
+        messages: &mut Vec<ChatMessage>,
+        request_id: Option<String>,
+    ) -> CoreResult<(Option<EventId>, bool)> {
         self.compact_messages_inner(
             plugin_ctx,
             session,
             messages,
             CompactionTrigger::Manual,
+            request_id,
         )
         .await
     }
@@ -214,7 +239,48 @@ impl HarnessEngine {
         session: &dyn SessionState,
         messages: &mut Vec<ChatMessage>,
         trigger: CompactionTrigger,
-    ) -> CoreResult<()> {
+        request_id: Option<String>,
+    ) -> CoreResult<(Option<EventId>, bool)> {
+        // Idempotent retry check: if the exact logical request_id is already committed on the
+        // active lineage, return that existing checkpoint instead of compacting a second time.
+        if let Some(ref req_id) = request_id
+            && !req_id.trim().is_empty()
+            && let Some(head_id) = session.head_event().await?
+        {
+            let lineage = plugin_ctx.event_log.lineage(&head_id).await?;
+            if let Some(existing) = lineage.iter().rev().find(|ev| {
+                matches!(
+                    &ev.payload,
+                    EventPayload::CompactionCheckpoint {
+                        request_id: Some(existing_rid),
+                        ..
+                    } if existing_rid == req_id
+                )
+            }) && let EventPayload::CompactionCheckpoint {
+                summary,
+                kept_messages,
+                ..
+            } = &existing.payload
+            {
+                let pinned = session.pinned_constraints().await;
+                let mut rebuilt = Vec::with_capacity(
+                    usize::from(!pinned.is_empty()) + 1 + kept_messages.len(),
+                );
+                if !pinned.is_empty() {
+                    rebuilt.push(ChatMessage::system(format!(
+                        "Pinned constraints:\n{}",
+                        pinned.join("\n")
+                    )));
+                }
+                rebuilt.push(ChatMessage::system(format!(
+                    "Compaction summary:\n{summary}"
+                )));
+                rebuilt.extend(kept_messages.iter().cloned());
+                *messages = rebuilt;
+                return Ok((Some(existing.id.clone()), true));
+            }
+        }
+
         let keep_recent = match trigger {
             CompactionTrigger::TokenBudget => self.config.compaction_keep_recent.max(1),
             _ => self.config.compaction_keep_recent,
@@ -228,7 +294,7 @@ impl HarnessEngine {
             || (trigger == CompactionTrigger::TokenBudget
                 && messages[..split_at].iter().all(|m| m.role == Role::System))
         {
-            return Ok(());
+            return Ok((None, false));
         }
 
         let pinned_constraints = session.pinned_constraints().await;
@@ -236,7 +302,7 @@ impl HarnessEngine {
         let min_projected_len =
             usize::from(!pinned_constraints.is_empty()) + 1 + retained_len;
         if trigger == CompactionTrigger::MessageCount && min_projected_len >= messages.len() {
-            return Ok(());
+            return Ok((None, false));
         }
 
         let head_id = session.head_event().await?;
@@ -265,7 +331,7 @@ impl HarnessEngine {
         let projected_len =
             usize::from(!compact_ctx.pinned_constraints.is_empty()) + 1 + retained_len;
         if trigger == CompactionTrigger::MessageCount && projected_len >= messages.len() {
-            return Ok(());
+            return Ok((None, false));
         }
 
         let summary = compact_ctx
@@ -283,7 +349,7 @@ impl HarnessEngine {
         if trigger == CompactionTrigger::TokenBudget
             && message_token_units(&projected) >= message_token_units(&messages[..split_at])
         {
-            return Ok(());
+            return Ok((None, false));
         }
 
         let pinned_hash = fnv1a_hex(compact_ctx.pinned_constraints.join("\n").as_bytes());
@@ -292,7 +358,7 @@ impl HarnessEngine {
             .unwrap_or_else(|| EventId::from_string("root"));
         let kept_messages = messages[split_at..].to_vec();
 
-        session
+        let ckpt_id = session
             .append_event(EventEnvelope::new(
                 None,
                 plugin_ctx.agent_id.clone(),
@@ -302,13 +368,23 @@ impl HarnessEngine {
                     pruned_up_to,
                     pinned_constraints_hash: pinned_hash,
                     kept_messages,
+                    request_id,
                 },
             ))
             .await?;
 
+        // Verify the checkpoint actually became the committed active head before mutating active messages.
+        let committed_head = session.head_event().await?;
+        if committed_head.as_ref() != Some(&ckpt_id) {
+            return Err(CoreError::Conflict(format!(
+                "compaction checkpoint '{}' was not committed as active head (head={:?})",
+                ckpt_id, committed_head
+            )));
+        }
+
         projected.extend(messages.split_off(split_at));
         *messages = projected;
-        Ok(())
+        Ok((Some(ckpt_id), false))
     }
 
     fn snapshot_tool_specs(&self) -> CoreResult<Vec<ToolSpec>> {
@@ -673,13 +749,15 @@ impl HarnessEngine {
                     None
                 };
                 if let Some(trigger) = trigger {
-                    self.compact_messages_inner(
-                        plugin_ctx,
-                        ctx.session.as_ref(),
-                        &mut messages,
-                        trigger,
-                    )
-                    .await?;
+                    let _ = self
+                        .compact_messages_inner(
+                            plugin_ctx,
+                            ctx.session.as_ref(),
+                            &mut messages,
+                            trigger,
+                            None,
+                        )
+                        .await?;
                 }
 
                 let pinned = ctx.session.pinned_constraints().await;

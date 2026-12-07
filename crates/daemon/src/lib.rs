@@ -35,10 +35,11 @@ pub use multi_session::{
     ManagedSessionSummary, MultiSessionManager, default_session_registry_path,
 };
 pub use protocol::{
-    AttachmentRef, ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, OutboundRedactor,
-    PROTOCOL_VERSION, ServerFrame, SessionCapability, SessionStatusSnapshot, constant_time_eq,
-    decode_client_frame, decode_server_frame, encode_client_frame, encode_server_frame,
-    encode_server_frame_inline, is_valid_explicit_secret, read_ndjson_line,
+    AttachmentRef, ClientFrame, DaemonCompactOutcome, DefaultSecretRedactor, MAX_FRAME_BYTES,
+    OutboundRedactor, PROTOCOL_VERSION, ServerFrame, SessionCapability, SessionContextSnapshot,
+    SessionStatusSnapshot, constant_time_eq, decode_client_frame, decode_server_frame,
+    encode_client_frame, encode_server_frame, encode_server_frame_inline, is_valid_explicit_secret,
+    read_ndjson_line,
 };
 pub use server::{DaemonHostConfig, DaemonSessionHost, LivePush, serve_connection, serve_frame_session};
 pub use ssh_tunnel::{

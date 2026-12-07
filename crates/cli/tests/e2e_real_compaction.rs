@@ -376,7 +376,7 @@ struct BusyGuardBackend {
     compact_calls: AtomicUsize,
     last_target: Mutex<Option<usize>>,
     active_est: AtomicUsize,
-    notify_tx: mpsc::UnboundedSender<BackendNotification>,
+    _notify_tx: mpsc::UnboundedSender<BackendNotification>,
 }
 
 impl BusyGuardBackend {
@@ -389,7 +389,7 @@ impl BusyGuardBackend {
                 compact_calls: AtomicUsize::new(0),
                 last_target: Mutex::new(None),
                 active_est: AtomicUsize::new(9_600),
-                notify_tx: tx,
+                _notify_tx: tx,
             }),
             rx,
         )
@@ -447,7 +447,12 @@ impl DaemonSessionBackend for BusyGuardBackend {
         Ok(())
     }
 
-    async fn compact(&self, target_tokens: Option<usize>) -> DaemonResult<String> {
+    async fn compact(
+        &self,
+        target_tokens: Option<usize>,
+        _keep_recent: Option<usize>,
+        _request_id: Option<String>,
+    ) -> DaemonResult<qioqio_daemon::DaemonCompactOutcome> {
         if self.busy.load(Ordering::SeqCst) {
             return Err(DaemonError::Backend(
                 "cannot compact while a turn is running".to_owned(),
@@ -456,24 +461,32 @@ impl DaemonSessionBackend for BusyGuardBackend {
         self.compact_calls.fetch_add(1, Ordering::SeqCst);
         *self.last_target.lock().unwrap() = target_tokens;
         self.active_est.store(1_400, Ordering::SeqCst);
-        let _ = self.notify_tx.send(BackendNotification::ActionableAlert {
-            kind: "compaction_complete".to_owned(),
-            message: "Compacted active context cleanly.".to_owned(),
-            options: Vec::new(),
-        });
-        Ok("Compacted active context cleanly.".to_owned())
+        Ok(qioqio_daemon::DaemonCompactOutcome {
+            compacted: true,
+            checkpoint_event_id: Some("ev-compact-mock-1".to_owned()),
+            pruned_up_to: Some("ev-old-1".to_owned()),
+            summary: Some("Compacted active context cleanly.".to_owned()),
+            before_messages: 8,
+            after_messages: 3,
+            kept_messages_count: 2,
+            before_estimated_tokens: 9_600,
+            after_estimated_tokens: 1_400,
+            reason: None,
+            idempotent_replay: false,
+        })
     }
 
     async fn compaction_capability(&self) -> SessionCapability {
         SessionCapability::Supported
     }
 
-    async fn context_snapshot(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
-        (
-            Some(self.active_est.load(Ordering::SeqCst) as u64),
-            Some(8_420),
-            Some(200_000),
-        )
+    async fn context_snapshot(&self) -> qioqio_daemon::SessionContextSnapshot {
+        qioqio_daemon::SessionContextSnapshot {
+            active_context_tokens_est: Some(self.active_est.load(Ordering::SeqCst) as u64),
+            last_input_tokens: Some(8_420),
+            last_turn_input_tokens: Some(8_420),
+            context_limit_tokens: Some(200_000),
+        }
     }
 
     async fn shutdown(&self) -> DaemonResult<()> {
@@ -524,6 +537,8 @@ async fn daemon_ipc_compact_rejects_active_turn_and_succeeds_when_idle() {
     session
         .send(&ClientFrame::Compact {
             target_tokens: Some(256),
+            keep_recent: None,
+            request_id: None,
         })
         .await
         .unwrap();
@@ -541,25 +556,35 @@ async fn daemon_ipc_compact_rejects_active_turn_and_succeeds_when_idle() {
     }
     assert_eq!(backend.compact_calls.load(Ordering::SeqCst), 0);
 
-    // Idle -> ClientFrame::Compact executes cleanly
+    // Idle -> ClientFrame::Compact executes cleanly and returns CompactResult
     backend.busy.store(false, Ordering::SeqCst);
     session
         .send(&ClientFrame::Compact {
             target_tokens: Some(256),
+            keep_recent: None,
+            request_id: Some("req-ipc-1".to_owned()),
         })
         .await
         .unwrap();
-    let ok_frame = tokio::time::timeout(Duration::from_secs(5), session.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    match ok_frame {
-        ServerFrame::ActionableAlert { kind, .. } => {
-            assert_eq!(kind, "compaction_complete");
+    let mut got_result = false;
+    for _ in 0..4 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match frame {
+            ServerFrame::CompactResult(out) => {
+                assert!(out.compacted);
+                assert_eq!(out.after_estimated_tokens, 1_400);
+                got_result = true;
+                break;
+            }
+            ServerFrame::StatusUpdate { .. } => continue,
+            other => panic!("unexpected frame after idle compact: {other:?}"),
         }
-        other => panic!("expected ActionableAlert after idle compact, got {other:?}"),
     }
+    assert!(got_result, "expected CompactResult after idle compact");
     assert_eq!(backend.compact_calls.load(Ordering::SeqCst), 1);
     assert_eq!(*backend.last_target.lock().unwrap(), Some(256));
 

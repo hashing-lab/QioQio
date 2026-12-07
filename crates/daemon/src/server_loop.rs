@@ -210,6 +210,11 @@ where
                             )
                             .await?;
                     }
+                    Ok(LivePush::StatusUpdate(status_snapshot)) => {
+                        writer
+                            .send_frame(&ServerFrame::StatusUpdate { status_snapshot }, redactor)
+                            .await?;
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         for (seq, event) in host.events_after(last_sent_seq).await {
                             if seq > last_sent_seq {

@@ -7,6 +7,7 @@ pub mod model;
 pub mod plugin;
 pub mod sandbox;
 pub mod session;
+pub mod session_lock;
 pub mod tool;
 pub mod types;
 
@@ -38,6 +39,10 @@ pub use sandbox::{
 };
 pub use session::{
     DefaultSessionState, FollowUpTask, SessionState, SessionStatus, SteeringMessage,
+};
+pub use session_lock::{
+    SessionLockConflict, SessionOwnerInfo, SessionWriteLock, canonical_lock_path,
+    probe_active_session_owner,
 };
 pub use tool::{
     DefaultToolDispatcher, DispatchedToolResult, RegisteredTool, RegistryToolRunner,

@@ -103,6 +103,7 @@ fn event_payload_all_11_variants_serde_roundtrip() {
             pruned_up_to: EventId::from_string("ev-1"),
             pinned_constraints_hash: "hash123".to_owned(),
             kept_messages: vec![ChatMessage::user("recent")],
+            request_id: Some("req-1".to_owned()),
         },
         EventPayload::VerificationResult {
             verifier: "cargo_test".to_owned(),
@@ -135,6 +136,7 @@ fn event_payload_all_11_variants_serde_roundtrip() {
             pruned_up_to: EventId::from_string("ev-legacy"),
             pinned_constraints_hash: "abc".to_owned(),
             kept_messages: Vec::new(),
+            request_id: None,
         }
     );
 }

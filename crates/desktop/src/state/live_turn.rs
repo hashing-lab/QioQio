@@ -935,8 +935,11 @@ pub fn rollback_thread_session_to(
     if !log_path.is_file() {
         return Err(format!("No events.jsonl at {}", log_path.display()));
     }
-    let log = qioqio_core::JsonlTreeEventLog::open(&log_path)
-        .map_err(|e| format!("open event log failed: {e}"))?;
+    let log = qioqio_core::JsonlTreeEventLog::open_exclusive(
+        &log_path,
+        qioqio_core::SessionOwnerInfo::current("desktop-rollback", None),
+    )
+    .map_err(|e| format!("open event log failed: {e}"))?;
     let target = qioqio_core::EventId::from_string(target_event_id.to_owned());
     rt.block_on(async { qioqio_core::EventLog::set_head(&log, Some(target)).await })
         .map_err(|e| format!("rollback failed: {e}"))
@@ -1153,6 +1156,8 @@ pub struct HarnessCompactOutcome {
     pub before_estimated_tokens: u64,
     pub after_estimated_tokens: u64,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub idempotent_replay: bool,
 }
 
 /// Runs authoritative `qioqio-harness compact --session-dir <dir> --json` against the active
@@ -1162,6 +1167,7 @@ pub fn run_harness_compact_blocking(
     session_dir: &Path,
     workdir: &Path,
     target_tokens: Option<usize>,
+    request_id: Option<&str>,
 ) -> Result<HarnessCompactOutcome, String> {
     let mut cmd = std::process::Command::new(harness_bin);
     cmd.env("PATH", enriched_gui_path())
@@ -1173,6 +1179,9 @@ pub fn run_harness_compact_blocking(
         .arg("--json");
     if let Some(target) = target_tokens {
         cmd.arg("--target-tokens").arg(target.to_string());
+    }
+    if let Some(req_id) = request_id {
+        cmd.arg("--request-id").arg(req_id);
     }
     let out = cmd
         .output()
@@ -1200,7 +1209,7 @@ pub fn estimate_session_active_context_tokens(
     if !log_path.is_file() {
         return None;
     }
-    let log = qioqio_core::JsonlTreeEventLog::open(&log_path).ok()?;
+    let log = qioqio_core::JsonlTreeEventLog::open_read_only(&log_path).ok()?;
     let lineage = rt.block_on(async {
         let head = qioqio_core::EventLog::head(&log).await.ok()??;
         qioqio_core::EventLog::lineage(&log, &head).await.ok()

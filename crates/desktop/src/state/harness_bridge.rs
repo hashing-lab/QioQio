@@ -25,6 +25,15 @@ pub enum HarnessUiDelta {
         compaction_capability: SessionCapability,
         active_context_tokens_est: Option<u64>,
         last_input_tokens: Option<u64>,
+        last_turn_input_tokens: Option<u64>,
+        context_limit_tokens: Option<u64>,
+    },
+    StatusSynced {
+        thread_id: String,
+        compaction_capability: SessionCapability,
+        active_context_tokens_est: Option<u64>,
+        last_input_tokens: Option<u64>,
+        last_turn_input_tokens: Option<u64>,
         context_limit_tokens: Option<u64>,
     },
     MarkdownChunk {
@@ -104,6 +113,7 @@ impl HarnessSessionBridge {
             compaction_capability,
             active_context_tokens_est: snap.active_context_tokens_est,
             last_input_tokens: snap.last_input_tokens,
+            last_turn_input_tokens: snap.last_turn_input_tokens,
             context_limit_tokens: snap.context_limit_tokens,
         });
 
@@ -178,9 +188,13 @@ impl HarnessSessionBridge {
         self.compaction_capability
     }
 
-    pub fn compact(&self, target_tokens: Option<usize>) -> Result<()> {
+    pub fn compact(&self, target_tokens: Option<usize>, request_id: Option<String>) -> Result<()> {
         self.cmd_tx
-            .send(ClientFrame::Compact { target_tokens })
+            .send(ClientFrame::Compact {
+                target_tokens,
+                keep_recent: None,
+                request_id,
+            })
             .map_err(|_| anyhow!("harness bridge channel closed"))
     }
 
@@ -258,6 +272,7 @@ pub fn translate_server_frame(
             compaction_capability: status_snapshot.compaction_capability,
             active_context_tokens_est: status_snapshot.active_context_tokens_est,
             last_input_tokens: status_snapshot.last_input_tokens,
+            last_turn_input_tokens: status_snapshot.last_turn_input_tokens,
             context_limit_tokens: status_snapshot.context_limit_tokens,
         }],
         ServerFrame::EventDelta { event, .. } => match event.payload {
@@ -435,6 +450,41 @@ pub fn translate_server_frame(
         }
         ServerFrame::ActionableAlert { kind, message, .. } => {
             vec![HarnessUiDelta::Notice { kind, message }]
+        }
+        ServerFrame::StatusUpdate { status_snapshot } => vec![HarnessUiDelta::StatusSynced {
+            thread_id: thread_id.to_owned(),
+            compaction_capability: status_snapshot.compaction_capability,
+            active_context_tokens_est: status_snapshot.active_context_tokens_est,
+            last_input_tokens: status_snapshot.last_input_tokens,
+            last_turn_input_tokens: status_snapshot.last_turn_input_tokens,
+            context_limit_tokens: status_snapshot.context_limit_tokens,
+        }],
+        ServerFrame::CompactResult(outcome) => {
+            if outcome.compacted {
+                if let Some(ckpt_id) = outcome.checkpoint_event_id {
+                    vec![HarnessUiDelta::CompactionRecorded {
+                        thread_id: thread_id.to_owned(),
+                        checkpoint_event_id: ckpt_id,
+                        summary: outcome.summary.unwrap_or_else(|| {
+                            format!(
+                                "Compacted active context from {} to {} messages.",
+                                outcome.before_messages, outcome.after_messages
+                            )
+                        }),
+                        kept_messages_count: outcome.kept_messages_count,
+                        active_context_tokens_est: outcome.after_estimated_tokens,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                vec![HarnessUiDelta::Notice {
+                    kind: "compact_noop".to_owned(),
+                    message: outcome
+                        .reason
+                        .unwrap_or_else(|| "Nothing to compact.".to_owned()),
+                }]
+            }
         }
         ServerFrame::Error { code, message } => vec![HarnessUiDelta::Notice {
             kind: format!("error:{code}"),

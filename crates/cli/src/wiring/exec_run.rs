@@ -7,7 +7,8 @@ use qioqio_adapters::{NativeExecutor, NativeExecutorConfig};
 use qioqio_core::{
     AgentExecutor, AgentId, AgentRunOutcome, AgentTask, DefaultSessionState, EngineConfig,
     EventLog, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry, FollowUpTask,
-    JsonlTreeEventLog, LlmProvider, SessionId, SessionState, SteeringMessage, TaskId, TokenUsage,
+    JsonlTreeEventLog, LlmProvider, SessionId, SessionOwnerInfo, SessionState, SteeringMessage,
+    TaskId, TokenUsage,
 };
 use qioqio_plugins::m10_safety_guard::HitlApprover;
 use qioqio_profiles::{ProfileConfig, TopologyKind};
@@ -182,7 +183,10 @@ pub(super) async fn exec_run_inner(
     let session_dir = std::fs::canonicalize(&session_dir_raw).unwrap_or(session_dir_raw);
 
     let log_path = session_dir.join("events.jsonl");
-    let event_log: Arc<dyn EventLog> = Arc::new(JsonlTreeEventLog::open(&log_path)?);
+    let event_log: Arc<dyn EventLog> = Arc::new(JsonlTreeEventLog::open_exclusive(
+        &log_path,
+        SessionOwnerInfo::current("cli-run", Some(session_id.as_str())),
+    )?);
     let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         session_id.clone(),
         Arc::clone(&event_log),
@@ -315,7 +319,7 @@ pub(super) async fn exec_run_inner(
             )
             .await?
         } else {
-            let ext_log = JsonlTreeEventLog::open(&canonical_rlog)?;
+            let ext_log = JsonlTreeEventLog::open_read_only(&canonical_rlog)?;
             crate::interactive::history::restore_session_from_log(
                 &ext_log,
                 session.as_ref(),

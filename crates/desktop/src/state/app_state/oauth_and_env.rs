@@ -818,10 +818,23 @@ impl AppState {
             };
             while let Some(delta) = delta_rx.recv().await {
                 let disconnected = matches!(delta, HarnessUiDelta::Disconnected { .. });
+                let compact_settled = match &delta {
+                    HarnessUiDelta::CompactionRecorded { .. } => true,
+                    HarnessUiDelta::Notice { kind, .. } => {
+                        kind == "compact_noop" || kind == "error:compact_failed"
+                    }
+                    _ => false,
+                };
                 let ok = weak.update(cx, |this, cx| {
                     this.store.apply_harness_delta(delta);
                     if disconnected {
                         this.store.active_harness_bridge = None;
+                    } else if compact_settled
+                        && let Some(tid) = this.store.active_thread_id.clone()
+                        && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
+                    {
+                        this.submit_prompt_and_stream(next_prompt, cx);
+                        return;
                     }
                     cx.notify();
                 });

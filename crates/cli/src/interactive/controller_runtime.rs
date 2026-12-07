@@ -4,9 +4,9 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, anyhow};
 use qioqio_core::{
-    AgentId, CoreError, CoreResult, EngineConfig, ExecutorKind, HarnessEngine, HarnessPlugin,
-    LlmProvider, LlmRequest, LlmResponse, PluginContext, PluginManager, ToolDispatcher,
-    ToolRegistry,
+    AgentId, CoreError, CoreResult, EngineConfig, EventPayload, ExecutorKind, HarnessEngine,
+    HarnessPlugin, LlmProvider, LlmRequest, LlmResponse, PluginContext, PluginManager,
+    ToolDispatcher, ToolRegistry, estimate_input_tokens,
 };
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_profiles::ProfileConfig;
@@ -179,13 +179,55 @@ impl ActorState {
     }
 
     pub(super) async fn run_compact(&mut self, target_override: Option<usize>) -> Result<String> {
+        let out = self
+            .run_compact_structured(target_override, None, None)
+            .await?;
+        if !out.compacted {
+            return Ok(out
+                .reason
+                .unwrap_or_else(|| "Nothing to compact.".to_owned()));
+        }
+        let pinned_count = self.base_ctx.session.pinned_constraints().await.len();
+        let target_note = target_override
+            .map(|target| format!("target_tokens={target}, "))
+            .unwrap_or_default();
+        Ok(format!(
+            "Compacted history from {} to {} message(s) ({target_note}preserved {pinned_count} pinned constraint(s)).",
+            out.before_messages, out.after_messages
+        ))
+    }
+
+    pub(super) async fn run_compact_structured(
+        &mut self,
+        target_override: Option<usize>,
+        keep_recent_override: Option<usize>,
+        request_id: Option<String>,
+    ) -> Result<qioqio_daemon::DaemonCompactOutcome> {
         let history_handle = self.history_plugin.history_handle();
         let mut msgs = history_handle.read().await.clone();
+        let before_messages = msgs.len();
+        let before_estimated_tokens = if msgs.is_empty() {
+            0
+        } else {
+            estimate_input_tokens("", &msgs, std::iter::empty())
+        };
         if msgs.is_empty() {
-            return Ok("Nothing to compact (active history is empty).".to_owned());
+            return Ok(qioqio_daemon::DaemonCompactOutcome {
+                compacted: false,
+                checkpoint_event_id: None,
+                pruned_up_to: None,
+                summary: None,
+                before_messages: 0,
+                after_messages: 0,
+                kept_messages_count: 0,
+                before_estimated_tokens: 0,
+                after_estimated_tokens: 0,
+                reason: Some("Nothing to compact (active history is empty).".to_owned()),
+                idempotent_replay: false,
+            });
         }
-        let before_len = msgs.len();
-        let head_before = self.base_ctx.event_log.head().await?;
+        let keep_recent = keep_recent_override
+            .unwrap_or(self.profile.plugins.config.m05_context_hygiene.compaction_keep_recent);
         let sandbox_handle = self
             .persistent_sandbox
             .current_handle(&self.base_ctx.session_id)
@@ -207,33 +249,84 @@ impl ActorState {
             sandbox_handle,
             metadata: BTreeMap::new(),
         };
-        self.compact_engine_for(target_override)?
-            .compact_messages(&plugin_ctx, self.base_ctx.session.as_ref(), &mut msgs)
+        let (ckpt_id_opt, idempotent_replay) = self
+            .compact_engine_for(target_override, keep_recent_override)?
+            .compact_messages_with_request_id(
+                &plugin_ctx,
+                self.base_ctx.session.as_ref(),
+                &mut msgs,
+                request_id,
+            )
             .await?;
-        if self.base_ctx.event_log.head().await? == head_before {
-            return Ok(format!(
-                "Nothing to compact (active history has {before_len} message(s), keep_recent={}).",
-                self.profile.plugins.config.m05_context_hygiene.compaction_keep_recent
-            ));
+        let Some(ckpt_id) = ckpt_id_opt else {
+            return Ok(qioqio_daemon::DaemonCompactOutcome {
+                compacted: false,
+                checkpoint_event_id: None,
+                pruned_up_to: None,
+                summary: None,
+                before_messages,
+                after_messages: before_messages,
+                kept_messages_count: 0,
+                before_estimated_tokens,
+                after_estimated_tokens: before_estimated_tokens,
+                reason: Some(format!(
+                    "Nothing to compact (active history has {before_messages} message(s), keep_recent={keep_recent})."
+                )),
+                idempotent_replay: false,
+            });
+        };
+
+        let mut summary = None;
+        let mut pruned_up_to = None;
+        let mut kept_messages_count = 0usize;
+        if let Ok(Some(ev)) = self.base_ctx.event_log.get(&ckpt_id).await
+            && let EventPayload::CompactionCheckpoint {
+                summary: s,
+                pruned_up_to: p,
+                kept_messages,
+                ..
+            } = ev.payload
+        {
+            summary = Some(s);
+            pruned_up_to = Some(p.as_str().to_owned());
+            kept_messages_count = kept_messages.len();
         }
-        *history_handle.write().await = msgs.clone();
-        let pinned_count = self.base_ctx.session.pinned_constraints().await.len();
-        let target_note = target_override
-            .map(|target| format!("target_tokens={target}, "))
-            .unwrap_or_default();
-        Ok(format!(
-            "Compacted history from {before_len} to {} message(s) ({target_note}preserved {pinned_count} pinned constraint(s)).",
-            msgs.len()
-        ))
+        if !idempotent_replay {
+            *history_handle.write().await = msgs.clone();
+        }
+        let after_msgs = history_handle.read().await;
+        let after_messages = after_msgs.len();
+        let after_estimated_tokens = if after_msgs.is_empty() {
+            0
+        } else {
+            estimate_input_tokens("", &after_msgs, std::iter::empty())
+        };
+        Ok(qioqio_daemon::DaemonCompactOutcome {
+            compacted: true,
+            checkpoint_event_id: Some(ckpt_id.as_str().to_owned()),
+            pruned_up_to,
+            summary,
+            before_messages,
+            after_messages,
+            kept_messages_count,
+            before_estimated_tokens,
+            after_estimated_tokens,
+            reason: None,
+            idempotent_replay,
+        })
     }
 
     /// Engine for one manual compaction. `/compact [target_tokens]` swaps in a one-shot
     /// engine whose target differs from the profile default; the session's own
     /// `compact_engine`, and with it automatic compaction, is left untouched.
-    fn compact_engine_for(&self, target_override: Option<usize>) -> Result<Arc<HarnessEngine>> {
-        let Some(target) = target_override else {
+    fn compact_engine_for(
+        &self,
+        target_override: Option<usize>,
+        keep_recent_override: Option<usize>,
+    ) -> Result<Arc<HarnessEngine>> {
+        if target_override.is_none() && keep_recent_override.is_none() {
             return Ok(Arc::clone(&self.compact_engine));
-        };
+        }
         let plugins = self
             .base_ctx
             .plugin_manager
@@ -247,8 +340,8 @@ impl ActorState {
         let m05 = &self.profile.plugins.config.m05_context_hygiene;
         let config = EngineConfig {
             compaction_message_threshold: m05.compaction_message_threshold,
-            compaction_keep_recent: m05.compaction_keep_recent,
-            compaction_target_tokens: target,
+            compaction_keep_recent: keep_recent_override.unwrap_or(m05.compaction_keep_recent),
+            compaction_target_tokens: target_override.unwrap_or(m05.compaction_target_tokens),
             ..EngineConfig::default()
         };
         let mut extra_guards = Vec::new();
