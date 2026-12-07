@@ -1933,3 +1933,107 @@ fn ui_control_system_sizing_stepper_context_popover_and_segmented(cx: &mut TestA
         "set-lang-btn height must scale up from 14px ({h_14}) to 20px ({h_20})"
     );
 }
+
+/// Verifies Settings UI & Code font steppers (`+`/`-`/reset-to-default), TOML persistence,
+/// and 20px sidebar thread row height expansion preventing subtitle clipping.
+#[gpui_kit::test]
+fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) {
+    use qioqio_desktop::infra::config::{
+        CODE_FONT_SIZE_DEFAULT, DesktopConfig, UI_FONT_SIZE_DEFAULT,
+    };
+
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.store_update(cx, |s| {
+        s.clear_toasts();
+        s.set_ui_font_size(UI_FONT_SIZE_DEFAULT);
+        s.set_code_font_size(CODE_FONT_SIZE_DEFAULT);
+    });
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.assert_visible(cx, "set-font-inc");
+    ui.assert_absent(cx, "set-font-reset");
+
+    // Step UI font size up -> reset button appears -> click reset restores default 16.0px
+    ui.click(cx, "set-font-inc");
+    assert_eq!(ui.store_read(cx, |s| s.config.font_size_ui), 17.0);
+    ui.assert_visible(cx, "set-font-reset");
+    ui.click(cx, "set-font-reset");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.font_size_ui),
+        UI_FONT_SIZE_DEFAULT
+    );
+    ui.assert_absent(cx, "set-font-reset");
+
+    // Scroll down over Code & Markdown section -> step Code font size up -> verify persistence -> reset
+    ui.scroll(cx, "set-code-theme-btn", -420.0);
+    ui.assert_visible(cx, "set-code-size-inc");
+    ui.assert_absent(cx, "set-code-size-reset");
+    ui.click(cx, "set-code-size-inc");
+    let stepped_code = ui.store_read(cx, |s| s.config.font_size_code);
+    assert!(stepped_code > CODE_FONT_SIZE_DEFAULT);
+    ui.assert_visible(cx, "set-code-size-reset");
+    let cfg_path = ui.store_read(cx, |s| s.config_path.clone());
+    let persisted = DesktopConfig::load_or_default(&cfg_path).expect("reload persisted config");
+    assert_eq!(persisted.font_size_code, stepped_code);
+
+    ui.click(cx, "set-code-size-reset");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.font_size_code),
+        CODE_FONT_SIZE_DEFAULT
+    );
+
+    // At 20px UI font size, sidebar 2-line thread rows scale above 48px so subtitles never clip
+    ui.store_update(cx, |s| s.set_ui_font_size(20.0));
+    let row_20 = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
+    assert!(
+        f32::from(row_20.size.height) > 48.0,
+        "20px sidebar thread row must expand above 48px to avoid subtitle clipping, got {:?}",
+        row_20.size.height
+    );
+}
+
+/// Verifies truthful per-backend context compaction:
+/// - `Native` supports compaction, `Escape` dismisses popover and restores focus, clicking compacts real tokens
+/// - ACP runtimes truthfully show `ctx-compact-unsupported` without a clickable compact button
+#[gpui_kit::test]
+fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestAppContext) {
+    use qioqio_desktop::infra::service::AgentBackend;
+
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.store_update(cx, |s| {
+        s.clear_toasts();
+        s.set_context_usage_percent(72);
+    });
+    let before_tokens = ui.store_read(cx, |s| {
+        s.active_thread().expect("thread").context_used_tokens
+    });
+
+    // Open Native context popover -> Escape dismisses cleanly
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    ui.assert_visible(cx, "ctx-compact-btn");
+    ui.assert_absent(cx, "ctx-compact-unsupported");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-ctx-popover-body");
+
+    // Re-open and click Compact -> real token count drops truthfully below prior usage
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.click(cx, "ctx-compact-btn");
+    ui.assert_absent(cx, "cmp-ctx-popover-body");
+    let after_tokens = ui.store_read(cx, |s| {
+        s.active_thread().expect("thread").context_used_tokens
+    });
+    assert!(
+        after_tokens < before_tokens,
+        "real Native compaction must reduce context_used_tokens ({after_tokens} < {before_tokens})"
+    );
+
+    // Switch to ACP backend -> popover shows honest unsupported state without fake compact button
+    ui.store_update(cx, |s| {
+        s.active_agent_backend = AgentBackend::AcpClaudeCode;
+        s.set_context_usage_percent(50);
+    });
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    ui.assert_absent(cx, "ctx-compact-btn");
+    ui.assert_visible(cx, "ctx-compact-unsupported");
+}

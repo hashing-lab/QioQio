@@ -239,6 +239,7 @@ impl DesktopStore {
             onboarding_enabled_agents: vec!["Claude".into(), "QioQio Native".into()],
             onboarding_import_projects: true,
             model_picker_open: false,
+            context_popover_open: false,
             model_picker_query: String::new(),
             model_picker_provider: None,
             composer_popup: None,

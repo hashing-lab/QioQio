@@ -43,7 +43,8 @@ use qioqio_desktop::theme::{CodeThemeId, CodeThemePreference, T3Palette, apply_t
 use qioqio_desktop::ui::brand_icons::QioQioAssets;
 use qioqio_desktop::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, code_theme_mini_swatch,
-    icon_button, numeric_stepper, segmented_control, select_trigger, toolbar_select_trigger,
+    icon_button, numeric_stepper, numeric_stepper_with_reset, segmented_control, select_trigger,
+    toolbar_select_trigger,
 };
 use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
 
@@ -403,6 +404,7 @@ fn capture_headless_showcase_screenshots() {
             PresetId::IdleWorkspace,
         );
         h.update_store(|s| {
+            s.clear_toasts();
             s.primary_mode = PrimaryMode::Settings;
             s.settings_tab = SettingsTab::General;
             s.set_code_theme(CodeThemePreference::TokyoNight);
@@ -417,6 +419,7 @@ fn capture_headless_showcase_screenshots() {
             ThemePreference::QioQioCream,
             PresetId::IdleWorkspace,
         );
+        h.update_store(DesktopStore::clear_toasts);
         h.capture_png(&out_dir.join("narrow_920.png"));
     }
 
@@ -427,10 +430,12 @@ fn capture_headless_showcase_screenshots() {
             PresetId::IdleWorkspace,
         );
         h.update_store(|s| {
+            s.clear_toasts();
             s.primary_mode = PrimaryMode::Settings;
             s.settings_tab = SettingsTab::General;
             s.set_language(LanguagePreference::EnUs);
             s.set_ui_font_size(20.0);
+            s.set_code_font_size(16.0);
         });
         h.capture_png(&out_dir.join("settings_en_20px.png"));
     }
@@ -442,10 +447,26 @@ fn capture_headless_showcase_screenshots() {
             PresetId::IdleWorkspace,
         );
         h.update_store(|s| {
+            s.clear_toasts();
             s.set_context_usage_percent(72);
         });
         h.click("cmp-ctx-ring-btn");
         h.capture_png(&out_dir.join("composer_ctx_popover.png"));
+    }
+
+    if should_run(&filter, "composer_ctx_popover_acp") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.active_agent_backend = AgentBackend::AcpClaudeCode;
+            s.set_context_usage_percent(48);
+        });
+        h.click("cmp-ctx-ring-btn");
+        h.capture_png(&out_dir.join("composer_ctx_popover_acp.png"));
     }
 
     if should_run(&filter, "providers_controls") {
@@ -455,6 +476,7 @@ fn capture_headless_showcase_screenshots() {
             PresetId::IdleWorkspace,
         );
         h.update_store(|s| {
+            s.clear_toasts();
             if s.live_providers.is_empty() {
                 seed_sample_providers(s);
             }
@@ -613,7 +635,7 @@ impl Render for ControlMatrixView {
             )
             // Row 2: Interactive States & Icon Buttons
             .child(
-                card("2. INTERACTIVE STATES (Normal · Selected · Disabled · Focus) & ICON BUTTONS", p)
+                card("2. INTERACTIVE STATES (Normal · Selected · Disabled · Focus · Loading) & ICON BUTTONS", p)
                     .child(
                         h_flex()
                             .items_center()
@@ -631,6 +653,10 @@ impl Render for ControlMatrixView {
                             .child(
                                 action_button("mx-st-pdis", "Primary Disabled", ControlTone::Primary, ControlSize::Default, p)
                                     .disabled(true),
+                            )
+                            .child(
+                                action_button("mx-st-load", "Loading", ControlTone::Secondary, ControlSize::Default, p)
+                                    .loading(true),
                             )
                             .child(
                                 div()
@@ -721,6 +747,7 @@ impl Render for ControlMatrixView {
                                 |_, _, _| {},
                             ))
                             .child(numeric_stepper("mx-step-ok", "16 px", true, true, p, |_, _| {}, |_, _| {}))
+                            .child(numeric_stepper_with_reset("mx-step-rst", "18 px", true, true, true, "Reset", None, p, |_, _| {}, |_, _| {}, |_, _| {}))
                             .child(numeric_stepper("mx-step-min", "14 px", false, true, p, |_, _| {}, |_, _| {})),
                     )
                     .child(

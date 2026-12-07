@@ -1278,7 +1278,8 @@ impl Render for DesktopShell {
                     cx.notify();
                 });
             }))
-            .on_action(cx.listener(|this, _: &CloseOverlays, _, cx| {
+            .on_action(cx.listener(|this, _: &CloseOverlays, window, cx| {
+                let was_ctx_open = this.app_state.read(cx).store.context_popover_open;
                 this.app_state.update(cx, |s, cx| {
                     s.store.command_palette_open = false;
                     s.store.settings_open = false;
@@ -1286,6 +1287,7 @@ impl Render for DesktopShell {
                     s.store.git_modal_open = false;
                     s.store.onboarding_open = false;
                     s.store.model_picker_open = false;
+                    s.store.context_popover_open = false;
                     s.store.add_provider_open = false;
                     s.store.editing_provider_id = None;
                     s.store.credential_scan_modal_open = false;
@@ -1295,6 +1297,11 @@ impl Render for DesktopShell {
                     s.store.composer_popup = None;
                     cx.notify();
                 });
+                if was_ctx_open {
+                    this.composer_input.update(cx, |ta, cx| {
+                        ta.focus_handle(cx).focus(window, cx);
+                    });
+                }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.app_state.read(cx).store.pending_undo_confirm.is_none() {

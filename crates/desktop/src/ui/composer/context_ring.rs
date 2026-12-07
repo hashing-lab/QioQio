@@ -10,6 +10,7 @@ pub(super) fn build_context_ring_popover(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     active_backend: AgentBackend,
+    is_open: bool,
     ctx_pct: u8,
     ctx_used: u64,
     ctx_limit: u64,
@@ -26,6 +27,7 @@ pub(super) fn build_context_ring_popover(
         palette.text_muted
     };
     let app = app_state.clone();
+    let app_toggle = app_state.clone();
     let composer_on_close = composer_input.clone();
 
     let ring_pct = (ctx_pct as f32).clamp(0.0, 100.0);
@@ -49,7 +51,12 @@ pub(super) fn build_context_ring_popover(
         .anchor(Anchor::BottomRight)
         .offset(px(6.0))
         .p_3()
+        .open(is_open)
         .on_open_change(move |open, window, cx| {
+            app_toggle.update(cx, |s, cx| {
+                s.store.context_popover_open = *open;
+                cx.notify();
+            });
             if !*open {
                 composer_on_close.update(cx, |ta, cx| {
                     ta.focus_handle(cx).focus(window, cx);
@@ -164,6 +171,7 @@ pub(super) fn build_context_ring_popover(
                         .disabled(!can_compact_now)
                         .on_click(move |_, window, cx| {
                             st_compact.update(cx, |s, cx| {
+                                s.store.context_popover_open = false;
                                 match s.store.compact_active_thread_context() {
                                     Ok((before, after)) => {
                                         s.store.push_toast(

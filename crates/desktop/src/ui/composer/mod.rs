@@ -67,6 +67,7 @@ pub fn render_composer(
     let chips = store.composer_chips.clone();
     let queued = store.active_queued().to_vec();
     let popup = store.composer_popup;
+    let ctx_popover_open = store.context_popover_open;
     let has_prompt_history = store.has_prompt_history();
     let active_backend = store.active_agent_backend;
     let acp_backends = store.local_acp_backends.clone();
@@ -256,6 +257,7 @@ pub fn render_composer(
         app_state,
         composer_input,
         active_backend,
+        ctx_popover_open,
         ctx_pct,
         ctx_used,
         ctx_limit,

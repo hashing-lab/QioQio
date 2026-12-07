@@ -55,6 +55,7 @@ impl DesktopStore {
             }
         }
         self.model_picker_open = false;
+        self.context_popover_open = false;
         self.composer_popup = None;
         self.primary_mode = mode;
     }

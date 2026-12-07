@@ -476,6 +476,7 @@ pub struct DesktopStore {
     pub onboarding_enabled_agents: Vec<String>,
     pub onboarding_import_projects: bool,
     pub model_picker_open: bool,
+    pub context_popover_open: bool,
     pub model_picker_query: String,
     pub model_picker_provider: Option<String>,
     pub composer_popup: Option<ComposerPopupKind>,

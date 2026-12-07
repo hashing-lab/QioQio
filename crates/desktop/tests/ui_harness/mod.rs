@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Bounds, ElementId, Entity, Pixels, Point, Size, TestAppContext, WindowBounds,
-    WindowHandle, WindowOptions, px, size,
+    AppContext as _, Bounds, ElementId, Entity, Pixels, Point, ScrollDelta, Size, TestAppContext,
+    WindowBounds, WindowHandle, WindowOptions, point, px, size,
 };
 use tempfile::TempDir;
 
@@ -261,6 +261,16 @@ impl UiDriver {
             window.render_frame(cx);
         })
         .expect("hover element in headless window");
+    }
+
+    /// Scrolls a scrollable container by `delta_y` logical pixels (negative scrolls down).
+    pub fn scroll(&self, cx: &mut TestAppContext, id: impl Into<ElementId>, delta_y: f32) {
+        let id = id.into();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.scroll(id, ScrollDelta::Pixels(point(px(0.0), px(delta_y))), cx);
+            window.render_frame(cx);
+        })
+        .expect("scroll element in headless window");
     }
 
     /// Dispatches a named keystroke (e.g. `"escape"`, `"enter"`, `"backspace"`) and flushes.
