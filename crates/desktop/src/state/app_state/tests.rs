@@ -1019,3 +1019,246 @@ fn desktop_queues_new_turn_while_compaction_in_flight_and_drains_after_completio
     );
     assert!(!store.queued_messages.contains_key(&tid));
 }
+
+#[test]
+fn daemon_compaction_sqlite_failure_blocks_standalone_status_bypass_and_commits_atomically_on_recovery() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Daemon Atomic Fault".into()));
+    store.apply_harness_delta(HarnessUiDelta::StatusSynced {
+        thread_id: tid.clone(),
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(925),
+        last_input_tokens: Some(810),
+        last_turn_input_tokens: Some(810),
+        context_limit_tokens: None,
+    });
+    assert_eq!(
+        store.threads.iter().find(|t| t.id == tid).unwrap().active_context_tokens_est,
+        Some(925)
+    );
+
+    // Block timeline_items inserts (simulating Codex's SQLite trigger on context_compaction)
+    store.db.inject_timeline_write_failure_for_test();
+    store.compaction_in_flight = Some(tid.clone());
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.pending_compaction_request_id = Some("req-daemon-atomic-1".to_owned());
+        let clone = t.clone();
+        store.db.upsert_thread(&clone).unwrap();
+    }
+
+    // 1. Live CompactionRecorded fails SQLite commit -> rolls back card & usage, retains pending_req
+    store.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
+        thread_id: tid.clone(),
+        checkpoint_event_id: "ckpt-atomic-1".to_owned(),
+        request_id: Some("req-daemon-atomic-1".to_owned()),
+        summary: "Compacted summary".to_owned(),
+        kept_messages_count: 2,
+        active_context_tokens_est: 447,
+        is_historical: false,
+    });
+    assert!(store.toasts.iter().any(|t| t.level == ToastLevel::Error));
+
+    // 2. Subsequent standalone StatusUpdate MUST NOT overwrite SQLite threads.active_context_tokens_est
+    store.apply_harness_delta(HarnessUiDelta::StatusSynced {
+        thread_id: tid.clone(),
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(447),
+        last_input_tokens: Some(810),
+        last_turn_input_tokens: Some(810),
+        context_limit_tokens: None,
+    });
+
+    let snap_during_fault = store.db.load_workspace().unwrap().unwrap();
+    let db_thread_fault = snap_during_fault
+        .threads
+        .iter()
+        .find(|t| t.id == tid)
+        .unwrap();
+    let db_cards_fault = snap_during_fault
+        .timelines
+        .get(&tid)
+        .map(|tl| {
+            tl.iter()
+                .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(db_cards_fault, 0);
+    assert_eq!(
+        db_thread_fault.active_context_tokens_est,
+        Some(925),
+        "standalone StatusUpdate must NOT persist 447 in SQLite when paired compaction card failed"
+    );
+    assert_eq!(
+        db_thread_fault.pending_compaction_request_id.as_deref(),
+        Some("req-daemon-atomic-1")
+    );
+
+    // 3. Clear DB fault -> next StatusUpdate (or reconnect Welcome) commits BOTH card and 447 atomically
+    store.db.clear_timeline_write_failure_for_test();
+    store.apply_harness_delta(HarnessUiDelta::StatusSynced {
+        thread_id: tid.clone(),
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(447),
+        last_input_tokens: Some(810),
+        last_turn_input_tokens: Some(810),
+        context_limit_tokens: None,
+    });
+    let snap_recovered = store.db.load_workspace().unwrap().unwrap();
+    let db_thread_ok = snap_recovered
+        .threads
+        .iter()
+        .find(|t| t.id == tid)
+        .unwrap();
+    let db_cards_ok = snap_recovered.timelines[&tid]
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+        .count();
+    assert_eq!(db_cards_ok, 1, "paired compaction card must commit atomically upon recovery");
+    assert_eq!(db_thread_ok.active_context_tokens_est, Some(447));
+    assert_eq!(db_thread_ok.pending_compaction_request_id, None);
+}
+
+#[test]
+fn daemon_historical_replay_backfills_card_without_rewinding_newer_welcome_estimate() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Historical Replay".into()));
+
+    // Welcome advertises newer post-turn active context estimate (1357) and last_input_tokens (890)
+    store.apply_harness_delta(HarnessUiDelta::Connected {
+        session_id: qioqio_core::SessionId::from_string("s-replay"),
+        head_seq: 9,
+        compaction_capability: qioqio_daemon::SessionCapability::Supported,
+        active_context_tokens_est: Some(1_357),
+        last_input_tokens: Some(890),
+        last_turn_input_tokens: Some(890),
+        context_limit_tokens: None,
+    });
+
+    // Historical catch-up replay streams an older ModelResponse (120) and older CompactionCheckpoint (403)
+    store.apply_harness_delta(HarnessUiDelta::TurnComplete {
+        thread_id: tid.clone(),
+        turn_id: "hist-turn-1".to_owned(),
+        tokens_in: 120,
+        is_historical: true,
+    });
+    store.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
+        thread_id: tid.clone(),
+        checkpoint_event_id: "ckpt-hist-5".to_owned(),
+        request_id: Some("req-old-5".to_owned()),
+        summary: "Earlier compaction".to_owned(),
+        kept_messages_count: 2,
+        active_context_tokens_est: 403,
+        is_historical: true,
+    });
+
+    let th = store.threads.iter().find(|t| t.id == tid).unwrap();
+    assert_eq!(
+        th.active_context_tokens_est,
+        Some(1_357),
+        "historical checkpoint replay must NOT rewind Welcome's newer estimate (1357 -> 403)"
+    );
+    assert_eq!(
+        th.last_input_tokens,
+        Some(890),
+        "historical TurnComplete replay must NOT rewind Welcome's last_input_tokens"
+    );
+
+    let snap = store.db.load_workspace().unwrap().unwrap();
+    let db_th = snap.threads.iter().find(|t| t.id == tid).unwrap();
+    assert_eq!(db_th.active_context_tokens_est, Some(1_357));
+    assert_eq!(db_th.last_input_tokens, Some(890));
+    let cards = snap.timelines[&tid]
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::ContextCompaction { .. }))
+        .count();
+    assert_eq!(cards, 1, "historical replay must still backfill missing compaction card");
+}
+
+#[test]
+fn compaction_outcome_distinguishes_unknown_vs_definitive_rejection_for_request_id_retention() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Retry RequestId".into()));
+
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.pending_compaction_request_id = Some("req-retry-keep-1".to_owned());
+        let clone = t.clone();
+        store.db.upsert_thread(&clone).unwrap();
+    }
+
+    // 1. UnknownOutcome (lost stdout / signal kill / dropped channel) -> RETAINS pending_compaction_request_id
+    store.apply_compaction_outcome(
+        &tid,
+        Err(CompactionInvokeError::UnknownOutcome(
+            "lost stdout JSON".to_owned(),
+        )),
+    );
+    assert_eq!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .pending_compaction_request_id
+            .as_deref(),
+        Some("req-retry-keep-1")
+    );
+    let db_snap = store.db.load_workspace().unwrap().unwrap();
+    assert_eq!(
+        db_snap
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .pending_compaction_request_id
+            .as_deref(),
+        Some("req-retry-keep-1")
+    );
+
+    // 2. Confirmed compaction whose SQLite commit fails -> rolls back and RETAINS pending_compaction_request_id
+    store.db.inject_timeline_write_failure_for_test();
+    store.apply_compaction_outcome(
+        &tid,
+        Ok(HarnessCompactOutcome {
+            compacted: true,
+            checkpoint_event_id: Some("ckpt-db-fail".to_owned()),
+            pruned_up_to: None,
+            summary: Some("Summary".to_owned()),
+            before_messages: 6,
+            after_messages: 3,
+            kept_messages_count: 2,
+            before_estimated_tokens: 1_500,
+            after_estimated_tokens: 500,
+            reason: None,
+            idempotent_replay: false,
+        }),
+    );
+    assert_eq!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .pending_compaction_request_id
+            .as_deref(),
+        Some("req-retry-keep-1")
+    );
+    store.db.clear_timeline_write_failure_for_test();
+
+    // 3. DefinitiveRejection (when runtime did NOT commit req) -> CLEARS pending_compaction_request_id
+    store.apply_compaction_outcome(
+        &tid,
+        Err(CompactionInvokeError::DefinitiveRejection(
+            "session locked by another writer".to_owned(),
+        )),
+    );
+    assert_eq!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .unwrap()
+            .pending_compaction_request_id,
+        None
+    );
+}

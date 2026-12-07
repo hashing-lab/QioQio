@@ -1332,3 +1332,472 @@ async fn daemon_owned_session_routes_standalone_compact_blocks_bypass_and_broadc
     let _ = tokio::task::spawn_blocking(move || daemon_child.wait()).await;
     srv_handle.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_symlink_native_turn_updates_canonical_head_and_preserves_history_on_canonical_resume() {
+    let dir = TestDir::new("real_file_symlink_canonical_head");
+    let canonical_dir = dir.child("canonical_sess");
+    let file_alias_dir = dir.child("file_alias_sess");
+    let dir_alias_path = dir.child("dir_alias_sess");
+    std::fs::create_dir_all(&canonical_dir).unwrap();
+    std::fs::create_dir_all(&file_alias_dir).unwrap();
+    let overlay = write_local_eval_overlay(&dir);
+
+    let (gated_alias_turn, entered_rx, release_tx) = GatedReply::gated("FILE_SYMLINK_ACK_2");
+    let (base_url, captured, srv_handle) = spawn_gated_openai_server(vec![
+        GatedReply::immediate("CANONICAL_ACK_1"),
+        gated_alias_turn,
+        GatedReply::immediate("CANONICAL_RESUME_ACK_3"),
+        GatedReply::immediate("DIR_SYMLINK_ACK_4"),
+    ])
+    .await;
+
+    // 1. Create session at canonical path with Turn 1
+    let turn1 = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "json",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+        .arg(&canonical_dir)
+        .args(["--prompt", "CANONICAL_TURN_1_MARKER"])
+        .run();
+    assert!(turn1.success, "turn 1 failed: {}\n{}", turn1.stdout, turn1.stderr);
+
+    let canonical_log = canonical_dir.join("events.jsonl");
+    let canonical_head = canonical_dir.join("events.jsonl.head");
+    assert!(canonical_log.is_file());
+    assert!(canonical_head.is_file());
+    let head_after_turn1 = std::fs::read_to_string(&canonical_head).unwrap();
+
+    // 2. Create directory symlink and file symlink pointing to the canonical session
+    std::os::unix::fs::symlink(&canonical_dir, &dir_alias_path).unwrap();
+    let file_alias_log = file_alias_dir.join("events.jsonl");
+    std::os::unix::fs::symlink(&canonical_log, &file_alias_log).unwrap();
+
+    // 3. Run Turn 2 through the FILE SYMLINK directory (gated so we also verify lock contention)
+    let mut alias_cmd = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "json",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+        .arg(&file_alias_dir)
+        .args(["--resume"])
+        .arg(&file_alias_log)
+        .args(["--prompt", "FILE_SYMLINK_TURN_2_MARKER"]);
+    alias_cmd
+        .cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let alias_child = alias_cmd.cmd.spawn().expect("spawn file symlink turn");
+
+    tokio::time::timeout(Duration::from_secs(15), entered_rx)
+        .await
+        .expect("file symlink turn entered HTTP")
+        .expect("entered_rx");
+
+    // While file symlink owns the session, canonical path and dir symlink MUST both hit lock conflict
+    for competing in [&canonical_dir, &dir_alias_path] {
+        let conflict = HarnessCmd::new(&dir)
+            .args(["compact", "--session-dir"])
+            .arg(competing)
+            .args(["--workdir"])
+            .arg(dir.path())
+            .args(["--keep-recent", "1", "--json"])
+            .run();
+        assert!(
+            !conflict.success && conflict.stderr.contains("locked by"),
+            "expected lock conflict via {} while file symlink holds lock, got stdout={} stderr={}",
+            competing.display(),
+            conflict.stdout,
+            conflict.stderr
+        );
+    }
+
+    let _ = release_tx.send(());
+    let alias_out = tokio::task::spawn_blocking(move || alias_child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        alias_out.status.success(),
+        "file symlink turn 2 failed: {}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+
+    // File symlink directory MUST NOT hold a second `.head` or `.lock`
+    assert!(
+        !file_alias_dir.join("events.jsonl.head").exists(),
+        "file symlink turn must NOT create a diverging alias .head"
+    );
+    assert!(
+        !file_alias_dir.join("events.jsonl.lock").exists(),
+        "file symlink turn must NOT create a diverging alias .lock"
+    );
+    let head_after_turn2 = std::fs::read_to_string(&canonical_head).unwrap();
+    assert_ne!(
+        head_after_turn1, head_after_turn2,
+        "canonical .head must advance when turn commits via file symlink"
+    );
+
+    // 4. Resume through canonical path -> real HTTP request MUST contain Turn 2 from file symlink
+    let turn3 = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "json",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+        .arg(&canonical_dir)
+        .args(["--resume"])
+        .arg(&canonical_log)
+        .args(["--prompt", "CANONICAL_RESUME_TURN_3_MARKER"])
+        .run();
+    assert!(turn3.success, "turn 3 failed: {}\n{}", turn3.stdout, turn3.stderr);
+
+    // 5. Resume through directory symlink -> preserves full 3-turn history cleanly
+    let turn4 = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "json",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+        .arg(&dir_alias_path)
+        .args(["--resume"])
+        .arg(dir_alias_path.join("events.jsonl"))
+        .args(["--prompt", "DIR_SYMLINK_TURN_4_MARKER"])
+        .run();
+    assert!(turn4.success, "turn 4 failed: {}\n{}", turn4.stdout, turn4.stderr);
+
+    srv_handle.abort();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 4, "expected 4 real HTTP requests");
+    let turn3_wire = serde_json::to_string(&reqs[2].body["messages"]).unwrap();
+    assert!(
+        turn3_wire.contains("CANONICAL_TURN_1_MARKER")
+            && turn3_wire.contains("FILE_SYMLINK_TURN_2_MARKER")
+            && turn3_wire.contains("FILE_SYMLINK_ACK_2"),
+        "canonical resume HTTP request must include history committed via file symlink: {turn3_wire}"
+    );
+    let turn4_wire = serde_json::to_string(&reqs[3].body["messages"]).unwrap();
+    assert!(
+        turn4_wire.contains("FILE_SYMLINK_TURN_2_MARKER")
+            && turn4_wire.contains("CANONICAL_RESUME_TURN_3_MARKER"),
+        "dir symlink resume HTTP request must include canonical & file symlink turns: {turn4_wire}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_session_fault_and_sigkill_before_first_head_never_leak_abandoned_prompt() {
+    let dir = TestDir::new("real_first_head_crash_consistency");
+    let overlay = write_openai_local_overlay(&dir);
+
+    let (base_url, captured, srv_handle) = spawn_openai_capture_server(vec![
+        "CLEAN_AFTER_FAULT_ACK",
+        "CLEAN_AFTER_SIGKILL_ACK",
+        "LEGACY_HEADLESS_FOLLOWUP_ACK",
+    ])
+    .await;
+
+    // 1. Deterministic fault injection right before first `.head` commit on a brand-new session
+    let fault_dir = dir.child("sess_fault");
+    let fault_out = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .env("QIOQIO_TEST_FAIL_BEFORE_HEAD_COMMIT", "1")
+        .args(["run", "--profiles-dir"])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&fault_dir)
+        .args(["--prompt", "FIRST_FAULT_ABANDONED_MARKER", "--json"])
+        .run();
+    assert!(
+        !fault_out.success
+            && fault_out
+                .stderr
+                .contains("injected failure after event append and before head commit"),
+        "fault-injected first head commit must fail closed at head commit, got stdout={} stderr={}",
+        fault_out.stdout,
+        fault_out.stderr
+    );
+    let fault_head: Value =
+        serde_json::from_str(&std::fs::read_to_string(fault_dir.join("events.jsonl.head")).unwrap())
+            .unwrap();
+    assert_eq!(fault_head["head"], Value::Null);
+    let fault_raw = std::fs::read_to_string(fault_dir.join("events.jsonl")).unwrap();
+    assert!(
+        fault_raw.contains("FIRST_FAULT_ABANDONED_MARKER"),
+        "uncommitted first event must be preserved in JSONL"
+    );
+
+    // Next clean Native turn in the same session must succeed and MUST NOT send abandoned prompt
+    let clean_fault = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "json",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+        .arg(&fault_dir)
+        .args(["--resume"])
+        .arg(fault_dir.join("events.jsonl"))
+        .args(["--prompt", "CLEAN_TURN_AFTER_FAULT_MARKER"])
+        .run();
+    assert!(
+        clean_fault.success,
+        "clean turn after fault failed: {}\n{}",
+        clean_fault.stdout, clean_fault.stderr
+    );
+    assert!(
+        std::fs::read_to_string(fault_dir.join("events.jsonl"))
+            .unwrap()
+            .contains("FIRST_FAULT_ABANDONED_MARKER"),
+        "original uncommitted event must never be deleted during recovery"
+    );
+
+    // 2. Real SIGKILL after first UserInput JSONL fsync and before first `.head` commit (Unix)
+    #[cfg(unix)]
+    {
+        let kill_dir = dir.child("sess_sigkill");
+        std::fs::create_dir_all(&kill_dir).unwrap();
+        let harness_bin = env!("CARGO_BIN_EXE_qioqio-harness");
+        // Pre-create FIFO at `events.jsonl.head.tmp.$$` right before `exec`ing qioqio-harness:
+        // opening the fresh session initializes `events.jsonl.head` via `.init.<pid>` (unblocked),
+        // then appending Event 1 fsyncs `events.jsonl` and blocks on `open(events.jsonl.head.tmp.<pid>)`.
+        let mut child = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(r#"mkfifo "$1/events.jsonl.head.tmp.$$" && shift && exec "$@""#)
+            .arg("--")
+            .arg(&kill_dir)
+            .arg(harness_bin)
+            .args([
+                "chat",
+                "--print",
+                "--output-format",
+                "json",
+                "--profiles-dir",
+            ])
+            .arg(profiles_dir())
+            .args(["--profile-overlay"])
+            .arg(&overlay)
+            .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+            .arg(&kill_dir)
+            .args(["--prompt", "FIRST_SIGKILL_ABANDONED_MARKER"])
+            .env("QIOQIO_ALLOW_LOCAL_NETWORK", "1")
+            .env("OPENAI_BASE_URL", &base_url)
+            .env("OPENAI_API_KEY", "test-key")
+            .env("QIOQIO_HOME", dir.child("sigkill_home"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn bash mkfifo + exec harness");
+
+        let kill_pid = child.id();
+        let kill_log = kill_dir.join("events.jsonl");
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let content = std::fs::read_to_string(&kill_log).unwrap_or_default();
+            if content.contains("FIRST_SIGKILL_ABANDONED_MARKER") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Event 1 JSONL fsync before SIGKILL"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Real SIGKILL while blocked before first `.head` commit
+        child.kill().expect("SIGKILL child");
+        let status = child.wait().expect("wait killed child");
+        assert!(!status.success(), "SIGKILLed child must not exit cleanly");
+        let _ = std::fs::remove_file(kill_dir.join(format!("events.jsonl.head.tmp.{kill_pid}")));
+
+        let kill_head: Value = serde_json::from_str(
+            &std::fs::read_to_string(kill_dir.join("events.jsonl.head")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            kill_head["head"],
+            Value::Null,
+            "fresh session .head must remain null after SIGKILL before first head commit"
+        );
+
+        let clean_sigkill = HarnessCmd::new(&dir)
+            .allow_local_network()
+            .env("OPENAI_BASE_URL", &base_url)
+            .env("OPENAI_API_KEY", "test-key")
+            .args([
+                "chat",
+                "--print",
+                "--output-format",
+                "json",
+                "--profiles-dir",
+            ])
+            .arg(profiles_dir())
+            .args(["--profile-overlay"])
+            .arg(&overlay)
+            .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+            .arg(&kill_dir)
+            .args(["--resume"])
+            .arg(&kill_log)
+            .args(["--prompt", "CLEAN_TURN_AFTER_SIGKILL_MARKER"])
+            .run();
+        assert!(
+            clean_sigkill.success,
+            "clean turn after SIGKILL failed: {}\n{}",
+            clean_sigkill.stdout, clean_sigkill.stderr
+        );
+    }
+
+    // 3. Valid legacy headless linear log (no `.head` file) still recovers cleanly on real HTTP turn
+    let legacy_dir = dir.child("sess_legacy_headless");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_log = legacy_dir.join("events.jsonl");
+    let ev1 = qioqio_core::EventEnvelope::new(
+        None,
+        qioqio_core::AgentId::from_string("worker"),
+        qioqio_core::ExecutorKind::Native,
+        qioqio_core::EventPayload::UserInput {
+            content: "LEGACY_HEADLESS_USER_MARKER".to_owned(),
+            metadata: std::collections::BTreeMap::new(),
+        },
+    );
+    let ev2 = qioqio_core::EventEnvelope::new(
+        Some(ev1.id.clone()),
+        qioqio_core::AgentId::from_string("worker"),
+        qioqio_core::ExecutorKind::Native,
+        qioqio_core::EventPayload::ModelResponse {
+            model: "gpt-4o-mini".to_owned(),
+            content: "LEGACY_HEADLESS_REPLY_MARKER".to_owned(),
+            tool_calls: Vec::new(),
+            usage: qioqio_core::TokenUsage {
+                input_tokens: 42,
+                output_tokens: 10,
+                cached_tokens: 0,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            finish_reason: qioqio_core::FinishReason::Stop,
+        },
+    );
+    std::fs::write(
+        &legacy_log,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&ev1).unwrap(),
+            serde_json::to_string(&ev2).unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(!legacy_dir.join("events.jsonl.head").exists());
+
+    let legacy_turn = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "json",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+        .arg(&legacy_dir)
+        .args(["--resume"])
+        .arg(&legacy_log)
+        .args(["--prompt", "LEGACY_FOLLOWUP_TURN_MARKER"])
+        .run();
+    assert!(
+        legacy_turn.success,
+        "legacy headless recovery turn failed: {}\n{}",
+        legacy_turn.stdout, legacy_turn.stderr
+    );
+
+    srv_handle.abort();
+
+    let reqs = captured.lock().unwrap();
+    #[cfg(unix)]
+    assert_eq!(reqs.len(), 3, "expected 3 real HTTP requests (fault, sigkill, legacy)");
+    #[cfg(not(unix))]
+    assert_eq!(reqs.len(), 2, "expected 2 real HTTP requests (fault, legacy)");
+
+    let fault_wire = serde_json::to_string(&reqs[0].body["messages"]).unwrap();
+    assert!(fault_wire.contains("CLEAN_TURN_AFTER_FAULT_MARKER"));
+    assert!(
+        !fault_wire.contains("FIRST_FAULT_ABANDONED_MARKER"),
+        "abandoned uncommitted first prompt MUST NOT leak into next model request: {fault_wire}"
+    );
+
+    #[cfg(unix)]
+    {
+        let sigkill_wire = serde_json::to_string(&reqs[1].body["messages"]).unwrap();
+        assert!(sigkill_wire.contains("CLEAN_TURN_AFTER_SIGKILL_MARKER"));
+        assert!(
+            !sigkill_wire.contains("FIRST_SIGKILL_ABANDONED_MARKER"),
+            "SIGKILLed uncommitted first prompt MUST NOT leak into next model request: {sigkill_wire}"
+        );
+    }
+
+    let legacy_wire = serde_json::to_string(&reqs.last().unwrap().body["messages"]).unwrap();
+    assert!(
+        legacy_wire.contains("LEGACY_HEADLESS_USER_MARKER")
+            && legacy_wire.contains("LEGACY_HEADLESS_REPLY_MARKER")
+            && legacy_wire.contains("LEGACY_FOLLOWUP_TURN_MARKER"),
+        "valid legacy headless linear log must preserve full history: {legacy_wire}"
+    );
+}

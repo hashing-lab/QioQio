@@ -1040,4 +1040,147 @@ mod tests {
             .expect("select raw payload");
         assert_eq!(stored_payload, raw_payload);
     }
+
+    #[test]
+    fn v4_sqlite_migration_clears_stale_200k_on_unlisted_model_even_with_partial_telemetry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v4.db");
+        let raw_payload = serde_json::to_string(&TimelineItem::UserMessage {
+            id: "u-v4-1".into(),
+            text: "Legacy v4 user message must survive untouched".into(),
+            chips: Vec::new(),
+            timestamp: "10:42".into(),
+        })
+        .expect("serialize payload");
+        {
+            let conn = Connection::open(&db_path).expect("open v4 db");
+            conn.execute_batch(MIGRATION_0001).expect("seed v1");
+            conn.execute_batch(
+                "ALTER TABLE threads ADD COLUMN agent_backend_json TEXT NOT NULL DEFAULT '\"Native\"';
+                 ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN pinned_at_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN last_input_tokens INTEGER;
+                 ALTER TABLE threads ADD COLUMN last_turn_input_tokens INTEGER;
+                 ALTER TABLE threads ADD COLUMN active_context_tokens_est INTEGER;
+                 PRAGMA user_version = 4;",
+            )
+            .expect("upgrade to v4");
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+                 VALUES ('p-v4', 'LegacyV4Proj', '/tmp/legacy-v4', 'main', '', 0, 0)",
+                [],
+            )
+            .expect("insert project");
+            let strategy_json =
+                serde_json::to_string(&WorkspaceStrategy::Local).expect("serialize strategy");
+
+            // Thread A: unlisted model with partial real telemetry (`last_input_tokens = 321`) + stale placeholder 200_000
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
+                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est
+                 ) VALUES ('t-v4-unlisted', 'p-v4', 'Unlisted v4', 0, '\"idle\"', '\"act\"',
+                           ?1, 'custom/unlisted-v4', '\"medium\"',
+                           321, 200000, 0, 0, '1h', 0, 0, '\"Native\"', 2000, 0,
+                           321, NULL, NULL)",
+                params![strategy_json],
+            )
+            .expect("insert unlisted v4 thread");
+
+            // Thread B: known catalog model whose verified context window IS 200_000 -> MUST be preserved
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
+                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est
+                 ) VALUES ('t-v4-claude', 'p-v4', 'Catalog Claude', 0, '\"idle\"', '\"act\"',
+                           ?1, 'claude-sonnet-4-5', '\"medium\"',
+                           500, 200000, 0, 0, '1h', 0, 1, '\"Native\"', 2001, 0,
+                           500, 500, 620)",
+                params![strategy_json],
+            )
+            .expect("insert catalog v4 thread");
+
+            // Thread C: unlisted model with a non-placeholder runtime-reported window (65_536) -> MUST be preserved
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
+                    last_input_tokens, last_turn_input_tokens, active_context_tokens_est
+                 ) VALUES ('t-v4-custom-win', 'p-v4', 'Reported 64k', 0, '\"idle\"', '\"act\"',
+                           ?1, 'custom/reported-64k', '\"medium\"',
+                           410, 65536, 0, 0, '1h', 0, 2, '\"Native\"', 2002, 0,
+                           410, 410, 480)",
+                params![strategy_json],
+            )
+            .expect("insert reported-window v4 thread");
+
+            conn.execute(
+                "INSERT INTO timeline_items (id, thread_id, position, payload_json)
+                 VALUES ('t-v4-unlisted::u-v4-1', 't-v4-unlisted', 0, ?1)",
+                params![raw_payload],
+            )
+            .expect("insert v4 timeline row");
+        }
+
+        let db = DesktopDb::open_file(&db_path).expect("migrate v4 -> v6");
+        let loaded = db.load_workspace().expect("load").expect("non-empty");
+
+        let th_unlisted = loaded
+            .threads
+            .iter()
+            .find(|t| t.id == "t-v4-unlisted")
+            .expect("unlisted thread");
+        assert_eq!(
+            th_unlisted.context_limit_tokens, 0,
+            "unlisted v4 thread must clear unverified 200_000 placeholder even with partial telemetry"
+        );
+        assert_eq!(
+            th_unlisted.last_input_tokens,
+            Some(321),
+            "real last_input_tokens telemetry must be preserved"
+        );
+        let usage_unlisted = th_unlisted.context_usage_view();
+        assert_eq!(usage_unlisted.limit_tokens, None);
+        assert_eq!(usage_unlisted.percent, None);
+
+        let th_claude = loaded
+            .threads
+            .iter()
+            .find(|t| t.id == "t-v4-claude")
+            .expect("claude thread");
+        assert_eq!(
+            th_claude.context_limit_tokens, 200_000,
+            "verified catalog 200_000 window must be preserved"
+        );
+        assert_eq!(th_claude.last_input_tokens, Some(500));
+        assert_eq!(th_claude.active_context_tokens_est, Some(620));
+
+        let th_custom = loaded
+            .threads
+            .iter()
+            .find(|t| t.id == "t-v4-custom-win")
+            .expect("custom-win thread");
+        assert_eq!(
+            th_custom.context_limit_tokens, 65_536,
+            "non-placeholder runtime-reported window must be preserved"
+        );
+
+        let conn = Connection::open(&db_path).expect("reopen raw conn");
+        let stored_payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM timeline_items WHERE id = 't-v4-unlisted::u-v4-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("select raw payload");
+        assert_eq!(stored_payload, raw_payload);
+    }
 }

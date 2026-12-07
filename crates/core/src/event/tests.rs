@@ -643,3 +643,180 @@ async fn compact_messages_with_request_id_is_idempotent_on_retry_and_permits_fre
         .count();
     assert_eq!(ckpt_count_after_fresh, 2);
 }
+
+#[tokio::test]
+async fn fresh_log_persists_empty_head_and_rejects_branched_headless_legacy_log() {
+    let dir = TempDirGuard::new("qioqio-fresh-empty-head");
+    let log_path = dir.path.join("events.jsonl");
+    let head_path = dir.path.join("events.jsonl.head");
+
+    // 1. Opening a brand-new writable log immediately materializes `{"head": null}` before first append
+    {
+        let log = JsonlTreeEventLog::open_exclusive(
+            &log_path,
+            crate::SessionOwnerInfo::current("fresh-init", None),
+        )
+        .unwrap();
+        assert!(head_path.is_file(), "fresh writable log must persist empty .head");
+        let head_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&head_path).unwrap()).unwrap();
+        assert_eq!(head_json["head"], serde_json::Value::Null);
+        assert_eq!(log.head().await.unwrap(), None);
+    }
+
+    // 2. Simulate crash after writing Event 1 to `events.jsonl` but BEFORE updating `.head`
+    let uncommitted_first = make_event(None, "UNCOMMITTED_FIRST_EVENT");
+    let uncommitted_id = uncommitted_first.id.clone();
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        writeln!(f, "{}", serde_json::to_string(&uncommitted_first).unwrap()).unwrap();
+    }
+
+    // Reopen must see head == None (never promote uncommitted Event 1), while preserving raw log record
+    let reopened = JsonlTreeEventLog::open_exclusive(
+        &log_path,
+        crate::SessionOwnerInfo::current("recovery-owner", None),
+    )
+    .unwrap();
+    assert_eq!(reopened.head().await.unwrap(), None);
+    assert_eq!(reopened.all_events().await.unwrap().len(), 1);
+    assert_eq!(reopened.all_events().await.unwrap()[0].id, uncommitted_id);
+
+    // Subsequent clean append starts at None parent and excludes uncommitted Event 1 from active lineage
+    let committed_id = reopened
+        .append(make_event(reopened.head().await.unwrap(), "CLEAN_FIRST_TURN"))
+        .await
+        .unwrap();
+    assert_eq!(reopened.head().await.unwrap(), Some(committed_id.clone()));
+    let lineage = reopened.lineage(&committed_id).await.unwrap();
+    assert_eq!(lineage.len(), 1);
+    assert_eq!(lineage[0].id, committed_id);
+    assert_eq!(
+        reopened.all_events().await.unwrap().len(),
+        2,
+        "uncommitted event must remain preserved in append-only JSONL"
+    );
+
+    // 3. Valid linear legacy headless log (no `.head`) still recovers cleanly
+    let legacy_linear = dir.path.join("legacy_linear.jsonl");
+    let l1 = make_event(None, "legacy-1");
+    let l2 = make_event(Some(l1.id.clone()), "legacy-2");
+    std::fs::write(
+        &legacy_linear,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&l1).unwrap(),
+            serde_json::to_string(&l2).unwrap()
+        ),
+    )
+    .unwrap();
+    let linear_ro = JsonlTreeEventLog::open_read_only(&legacy_linear).unwrap();
+    assert_eq!(linear_ro.head().await.unwrap(), Some(l2.id.clone()));
+    assert!(
+        !dir.path.join("legacy_linear.jsonl.head").exists(),
+        "open_read_only must never create sidecar files"
+    );
+
+    // 4. Branched legacy headless log (no `.head`, ambiguous fork) must fail closed
+    let legacy_branched = dir.path.join("legacy_branched.jsonl");
+    let b1 = make_event(None, "root");
+    let b2a = make_event(Some(b1.id.clone()), "branch-a");
+    let b2b = make_event(Some(b1.id.clone()), "branch-b");
+    std::fs::write(
+        &legacy_branched,
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&b1).unwrap(),
+            serde_json::to_string(&b2a).unwrap(),
+            serde_json::to_string(&b2b).unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            JsonlTreeEventLog::open_read_only(&legacy_branched),
+            Err(CoreError::EventLog(_))
+        ),
+        "ambiguous branched headless log must fail closed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_symlink_and_dangling_file_symlink_share_single_canonical_head_and_lock() {
+    let dir = TempDirGuard::new("qioqio-file-symlink-head");
+    let canonical_dir = dir.path.join("canonical");
+    let alias_dir = dir.path.join("alias");
+    std::fs::create_dir_all(&canonical_dir).unwrap();
+    std::fs::create_dir_all(&alias_dir).unwrap();
+
+    let canonical_log = canonical_dir.join("events.jsonl");
+    let alias_log = alias_dir.join("events.jsonl");
+
+    // 1. Existing file symlink: write via canonical, then write via file symlink
+    let e1_id = {
+        let log = JsonlTreeEventLog::open_exclusive(
+            &canonical_log,
+            crate::SessionOwnerInfo::current("canon-1", None),
+        )
+        .unwrap();
+        log.append(make_event(None, "from-canonical")).await.unwrap()
+    };
+    std::os::unix::fs::symlink(&canonical_log, &alias_log).unwrap();
+
+    let e2_id = {
+        let log = JsonlTreeEventLog::open_exclusive(
+            &alias_log,
+            crate::SessionOwnerInfo::current("alias-writer", None),
+        )
+        .unwrap();
+        assert_eq!(log.head().await.unwrap(), Some(e1_id.clone()));
+        log.append(make_event(Some(e1_id.clone()), "from-file-symlink"))
+            .await
+            .unwrap()
+    };
+
+    assert!(
+        !alias_dir.join("events.jsonl.head").exists(),
+        "file symlink must NEVER create a second .head in alias directory"
+    );
+    assert!(
+        !alias_dir.join("events.jsonl.lock").exists(),
+        "file symlink must NEVER create a second .lock in alias directory"
+    );
+
+    let canonical_ro = JsonlTreeEventLog::open_read_only(&canonical_log).unwrap();
+    assert_eq!(
+        canonical_ro.head().await.unwrap(),
+        Some(e2_id.clone()),
+        "canonical reopen must observe the head committed via file symlink"
+    );
+
+    // 2. Dangling file symlink (target not yet created) resolves to canonical parent
+    let fresh_target_dir = dir.path.join("fresh_target");
+    let dangling_dir = dir.path.join("dangling_alias");
+    std::fs::create_dir_all(&fresh_target_dir).unwrap();
+    std::fs::create_dir_all(&dangling_dir).unwrap();
+    let fresh_target_log = fresh_target_dir.join("events.jsonl");
+    let dangling_alias_log = dangling_dir.join("events.jsonl");
+    std::os::unix::fs::symlink(&fresh_target_log, &dangling_alias_log).unwrap();
+
+    let e_dangling = {
+        let log = JsonlTreeEventLog::open_exclusive(
+            &dangling_alias_log,
+            crate::SessionOwnerInfo::current("dangling-writer", None),
+        )
+        .unwrap();
+        log.append(make_event(None, "via-dangling-link"))
+            .await
+            .unwrap()
+    };
+    assert!(!dangling_dir.join("events.jsonl.head").exists());
+    assert!(fresh_target_dir.join("events.jsonl.head").is_file());
+    let reopened_fresh = JsonlTreeEventLog::open_read_only(&fresh_target_log).unwrap();
+    assert_eq!(reopened_fresh.head().await.unwrap(), Some(e_dangling));
+}
