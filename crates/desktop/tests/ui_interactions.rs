@@ -1858,7 +1858,8 @@ fn ui_control_system_sizing_stepper_context_popover_and_segmented(cx: &mut TestA
 
     ui.click(cx, "cmp-ctx-ring-btn");
     ui.assert_visible(cx, "cmp-ctx-popover-body");
-    ui.assert_visible(cx, "ctx-compact-unsupported");
+    ui.assert_visible(cx, "cmp-ctx-active-est");
+    ui.assert_visible(cx, "cmp-ctx-limit-label");
     ui.press(cx, "escape");
     ui.assert_absent(cx, "cmp-ctx-popover-body");
 
@@ -1974,9 +1975,12 @@ fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) 
     );
 }
 
-/// Verifies truthful per-backend context compaction:
-/// - `Native` supports compaction, `Escape` dismisses popover and restores focus, clicking compacts real tokens
-/// - ACP runtimes truthfully show `ctx-compact-unsupported` without a clickable compact button
+/// Verifies truthful session-scoped context compaction capabilities:
+/// - In-memory preview store (`use_in_memory_db = true`) reports `Unsupported` (`ctx-compact-unsupported`)
+/// - Unpersisted Native session (`events.jsonl` missing) never runs fake local compaction
+/// - `Escape` dismisses popover and preserves token counts cleanly
+/// - ACP runtimes transition from `Unknown` (`ctx-compact-unknown`) before probe to
+///   `Unsupported` (`ctx-compact-unsupported`) after capability discovery, with no fake compact button
 #[gpui_kit::test]
 fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestAppContext) {
     use qioqio_desktop::infra::service::AgentBackend;
@@ -1984,16 +1988,18 @@ fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestApp
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
     ui.store_update(cx, |s| {
         s.clear_toasts();
+        s.config.use_in_memory_db = true;
         s.set_context_usage_percent(72);
     });
     let before_tokens = ui.store_read(cx, |s| {
         s.active_thread().expect("thread").context_used_tokens
     });
 
-    // Open context popover -> Escape dismisses cleanly without mutating timeline/tokens
+    // In-memory preview store -> popover shows honest Unsupported state; Escape dismisses cleanly
     ui.click(cx, "cmp-ctx-ring-btn");
     ui.assert_visible(cx, "cmp-ctx-popover-body");
     ui.assert_visible(cx, "ctx-compact-unsupported");
+    ui.assert_absent(cx, "ctx-compact-btn");
     ui.press(cx, "escape");
     ui.assert_absent(cx, "cmp-ctx-popover-body");
     let after_tokens = ui.store_read(cx, |s| {
@@ -2001,10 +2007,36 @@ fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestApp
     });
     assert_eq!(after_tokens, before_tokens);
 
-    // Switch to ACP backend -> popover shows honest unsupported state without fake compact button
+    // Live-eligible Native thread without persisted `events.jsonl` -> if harness binary is present,
+    // compaction is Supported in principle but explicitly blocked (not silently faked).
+    ui.store_update(cx, |s| {
+        s.config.use_in_memory_db = false;
+    });
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    let cap = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_compaction_capability);
+    assert!(
+        !cap.can_run_now,
+        "thread without persisted events.jsonl must never advertise runnable compaction"
+    );
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-ctx-popover-body");
+
+    // Unprobed ACP backend -> popover shows honest Unknown state without fake compact button
     ui.store_update(cx, |s| {
         s.active_agent_backend = AgentBackend::AcpClaudeCode;
         s.set_context_usage_percent(50);
+    });
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    ui.assert_absent(cx, "ctx-compact-btn");
+    ui.assert_visible(cx, "ctx-compact-unknown");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-ctx-popover-body");
+
+    // Probed ACP backend -> popover transitions from Unknown to honest Unsupported state
+    ui.store_update(cx, |s| {
+        s.acp_config_options.insert(AgentBackend::AcpClaudeCode, Vec::new());
     });
     ui.click(cx, "cmp-ctx-ring-btn");
     ui.assert_visible(cx, "cmp-ctx-popover-body");

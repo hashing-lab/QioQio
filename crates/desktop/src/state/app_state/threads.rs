@@ -361,6 +361,7 @@ impl DesktopStore {
         } else {
             self.effective_turn_model_id(&id, self.active_agent_backend)
         };
+        let initial_limit = self.known_model_context_limit(&initial_model_id);
         let thread = Thread {
             id: id.clone(),
             project_id: proj_id,
@@ -375,8 +376,10 @@ impl DesktopStore {
             model_id: initial_model_id,
             agent_backend: self.active_agent_backend,
             reasoning_effort: self.config.default_reasoning_effort,
-            context_used_tokens: 4_200,
-            context_limit_tokens: 200_000,
+            context_used_tokens: 0,
+            context_limit_tokens: initial_limit,
+            last_input_tokens: None,
+            active_context_tokens_est: None,
             diff_added: 0,
             diff_removed: 0,
             updated_at: "just now".to_string(),
@@ -547,11 +550,7 @@ impl DesktopStore {
     }
 
     pub(super) fn set_active_model_with_close(&mut self, model_id: &str, close_picker: bool) {
-        let limit = catalog_models()
-            .into_iter()
-            .find(|m| m.id == model_id)
-            .map(|m| m.context_limit)
-            .unwrap_or(200_000);
+        let limit = self.known_model_context_limit(model_id);
         let model_owned = model_id.to_string();
         self.update_active_thread(|t| {
             t.model_id = model_owned;

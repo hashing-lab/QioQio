@@ -40,10 +40,30 @@ pub fn render_status_bar(
     let theme_mode = store.config.theme_mode;
     let resolved_theme = theme_mode.resolve(system_is_dark);
 
-    let (ctx_pct, branch_label) = store
+    let (ctx_label, branch_label) = store
         .active_thread()
-        .map(|th| (th.context_percent(), th.workspace_strategy.short_badge_for(locale)))
-        .unwrap_or((0, tr(locale, "local", "本地").to_owned()));
+        .map(|th| {
+            let usage = th.context_usage_view();
+            let label = match (
+                usage.percent,
+                usage.active_context_est_tokens.or(usage.last_input_tokens),
+            ) {
+                (Some(pct), _) => format!("{pct}% {}", t(locale, UiText::StatusContextLabel)),
+                (None, Some(tok)) => format!(
+                    "~{:.1}k {}",
+                    tok as f64 / 1000.0,
+                    t(locale, UiText::StatusContextLabel)
+                ),
+                (None, None) => format!("— {}", t(locale, UiText::StatusContextLabel)),
+            };
+            (label, th.workspace_strategy.short_badge_for(locale))
+        })
+        .unwrap_or_else(|| {
+            (
+                format!("— {}", t(locale, UiText::StatusContextLabel)),
+                tr(locale, "local", "本地").to_owned(),
+            )
+        });
     let active_agent = store.active_agent_backend.short_label();
 
     let st_gw = app_state.clone();
@@ -196,7 +216,7 @@ pub fn render_status_bar(
                                 div()
                                     .text_size(palette.fonts.micro)
                                     .text_color(palette.text_muted)
-                                    .child(format!("{ctx_pct}% {}", t(locale, UiText::StatusContextLabel))),
+                                    .child(ctx_label),
                             ),
                     )
                 })

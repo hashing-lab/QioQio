@@ -81,9 +81,7 @@ pub fn render_composer(
         work_mode,
         is_worktree,
         branch_label,
-        ctx_pct,
-        ctx_used,
-        ctx_limit,
+        ctx_usage,
     ) = store
         .active_thread()
         .map(|t| {
@@ -98,9 +96,7 @@ pub fn render_composer(
                 t.work_mode,
                 t.workspace_strategy.is_worktree(),
                 branch,
-                t.context_percent(),
-                t.context_used_tokens,
-                t.context_limit_tokens,
+                t.context_usage_view(),
             )
         })
         .unwrap_or_else(|| {
@@ -111,11 +107,16 @@ pub fn render_composer(
                 store.config.default_work_mode,
                 false,
                 "main".to_string(),
-                0,
-                0,
-                200_000,
+                crate::domain::ContextUsageView {
+                    source: crate::domain::ContextUsageSource::Unknown,
+                    last_input_tokens: None,
+                    active_context_est_tokens: None,
+                    limit_tokens: None,
+                    percent: None,
+                },
             )
         });
+    let compaction_cap = store.active_compaction_capability();
 
     let is_dev_mode = store.is_dev_mode();
     let ready_ids = ready_native_provider_ids(store);
@@ -256,11 +257,9 @@ pub fn render_composer(
     let ctx_ring_popover = build_context_ring_popover(
         app_state,
         composer_input,
-        active_backend,
         ctx_popover_open,
-        ctx_pct,
-        ctx_used,
-        ctx_limit,
+        ctx_usage,
+        compaction_cap,
         locale,
         *palette,
     );

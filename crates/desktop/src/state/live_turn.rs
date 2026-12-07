@@ -1140,5 +1140,154 @@ pub fn run_harness_doctor_blocking() -> Result<HarnessDoctorSnapshot, String> {
     })
 }
 
+/// Structured result parsed from `qioqio-harness compact --json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct HarnessCompactOutcome {
+    pub compacted: bool,
+    pub checkpoint_event_id: Option<String>,
+    pub pruned_up_to: Option<String>,
+    pub summary: Option<String>,
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub kept_messages_count: usize,
+    pub before_estimated_tokens: u64,
+    pub after_estimated_tokens: u64,
+    pub reason: Option<String>,
+}
+
+/// Runs authoritative `qioqio-harness compact --session-dir <dir> --json` against the active
+/// session event log without mutating historical records.
+pub fn run_harness_compact_blocking(
+    harness_bin: &Path,
+    session_dir: &Path,
+    workdir: &Path,
+    target_tokens: Option<usize>,
+) -> Result<HarnessCompactOutcome, String> {
+    let mut cmd = std::process::Command::new(harness_bin);
+    cmd.env("PATH", enriched_gui_path())
+        .arg("compact")
+        .arg("--session-dir")
+        .arg(session_dir)
+        .arg("--workdir")
+        .arg(workdir)
+        .arg("--json");
+    if let Some(target) = target_tokens {
+        cmd.arg("--target-tokens").arg(target.to_string());
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed launching {}: {e}", harness_bin.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("qioqio-harness compact exited with status {:?}", out.status.code())
+        } else {
+            stderr
+        });
+    }
+    serde_json::from_slice::<HarnessCompactOutcome>(&out.stdout)
+        .map_err(|e| format!("invalid compact JSON output: {e}"))
+}
+
+/// Estimates active model-context tokens from `<session_dir>/events.jsonl` lineage,
+/// respecting the latest `CompactionCheckpoint` (`summary` + `kept_messages`).
+#[must_use]
+pub fn estimate_session_active_context_tokens(
+    rt: &tokio::runtime::Runtime,
+    session_dir: &Path,
+) -> Option<u64> {
+    let log_path = session_dir.join("events.jsonl");
+    if !log_path.is_file() {
+        return None;
+    }
+    let log = qioqio_core::JsonlTreeEventLog::open(&log_path).ok()?;
+    let lineage = rt.block_on(async {
+        let head = qioqio_core::EventLog::head(&log).await.ok()??;
+        qioqio_core::EventLog::lineage(&log, &head).await.ok()
+    })?;
+    if lineage.is_empty() {
+        return None;
+    }
+    let mut active: Vec<qioqio_core::ChatMessage> = Vec::new();
+    for (idx, env) in lineage.iter().enumerate() {
+        match &env.payload {
+            qioqio_core::EventPayload::CompactionCheckpoint {
+                summary,
+                pruned_up_to,
+                kept_messages,
+                ..
+            } => {
+                active.clear();
+                active.push(qioqio_core::ChatMessage::system(format!(
+                    "Compaction summary:\n{summary}"
+                )));
+                if !kept_messages.is_empty() {
+                    active.extend(kept_messages.iter().cloned());
+                } else if let Some(pos) = lineage[..idx].iter().position(|e| &e.id == pruned_up_to) {
+                    for ev in &lineage[pos + 1..idx] {
+                        push_active_msg_from_event(&ev.payload, &mut active);
+                    }
+                }
+            }
+            other => push_active_msg_from_event(other, &mut active),
+        }
+    }
+    if active.is_empty() {
+        return None;
+    }
+    Some(qioqio_core::estimate_input_tokens(
+        "",
+        &active,
+        std::iter::empty(),
+    ))
+}
+
+fn push_active_msg_from_event(
+    payload: &qioqio_core::EventPayload,
+    out: &mut Vec<qioqio_core::ChatMessage>,
+) {
+    match payload {
+        qioqio_core::EventPayload::UserInput { content, .. }
+        | qioqio_core::EventPayload::SteeringInject { content, .. } => {
+            out.push(qioqio_core::ChatMessage::user(content.clone()));
+        }
+        qioqio_core::EventPayload::ModelResponse {
+            content,
+            tool_calls,
+            ..
+        } => {
+            if tool_calls.is_empty() {
+                out.push(qioqio_core::ChatMessage::assistant(content.clone()));
+            } else {
+                out.push(qioqio_core::ChatMessage::assistant_tool_calls(
+                    content.clone(),
+                    tool_calls.clone(),
+                ));
+            }
+        }
+        qioqio_core::EventPayload::ToolResult {
+            call_id,
+            tool_name,
+            output,
+            ..
+        } => {
+            out.push(qioqio_core::ChatMessage::tool_result(
+                call_id.clone(),
+                tool_name.clone(),
+                output.content.clone(),
+            ));
+        }
+        qioqio_core::EventPayload::ExternalAgentOutput {
+            stream,
+            content,
+            is_final: true,
+            ..
+        } if stream == "stdout" && !content.trim().is_empty() => {
+            out.push(qioqio_core::ChatMessage::assistant(content.clone()));
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests;

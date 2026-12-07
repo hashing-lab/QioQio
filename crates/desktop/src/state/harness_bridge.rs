@@ -6,9 +6,10 @@
 //! and `Detach` frames back to the single session owner.
 
 use anyhow::{Context, Result, anyhow};
-use qioqio_core::{EventPayload, SessionId};
+use qioqio_core::{ChatMessage, EventPayload, SessionId, estimate_input_tokens};
 use qioqio_daemon::{
-    AttachOptions, AttachTarget, AttachmentRef, ClientFrame, ServerFrame, attach_session,
+    AttachOptions, AttachTarget, AttachmentRef, ClientFrame, ServerFrame, SessionCapability,
+    attach_session,
 };
 use tokio::sync::mpsc;
 
@@ -21,6 +22,10 @@ pub enum HarnessUiDelta {
     Connected {
         session_id: SessionId,
         head_seq: u64,
+        compaction_capability: SessionCapability,
+        active_context_tokens_est: Option<u64>,
+        last_input_tokens: Option<u64>,
+        context_limit_tokens: Option<u64>,
     },
     MarkdownChunk {
         thread_id: String,
@@ -52,6 +57,14 @@ pub enum HarnessUiDelta {
     TurnComplete {
         thread_id: String,
         turn_id: String,
+        tokens_in: u64,
+    },
+    CompactionRecorded {
+        thread_id: String,
+        checkpoint_event_id: String,
+        summary: String,
+        kept_messages_count: usize,
+        active_context_tokens_est: u64,
     },
     Disconnected {
         reason: String,
@@ -62,6 +75,7 @@ pub enum HarnessUiDelta {
 #[derive(Clone)]
 pub struct HarnessSessionBridge {
     session_id: SessionId,
+    compaction_capability: SessionCapability,
     cmd_tx: mpsc::UnboundedSender<ClientFrame>,
 }
 
@@ -78,6 +92,8 @@ impl HarnessSessionBridge {
             .context("attach to Harness daemon session")?;
         let session_id = attached.session_id().clone();
         let head_seq = attached.welcome.current_head_seq;
+        let snap = attached.welcome.status_snapshot.clone();
+        let compaction_capability = snap.compaction_capability;
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientFrame>();
         let (delta_tx, delta_rx) = mpsc::unbounded_channel::<HarnessUiDelta>();
@@ -85,6 +101,10 @@ impl HarnessSessionBridge {
         let _ = delta_tx.send(HarnessUiDelta::Connected {
             session_id: session_id.clone(),
             head_seq,
+            compaction_capability,
+            active_context_tokens_est: snap.active_context_tokens_est,
+            last_input_tokens: snap.last_input_tokens,
+            context_limit_tokens: snap.context_limit_tokens,
         });
 
         tokio::spawn(async move {
@@ -140,11 +160,28 @@ impl HarnessSessionBridge {
             }
         });
 
-        Ok((Self { session_id, cmd_tx }, delta_rx))
+        Ok((
+            Self {
+                session_id,
+                compaction_capability,
+                cmd_tx,
+            },
+            delta_rx,
+        ))
     }
 
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    pub fn compaction_capability(&self) -> SessionCapability {
+        self.compaction_capability
+    }
+
+    pub fn compact(&self, target_tokens: Option<usize>) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::Compact { target_tokens })
+            .map_err(|_| anyhow!("harness bridge channel closed"))
     }
 
     pub fn send_follow_up(&self, prompt: impl Into<String>, attachments: Vec<AttachmentRef>) -> Result<()> {
@@ -213,10 +250,15 @@ pub fn translate_server_frame(
         ServerFrame::Welcome {
             session_id,
             current_head_seq,
+            status_snapshot,
             ..
         } => vec![HarnessUiDelta::Connected {
             session_id,
             head_seq: current_head_seq,
+            compaction_capability: status_snapshot.compaction_capability,
+            active_context_tokens_est: status_snapshot.active_context_tokens_est,
+            last_input_tokens: status_snapshot.last_input_tokens,
+            context_limit_tokens: status_snapshot.context_limit_tokens,
         }],
         ServerFrame::EventDelta { event, .. } => match event.payload {
             EventPayload::ModelResponse {
@@ -234,6 +276,7 @@ pub fn translate_server_frame(
                 out.push(HarnessUiDelta::TurnComplete {
                     thread_id: thread_id.to_owned(),
                     turn_id: turn_id.to_owned(),
+                    tokens_in: usage.input_tokens,
                 });
                 out
             }
@@ -267,9 +310,28 @@ pub fn translate_server_frame(
                     out.push(HarnessUiDelta::TurnComplete {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
+                        tokens_in: 0,
                     });
                 }
                 out
+            }
+            EventPayload::CompactionCheckpoint {
+                summary,
+                kept_messages,
+                ..
+            } => {
+                let mut msgs = Vec::with_capacity(1 + kept_messages.len());
+                msgs.push(ChatMessage::system(format!("Compaction summary:\n{summary}")));
+                msgs.extend(kept_messages.iter().cloned());
+                let active_context_tokens_est =
+                    estimate_input_tokens("", &msgs, std::iter::empty());
+                vec![HarnessUiDelta::CompactionRecorded {
+                    thread_id: thread_id.to_owned(),
+                    checkpoint_event_id: event.id.as_str().to_owned(),
+                    summary,
+                    kept_messages_count: kept_messages.len(),
+                    active_context_tokens_est,
+                }]
             }
             EventPayload::ToolCall {
                 call_id,

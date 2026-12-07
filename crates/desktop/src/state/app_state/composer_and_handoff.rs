@@ -343,6 +343,216 @@ impl DesktopStore {
         self.pending_agent_switch = None;
     }
 
+    /// Resolves a model's known context window capacity in tokens from live gateway metadata
+    /// or static catalog definitions, returning `0` when unknown (never fabricated).
+    #[must_use]
+    pub fn known_model_context_limit(&self, model_id: &str) -> u64 {
+        fn parse_ctx_str(raw: &str) -> Option<u64> {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(num) = trimmed.strip_suffix('k') {
+                return num
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| (v * 1_000.0).round() as u64);
+            }
+            if let Some(num) = trimmed.strip_suffix('m') {
+                return num
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| (v * 1_000_000.0).round() as u64);
+            }
+            trimmed.parse::<u64>().ok().filter(|n| *n > 0)
+        }
+        if let Some(live) = self
+            .live_model_catalog
+            .iter()
+            .find(|m| m.id == model_id)
+            .and_then(|m| parse_ctx_str(&m.context))
+        {
+            return live;
+        }
+        catalog_models()
+            .into_iter()
+            .find(|m| m.id == model_id)
+            .map(|m| m.context_limit)
+            .unwrap_or(0)
+    }
+
+    /// Discovers context compaction capability from the active session's actual owner,
+    /// execution path, and lifecycle state (never inferred solely from backend enum).
+    #[must_use]
+    pub fn active_compaction_capability(&self) -> SessionCompactionCapability {
+        let locale = self.active_locale();
+        let active_th = self.active_thread();
+        let in_flight = self.compaction_in_flight.is_some();
+        let is_streaming = self.active_live_turn.is_some()
+            || active_th.is_some_and(|t| t.status.is_active_work());
+
+        if let Some(bridge) = &self.active_harness_bridge {
+            return match bridge.compaction_capability() {
+                qioqio_daemon::SessionCapability::Supported => {
+                    let blocked_reason = if is_streaming {
+                        Some(
+                            tr(
+                                locale,
+                                "Cannot compact while a turn is running; cancel or wait for idle.",
+                                "当前有任务正在执行，请等待完成或停止后再压缩上下文。",
+                            )
+                            .to_owned(),
+                        )
+                    } else if in_flight {
+                        Some(
+                            tr(
+                                locale,
+                                "Compaction already in progress.",
+                                "正在执行上下文压缩。",
+                            )
+                            .to_owned(),
+                        )
+                    } else {
+                        None
+                    };
+                    SessionCompactionCapability {
+                        support: CompactionSupport::Supported,
+                        reason: tr(
+                            locale,
+                            "Authoritative daemon session supports L2 context compaction.",
+                            "权威 Daemon 会话支持 L2 上下文压缩。",
+                        )
+                        .to_owned(),
+                        can_run_now: blocked_reason.is_none(),
+                        blocked_reason,
+                    }
+                }
+                qioqio_daemon::SessionCapability::Unsupported => SessionCompactionCapability {
+                    support: CompactionSupport::Unsupported,
+                    reason: tr(
+                        locale,
+                        "Attached session owner reports context compaction is unsupported.",
+                        "已连接的会话所有者声明当前不支持上下文压缩。",
+                    )
+                    .to_owned(),
+                    can_run_now: false,
+                    blocked_reason: None,
+                },
+                qioqio_daemon::SessionCapability::Unknown => SessionCompactionCapability {
+                    support: CompactionSupport::Unknown,
+                    reason: tr(
+                        locale,
+                        "Attached session has not advertised compaction capability.",
+                        "已连接的会话尚未上报上下文压缩能力。",
+                    )
+                    .to_owned(),
+                    can_run_now: false,
+                    blocked_reason: None,
+                },
+            };
+        }
+
+        if self.active_agent_backend != AgentBackend::Native {
+            let discovered = self.acp_config_options.contains_key(&self.active_agent_backend);
+            let probe_errored = self.acp_probe_errors.contains_key(&self.active_agent_backend);
+            if discovered || probe_errored {
+                return SessionCompactionCapability {
+                    support: CompactionSupport::Unsupported,
+                    reason: match locale {
+                        Locale::EnUs => format!(
+                            "{} ACP runtime manages its context window remotely and does not expose compaction.",
+                            self.active_agent_backend.display_name()
+                        ),
+                        Locale::ZhCn => format!(
+                            "{} ACP 运行时远程管理上下文窗口，未暴露本地压缩命令。",
+                            self.active_agent_backend.display_name()
+                        ),
+                    },
+                    can_run_now: false,
+                    blocked_reason: None,
+                };
+            }
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unknown,
+                reason: match locale {
+                    Locale::EnUs => format!(
+                        "{} ACP session capabilities are not yet discovered.",
+                        self.active_agent_backend.display_name()
+                    ),
+                    Locale::ZhCn => format!(
+                        "尚未探测 {} ACP 会话能力，暂不可执行本地压缩。",
+                        self.active_agent_backend.display_name()
+                    ),
+                },
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        }
+
+        let live_mode_allowed = !self.config.use_in_memory_db
+            || std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_ok();
+        if !live_mode_allowed || find_qioqio_harness_bin().is_none() {
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unsupported,
+                reason: tr(
+                    locale,
+                    "No live `qioqio-harness` session owner is active in this preview store.",
+                    "当前预览会话未绑定实时 `qioqio-harness` 运行时，不支持本地伪压缩。",
+                )
+                .to_owned(),
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        }
+
+        let Some(sdir) = self.active_thread_session_dir() else {
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unsupported,
+                reason: tr(locale, "No active thread.", "当前没有活动会话。").to_owned(),
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        };
+
+        let blocked_reason = if is_streaming {
+            Some(
+                tr(
+                    locale,
+                    "Cannot compact while a turn is running; cancel or wait for idle.",
+                    "当前有任务正在运行，请等待完成或停止后再执行上下文压缩。",
+                )
+                .to_owned(),
+            )
+        } else if in_flight {
+            Some(tr(locale, "Compaction already in progress.", "正在执行上下文压缩。").to_owned())
+        } else if !sdir.join("events.jsonl").is_file() {
+            Some(
+                tr(
+                    locale,
+                    "No persisted runtime history (`events.jsonl`) recorded yet for this thread.",
+                    "当前会话尚未产生持久化运行时事件日志 (`events.jsonl`)。",
+                )
+                .to_owned(),
+            )
+        } else {
+            None
+        };
+
+        SessionCompactionCapability {
+            support: CompactionSupport::Supported,
+            reason: tr(
+                locale,
+                "Compacts the active model context via `qioqio-harness compact` while preserving original history.",
+                "通过 `qioqio-harness compact` 压缩活动模型上下文，同时完整保留原始历史记录。",
+            )
+            .to_owned(),
+            can_run_now: blocked_reason.is_none(),
+            blocked_reason,
+        }
+    }
+
     /// Compresses a thread's conversation history and active file changes into a structured
     /// handoff prompt suitable for starting a fresh session with a different agent backend.
     #[must_use]
@@ -1190,7 +1400,6 @@ impl DesktopStore {
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
                     t.last_activity_ms = Utc::now().timestamp_millis();
-                    t.context_used_tokens = (t.context_used_tokens + 2_400).min(t.context_limit_tokens);
                     let _ = self.db.upsert_thread(t);
                 }
                 self.refresh_db_stats();
@@ -1201,7 +1410,31 @@ impl DesktopStore {
     /// Applies a live [`HarnessUiDelta`] received from a real `qioqio-daemon` / `qioqiod` session.
     pub fn apply_harness_delta(&mut self, delta: HarnessUiDelta) {
         match delta {
-            HarnessUiDelta::Connected { session_id, head_seq } => {
+            HarnessUiDelta::Connected {
+                session_id,
+                head_seq,
+                compaction_capability: _,
+                active_context_tokens_est,
+                last_input_tokens,
+                context_limit_tokens,
+            } => {
+                if let Some(t) = self
+                    .active_thread_id
+                    .clone()
+                    .and_then(|tid| self.threads.iter_mut().find(|t| t.id == tid))
+                {
+                    if let Some(est) = active_context_tokens_est {
+                        t.active_context_tokens_est = Some(est);
+                    }
+                    if let Some(lin) = last_input_tokens {
+                        t.last_input_tokens = Some(lin);
+                    }
+                    if let Some(lim) = context_limit_tokens {
+                        t.context_limit_tokens = lim;
+                    }
+                    let clone = t.clone();
+                    let _ = self.db.upsert_thread(&clone);
+                }
                 self.push_toast(
                     ToastLevel::Success,
                     format!("Attached to session {session_id}"),
@@ -1298,18 +1531,26 @@ impl DesktopStore {
             } => {
                 self.record_acp_capabilities(&executor_id, options);
             }
-            HarnessUiDelta::TurnComplete { thread_id, turn_id } => {
+            HarnessUiDelta::TurnComplete {
+                thread_id,
+                turn_id,
+                tokens_in,
+            } => {
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             is_streaming,
                             thinking,
+                            tokens_in: t_in,
                             ..
                         } = item
                             && *id == turn_id
                         {
                             *is_streaming = false;
+                            if tokens_in > 0 {
+                                *t_in = tokens_in;
+                            }
                             if let Some(tb) = thinking {
                                 tb.is_active = false;
                             }
@@ -1328,7 +1569,85 @@ impl DesktopStore {
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
                     t.last_activity_ms = Utc::now().timestamp_millis();
+                    if tokens_in > 0 {
+                        t.last_input_tokens = Some(tokens_in);
+                    }
                     let _ = self.db.upsert_thread(t);
+                }
+            }
+            HarnessUiDelta::CompactionRecorded {
+                thread_id,
+                checkpoint_event_id,
+                summary,
+                kept_messages_count,
+                active_context_tokens_est,
+            } => {
+                let locale = self.active_locale();
+                let before_est = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| t.active_context_tokens_est);
+                let prev_thread = self.threads.iter().find(|t| t.id == thread_id).cloned();
+                let card = TimelineItem::ContextCompaction {
+                    id: format!(
+                        "compact-{}",
+                        &checkpoint_event_id[..checkpoint_event_id.len().min(12)]
+                    ),
+                    checkpoint_event_id,
+                    summary,
+                    before_messages: 0,
+                    after_messages: kept_messages_count + 1,
+                    before_estimated_tokens: before_est,
+                    after_estimated_tokens: Some(active_context_tokens_est),
+                    timestamp: Utc::now().format("%H:%M").to_string(),
+                    expanded: false,
+                };
+                let items = self.timelines.entry(thread_id.clone()).or_default();
+                items.push(card);
+                let tl_res = self.db.replace_thread_timeline(&thread_id, items);
+                let th_res = if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.active_context_tokens_est = Some(active_context_tokens_est);
+                    t.updated_at = "just now".to_string();
+                    t.last_activity_ms = Utc::now().timestamp_millis();
+                    let clone = t.clone();
+                    self.db.upsert_thread(&clone)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = tl_res.and(th_res) {
+                    if let Some(items) = self.timelines.get_mut(&thread_id) {
+                        items.pop();
+                    }
+                    if let (Some(prev), Some(t)) = (
+                        prev_thread,
+                        self.threads.iter_mut().find(|t| t.id == thread_id),
+                    ) {
+                        *t = prev;
+                    }
+                    self.push_toast(
+                        ToastLevel::Error,
+                        tr(
+                            locale,
+                            "Failed saving compaction projection",
+                            "保存压缩状态失败",
+                        ),
+                        Some(err.to_string()),
+                    );
+                } else {
+                    self.push_toast(
+                        ToastLevel::Success,
+                        tr(
+                            locale,
+                            "Session context compacted by daemon owner",
+                            "权威会话运行时已完成上下文压缩",
+                        ),
+                        Some(format!(
+                            "est. {:.1}k active tokens",
+                            active_context_tokens_est as f64 / 1000.0
+                        )),
+                    );
+                    self.refresh_db_stats();
                 }
             }
             HarnessUiDelta::Disconnected { reason } => {
@@ -1478,9 +1797,17 @@ impl DesktopStore {
                     }
                     let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
+                let est_dir = self.thread_session_dir(&thread_id);
+                let active_est = estimate_session_active_context_tokens(&self.runtime, &est_dir);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
                     t.last_activity_ms = Utc::now().timestamp_millis();
+                    if tokens_in > 0 {
+                        t.last_input_tokens = Some(tokens_in);
+                    }
+                    if let Some(est) = active_est {
+                        t.active_context_tokens_est = Some(est);
+                    }
                     let _ = self.db.upsert_thread(t);
                 }
                 self.refresh_db_stats();
@@ -1565,5 +1892,203 @@ impl DesktopStore {
             list.retain(|m| m.id != msg_id);
         }
     }
+}
 
+impl AppState {
+    /// Routes context compaction cleanly through the authoritative session owner:
+    /// - Attached daemon session -> `ClientFrame::Compact`
+    /// - Local Native runtime session -> `qioqio-harness compact --session-dir ... --json`
+    ///
+    /// Never deletes or alters original `UserMessage` / `AssistantTurn` / attachment / checkpoint
+    /// records; appends an independent `TimelineItem::ContextCompaction` only after runtime and
+    /// SQLite persistence succeed.
+    pub fn request_context_compaction(
+        &mut self,
+        target_tokens: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.store.active_locale();
+        let cap = self.store.active_compaction_capability();
+        if cap.support != CompactionSupport::Supported || !cap.can_run_now {
+            let msg = cap.blocked_reason.unwrap_or(cap.reason);
+            self.store.push_toast(ToastLevel::Warning, msg, None);
+            cx.notify();
+            return;
+        }
+
+        if let Some(bridge) = self.store.active_harness_bridge.clone() {
+            if let Err(err) = bridge.compact(target_tokens) {
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Failed sending compact request",
+                        "发送上下文压缩指令失败",
+                    ),
+                    Some(err.to_string()),
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let Some(session_dir) = self.store.active_thread_session_dir() else {
+            return;
+        };
+        let Some(harness_bin) = find_qioqio_harness_bin() else {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                tr(
+                    locale,
+                    "`qioqio-harness` binary unavailable",
+                    "未找到 `qioqio-harness` 可执行文件",
+                ),
+                None,
+            );
+            cx.notify();
+            return;
+        };
+        let workdir = self.store.active_workdir().unwrap_or_else(|| {
+            let scratch = DesktopConfig::desktop_home_dir().join("scratch");
+            let _ = std::fs::create_dir_all(&scratch);
+            scratch
+        });
+
+        self.store.compaction_in_flight = Some(tid.clone());
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(run_harness_compact_blocking(
+                &harness_bin,
+                &session_dir,
+                &workdir,
+                target_tokens,
+            ));
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(res) = rx.await else {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.compaction_in_flight = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.store.compaction_in_flight = None;
+                let locale = this.store.active_locale();
+                match res {
+                    Ok(out) if out.compacted => {
+                        let ckpt_id = out
+                            .checkpoint_event_id
+                            .unwrap_or_else(|| Uuid::new_v4().to_string());
+                        let summary = out.summary.unwrap_or_else(|| {
+                            format!(
+                                "Compacted active context from {} to {} messages.",
+                                out.before_messages, out.after_messages
+                            )
+                        });
+                        let card = TimelineItem::ContextCompaction {
+                            id: format!("compact-{}", &ckpt_id[..ckpt_id.len().min(12)]),
+                            checkpoint_event_id: ckpt_id,
+                            summary,
+                            before_messages: out.before_messages,
+                            after_messages: out.after_messages,
+                            before_estimated_tokens: Some(out.before_estimated_tokens),
+                            after_estimated_tokens: Some(out.after_estimated_tokens),
+                            timestamp: Utc::now().format("%H:%M").to_string(),
+                            expanded: false,
+                        };
+                        let prev_thread = this.store.threads.iter().find(|t| t.id == tid).cloned();
+                        this.store
+                            .timelines
+                            .entry(tid.clone())
+                            .or_default()
+                            .push(card);
+                        let tl_res = if let Some(items) = this.store.timelines.get(&tid) {
+                            this.store.db.replace_thread_timeline(&tid, items)
+                        } else {
+                            Ok(())
+                        };
+                        let th_res = if let Some(t) =
+                            this.store.threads.iter_mut().find(|t| t.id == tid)
+                        {
+                            t.active_context_tokens_est = Some(out.after_estimated_tokens);
+                            t.updated_at = "just now".to_string();
+                            t.last_activity_ms = Utc::now().timestamp_millis();
+                            let clone = t.clone();
+                            this.store.db.upsert_thread(&clone)
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(err) = tl_res.and(th_res) {
+                            if let Some(items) = this.store.timelines.get_mut(&tid) {
+                                items.pop();
+                            }
+                            if let (Some(prev), Some(t)) = (
+                                prev_thread,
+                                this.store.threads.iter_mut().find(|t| t.id == tid),
+                            ) {
+                                *t = prev;
+                            }
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                tr(
+                                    locale,
+                                    "Database persistence failed; compaction rolled back in UI",
+                                    "数据库持久化失败，已回滚界面压缩卡片",
+                                ),
+                                Some(err.to_string()),
+                            );
+                        } else {
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                match locale {
+                                    Locale::EnUs => format!(
+                                        "Context compacted: {} → {} msgs (est. {:.1}k → {:.1}k tok)",
+                                        out.before_messages,
+                                        out.after_messages,
+                                        out.before_estimated_tokens as f64 / 1000.0,
+                                        out.after_estimated_tokens as f64 / 1000.0
+                                    ),
+                                    Locale::ZhCn => format!(
+                                        "上下文已压缩：{} → {} 条消息（约 {:.1}k → {:.1}k tok）",
+                                        out.before_messages,
+                                        out.after_messages,
+                                        out.before_estimated_tokens as f64 / 1000.0,
+                                        out.after_estimated_tokens as f64 / 1000.0
+                                    ),
+                                },
+                                None,
+                            );
+                            this.store.refresh_db_stats();
+                        }
+                    }
+                    Ok(out) => {
+                        this.store.push_toast(
+                            ToastLevel::Warning,
+                            out.reason.unwrap_or_else(|| {
+                                tr(locale, "Nothing to compact.", "当前无可压缩的上下文。")
+                                    .to_owned()
+                            }),
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        this.store.push_toast(
+                            ToastLevel::Error,
+                            tr(locale, "Context compaction failed", "上下文压缩失败"),
+                            Some(err),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }

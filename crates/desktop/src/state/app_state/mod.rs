@@ -41,8 +41,9 @@ use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
     AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, HarnessDoctorSnapshot,
     LiveTurnEvent, LiveTurnHandle, LiveTurnRequest, SessionEventSummary,
-    append_workspace_blackboard_entry, find_qioqio_harness_bin, load_thread_session_events,
-    load_workspace_blackboard_entries, rollback_thread_session_to, run_harness_doctor_blocking,
+    append_workspace_blackboard_entry, estimate_session_active_context_tokens,
+    find_qioqio_harness_bin, load_thread_session_events, load_workspace_blackboard_entries,
+    rollback_thread_session_to, run_harness_compact_blocking, run_harness_doctor_blocking,
     spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
@@ -82,6 +83,21 @@ pub struct PendingOAuthFlow {
     pub state: String,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionSupport {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCompactionCapability {
+    pub support: CompactionSupport,
+    pub reason: String,
+    pub can_run_now: bool,
+    pub blocked_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -526,6 +542,7 @@ pub struct DesktopStore {
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
     pub active_live_turn: Option<LiveTurnHandle>,
+    pub compaction_in_flight: Option<ThreadId>,
     /// Optional per-store environment overrides forwarded to spawned `qioqio-harness` turns
     /// (e.g. safe zero-unsafe test credential injection without mutating process globals).
     pub live_turn_env_overrides: Vec<(String, String)>,

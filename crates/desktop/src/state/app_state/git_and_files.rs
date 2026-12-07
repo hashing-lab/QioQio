@@ -189,6 +189,39 @@ impl AppState {
                     self.start_or_connect_qioqiod(cx);
                     return;
                 }
+                "/compact" => {
+                    let arg = trimmed.strip_prefix("/compact").unwrap_or("").trim();
+                    let target_tokens = if arg.is_empty() {
+                        None
+                    } else {
+                        match arg.parse::<usize>().ok().filter(|n| *n > 0) {
+                            Some(n) => Some(n),
+                            None => {
+                                let locale = self.store.active_locale();
+                                self.store.push_toast(
+                                    ToastLevel::Warning,
+                                    crate::i18n::tr(
+                                        locale,
+                                        "Invalid /compact token budget",
+                                        "/compact 目标 token 预算无效",
+                                    ),
+                                    Some(
+                                        crate::i18n::tr(
+                                            locale,
+                                            "Usage: /compact [positive_integer_tokens]",
+                                            "用法：/compact [正整数 tokens]",
+                                        )
+                                        .to_owned(),
+                                    ),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    };
+                    self.request_context_compaction(target_tokens, cx);
+                    return;
+                }
                 "/doctor" | "/check" => {
                     self.store.primary_mode = PrimaryMode::Settings;
                     self.store.settings_tab = SettingsTab::Environment;
@@ -656,13 +689,15 @@ impl AppState {
                 prompt.chars().take(36).collect::<String>()
             );
             let now = Utc::now().format("%H:%M").to_string();
+            let compare_model_id = self.store.effective_turn_model_id(&tid, backend);
+            let compare_limit = self.store.known_model_context_limit(&compare_model_id);
             let thread = Thread {
                 id: tid.clone(),
                 project_id: proj_id.clone(),
                 title,
                 status: SessionStatus::Streaming,
                 work_mode: self.store.config.default_work_mode,
-                model_id: self.store.effective_turn_model_id(&tid, backend),
+                model_id: compare_model_id,
                 agent_backend: backend,
                 reasoning_effort: self.store.config.default_reasoning_effort,
                 workspace_strategy: WorkspaceStrategy::Worktree {
@@ -674,7 +709,9 @@ impl AppState {
                 diff_added: 0,
                 diff_removed: 0,
                 context_used_tokens: 0,
-                context_limit_tokens: 200_000,
+                context_limit_tokens: compare_limit,
+                last_input_tokens: None,
+                active_context_tokens_est: None,
                 updated_at: now.clone(),
                 last_activity_ms: Utc::now().timestamp_millis(),
                 pinned_at_ms: 0,

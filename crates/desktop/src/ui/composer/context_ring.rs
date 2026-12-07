@@ -1,48 +1,92 @@
 use gpui_kit::Focusable as _;
 
 use super::*;
+use crate::domain::{ContextUsageSource, ContextUsageView};
+use crate::state::{CompactionSupport, SessionCompactionCapability};
 
 /// Circular ring indicator for context window utilization, with concise read-only hover
-/// Tooltip and interactive click Popover showing real session token usage and capability-honest
-/// context compaction.
+/// Tooltip and interactive click Popover showing truthful actual/estimated/unknown token usage
+/// and session-scoped context compaction capability.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_context_ring_popover(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
-    active_backend: AgentBackend,
     is_open: bool,
-    ctx_pct: u8,
-    ctx_used: u64,
-    ctx_limit: u64,
+    usage: ContextUsageView,
+    compaction: SessionCompactionCapability,
     locale: Locale,
     palette: T3Palette,
 ) -> Popover {
-    let ring_color = if ctx_pct >= 90 {
+    let pct_val = usage.percent.unwrap_or(0);
+    let ring_color = if usage.percent.is_none() {
+        palette.text_muted
+    } else if pct_val >= 90 {
         palette.danger
-    } else if ctx_pct >= 70 {
+    } else if pct_val >= 70 {
         palette.warning
-    } else if ctx_pct > 0 {
+    } else if pct_val > 0 {
         palette.accent
     } else {
         palette.text_muted
     };
+    let app_action = app_state.clone();
     let app_toggle = app_state.clone();
     let composer_on_close = composer_input.clone();
 
-    let ring_pct = (ctx_pct as f32).clamp(0.0, 100.0);
-    let remaining_k = (ctx_limit.saturating_sub(ctx_used)) as f64 / 1000.0;
-    let tooltip_text = match locale {
-        Locale::EnUs => format!(
-            "Context usage {ctx_pct}%\n{:.1}k / {}k tokens",
-            ctx_used as f64 / 1000.0,
-            ctx_limit / 1000
-        ),
-        Locale::ZhCn => format!(
-            "上下文用量 {ctx_pct}%\n{:.1}k / {}k tokens",
-            ctx_used as f64 / 1000.0,
-            ctx_limit / 1000
-        ),
+    let ring_pct = (pct_val as f32).clamp(0.0, 100.0);
+    let primary_tokens = usage.active_context_est_tokens.or(usage.last_input_tokens);
+    let pct_label = match usage.percent {
+        Some(p) => format!("{p}%"),
+        None => tr(locale, "Unknown", "未知").to_owned(),
     };
+    let active_est_label = match (usage.active_context_est_tokens, usage.source) {
+        (Some(tok), ContextUsageSource::PresetFixture) => match locale {
+            Locale::EnUs => format!("Fixture sample: {:.1}k tokens", tok as f64 / 1000.0),
+            Locale::ZhCn => format!("演示样例：{:.1}k tokens", tok as f64 / 1000.0),
+        },
+        (Some(tok), _) => match locale {
+            Locale::EnUs => format!("Active context (est.): {:.1}k tokens", tok as f64 / 1000.0),
+            Locale::ZhCn => format!("活动上下文（估算）：{:.1}k tokens", tok as f64 / 1000.0),
+        },
+        (None, _) => tr(
+            locale,
+            "Active context (est.): Unknown",
+            "活动上下文（估算）：未知",
+        )
+        .to_owned(),
+    };
+    let last_input_label = match usage.last_input_tokens {
+        Some(tok) => match locale {
+            Locale::EnUs => format!("Last request input: {:.1}k tokens", tok as f64 / 1000.0),
+            Locale::ZhCn => format!("最近请求输入：{:.1}k tokens", tok as f64 / 1000.0),
+        },
+        None => tr(
+            locale,
+            "Last request input: Unavailable",
+            "最近请求输入：暂无实际统计",
+        )
+        .to_owned(),
+    };
+    let limit_label = match (usage.limit_tokens, primary_tokens) {
+        (Some(lim), Some(used)) => {
+            let rem = lim.saturating_sub(used) as f64 / 1000.0;
+            match locale {
+                Locale::EnUs => format!("Window: {}k ({rem:.1}k remaining)", lim / 1000),
+                Locale::ZhCn => format!("模型窗口：{}k（剩余 {rem:.1}k）", lim / 1000),
+            }
+        }
+        (Some(lim), None) => match locale {
+            Locale::EnUs => format!("Window: {}k tokens", lim / 1000),
+            Locale::ZhCn => format!("模型窗口：{}k tokens", lim / 1000),
+        },
+        (None, _) => tr(
+            locale,
+            "Window: Unknown (not reported)",
+            "模型窗口：未知（未上报容量）",
+        )
+        .to_owned(),
+    };
+    let tooltip_text = format!("{pct_label}\n{active_est_label}\n{limit_label}");
 
     Popover::new("cmp-ctx-ring-popover")
         .anchor(Anchor::BottomRight)
@@ -82,11 +126,14 @@ pub(super) fn build_context_ring_popover(
                         ),
                 ),
         )
-        .content(move |_, _, _| {
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let st_compact = app_action.clone();
+            let comp = compaction.clone();
             motion::animate_popover(
                 v_flex()
                     .id("cmp-ctx-popover-body")
-                    .w(px(260.0))
+                    .w(px(276.0))
                     .gap_2p5()
                     .child(
                         h_flex()
@@ -101,59 +148,101 @@ pub(super) fn build_context_ring_popover(
                             )
                             .child(
                                 div()
+                                    .id("cmp-ctx-pct-label")
                                     .text_size(palette.fonts.xs)
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(ring_color)
-                                    .child(format!("{ctx_pct}%")),
+                                    .child(pct_label.clone())
+                                    .test_support(),
                             ),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded_full()
-                            .bg(palette.border_subtle)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui_kit::relative((ring_pct / 100.0).max(0.02)))
-                                    .rounded_full()
-                                    .bg(ring_color),
-                            ),
-                    )
+                    .when(usage.percent.is_some(), |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(palette.border_subtle)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui_kit::relative((ring_pct / 100.0).max(0.02)))
+                                        .rounded_full()
+                                        .bg(ring_color),
+                                ),
+                        )
+                    })
                     .child(
                         v_flex()
-                            .gap_0p5()
+                            .gap_1()
                             .child(
                                 div()
+                                    .id("cmp-ctx-active-est")
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_secondary)
-                                    .child(match locale {
-                                        Locale::EnUs => format!(
-                                            "{:.1}k / {}k tokens used",
-                                            ctx_used as f64 / 1000.0,
-                                            ctx_limit / 1000
-                                        ),
-                                        Locale::ZhCn => format!(
-                                            "已用 {:.1}k / {}k tokens",
-                                            ctx_used as f64 / 1000.0,
-                                            ctx_limit / 1000
-                                        ),
-                                    }),
+                                    .child(active_est_label.clone())
+                                    .test_support(),
                             )
                             .child(
                                 div()
+                                    .id("cmp-ctx-last-input")
                                     .text_size(palette.fonts.micro)
                                     .text_color(palette.text_muted)
-                                    .child(match locale {
-                                        Locale::EnUs => format!("{remaining_k:.1}k remaining"),
-                                        Locale::ZhCn => format!("剩余 {remaining_k:.1}k tokens"),
-                                    }),
+                                    .child(last_input_label.clone())
+                                    .test_support(),
+                            )
+                            .child(
+                                div()
+                                    .id("cmp-ctx-limit-label")
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(limit_label.clone())
+                                    .test_support(),
                             ),
                     )
-                    .child(
-                        div()
+                    .child(match comp.support {
+                        CompactionSupport::Supported => {
+                            use gpui_kit::component::Disableable as _;
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    action_button(
+                                        "ctx-compact-btn",
+                                        tr(
+                                            locale,
+                                            "Compact Context (/compact)",
+                                            "压缩上下文 (/compact)",
+                                        ),
+                                        ControlTone::Secondary,
+                                        ControlSize::Default,
+                                        &palette,
+                                    )
+                                    .w_full()
+                                    .icon(Icon::new(LucideIcon::Minimize2))
+                                    .disabled(!comp.can_run_now)
+                                    .on_click(move |_, window, cx| {
+                                        st_compact.update(cx, |s, cx| {
+                                            s.store.context_popover_open = false;
+                                            s.request_context_compaction(None, cx);
+                                        });
+                                        pop.update(cx, |p, cx| p.dismiss(window, cx));
+                                    })
+                                    .into_any_element(),
+                                )
+                                .when_some(comp.blocked_reason.clone(), |c, blocked| {
+                                    c.child(
+                                        div()
+                                            .id("ctx-compact-blocked")
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .child(blocked)
+                                            .test_support(),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                        CompactionSupport::Unsupported => div()
                             .id("ctx-compact-unsupported")
                             .w_full()
                             .px_2p5()
@@ -164,18 +253,24 @@ pub(super) fn build_context_ring_popover(
                             .border_color(palette.border_subtle)
                             .text_size(palette.fonts.micro)
                             .text_color(palette.text_muted)
-                            .child(match locale {
-                                Locale::EnUs => format!(
-                                    "{} context compaction requires an authoritative runtime session (unavailable in local preview).",
-                                    active_backend.display_name()
-                                ),
-                                Locale::ZhCn => format!(
-                                    "{} 上下文压缩需要由权威运行时会话执行，当前预览暂不可用。",
-                                    active_backend.display_name()
-                                ),
-                            })
-                            .test_support(),
-                    )
+                            .child(comp.reason.clone())
+                            .test_support()
+                            .into_any_element(),
+                        CompactionSupport::Unknown => div()
+                            .id("ctx-compact-unknown")
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(palette.controls.radius_sm)
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(comp.reason.clone())
+                            .test_support()
+                            .into_any_element(),
+                    })
                     .test_support(),
                 "anim-pop-ctx-ring",
             )

@@ -13,7 +13,7 @@ use crate::domain::{
 };
 use crate::infra::service::AgentBackend;
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +87,8 @@ impl DesktopDb {
             let mut has_agent_col = false;
             let mut has_activity_col = false;
             let mut has_pinned_at_col = false;
+            let mut has_last_input_col = false;
+            let mut has_active_est_col = false;
             {
                 let mut stmt = conn.prepare("PRAGMA table_info(threads);")?;
                 let mut rows = stmt.query([])?;
@@ -96,6 +98,8 @@ impl DesktopDb {
                         "agent_backend_json" => has_agent_col = true,
                         "last_activity_ms" => has_activity_col = true,
                         "pinned_at_ms" => has_pinned_at_col = true,
+                        "last_input_tokens" => has_last_input_col = true,
+                        "active_context_tokens_est" => has_active_est_col = true,
                         _ => {}
                     }
                 }
@@ -118,11 +122,23 @@ impl DesktopDb {
                 )
                 .context("failed adding pinned_at_ms column to threads")?;
             }
+            if !has_last_input_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN last_input_tokens INTEGER;",
+                )
+                .context("failed adding last_input_tokens column to threads")?;
+            }
+            if !has_active_est_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN active_context_tokens_est INTEGER;",
+                )
+                .context("failed adding active_context_tokens_est column to threads")?;
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated threads schema to v3 (agent_backend_json, last_activity_ms, pinned_at_ms)",
+                "Migrated threads schema to v4 (agent_backend_json, last_activity_ms, pinned_at_ms, last_input_tokens, active_context_tokens_est)",
             );
         }
         Ok(())
@@ -177,8 +193,9 @@ impl DesktopDb {
                     id, project_id, title, pinned, status_json, work_mode_json,
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
-                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
+                    last_input_tokens, active_context_tokens_est
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -199,6 +216,8 @@ impl DesktopDb {
                     serde_json::to_string(&thread.agent_backend)?,
                     thread.last_activity_ms,
                     thread.pinned_at_ms,
+                    thread.last_input_tokens.map(|v| v as i64),
+                    thread.active_context_tokens_est.map(|v| v as i64),
                 ],
             )?;
         }
@@ -273,53 +292,66 @@ impl DesktopDb {
             "SELECT id, project_id, title, pinned, status_json, work_mode_json,
                     workspace_strategy_json, model_id, reasoning_effort_json,
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
-                    updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms
+                    updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms,
+                    last_input_tokens, active_context_tokens_est
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
         let rows = thread_stmt.query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i32>(3)? != 0,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, i64>(9)? as u64,
-                row.get::<_, i64>(10)? as u64,
-                row.get::<_, i64>(11)? as usize,
-                row.get::<_, i64>(12)? as usize,
-                row.get::<_, String>(13)?,
-                row.get::<_, i32>(14)? != 0,
-                row.get::<_, String>(15)?,
-                row.get::<_, i64>(16)?,
-                row.get::<_, i64>(17)?,
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i32>(3)? != 0,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ),
+                (
+                    row.get::<_, i64>(9)? as u64,
+                    row.get::<_, i64>(10)? as u64,
+                    row.get::<_, i64>(11)? as usize,
+                    row.get::<_, i64>(12)? as usize,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, i32>(14)? != 0,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, i64>(16)?,
+                    row.get::<_, i64>(17)?,
+                    row.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+                    row.get::<_, Option<i64>>(19)?.map(|v| v.max(0) as u64),
+                ),
             ))
         })?;
 
         for row in rows {
             let (
-                id,
-                project_id,
-                title,
-                pinned,
-                status_json,
-                work_mode_json,
-                strategy_json,
-                model_id,
-                effort_json,
-                context_used_tokens,
-                context_limit_tokens,
-                diff_added,
-                diff_removed,
-                updated_at,
-                unread,
-                agent_backend_json,
-                last_activity_ms,
-                pinned_at_ms,
+                (
+                    id,
+                    project_id,
+                    title,
+                    pinned,
+                    status_json,
+                    work_mode_json,
+                    strategy_json,
+                    model_id,
+                    effort_json,
+                ),
+                (
+                    context_used_tokens,
+                    context_limit_tokens,
+                    diff_added,
+                    diff_removed,
+                    updated_at,
+                    unread,
+                    agent_backend_json,
+                    last_activity_ms,
+                    pinned_at_ms,
+                    last_input_tokens,
+                    active_context_tokens_est,
+                ),
             ) = row?;
             let agent_backend =
                 serde_json::from_str::<AgentBackend>(&agent_backend_json).unwrap_or_default();
@@ -336,6 +368,8 @@ impl DesktopDb {
                 reasoning_effort: serde_json::from_str::<ReasoningEffort>(&effort_json)?,
                 context_used_tokens,
                 context_limit_tokens,
+                last_input_tokens,
+                active_context_tokens_est,
                 diff_added,
                 diff_removed,
                 updated_at,
@@ -426,8 +460,9 @@ impl DesktopDb {
                 id, project_id, title, pinned, status_json, work_mode_json,
                 workspace_strategy_json, model_id, reasoning_effort_json,
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
-                updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18)
+                updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
+                last_input_tokens, active_context_tokens_est
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -444,7 +479,9 @@ impl DesktopDb {
                 unread = excluded.unread,
                 agent_backend_json = excluded.agent_backend_json,
                 last_activity_ms = excluded.last_activity_ms,
-                pinned_at_ms = excluded.pinned_at_ms",
+                pinned_at_ms = excluded.pinned_at_ms,
+                last_input_tokens = excluded.last_input_tokens,
+                active_context_tokens_est = excluded.active_context_tokens_est",
             params![
                 thread.id,
                 thread.project_id,
@@ -464,6 +501,8 @@ impl DesktopDb {
                 serde_json::to_string(&thread.agent_backend)?,
                 thread.last_activity_ms,
                 thread.pinned_at_ms,
+                thread.last_input_tokens.map(|v| v as i64),
+                thread.active_context_tokens_est.map(|v| v as i64),
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);

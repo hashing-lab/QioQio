@@ -429,6 +429,27 @@ impl Project {
     }
 }
 
+/// Distinguishes where a thread's displayed context telemetry originated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextUsageSource {
+    RuntimeActualAndEstimated,
+    RuntimeEstimatedOnly,
+    LastRequestOnly,
+    PresetFixture,
+    Unknown,
+}
+
+/// Truthful separation of latest actual request input tokens, active context estimate,
+/// and known model context window capacity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextUsageView {
+    pub source: ContextUsageSource,
+    pub last_input_tokens: Option<u64>,
+    pub active_context_est_tokens: Option<u64>,
+    pub limit_tokens: Option<u64>,
+    pub percent: Option<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
@@ -444,6 +465,10 @@ pub struct Thread {
     pub reasoning_effort: ReasoningEffort,
     pub context_used_tokens: u64,
     pub context_limit_tokens: u64,
+    #[serde(default)]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub active_context_tokens_est: Option<u64>,
     pub diff_added: usize,
     pub diff_removed: usize,
     pub updated_at: String,
@@ -455,15 +480,59 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// Returns a truthful view separating runtime active context estimate, latest actual
+    /// provider request input tokens, and known model context window (`None` if unknown).
+    #[must_use]
+    pub fn context_usage_view(&self) -> ContextUsageView {
+        let limit_tokens = (self.context_limit_tokens > 0).then_some(self.context_limit_tokens);
+        let (source, active_context_est_tokens, last_input_tokens) =
+            match (self.last_input_tokens, self.active_context_tokens_est) {
+                (Some(in_tok), Some(est)) => (
+                    ContextUsageSource::RuntimeActualAndEstimated,
+                    Some(est),
+                    Some(in_tok),
+                ),
+                (None, Some(est)) => (ContextUsageSource::RuntimeEstimatedOnly, Some(est), None),
+                (Some(in_tok), None) => (ContextUsageSource::LastRequestOnly, None, Some(in_tok)),
+                (None, None) if self.context_used_tokens > 0 => (
+                    ContextUsageSource::PresetFixture,
+                    Some(self.context_used_tokens),
+                    None,
+                ),
+                (None, None) => (ContextUsageSource::Unknown, None, None),
+            };
+        let primary_tokens = active_context_est_tokens.or(last_input_tokens);
+        let percent = match (primary_tokens, limit_tokens) {
+            (Some(used), Some(limit)) if limit > 0 => {
+                Some(((used as f32 / limit as f32).clamp(0.0, 1.0) * 100.0).round() as u8)
+            }
+            _ => None,
+        };
+        ContextUsageView {
+            source,
+            last_input_tokens,
+            active_context_est_tokens,
+            limit_tokens,
+            percent,
+        }
+    }
+
     pub fn context_ratio(&self) -> f32 {
-        if self.context_limit_tokens == 0 {
+        let view = self.context_usage_view();
+        let (Some(used), Some(limit)) = (
+            view.active_context_est_tokens.or(view.last_input_tokens),
+            view.limit_tokens,
+        ) else {
+            return 0.0;
+        };
+        if limit == 0 {
             return 0.0;
         }
-        (self.context_used_tokens as f32 / self.context_limit_tokens as f32).clamp(0.0, 1.0)
+        (used as f32 / limit as f32).clamp(0.0, 1.0)
     }
 
     pub fn context_percent(&self) -> u8 {
-        (self.context_ratio() * 100.0).round() as u8
+        self.context_usage_view().percent.unwrap_or(0)
     }
 }
 

@@ -277,6 +277,7 @@ impl DesktopStore {
             last_db_stats,
             active_harness_bridge: None,
             active_live_turn: None,
+            compaction_in_flight: None,
             live_turn_env_overrides: Vec::new(),
             live_providers: Vec::new(),
             live_providers_error: None,
@@ -1149,10 +1150,9 @@ impl DesktopStore {
         let _ = self.config.save(&self.config_path);
     }
 
-    /// Returns the persistent per-thread Harness session directory (`<desktop_home>/sessions/<tid>`).
+    /// Returns the persistent per-thread Harness session directory for `tid`.
     #[must_use]
-    pub fn active_thread_session_dir(&self) -> Option<PathBuf> {
-        let tid = self.active_thread_id.as_deref()?;
+    pub fn thread_session_dir(&self, tid: &str) -> PathBuf {
         let safe_tid: String = tid
             .chars()
             .map(|c| {
@@ -1163,15 +1163,21 @@ impl DesktopStore {
                 }
             })
             .collect();
-        Some(
-            DesktopConfig::desktop_home_dir()
-                .join("sessions")
-                .join(if safe_tid.is_empty() {
-                    "default"
-                } else {
-                    &safe_tid
-                }),
-        )
+        DesktopConfig::desktop_home_dir()
+            .join("sessions")
+            .join(if safe_tid.is_empty() {
+                "default"
+            } else {
+                &safe_tid
+            })
+    }
+
+    /// Returns the persistent per-thread Harness session directory (`<desktop_home>/sessions/<tid>`).
+    #[must_use]
+    pub fn active_thread_session_dir(&self) -> Option<PathBuf> {
+        self.active_thread_id
+            .as_deref()
+            .map(|tid| self.thread_session_dir(tid))
     }
 
     /// Reads real event-tree history from the active thread's `events.jsonl`, if present.
