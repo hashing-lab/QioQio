@@ -29,7 +29,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `run --profile <p> [--model-profile <m>] [--profile-overlay <f>] --prompt <t> [--workdir <d>] [--mock-script <j>] [--disable-scaffolds] [--untrusted-repo] [--session-dir <d>] [--json]`
 - `chat [--profile <p>] [--model-profile <m>] [--profile-overlay <f>] [--profiles-dir <d>] [--workdir <d>] [--session-dir <d>] [--resume <p>] [--ui auto|tui|plain] [--prompt <t>] [--mock-script <j>] [--disable-scaffolds] [--model <id>] [--provider <p>] [--sandbox <k>] [--untrusted-repo]`
 - `daemon [--workdir <d>] [--session-id <id>] [--profile <p>] [--ipc-path <p>] [--stdio] [--ws <addr>] [--token <t>] [--webhook <url>]`
-- `compact <--session-dir <d> | --log <p>> [--target-tokens <n>] [--keep-recent <n>] [--json]`
+- `compact <--session-dir <d> | --log <p>> [--target-tokens <n>] [--keep-recent <n>] [--request-id <id>] [--token <t>] [--json]`
 - `attach <target> [--token <t>] [--from-seq <n>] [--ui auto|tui|plain] [--prompt <t>]`
 - `recommend --task <t> [--mode deterministic|llm] [--mock-script <j>] [--json]`
 - `replay --log <events.jsonl> [--head <event_id>] [--stats] [--json]`
@@ -49,10 +49,10 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 ```
 
 ## Architecture Discipline & Session Boundaries
-1. **Single Authoritative Session Owner**: Only the owning runtime (`qioqio-harness` / `qioqio-daemon`) mutates active LLM context; Desktop/CLI send commands (`ClientFrame::Compact` / `qioqio-harness compact`) and never delete/rewrite SQLite history locally.
-2. **Three-Layer Data Separation**: Keep `Conversation History` (`events.jsonl` append-only), `Active Context` (`CompactionCheckpoint`-based model window), and `Timeline Projection` (`TimelineItem::ContextCompaction` cards, never disguised `SessionHandoff`) strictly separate.
-3. **Truthful Accounting & Capabilities**: Separate actual `last_input_tokens`, estimated `active_context_tokens_est`, and `Unknown` (`None`) windows; advertise compaction strictly via session capability discovery (`Supported | Unsupported | Unknown`).
-4. **Persistence-Verified Commit**: Reject compaction during active streaming turns and roll back optimistic UI state on DB failure. Known follow-up: Unified Daemon (`qioqiod`) restart recovery for long-running interactive sessions.
+1. **Single Authoritative Session Owner**: Writers acquire persistent canonical `SessionWriteLock` (`<canonical_log>.lock`) before opening/restoring `events.jsonl` and hold through atomic `.head` commit; standalone `compact` routes to live Daemon IPC when owned (`--request-id` idempotent) and standalone `run`/`chat`/`tree --rollback` fail closed on ownership conflict.
+2. **Three-Layer Data Separation**: Keep `Conversation History` (`events.jsonl` append-only), `Active Context` (`CompactionCheckpoint`-based window; fail-closed `.head` recovery), and `Timeline Projection` (`TimelineItem::ContextCompaction` keyed by full `checkpoint_event_id`, single-tx SQLite commit, read-only lineage reconciliation on reopen/select/turn-complete/rollback) strictly separate.
+3. **Truthful Accounting & Capabilities**: Separate single-request `last_input_tokens`, turn-total `last_turn_input_tokens`, owner `active_context_tokens_est` (live `ServerFrame::StatusUpdate`), and `Unknown` (`None`) windows (v5 migration clears legacy v3 placeholders preserving `timeline_items`); advertise compaction as `Supported | Unsupported | ProbeFailed | Unknown`.
+4. **Persistence-Verified Commit**: Reject compaction during active turns, queue Desktop turns during `compaction_in_flight`, and roll back uncommitted UI state on DB failure. Legacy pre-`a085b06` embedded-history `UserInput` records are preserved verbatim; Unified Daemon (`qioqiod`) restart recovery remains a tracked follow-up.
 
 ## Review & Edge-Case Policy
 - Keep security/policy guards (`m10_safety_guard/`, `policy/`, `acp.rs`) practical and aligned with stated requirements.

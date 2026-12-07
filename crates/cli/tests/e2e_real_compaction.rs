@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use qioqio_core::{EventId, SessionId, SessionStatus};
+use qioqio_core::{EventId, EventLog, SessionId, SessionStatus};
 use qioqio_daemon::{
     AttachOptions, AttachTarget, BackendNotification, ClientFrame, DaemonError, DaemonHostConfig,
     DaemonResult, DaemonRunOptions, DaemonSessionBackend, IpcEndpoint, PendingHitlItem, ServerFrame,
@@ -591,4 +591,744 @@ async fn daemon_ipc_compact_rejects_active_turn_and_succeeds_when_idle() {
     detach_session(&mut session).await.unwrap();
     running.shutdown();
     running.wait().await.unwrap();
+}
+
+struct GatedReply {
+    text: &'static str,
+    entered_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    release_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl GatedReply {
+    fn immediate(text: &'static str) -> Self {
+        Self {
+            text,
+            entered_tx: None,
+            release_rx: None,
+        }
+    }
+
+    fn gated(
+        text: &'static str,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                text,
+                entered_tx: Some(entered_tx),
+                release_rx: Some(release_rx),
+            },
+            entered_rx,
+            release_tx,
+        )
+    }
+}
+
+async fn spawn_gated_openai_server(
+    replies: Vec<GatedReply>,
+) -> (
+    String,
+    Arc<Mutex<Vec<CapturedHttpRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let captured_conn = Arc::clone(&captured_srv);
+            let queue_conn = Arc::clone(&queue);
+            tokio::spawn(async move {
+                let Some((path, body)) = read_http_request(&mut socket).await else {
+                    return;
+                };
+                let is_stream = body
+                    .get("stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let reply = queue_conn
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| GatedReply::immediate("default ack reply"));
+                let prompt_tokens = (body.to_string().len() as u64 / 4).max(1);
+                captured_conn
+                    .lock()
+                    .unwrap()
+                    .push(CapturedHttpRequest { path, body });
+
+                if let Some(entered) = reply.entered_tx {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = reply.release_rx {
+                    let _ = release.await;
+                }
+
+                if is_stream {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let c1 = json!({
+                        "id": "chatcmpl-gated-test",
+                        "model": "gpt-4o-mini",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply.text}, "finish_reason": null}]
+                    });
+                    let c2 = json!({
+                        "id": "chatcmpl-gated-test",
+                        "model": "gpt-4o-mini",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 12, "total_tokens": prompt_tokens + 12}
+                    });
+                    let _ = socket
+                        .write_all(
+                            format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n").as_bytes(),
+                        )
+                        .await;
+                } else {
+                    let payload = json!({
+                        "id": "chatcmpl-gated-test",
+                        "object": "chat.completion",
+                        "model": "gpt-4o-mini",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply.text},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": 12,
+                            "total_tokens": prompt_tokens + 12
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    (format!("http://{addr}/v1/"), captured, handle)
+}
+
+fn write_openai_local_overlay(dir: &TestDir) -> PathBuf {
+    dir.write_file(
+        "openai_local_overlay.toml",
+        concat!(
+            "[model]\nprovider = \"openai\"\ndefault_model = \"gpt-4o-mini\"\n\n",
+            "[sandbox]\nkind = \"local\"\n\n",
+            "[plugins.config.m10_safety_guard]\nredact_secrets_in_output = false\n\n",
+            "[plugins.config.m05_context_hygiene]\n",
+            "compaction_message_threshold = 999\n",
+            "compaction_target_tokens = 120\n",
+            "compaction_keep_recent = 2\n",
+        ),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_turn_blocks_standalone_compact_and_rollback_while_other_session_runs_parallel() {
+    let dir = TestDir::new("ownership_active_turn_barrier");
+    let sess_a = dir.child("sess_a");
+    let sess_b = dir.child("sess_b");
+    let overlay = write_openai_local_overlay(&dir);
+
+    let (gated_turn2, entered_rx, release_tx) = GatedReply::gated("TURN2_GATED_ACK");
+    let (base_url, _captured, srv_handle) = spawn_gated_openai_server(vec![
+        GatedReply::immediate("TURN1_SEED_ACK"),
+        gated_turn2,
+        GatedReply::immediate("SESS_B_PARALLEL_ACK"),
+    ])
+    .await;
+
+    // Seed session A with 1 turn so events.jsonl exists and has an event ID for rollback tests
+    let seed = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args(["run", "--profiles-dir"])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess_a)
+        .args(["--prompt", "Seed turn 1", "--json"])
+        .run();
+    assert!(seed.success, "seed run failed: {}", seed.stderr);
+    let seed_log = sess_a.join("events.jsonl");
+    let seed_events = read_events_jsonl(&seed_log);
+    let first_event_id = seed_events[0]
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+
+    // Start a real gated turn on session A and deterministically wait until it hits HTTP
+    let mut turn2_cmd = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args(["run", "--profiles-dir"])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess_a)
+        .args(["--prompt", "Active gated turn 2", "--json"]);
+    turn2_cmd
+        .cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let turn2_child = turn2_cmd.cmd.spawn().expect("spawn gated run");
+
+    tokio::time::timeout(Duration::from_secs(15), entered_rx)
+        .await
+        .expect("timed out waiting for turn 2 to enter HTTP server")
+        .expect("entered_rx dropped");
+
+    // 1. Standalone compact against locked session A MUST fail closed (never drop checkpoint)
+    let compact_conflict = HarnessCmd::new(&dir)
+        .args(["compact", "--session-dir"])
+        .arg(&sess_a)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--keep-recent", "1", "--json"])
+        .run();
+    assert!(
+        !compact_conflict.success,
+        "compact must fail while active turn owns session lock\nstdout: {}\nstderr: {}",
+        compact_conflict.stdout, compact_conflict.stderr
+    );
+    assert!(
+        compact_conflict.stderr.contains("locked by"),
+        "expected lock conflict diagnostic, got: {}",
+        compact_conflict.stderr
+    );
+
+    // 2. Concurrent standalone `run` against locked session A MUST fail closed
+    let run_conflict = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args(["run", "--profiles-dir"])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess_a)
+        .args(["--prompt", "Competing turn", "--json"])
+        .run();
+    assert!(
+        !run_conflict.success,
+        "competing run on same session must fail closed"
+    );
+
+    // 3. Standalone `tree --rollback` against locked session A MUST fail closed
+    let rollback_conflict = HarnessCmd::new(&dir)
+        .args(["tree", "--log"])
+        .arg(&seed_log)
+        .args(["--rollback", &first_event_id, "--json"])
+        .run();
+    assert!(
+        !rollback_conflict.success,
+        "tree --rollback on locked session must fail closed"
+    );
+
+    // 4. Different session B runs concurrently in parallel without blocking on session A's lock
+    let parallel_b = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args(["run", "--profiles-dir"])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess_b)
+        .args(["--prompt", "Independent session B turn", "--json"])
+        .run();
+    assert!(
+        parallel_b.success,
+        "different session B must execute in parallel cleanly: {}",
+        parallel_b.stderr
+    );
+
+    // Release gated turn 2 and verify clean completion with zero dropped checkpoints
+    let _ = release_tx.send(());
+    let turn2_out = tokio::task::spawn_blocking(move || turn2_child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        turn2_out.status.success(),
+        "gated turn 2 failed: {}",
+        String::from_utf8_lossy(&turn2_out.stderr)
+    );
+    let final_events = read_events_jsonl(&seed_log);
+    assert!(
+        final_events
+            .iter()
+            .all(|e| e.pointer("/payload/type").and_then(Value::as_str) != Some("compaction_checkpoint")),
+        "rejected concurrent compaction must leave zero orphaned checkpoints"
+    );
+    srv_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_compact_blocks_concurrent_writer_is_idempotent_and_survives_crash_before_head() {
+    let dir = TestDir::new("compact_lock_idem_crash");
+    let sess = dir.child("sess");
+    let overlay = write_openai_local_overlay(&dir);
+
+    let (base_url, _captured, srv_handle) = spawn_gated_openai_server(vec![
+        GatedReply::immediate("R1"),
+        GatedReply::immediate("R2"),
+        GatedReply::immediate("R3"),
+    ])
+    .await;
+
+    let run_turn = |prompt: &str, resume: Option<PathBuf>| {
+        let mut cmd = HarnessCmd::new(&dir)
+            .allow_local_network()
+            .env("OPENAI_BASE_URL", &base_url)
+            .env("OPENAI_API_KEY", "test-key")
+            .args(["chat", "--print", "--output-format", "json", "--profiles-dir"])
+            .arg(profiles_dir())
+            .args(["--profile-overlay"])
+            .arg(&overlay)
+            .args(["--provider", "openai", "--model", "gpt-4o-mini", "--session-dir"])
+            .arg(&sess);
+        if let Some(r) = resume {
+            cmd = cmd.arg("--resume").arg(r);
+        }
+        cmd.args(["--prompt", prompt]).run()
+    };
+
+    let log_path = sess.join("events.jsonl");
+    assert!(run_turn("Turn 1 long context alpha alpha alpha", None).success);
+    assert!(run_turn("Turn 2 long context beta beta beta", Some(log_path.clone())).success);
+    assert!(run_turn("Turn 3 gamma", Some(log_path.clone())).success);
+
+    // 1. While another process/handle holds SessionWriteLock, standalone compact fails closed
+    {
+        let held = qioqio_core::SessionWriteLock::try_acquire(
+            &log_path,
+            qioqio_core::SessionOwnerInfo::current("cli-compact", None),
+        )
+        .expect("acquire simulated concurrent compact lock");
+        let second = HarnessCmd::new(&dir)
+            .args(["compact", "--session-dir"])
+            .arg(&sess)
+            .args(["--workdir"])
+            .arg(dir.path())
+            .args(["--keep-recent", "2", "--json"])
+            .run();
+        assert!(!second.success, "concurrent standalone compact must fail closed");
+        assert!(second.stderr.contains("locked by"), "{}", second.stderr);
+        drop(held);
+    }
+
+    // 2. Crash/failure between append and .head commit must fail AND never promote uncommitted checkpoint
+    let head_before_crash = qioqio_core::JsonlTreeEventLog::open_read_only(&log_path)
+        .unwrap()
+        .head()
+        .await
+        .unwrap()
+        .expect("head before crash");
+    let crashed = HarnessCmd::new(&dir)
+        .env("QIOQIO_TEST_FAIL_BEFORE_HEAD_COMMIT", "1")
+        .args(["compact", "--session-dir"])
+        .arg(&sess)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--keep-recent", "2", "--request-id", "req-crash-1", "--json"])
+        .run();
+    assert!(
+        !crashed.success,
+        "crash before .head commit must return non-zero failure"
+    );
+    let ro_after_crash = qioqio_core::JsonlTreeEventLog::open_read_only(&log_path).unwrap();
+    let head_after_crash = ro_after_crash.head().await.unwrap().expect("head after crash");
+    assert_eq!(
+        head_after_crash, head_before_crash,
+        ".head must stay at prior committed event after crash before head commit"
+    );
+    let lineage_after_crash = ro_after_crash.lineage(&head_after_crash).await.unwrap();
+    assert!(
+        lineage_after_crash
+            .iter()
+            .all(|e| !matches!(e.payload, qioqio_core::EventPayload::CompactionCheckpoint { .. })),
+        "uncommitted checkpoint must NOT be promoted into active lineage on reopen"
+    );
+
+    // 3. Normal compact with request_id commits cleanly; retrying same request_id is idempotent
+    let (out1, val1) = HarnessCmd::new(&dir)
+        .args(["compact", "--session-dir"])
+        .arg(&sess)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--keep-recent", "2", "--request-id", "req-idem-e2e", "--json"])
+        .run_json();
+    assert!(out1.success, "first compact failed: {}", out1.stderr);
+    assert_eq!(val1.get("compacted").and_then(Value::as_bool), Some(true));
+    assert_eq!(val1.get("idempotent_replay").and_then(Value::as_bool), Some(false));
+    let ckpt1 = val1
+        .get("checkpoint_event_id")
+        .and_then(Value::as_str)
+        .expect("ckpt1")
+        .to_owned();
+
+    let ro_after_1 = qioqio_core::JsonlTreeEventLog::open_read_only(&log_path).unwrap();
+    let active_ckpts_1 = ro_after_1
+        .lineage(&ro_after_1.head().await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.payload, qioqio_core::EventPayload::CompactionCheckpoint { .. }))
+        .count();
+    assert_eq!(active_ckpts_1, 1);
+
+    // Retry same request_id (simulating lost response + client retry) -> NO second checkpoint
+    let (out2, val2) = HarnessCmd::new(&dir)
+        .args(["compact", "--session-dir"])
+        .arg(&sess)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--keep-recent", "2", "--request-id", "req-idem-e2e", "--json"])
+        .run_json();
+    assert!(out2.success, "idempotent retry failed: {}", out2.stderr);
+    assert_eq!(val2.get("compacted").and_then(Value::as_bool), Some(true));
+    assert_eq!(val2.get("idempotent_replay").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        val2.get("checkpoint_event_id").and_then(Value::as_str),
+        Some(ckpt1.as_str())
+    );
+    let ro_after_2 = qioqio_core::JsonlTreeEventLog::open_read_only(&log_path).unwrap();
+    let active_ckpts_2 = ro_after_2
+        .lineage(&ro_after_2.head().await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.payload, qioqio_core::EventPayload::CompactionCheckpoint { .. }))
+        .count();
+    assert_eq!(active_ckpts_2, 1, "idempotent retry must not create duplicate checkpoint");
+
+    srv_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_owned_session_routes_standalone_compact_blocks_bypass_and_broadcasts_status_sync() {
+    use std::io::BufRead as _;
+
+    let dir = TestDir::new("daemon_owner_route_compact");
+    let sess = dir.child("sess_daemon");
+    let sock = dir.child("daemon.sock");
+    let overlay = write_openai_local_overlay(&dir);
+
+    let (gated_t3, t3_entered_rx, t3_release_tx) = GatedReply::gated("DAEMON_TURN3_ACK");
+    let (base_url, captured, srv_handle) = spawn_gated_openai_server(vec![
+        GatedReply::immediate("DAEMON_TURN1_ACK"),
+        GatedReply::immediate("DAEMON_TURN2_ACK"),
+        gated_t3,
+        GatedReply::immediate("DAEMON_POST_COMPACT_ACK"),
+    ])
+    .await;
+
+    let mut daemon_cmd = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args([
+            "daemon",
+            "--session-id",
+            "sess-daemon-owner",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess)
+        .args(["--ipc-path"])
+        .arg(&sock);
+    daemon_cmd
+        .cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut daemon_child = daemon_cmd.cmd.spawn().expect("spawn live daemon");
+    let daemon_stderr = daemon_child.stderr.take().expect("daemon stderr");
+
+    // Deterministically wait for daemon listening banner (emitted after IPC bind + lock update)
+    let ready_line = tokio::task::spawn_blocking(move || {
+        let mut reader = std::io::BufReader::new(daemon_stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 || line.contains("qioqio-daemon listening") {
+                return line;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        ready_line.contains("qioqio-daemon listening"),
+        "daemon failed to start cleanly: {ready_line}"
+    );
+
+    let mut client = attach_session(
+        AttachTarget::Ipc(IpcEndpoint::UnixSocket(sock.clone())),
+        AttachOptions {
+            subscribe_from_seq: 0,
+            auth_token: None,
+            ..AttachOptions::default()
+        },
+    )
+    .await
+    .expect("attach to live daemon");
+
+    // Helper: wait until StatusUpdate arrives with updated active_context_tokens_est after a turn
+    async fn wait_for_turn_status(
+        client: &mut qioqio_daemon::AttachedSession,
+        min_active_est: u64,
+    ) -> qioqio_daemon::SessionStatusSnapshot {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match client.recv().await.expect("recv").expect("frame") {
+                    ServerFrame::StatusUpdate { status_snapshot }
+                        if status_snapshot.active_context_tokens_est.unwrap_or(0) >= min_active_est =>
+                    {
+                        return status_snapshot;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for StatusUpdate after turn")
+    }
+
+    // Run Turn 1 and Turn 2 through the Daemon owner, verifying live StatusUpdate grows context estimate
+    let pad1 = "DAEMON_ALPHA ".repeat(40);
+    let pad2 = "DAEMON_BETA ".repeat(40);
+    client
+        .send(&ClientFrame::FollowUp {
+            prompt: format!("MARKER_D1 {pad1}"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let snap1 = wait_for_turn_status(&mut client, 100).await;
+    let est1 = snap1.active_context_tokens_est.expect("est1");
+
+    client
+        .send(&ClientFrame::FollowUp {
+            prompt: format!("MARKER_D2 {pad2}"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let snap2 = wait_for_turn_status(&mut client, est1 + 50).await;
+    let est2 = snap2.active_context_tokens_est.expect("est2");
+    assert!(est2 > est1, "live StatusUpdate must reflect growing active context ({est1} -> {est2})");
+
+    // Start gated Turn 3 inside Daemon -> deterministically wait until mid-turn
+    client
+        .send(&ClientFrame::FollowUp {
+            prompt: "MARKER_D3 gated mid-turn".to_owned(),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), t3_entered_rx)
+        .await
+        .expect("daemon turn 3 entered HTTP")
+        .unwrap();
+
+    // While Daemon turn is active:
+    // (a) standalone `compact` routes to Daemon IPC and is REJECTED cleanly (busy)
+    let busy_compact = HarnessCmd::new(&dir)
+        .args(["compact", "--session-dir"])
+        .arg(&sess)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--keep-recent", "2", "--json"])
+        .run();
+    assert!(
+        !busy_compact.success,
+        "standalone compact during active daemon turn must be rejected by daemon"
+    );
+    assert!(
+        busy_compact.stderr.contains("daemon rejected compaction"),
+        "expected daemon IPC busy rejection, got: {}",
+        busy_compact.stderr
+    );
+
+    // (b) standalone `run` MUST fail closed (cannot bypass daemon)
+    let bypass_run = HarnessCmd::new(&dir)
+        .allow_local_network()
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_KEY", "test-key")
+        .args(["run", "--profiles-dir"])
+        .arg(profiles_dir())
+        .args(["--profile-overlay"])
+        .arg(&overlay)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess)
+        .args(["--prompt", "Bypass attempt", "--json"])
+        .run();
+    assert!(!bypass_run.success, "standalone run must not bypass live daemon");
+    assert!(bypass_run.stderr.contains("locked by daemon"), "{}", bypass_run.stderr);
+
+    // Release Turn 3 and wait for live StatusUpdate once idle
+    let _ = t3_release_tx.send(());
+    let snap3 = wait_for_turn_status(&mut client, est2 + 1).await;
+    let est3 = snap3.active_context_tokens_est.expect("est3");
+
+    // Now Daemon is idle -> standalone `compact` routes through Daemon IPC, succeeds, and updates Daemon memory
+    let (routed_out, routed_val) = HarnessCmd::new(&dir)
+        .args(["compact", "--session-dir"])
+        .arg(&sess)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--keep-recent", "2", "--request-id", "req-daemon-route-1", "--json"])
+        .run_json();
+    assert!(routed_out.success, "routed compact failed: {}", routed_out.stderr);
+    assert_eq!(routed_val.get("compacted").and_then(Value::as_bool), Some(true));
+    let routed_ckpt = routed_val
+        .get("checkpoint_event_id")
+        .and_then(Value::as_str)
+        .expect("routed ckpt")
+        .to_owned();
+    let after_est = routed_val
+        .get("after_estimated_tokens")
+        .and_then(Value::as_u64)
+        .expect("after est");
+    assert!(after_est < est3, "compaction must reduce active est ({est3} -> {after_est})");
+
+    // Attached client must receive live StatusUpdate reflecting the compacted active context estimate
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match client.recv().await.expect("recv").expect("frame") {
+                ServerFrame::StatusUpdate { status_snapshot }
+                    if status_snapshot.active_context_tokens_est == Some(after_est) =>
+                {
+                    break;
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("attached client should receive live StatusUpdate after routed compact");
+
+    // Retrying routed compact with same request_id is idempotent
+    let (retry_out, retry_val) = HarnessCmd::new(&dir)
+        .args(["compact", "--session-dir"])
+        .arg(&sess)
+        .args(["--workdir"])
+        .arg(dir.path())
+        .args(["--keep-recent", "2", "--request-id", "req-daemon-route-1", "--json"])
+        .run_json();
+    assert!(retry_out.success, "routed retry failed: {}", retry_out.stderr);
+    assert_eq!(retry_val.get("idempotent_replay").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        retry_val.get("checkpoint_event_id").and_then(Value::as_str),
+        Some(routed_ckpt.as_str())
+    );
+
+    // Follow-up turn inside Daemon MUST send the compacted summary over real HTTP
+    client
+        .send(&ClientFrame::FollowUp {
+            prompt: "MARKER_D4 verify compacted daemon history".to_owned(),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match client.recv().await.expect("recv").expect("frame") {
+                ServerFrame::EventDelta { event, .. }
+                    if matches!(
+                        &event.payload,
+                        qioqio_core::EventPayload::ModelResponse { content, .. }
+                            if content.contains("DAEMON_POST_COMPACT_ACK")
+                    ) =>
+                {
+                    break;
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for post-compact Daemon turn response");
+
+    {
+        let reqs = captured.lock().unwrap();
+        assert!(reqs.len() >= 4, "expected at least 4 HTTP requests, got {}", reqs.len());
+        let pre_compact_msgs = reqs[2]
+            .body
+            .get("messages")
+            .map(Value::to_string)
+            .unwrap_or_default();
+        let last_req = reqs.last().expect("post-compact HTTP request");
+        let last_msgs_val = last_req
+            .body
+            .get("messages")
+            .and_then(Value::as_array)
+            .expect("messages array");
+        let msgs_str = Value::Array(last_msgs_val.clone()).to_string();
+        assert!(
+            msgs_str.contains("Compaction summary:"),
+            "post-compact Daemon HTTP request must carry compacted summary: {msgs_str}"
+        );
+        assert!(
+            !last_msgs_val.iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("user")
+                    && m.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains("MARKER_D1"))
+            }),
+            "pruned Turn 1 raw user message must not be resent in Daemon active context: {msgs_str}"
+        );
+        assert!(
+            msgs_str.len() < pre_compact_msgs.len(),
+            "post-compact Daemon HTTP payload ({}) must be smaller than pre-compact Turn 3 ({})",
+            msgs_str.len(),
+            pre_compact_msgs.len()
+        );
+    }
+
+    let _ = client.send(&ClientFrame::ShutdownDaemon).await;
+    let _ = tokio::task::spawn_blocking(move || daemon_child.wait()).await;
+    srv_handle.abort();
 }

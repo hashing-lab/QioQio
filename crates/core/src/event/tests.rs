@@ -379,3 +379,267 @@ async fn jsonl_tree_log_appends_cleanly_after_valid_last_line_without_trailing_n
         .collect();
     assert_eq!(lin, vec![ev1_id, ev2_id, ev3_id]);
 }
+
+#[tokio::test]
+async fn session_write_lock_blocks_aliases_and_symlinks_and_read_only_never_mutates() {
+    let dir = TempDirGuard::new("qioqio-lock-alias");
+    let log_path = dir.path.join("events.jsonl");
+
+    // Seed one event via exclusive lock
+    {
+        let log = JsonlTreeEventLog::open_exclusive(
+            &log_path,
+            crate::SessionOwnerInfo::current("test-owner", Some("s1")),
+        )
+        .unwrap();
+        let e1 = log.append(make_event(None, "first")).await.unwrap();
+        assert_eq!(log.head().await.unwrap(), Some(e1));
+
+        // Relative dot-alias resolves to same canonical lock path -> Conflict
+        let dot_alias = dir.path.join(".").join("events.jsonl");
+        let conflict = JsonlTreeEventLog::open_exclusive(
+            &dot_alias,
+            crate::SessionOwnerInfo::current("other-writer", Some("s1")),
+        );
+        assert!(matches!(conflict, Err(CoreError::Conflict(_))));
+
+        // Symlink alias on Unix resolves to exact same canonical lock path -> Conflict
+        #[cfg(unix)]
+        {
+            let sym_path = dir.path.join("events_symlink.jsonl");
+            std::os::unix::fs::symlink(&log_path, &sym_path).unwrap();
+            let sym_conflict = JsonlTreeEventLog::open_exclusive(
+                &sym_path,
+                crate::SessionOwnerInfo::current("sym-writer", Some("s1")),
+            );
+            assert!(matches!(sym_conflict, Err(CoreError::Conflict(_))));
+        }
+
+        // Read-only inspector opens cleanly while locked, but fails closed on writes
+        let ro = JsonlTreeEventLog::open_read_only(&log_path).unwrap();
+        assert_eq!(ro.all_events().await.unwrap().len(), 1);
+        assert!(matches!(
+            ro.append(make_event(ro.head().await.unwrap(), "ro-write")).await,
+            Err(CoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            ro.set_head(None).await,
+            Err(CoreError::InvalidState(_))
+        ));
+
+        // Explicit release() frees lock immediately even while handle stays in scope,
+        // and stale handle refuses subsequent writes
+        log.write_lock().unwrap().release();
+        assert!(matches!(
+            log.append(make_event(log.head().await.unwrap(), "post-release"))
+                .await,
+            Err(CoreError::InvalidState(_))
+        ));
+        let reacquired = JsonlTreeEventLog::open_exclusive(
+            &log_path,
+            crate::SessionOwnerInfo::current("next-owner", Some("s1")),
+        )
+        .expect("lock must be re-acquirable immediately after release()");
+        let e2 = reacquired
+            .append(make_event(reacquired.head().await.unwrap(), "second"))
+            .await
+            .unwrap();
+        assert_eq!(reacquired.head().await.unwrap(), Some(e2));
+    }
+}
+
+#[tokio::test]
+async fn uncommitted_trailing_event_is_not_promoted_over_valid_head_and_corrupt_head_fails_closed() {
+    let dir = TempDirGuard::new("qioqio-head-commit-safety");
+    let log_path = dir.path.join("events.jsonl");
+
+    let e1_id = {
+        let log = JsonlTreeEventLog::open_exclusive(
+            &log_path,
+            crate::SessionOwnerInfo::current("writer", None),
+        )
+        .unwrap();
+        log.append(make_event(None, "committed-1")).await.unwrap()
+    };
+
+    // Simulate a crash after appending a valid JSONL record to `events.jsonl` but BEFORE
+    // atomically updating `events.jsonl.head`: the trailing record sits on disk with `.head`
+    // still pointing at `e1_id`.
+    let uncommitted = make_event(Some(e1_id.clone()), "uncommitted-2");
+    {
+        let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+        let line = format!("{}\n", serde_json::to_string(&uncommitted).unwrap());
+        f.write_all(line.as_bytes()).unwrap();
+    }
+
+    let reopened = JsonlTreeEventLog::open_read_only(&log_path).unwrap();
+    assert_eq!(
+        reopened.head().await.unwrap(),
+        Some(e1_id.clone()),
+        "reopen must preserve committed .head and never silently promote uncommitted tail"
+    );
+    let lin = reopened.lineage(&e1_id).await.unwrap();
+    assert_eq!(lin.len(), 1);
+    assert_eq!(lin[0].id, e1_id);
+
+    // Corrupt `.head` JSON must fail closed instead of silently adopting the tail event
+    let head_path = dir.path.join("events.jsonl.head");
+    std::fs::write(&head_path, b"{not valid json").unwrap();
+    assert!(matches!(
+        JsonlTreeEventLog::open_read_only(&log_path),
+        Err(CoreError::EventLog(_))
+    ));
+
+    // `.head` referencing a non-existent event ID must fail closed
+    std::fs::write(&head_path, br#"{"head":"ev-missing-id"}"#).unwrap();
+    assert!(matches!(
+        JsonlTreeEventLog::open_read_only(&log_path),
+        Err(CoreError::EventLog(_))
+    ));
+}
+
+#[tokio::test]
+async fn compact_messages_with_request_id_is_idempotent_on_retry_and_permits_fresh_compactions() {
+    use crate::{
+        DefaultSessionState, DefaultToolDispatcher, EngineConfig, HarnessEngine,
+        InMemoryBlackboardStore, LlmRequest, LlmResponse, PluginContext, PluginManager,
+        ToolRegistry,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, RwLock};
+
+    struct OfflineLlm;
+    #[async_trait::async_trait]
+    impl crate::LlmProvider for OfflineLlm {
+        fn provider_id(&self) -> &str {
+            "offline"
+        }
+        async fn complete(&self, _req: LlmRequest) -> CoreResult<LlmResponse> {
+            Err(CoreError::InvalidState("offline".to_owned()))
+        }
+    }
+
+    let dir = TempDirGuard::new("qioqio-compact-idem");
+    let log_path = dir.path.join("events.jsonl");
+    let log: Arc<dyn EventLog> = Arc::new(
+        JsonlTreeEventLog::open_exclusive(
+            &log_path,
+            crate::SessionOwnerInfo::current("compact-test", None),
+        )
+        .unwrap(),
+    );
+    let session = Arc::new(DefaultSessionState::new(
+        crate::SessionId::from_string("s-idem"),
+        Arc::clone(&log),
+        crate::BudgetLimits::default(),
+        vec!["[PINNED] keep clean".to_owned()],
+    ));
+    let mut parent = None;
+    for idx in 0..4 {
+        let id = log
+            .append(EventEnvelope::new(
+                parent.clone(),
+                AgentId::from_string("worker"),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: format!("turn {idx} payload"),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        parent = Some(id);
+    }
+
+    let engine = HarnessEngine::new(
+        Arc::new(OfflineLlm),
+        Arc::new(PluginManager::new(1)),
+        Arc::new(RwLock::new(ToolRegistry::new())),
+        Arc::new(DefaultToolDispatcher),
+    )
+    .with_config(EngineConfig {
+        compaction_keep_recent: 2,
+        compaction_target_tokens: 120,
+        ..EngineConfig::default()
+    });
+    let plugin_ctx = PluginContext {
+        session_id: crate::SessionId::from_string("s-idem"),
+        agent_id: AgentId::from_string("worker"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: dir.path.clone(),
+        work_dir: dir.path.clone(),
+        session: session.clone(),
+        event_log: Arc::clone(&log),
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+
+    let mut msgs = vec![
+        ChatMessage::user("turn 0"),
+        ChatMessage::assistant("reply 0"),
+        ChatMessage::user("turn 1"),
+        ChatMessage::assistant("reply 1"),
+        ChatMessage::user("turn 2"),
+        ChatMessage::assistant("reply 2"),
+    ];
+
+    let (ckpt1, replay1) = engine
+        .compact_messages_with_request_id(
+            &plugin_ctx,
+            session.as_ref(),
+            &mut msgs,
+            Some("req-idem-42".to_owned()),
+        )
+        .await
+        .unwrap();
+    let ckpt1 = ckpt1.expect("first compact commits checkpoint");
+    assert!(!replay1);
+
+    // Retry with the exact same request_id -> idempotent replay returning ckpt1, no second checkpoint
+    let mut retry_msgs = msgs.clone();
+    let (ckpt_retry, replay_retry) = engine
+        .compact_messages_with_request_id(
+            &plugin_ctx,
+            session.as_ref(),
+            &mut retry_msgs,
+            Some("req-idem-42".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ckpt_retry, Some(ckpt1.clone()));
+    assert!(replay_retry);
+    let ckpt_count_after_retry = log
+        .all_events()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::CompactionCheckpoint { .. }))
+        .count();
+    assert_eq!(ckpt_count_after_retry, 1);
+
+    // Fresh user compaction with a new request_id after more turns commits a second checkpoint
+    msgs.push(ChatMessage::user("turn 3"));
+    msgs.push(ChatMessage::assistant("reply 3"));
+    let (ckpt2, replay2) = engine
+        .compact_messages_with_request_id(
+            &plugin_ctx,
+            session.as_ref(),
+            &mut msgs,
+            Some("req-idem-43".to_owned()),
+        )
+        .await
+        .unwrap();
+    let ckpt2 = ckpt2.expect("fresh compact commits second checkpoint");
+    assert!(!replay2);
+    assert_ne!(ckpt2, ckpt1);
+    let ckpt_count_after_fresh = log
+        .all_events()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::CompactionCheckpoint { .. }))
+        .count();
+    assert_eq!(ckpt_count_after_fresh, 2);
+}

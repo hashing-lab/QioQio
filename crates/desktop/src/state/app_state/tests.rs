@@ -971,3 +971,47 @@ fn acp_probe_failure_reports_probe_failed_distinct_from_unsupported() {
         CompactionSupport::Unsupported
     );
 }
+
+#[test]
+fn desktop_queues_new_turn_while_compaction_in_flight_and_drains_after_completion() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Queue During Compact".into()));
+    store.compaction_in_flight = Some(tid.clone());
+
+    // New user prompt submitted during in-flight compaction must be queued, never dispatched concurrently
+    assert!(
+        store
+            .submit_composer_text("Follow-up during compaction")
+            .is_none(),
+        "must not start a live turn while compaction is in flight"
+    );
+    assert_eq!(store.queued_messages.get(&tid).map(Vec::len), Some(1));
+    assert_eq!(
+        store.pop_next_queued_message(&tid),
+        None,
+        "must not drain queued turns while compaction is still in flight"
+    );
+
+    // Once compaction completes, the queued follow-up drains cleanly
+    store.apply_compaction_outcome(
+        &tid,
+        Ok(HarnessCompactOutcome {
+            compacted: true,
+            checkpoint_event_id: Some("ckpt-queue-1".to_owned()),
+            pruned_up_to: None,
+            summary: Some("Compacted".to_owned()),
+            before_messages: 6,
+            after_messages: 3,
+            kept_messages_count: 2,
+            before_estimated_tokens: 2_000,
+            after_estimated_tokens: 700,
+            reason: None,
+            idempotent_replay: false,
+        }),
+    );
+    assert_eq!(
+        store.pop_next_queued_message(&tid).as_deref(),
+        Some("Follow-up during compaction")
+    );
+    assert!(!store.queued_messages.contains_key(&tid));
+}
