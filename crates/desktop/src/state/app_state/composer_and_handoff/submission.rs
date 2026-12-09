@@ -1,0 +1,297 @@
+//! Dispatching composer input and managing deferred follow-up messages.
+
+use crate::i18n::tr;
+
+use super::super::*;
+
+impl DesktopStore {
+    /// Submits composer text; returns `Some((thread_id, turn_id, prompt))` when a
+    /// live stream should be started.
+    pub fn submit_composer_text(&mut self, raw_text: &str) -> Option<(String, String, String)> {
+        self.submit_composer_text_with_prompt_override(raw_text, None)
+    }
+
+    /// Submits composer text while optionally supplying an expanded prompt for the agent runtime
+    /// (preserving `raw_text` as the clean user message in the timeline and queue).
+    pub fn submit_composer_text_with_prompt_override(
+        &mut self,
+        raw_text: &str,
+        agent_prompt_override: Option<&str>,
+    ) -> Option<(String, String, String)> {
+        let text = raw_text.trim();
+        if text.is_empty() && self.composer_chips.is_empty() {
+            return None;
+        }
+        self.prompt_history_cursor = None;
+        self.prompt_history_draft = None;
+
+        // Handle slash commands directly
+        if let Some(cmd) = text.split_whitespace().next()
+            && cmd.starts_with('/')
+        {
+            match cmd {
+                "/plan" => {
+                    self.set_active_work_mode(WorkMode::Plan);
+                    self.push_toast(ToastLevel::Info, "Switched to Plan mode", None);
+                    return None;
+                }
+                "/act" => {
+                    self.set_active_work_mode(WorkMode::Act);
+                    self.push_toast(ToastLevel::Info, "Switched to Act mode", None);
+                    return None;
+                }
+                "/auto" => {
+                    self.set_active_work_mode(WorkMode::Auto);
+                    self.push_toast(ToastLevel::Info, "Switched to Auto mode", None);
+                    return None;
+                }
+                "/diff" => {
+                    self.toggle_right_dock(RightDockTab::Diff);
+                    return None;
+                }
+                "/tree" => {
+                    self.toggle_right_dock(RightDockTab::SessionTree);
+                    return None;
+                }
+                "/terminal" | "/term" => {
+                    self.terminal_open = !self.terminal_open;
+                    return None;
+                }
+                "/checkpoint" => {
+                    self.inject_checkpoint_and_diff();
+                    return None;
+                }
+                "/compact" => {
+                    self.push_toast(
+                        ToastLevel::Warning,
+                        tr(
+                            self.active_locale(),
+                            "Context compaction requires an active runtime session.",
+                            "上下文压缩需要由权威运行时会话执行，当前会话暂不可用。",
+                        ),
+                        None,
+                    );
+                    return None;
+                }
+                "/clear" => {
+                    if let Some(tid) = self.active_thread_id.clone() {
+                        self.timelines.insert(tid, Vec::new());
+                    }
+                    self.push_toast(ToastLevel::Info, "Cleared active thread timeline", None);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        if !text.is_empty() && self.prompt_history.last().map(String::as_str) != Some(text) {
+            self.prompt_history.push(text.to_string());
+            if self.prompt_history.len() > 50 {
+                self.prompt_history.remove(0);
+            }
+        }
+
+        let thread_id = match self.active_thread_id.clone() {
+            Some(id) => id,
+            None => {
+                let fallback_title: String = if !text.is_empty() {
+                    text.chars().take(48).collect()
+                } else {
+                    self.composer_chips
+                        .first()
+                        .map(|c| c.label.chars().take(48).collect())
+                        .unwrap_or_else(|| "Attachments".to_string())
+                };
+                // Sending the no-session draft deliberately transfers its chips into the new
+                // session; ordinary navigation never transfers attachments between drafts.
+                let chips = std::mem::take(&mut self.composer_chips);
+                let thread_id = self.create_thread(None, Some(fallback_title));
+                self.restore_queued_chips(chips);
+                thread_id
+            }
+        };
+
+        // If already streaming OR compacting, queue the follow-up message so a new turn cannot
+        // race with an in-flight context compaction on the same session log.
+        let compacting_this_thread =
+            self.compaction_in_flight.as_deref() == Some(thread_id.as_str());
+        if self.active_thread().is_some_and(|t| t.status.is_active_work()) || compacting_this_thread
+        {
+            let queued_chips = std::mem::take(&mut self.composer_chips);
+            self.queued_messages
+                .entry(thread_id)
+                .or_default()
+                .push(QueuedMessage {
+                    id: Uuid::new_v4().to_string(),
+                    text: text.to_string(),
+                    created_at: local_hhmm_now(),
+                    chips: queued_chips,
+                });
+            let locale = self.active_locale();
+            let toast_msg = if compacting_this_thread {
+                tr(
+                    locale,
+                    "Queued message until compaction finishes",
+                    "上下文压缩进行中，消息已排队等待执行",
+                )
+            } else {
+                tr(
+                    locale,
+                    "Queued follow-up message",
+                    "已将后续消息加入队列",
+                )
+            };
+            self.push_toast(ToastLevel::Info, toast_msg, None);
+            return None;
+        }
+
+        let chips = std::mem::take(&mut self.composer_chips);
+        let context_header = if chips.is_empty() {
+            String::new()
+        } else {
+            let refs: Vec<String> = chips
+                .iter()
+                .map(|c| match c.kind {
+                    ContextChipKind::Image => {
+                        let clean = c.label.trim_start_matches('@');
+                        if c.detail.is_empty() || c.detail == clean {
+                            format!("Image {clean}")
+                        } else {
+                            format!("Image {clean} ({})", c.detail)
+                        }
+                    }
+                    ContextChipKind::Skill => {
+                        let name = c.label.trim_start_matches('$');
+                        if c.detail.is_empty() {
+                            format!("Skill ${name}")
+                        } else {
+                            format!("Skill ${name} (read instructions from {})", c.detail)
+                        }
+                    }
+                    _ => {
+                        let clean = c.label.trim_start_matches('@');
+                        if c.detail.is_empty()
+                            || c.detail == clean
+                            || c.detail == "Workspace file"
+                        {
+                            clean.to_string()
+                        } else {
+                            format!("{clean} ({})", c.detail)
+                        }
+                    }
+                })
+                .collect();
+            format!("[Attached context: {}]\n\n", refs.join(", "))
+        };
+        let effective_body = agent_prompt_override.unwrap_or(text);
+        let prompt_for_agent = format!("{context_header}{effective_body}");
+        let model_id = self.effective_turn_model_id(&thread_id, self.active_agent_backend);
+        let backend = self.active_agent_backend;
+        self.set_thread_agent_backend(&thread_id, backend);
+        let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+        let timeline = self.timelines.entry(thread_id.clone()).or_default();
+        timeline.push(TimelineItem::UserMessage {
+            id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
+            text: text.to_string(),
+            chips,
+            timestamp: local_hhmm_now(),
+        });
+        timeline.push(TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id,
+            agent_backend: Some(backend),
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            segments: Vec::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        self.active_turn_timings
+            .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+        let _ = self.db.replace_thread_timeline(&thread_id, timeline);
+
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if Self::is_default_draft_title(&t.title) {
+                t.title = text.chars().take(54).collect();
+            }
+            t.status = SessionStatus::Streaming;
+            t.updated_at = "now".to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            let _ = self.db.upsert_thread(t);
+        }
+
+        self.pending_scroll_to_bottom = true;
+        self.timeline_scrolled_up = false;
+        self.sim_generation += 1;
+        Some((thread_id, turn_id, prompt_for_agent))
+    }
+
+    /// Removes `msg_id` from the active thread's queue and returns it so the caller can restore
+    /// its text & attachments back into the composer or dispatch it immediately.
+    pub fn take_queued_message(&mut self, msg_id: &str) -> Option<QueuedMessage> {
+        let tid = self.active_thread_id.clone()?;
+        let list = self.queued_messages.get_mut(&tid)?;
+        let pos = list.iter().position(|m| m.id == msg_id)?;
+        let item = list.remove(pos);
+        if list.is_empty() {
+            self.queued_messages.remove(&tid);
+        }
+        Some(item)
+    }
+
+    /// Restores queued attachment chips back into `composer_chips` without creating duplicates.
+    pub fn restore_queued_chips(&mut self, chips: Vec<ContextChip>) {
+        for chip in chips {
+            let exists = self
+                .composer_chips
+                .iter()
+                .any(|c| c.kind == chip.kind && c.label == chip.label && c.detail == chip.detail);
+            if !exists {
+                self.composer_chips.push(chip);
+            }
+        }
+    }
+
+    pub fn remove_queued_message(&mut self, msg_id: &str) {
+        let _ = self.take_queued_message(msg_id);
+    }
+
+    /// Pops the next queued follow-up item for `thread_id` once both compaction and active turn
+    /// work are idle.
+    pub fn pop_next_queued_item(&mut self, thread_id: &str) -> Option<QueuedMessage> {
+        if self.compaction_in_flight.as_deref() == Some(thread_id) {
+            return None;
+        }
+        if self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| t.status.is_active_work())
+        {
+            return None;
+        }
+        let list = self.queued_messages.get_mut(thread_id)?;
+        if list.is_empty() {
+            return None;
+        }
+        let next = list.remove(0);
+        if list.is_empty() {
+            self.queued_messages.remove(thread_id);
+        }
+        Some(next)
+    }
+
+    /// Pops the next queued follow-up message for `thread_id` once both compaction and active turn
+    /// work are idle, restoring any captured attachment chips into `composer_chips` for dispatch.
+    pub fn pop_next_queued_message(&mut self, thread_id: &str) -> Option<String> {
+        let next = self.pop_next_queued_item(thread_id)?;
+        self.restore_queued_chips(next.chips);
+        Some(next.text)
+    }
+}

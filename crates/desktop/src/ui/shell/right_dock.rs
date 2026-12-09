@@ -1,0 +1,251 @@
+//! The workspace's dock tabs, expansion control, and docked surfaces.
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window,
+    px,
+};
+
+use crate::domain::RightDockTab;
+use crate::i18n::{Locale, UiText, t, tr};
+use crate::theme::T3Palette;
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::dev_panel::render_dev_panel;
+use crate::ui::diff_panel::render_diff_panel;
+use crate::ui::file_tree_panel::render_file_tree_panel;
+use crate::ui::motion;
+use crate::ui::surface_picker::render_surface_picker;
+
+use super::DesktopShell;
+use super::session_tree::render_session_tree_panel;
+
+pub(super) struct RightDockFrame {
+    pub(super) right_dock_tab: RightDockTab,
+    pub(super) show_dev_tools: bool,
+    pub(super) diff_review_expanded: bool,
+    pub(super) locale: Locale,
+}
+
+impl DesktopShell {
+    pub(super) fn render_right_dock(
+        &self,
+        frame: RightDockFrame,
+        palette: &T3Palette,
+        window: &mut Window,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        let RightDockFrame {
+            right_dock_tab,
+            show_dev_tools,
+            diff_review_expanded,
+            locale,
+        } = frame;
+        let st_dock_files = self.app_state.clone();
+        let st_dock_diff = self.app_state.clone();
+        let st_dock_tree = self.app_state.clone();
+        let st_dock_dev = self.app_state.clone();
+        let st_dock_close = self.app_state.clone();
+        let st_diff_review = self.app_state.clone();
+
+        v_flex()
+            .id("ws-right-dock")
+            .size_full()
+            .test_support()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(palette.bg_sidebar)
+            .border_l_1()
+            .border_color(palette.border_subtle)
+            .child(
+                h_flex()
+                    .h(px(38.0))
+                    .px_2p5()
+                    .items_center()
+                    .justify_between()
+                    .bg(palette.bg_sidebar)
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                action_button(
+                                    "dock-tab-files",
+                                    t(locale, UiText::HeaderFiles),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::FolderOpen))
+                                .selected(right_dock_tab == RightDockTab::Files)
+                                .on_click(move |_, _, cx| {
+                                    st_dock_files.update(cx, |s, cx| {
+                                        s.store.right_dock_tab = RightDockTab::Files;
+                                        s.store.diff_review_expanded = false;
+                                        s.refresh_live_git_diff(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                action_button(
+                                    "dock-tab-diff",
+                                    t(locale, UiText::HeaderDiff),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::Diff))
+                                .selected(right_dock_tab == RightDockTab::Diff)
+                                .on_click(move |_, _, cx| {
+                                    st_dock_diff.update(cx, |s, cx| {
+                                        s.store.right_dock_tab = RightDockTab::Diff;
+                                        s.refresh_live_git_diff(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                action_button(
+                                    "dock-tab-tree",
+                                    tr(locale, "Tree", "事件树"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::GitBranch))
+                                .selected(right_dock_tab == RightDockTab::SessionTree)
+                                .on_click(move |_, _, cx| {
+                                    st_dock_tree.update(cx, |s, cx| {
+                                        s.store.right_dock_tab = RightDockTab::SessionTree;
+                                        s.store.diff_review_expanded = false;
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .when(show_dev_tools, |row| {
+                                row.child(
+                                    action_button(
+                                        "dock-tab-dev",
+                                        t(locale, UiText::StatusDev),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::Bug))
+                                    .selected(right_dock_tab == RightDockTab::DevPanel)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            st_dock_dev.update(cx, |s, cx| {
+                                                s.store.right_dock_tab = RightDockTab::DevPanel;
+                                                s.store.diff_review_expanded = false;
+                                                s.store.refresh_db_stats();
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(right_dock_tab == RightDockTab::Diff, |row| {
+                                let label = if diff_review_expanded {
+                                    tr(locale, "Return to split view (Esc)", "返回分栏（Esc）")
+                                } else {
+                                    tr(locale, "Expand diff review", "展开审查")
+                                };
+                                row.child(
+                                    icon_button(
+                                        "dock-diff-review-toggle",
+                                        if diff_review_expanded {
+                                            LucideIcon::Minimize2
+                                        } else {
+                                            LucideIcon::Maximize2
+                                        },
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(label)
+                                    .tooltip(label)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            st_diff_review.update(cx, |s, cx| {
+                                                s.store.diff_review_expanded =
+                                                    !s.store.diff_review_expanded;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
+                            .child(
+                                icon_button(
+                                    "dock-close",
+                                    LucideIcon::X,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_dock_close.update(cx, |s, cx| {
+                                        s.store.right_dock_open = false;
+                                        s.store.diff_review_expanded = false;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(motion::animate_drawer_right(
+                        match right_dock_tab {
+                            RightDockTab::SurfacePicker => {
+                                render_surface_picker(&self.app_state, palette, window, cx)
+                                    .into_any_element()
+                            }
+                            RightDockTab::Files => render_file_tree_panel(
+                                &self.app_state,
+                                &self.file_tree_search_input,
+                                &self.composer_input,
+                                palette,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                            RightDockTab::Diff => render_diff_panel(
+                                &self.app_state,
+                                &self.diff_filter_input,
+                                palette,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                            RightDockTab::SessionTree => render_session_tree_panel(
+                                &self.app_state,
+                                &self.blackboard_note_input,
+                                palette,
+                                cx,
+                            )
+                            .into_any_element(),
+                            RightDockTab::DevPanel => {
+                                render_dev_panel(&self.app_state, palette, window, cx)
+                                    .into_any_element()
+                            }
+                        },
+                        ElementId::Name(format!("anim-dock-{right_dock_tab:?}").into()),
+                    )),
+            )
+    }
+}

@@ -1,0 +1,387 @@
+//! Resolve and invoke the authoritative context compaction owner.
+
+use crate::i18n::tr;
+
+use super::super::super::*;
+
+impl DesktopStore {
+    /// Discovers context compaction capability from the active session's actual owner,
+    /// execution path, and lifecycle state (never inferred solely from backend enum).
+    #[must_use]
+    pub fn active_compaction_capability(&self) -> SessionCompactionCapability {
+        let locale = self.active_locale();
+        let active_th = self.active_thread();
+        let in_flight = self.compaction_in_flight.is_some();
+        let is_streaming = self.active_live_turn.is_some()
+            || active_th.is_some_and(|t| t.status.is_active_work());
+
+        if let Some(bridge) = &self.active_harness_bridge {
+            return match bridge.compaction_capability() {
+                qioqio_daemon::SessionCapability::Supported => {
+                    let blocked_reason = if is_streaming {
+                        Some(
+                            tr(
+                                locale,
+                                "Cannot compact while a turn is running; cancel or wait for idle.",
+                                "当前有任务正在执行，请等待完成或停止后再压缩上下文。",
+                            )
+                            .to_owned(),
+                        )
+                    } else if in_flight {
+                        Some(
+                            tr(
+                                locale,
+                                "Compaction already in progress.",
+                                "正在执行上下文压缩。",
+                            )
+                            .to_owned(),
+                        )
+                    } else {
+                        None
+                    };
+                    SessionCompactionCapability {
+                        support: CompactionSupport::Supported,
+                        reason: tr(
+                            locale,
+                            "Authoritative daemon session supports L2 context compaction.",
+                            "权威 Daemon 会话支持 L2 上下文压缩。",
+                        )
+                        .to_owned(),
+                        can_run_now: blocked_reason.is_none(),
+                        blocked_reason,
+                    }
+                }
+                qioqio_daemon::SessionCapability::Unsupported => SessionCompactionCapability {
+                    support: CompactionSupport::Unsupported,
+                    reason: tr(
+                        locale,
+                        "Attached session owner reports context compaction is unsupported.",
+                        "已连接的会话所有者声明当前不支持上下文压缩。",
+                    )
+                    .to_owned(),
+                    can_run_now: false,
+                    blocked_reason: None,
+                },
+                qioqio_daemon::SessionCapability::Unknown => SessionCompactionCapability {
+                    support: CompactionSupport::Unknown,
+                    reason: tr(
+                        locale,
+                        "Attached session has not advertised compaction capability.",
+                        "已连接的会话尚未上报上下文压缩能力。",
+                    )
+                    .to_owned(),
+                    can_run_now: false,
+                    blocked_reason: None,
+                },
+            };
+        }
+
+        if self.active_agent_backend != AgentBackend::Native {
+            let discovered = self.acp_config_options.contains_key(&self.active_agent_backend);
+            if discovered {
+                return SessionCompactionCapability {
+                    support: CompactionSupport::Unsupported,
+                    reason: match locale {
+                        Locale::EnUs => format!(
+                            "{} ACP runtime manages its context window remotely and does not expose compaction.",
+                            self.active_agent_backend.display_name()
+                        ),
+                        Locale::ZhCn => format!(
+                            "{} ACP 运行时远程管理上下文窗口，未暴露本地压缩命令。",
+                            self.active_agent_backend.display_name()
+                        ),
+                    },
+                    can_run_now: false,
+                    blocked_reason: None,
+                };
+            }
+            if let Some(probe_err) = self.acp_probe_errors.get(&self.active_agent_backend) {
+                return SessionCompactionCapability {
+                    support: CompactionSupport::ProbeFailed,
+                    reason: match locale {
+                        Locale::EnUs => format!(
+                            "{} capability probe failed ({probe_err}); compaction support is unverified.",
+                            self.active_agent_backend.display_name()
+                        ),
+                        Locale::ZhCn => format!(
+                            "{} 能力探测失败（{probe_err}），暂无法确认是否支持压缩。",
+                            self.active_agent_backend.display_name()
+                        ),
+                    },
+                    can_run_now: false,
+                    blocked_reason: None,
+                };
+            }
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unknown,
+                reason: match locale {
+                    Locale::EnUs => format!(
+                        "{} ACP session capabilities are not yet discovered.",
+                        self.active_agent_backend.display_name()
+                    ),
+                    Locale::ZhCn => format!(
+                        "尚未探测 {} ACP 会话能力，暂不可执行本地压缩。",
+                        self.active_agent_backend.display_name()
+                    ),
+                },
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        }
+
+        let live_mode_allowed = !self.config.use_in_memory_db
+            || std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_ok();
+        let has_harness_bin = self
+            .live_turn_env_overrides
+            .iter()
+            .any(|(k, v)| k == "QIOQIO_HARNESS_BIN" && std::path::Path::new(v.trim()).is_file())
+            || find_qioqio_harness_bin().is_some();
+        if !live_mode_allowed || !has_harness_bin {
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unsupported,
+                reason: tr(
+                    locale,
+                    "No live `qioqio-harness` session owner is active in this preview store.",
+                    "当前预览会话未绑定实时 `qioqio-harness` 运行时，不支持本地伪压缩。",
+                )
+                .to_owned(),
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        }
+
+        let Some(sdir) = self.active_thread_session_dir() else {
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unsupported,
+                reason: tr(locale, "No active thread.", "当前没有活动会话。").to_owned(),
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        };
+
+        let blocked_reason = if is_streaming {
+            Some(
+                tr(
+                    locale,
+                    "Cannot compact while a turn is running; cancel or wait for idle.",
+                    "当前有任务正在运行，请等待完成或停止后再执行上下文压缩。",
+                )
+                .to_owned(),
+            )
+        } else if in_flight {
+            Some(tr(locale, "Compaction already in progress.", "正在执行上下文压缩。").to_owned())
+        } else if !sdir.join("events.jsonl").is_file() {
+            Some(
+                tr(
+                    locale,
+                    "No persisted runtime history (`events.jsonl`) recorded yet for this thread.",
+                    "当前会话尚未产生持久化运行时事件日志 (`events.jsonl`)。",
+                )
+                .to_owned(),
+            )
+        } else {
+            None
+        };
+
+        SessionCompactionCapability {
+            support: CompactionSupport::Supported,
+            reason: tr(
+                locale,
+                "Compacts the active model context via `qioqio-harness compact` while preserving original history.",
+                "通过 `qioqio-harness compact` 压缩活动模型上下文，同时完整保留原始历史记录。",
+            )
+            .to_owned(),
+            can_run_now: blocked_reason.is_none(),
+            blocked_reason,
+        }
+    }
+}
+
+impl AppState {
+    /// Routes context compaction cleanly through the authoritative session owner:
+    /// - Attached daemon session -> `ClientFrame::Compact`
+    /// - Local Native runtime session -> `qioqio-harness compact --session-dir ... --json`
+    ///
+    /// Never deletes or alters original `UserMessage` / `AssistantTurn` / attachment / checkpoint
+    /// records; appends an independent `TimelineItem::ContextCompaction` only after runtime and
+    /// SQLite persistence succeed.
+    pub fn request_context_compaction(
+        &mut self,
+        target_tokens: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.store.active_locale();
+        let cap = self.store.active_compaction_capability();
+        if cap.support != CompactionSupport::Supported || !cap.can_run_now {
+            let msg = cap.blocked_reason.unwrap_or(cap.reason);
+            self.store.push_toast(ToastLevel::Warning, msg, None);
+            cx.notify();
+            return;
+        }
+
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let existing_pending = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.pending_compaction_request_id.clone());
+
+        if let Some(bridge) = self.store.active_harness_bridge.clone() {
+            let request_id = existing_pending
+                .clone()
+                .unwrap_or_else(|| format!("compact-req-{}", Uuid::new_v4()));
+            if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid) {
+                t.pending_compaction_request_id = Some(request_id.clone());
+                let clone = t.clone();
+                let _ = self.store.db.upsert_thread(&clone);
+            }
+            self.store.compaction_in_flight = Some(tid.clone());
+            if let Err(err) = bridge.compact(target_tokens, Some(request_id)) {
+                self.store.compaction_in_flight = None;
+                if existing_pending.is_none()
+                    && let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid)
+                {
+                    t.pending_compaction_request_id = None;
+                    let clone = t.clone();
+                    let _ = self.store.db.upsert_thread(&clone);
+                }
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Failed sending compact request",
+                        "发送上下文压缩指令失败",
+                    ),
+                    Some(err.to_string()),
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(session_dir) = self.store.active_thread_session_dir() else {
+            return;
+        };
+        if let Some(ref pending_req) = existing_pending
+            && let Some(proj) =
+                read_session_lineage_projection(&self.store.runtime, &session_dir)
+            && proj
+                .compactions
+                .iter()
+                .any(|c| c.request_id.as_deref() == Some(pending_req.as_str()))
+        {
+            self.store
+                .reconcile_thread_projection_from_session_dir(&tid, &session_dir);
+            let cleared = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .is_some_and(|t| t.pending_compaction_request_id.is_none());
+            if cleared {
+                self.store.push_toast(
+                    ToastLevel::Success,
+                    tr(
+                        locale,
+                        "Synced previously committed compaction without duplicating checkpoint",
+                        "已同步此前提交的上下文压缩，未重复追加检查点",
+                    ),
+                    None,
+                );
+            } else {
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Runtime compaction committed, but saving Desktop view failed; reopen or retry to resync",
+                        "运行时压缩已提交，但保存桌面视图失败；重开会话或重试后将自动同步",
+                    ),
+                    None,
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let harness_bin = self
+            .store
+            .live_turn_env_overrides
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "QIOQIO_HARNESS_BIN")
+            .map(|(_, v)| std::path::PathBuf::from(v.trim()))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                self.store
+                    .resolved_harness_bin_override
+                    .clone()
+                    .filter(|p| p.is_file())
+            })
+            .or_else(find_qioqio_harness_bin);
+        let Some(harness_bin) = harness_bin else {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                tr(
+                    locale,
+                    "`qioqio-harness` binary unavailable",
+                    "未找到 `qioqio-harness` 可执行文件",
+                ),
+                None,
+            );
+            cx.notify();
+            return;
+        };
+        let workdir = self.store.active_workdir().unwrap_or_else(|| {
+            let scratch = DesktopConfig::desktop_home_dir().join("scratch");
+            let _ = std::fs::create_dir_all(&scratch);
+            scratch
+        });
+
+        let request_id =
+            existing_pending.unwrap_or_else(|| format!("compact-req-{}", Uuid::new_v4()));
+        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid) {
+            t.pending_compaction_request_id = Some(request_id.clone());
+            let clone = t.clone();
+            let _ = self.store.db.upsert_thread(&clone);
+        }
+
+        let extra_env = self.store.live_turn_env_overrides.clone();
+        self.store.compaction_in_flight = Some(tid.clone());
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let _ = tx.send(run_harness_compact_blocking(
+                &harness_bin,
+                &session_dir,
+                &workdir,
+                target_tokens,
+                Some(request_id.as_str()),
+                &extra_env,
+            ));
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = match rx.await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(CompactionInvokeError::UnknownOutcome(
+                    "compaction worker dropped before reporting result".to_owned(),
+                )),
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.store.apply_compaction_outcome(&tid, res);
+                if this.store.active_thread_id.as_deref() == Some(tid.as_str())
+                    && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
+                {
+                    this.submit_prompt_and_stream(next_prompt, cx);
+                    return;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

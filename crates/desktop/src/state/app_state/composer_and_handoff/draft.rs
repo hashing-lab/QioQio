@@ -1,0 +1,224 @@
+//! Unsent text, prompt history, and context attachments.
+
+use super::super::*;
+
+impl DesktopStore {
+    /// Returns the last user prompt in the active thread (used by the ErrorBanner Retry action).
+    #[must_use]
+    pub fn last_user_prompt(&self) -> Option<String> {
+        self.active_timeline().iter().rev().find_map(|item| match item {
+            TimelineItem::UserMessage { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// Closes the inline composer autocomplete popup and resets its query, selection, and token span.
+    pub fn dismiss_composer_popup(&mut self) {
+        self.composer_popup = None;
+        self.composer_popup_query.clear();
+        self.composer_popup_selected = 0;
+        self.composer_popup_token_range = None;
+    }
+
+    pub fn composer_draft_text(&self, thread_id: Option<&str>) -> &str {
+        self.composer_draft_text
+            .get(&thread_id.map(str::to_owned))
+            .map_or("", String::as_str)
+    }
+
+    pub fn set_composer_draft_text(&mut self, thread_id: Option<ThreadId>, text: String) {
+        if text.is_empty()
+            || thread_id.as_ref().is_some_and(|id| !self.threads.iter().any(|t| &t.id == id))
+        {
+            self.composer_draft_text.remove(&thread_id);
+        } else {
+            self.composer_draft_text.insert(thread_id, text);
+        }
+    }
+
+    pub fn clear_active_composer_draft_text(&mut self) {
+        self.composer_draft_text.remove(&self.active_thread_id);
+    }
+
+    pub(in crate::state::app_state) fn clear_composer_drafts(&mut self) {
+        self.composer_chips.clear();
+        self.composer_draft_text.clear();
+        self.inactive_composer_chips.clear();
+        self.dismiss_composer_popup();
+        self.reset_prompt_history_navigation();
+    }
+
+    // The OS file picker can finish after navigation; attach to the draft that opened it.
+    pub fn add_composer_files_for_draft(
+        &mut self,
+        thread_id: Option<ThreadId>,
+        paths: &[PathBuf],
+    ) -> usize {
+        if thread_id == self.active_thread_id {
+            return self.add_composer_files(paths);
+        }
+        if thread_id.as_ref().is_some_and(|id| !self.threads.iter().any(|t| &t.id == id)) {
+            return 0;
+        }
+        let mut target_chips = self.inactive_composer_chips.remove(&thread_id).unwrap_or_default();
+        std::mem::swap(&mut self.composer_chips, &mut target_chips);
+        let added = self.add_composer_files(paths);
+        std::mem::swap(&mut self.composer_chips, &mut target_chips);
+        if !target_chips.is_empty() {
+            self.inactive_composer_chips.insert(thread_id, target_chips);
+        }
+        added
+    }
+
+    pub fn add_composer_chip(&mut self, kind: ContextChipKind, label: &str, detail: &str) {
+        let duplicate = self.composer_chips.iter().any(|c| {
+            if !detail.is_empty() {
+                c.detail == detail
+            } else {
+                c.label == label
+            }
+        });
+        if duplicate {
+            return;
+        }
+        self.composer_chips.push(ContextChip {
+            id: Uuid::new_v4().to_string(),
+            kind,
+            label: label.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+
+    /// Attaches one or more local file/image/folder paths (from OS drag-and-drop or file picker)
+    /// into `composer_chips`, classifying images automatically and deduplicating by full path.
+    pub fn add_composer_files(&mut self, paths: &[PathBuf]) -> usize {
+        let before = self.composer_chips.len();
+        for path in paths {
+            let full = path.display().to_string();
+            if full.trim().is_empty() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| full.clone());
+            let kind = if crate::domain::is_image_path(&full) {
+                ContextChipKind::Image
+            } else {
+                ContextChipKind::File
+            };
+            self.add_composer_chip(kind, &name, &full);
+        }
+        self.composer_chips.len().saturating_sub(before)
+    }
+
+    pub fn remove_composer_chip(&mut self, chip_id: &str) {
+        self.composer_chips.retain(|c| c.id != chip_id);
+        if self
+            .attachment_preview
+            .as_ref()
+            .and_then(|t| t.removable_composer_chip_id.as_deref())
+            == Some(chip_id)
+        {
+            self.attachment_preview = None;
+        }
+    }
+
+    pub fn open_attachment_preview(
+        &mut self,
+        chip: ContextChip,
+        removable_composer_chip_id: Option<String>,
+    ) {
+        self.attachment_preview = Some(AttachmentPreviewTarget {
+            chip,
+            removable_composer_chip_id,
+        });
+    }
+
+    pub fn close_attachment_preview(&mut self) {
+        self.attachment_preview = None;
+    }
+
+    fn ensure_prompt_history_seeded(&mut self) {
+        if !self.prompt_history.is_empty() {
+            return;
+        }
+        let Some(tid) = self.active_thread_id.as_ref() else {
+            return;
+        };
+        let Some(items) = self.timelines.get(tid) else {
+            return;
+        };
+        for item in items {
+            if let TimelineItem::UserMessage { text, .. } = item {
+                let trimmed = text.trim();
+                if !trimmed.is_empty()
+                    && self.prompt_history.last().map(String::as_str) != Some(trimmed)
+                {
+                    self.prompt_history.push(trimmed.to_owned());
+                    if self.prompt_history.len() > 50 {
+                        self.prompt_history.remove(0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn has_prompt_history(&self) -> bool {
+        if !self.prompt_history.is_empty() {
+            return true;
+        }
+        self.active_timeline()
+            .iter()
+            .any(|item| matches!(item, TimelineItem::UserMessage { text, .. } if !text.trim().is_empty()))
+    }
+
+    pub fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history_cursor = None;
+        self.prompt_history_draft = None;
+    }
+
+    pub fn prompt_history_prev_with_draft(&mut self, current_input: &str) -> Option<String> {
+        self.ensure_prompt_history_seeded();
+        if self.prompt_history.is_empty() {
+            return None;
+        }
+        let next_idx = match self.prompt_history_cursor {
+            None => {
+                self.prompt_history_draft = Some(current_input.to_owned());
+                self.prompt_history.len() - 1
+            }
+            Some(0) => return None,
+            Some(i) => i - 1,
+        };
+        self.prompt_history_cursor = Some(next_idx);
+        self.prompt_history.get(next_idx).cloned()
+    }
+
+    pub fn prompt_history_prev(&mut self) -> Option<String> {
+        self.ensure_prompt_history_seeded();
+        if self.prompt_history.is_empty() {
+            return None;
+        }
+        let next_idx = match self.prompt_history_cursor {
+            None => self.prompt_history.len() - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.prompt_history_cursor = Some(next_idx);
+        self.prompt_history.get(next_idx).cloned()
+    }
+
+    pub fn prompt_history_next(&mut self) -> Option<String> {
+        let cur = self.prompt_history_cursor?;
+        if cur + 1 >= self.prompt_history.len() {
+            self.prompt_history_cursor = None;
+            return Some(self.prompt_history_draft.take().unwrap_or_default());
+        }
+        let next_idx = cur + 1;
+        self.prompt_history_cursor = Some(next_idx);
+        self.prompt_history.get(next_idx).cloned()
+    }
+}

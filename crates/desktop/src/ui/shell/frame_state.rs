@@ -1,0 +1,508 @@
+//! State reconciliation before constructing the shell's element tree.
+
+use gpui_kit::{Context, Focusable as _, Window, px};
+
+use crate::i18n::{Locale, UiText, t, tr};
+use crate::theme::{
+    ResolvedUiTypography, T3Palette, apply_t3_theme_resolved, apply_typography_to_gpui_theme,
+    rem_size_for_ui_font, resolve_mono_font_family, resolve_ui_typography_live,
+};
+
+use super::DesktopShell;
+
+pub(super) struct PreparedFrame {
+    pub(super) system_is_dark: bool,
+    pub(super) resolved_ui_typography: ResolvedUiTypography,
+    pub(super) palette: T3Palette,
+}
+
+impl DesktopShell {
+    pub(super) fn prepare_frame(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PreparedFrame {
+        let system_is_dark = matches!(
+            window.appearance(),
+            gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+        );
+        let resolved_theme = self
+            .app_state
+            .read(cx)
+            .store
+            .config
+            .theme_mode
+            .resolve(system_is_dark);
+        let (
+            font_size_ui,
+            font_size_code,
+            code_theme_pref,
+            code_font_pref,
+            ui_typography_pref,
+            font_inv_gen,
+            active_locale,
+            need_bottom,
+            restore_y,
+            command_palette_open,
+            command_palette_query_empty,
+            model_open,
+            model_query_empty,
+            ui_font_picker_target,
+            ui_font_query_empty,
+            terminal_open_now,
+            active_terminal_idle,
+            terminal_output_seq,
+            mut terminal_auto_scroll,
+        ) = {
+            let store = &self.app_state.read(cx).store;
+            let term_idle = store
+                .terminals
+                .get(store.active_terminal_idx)
+                .is_some_and(|t| matches!(t.pty_status(), crate::infra::terminal::PtyStatus::Idle));
+            (
+                store.config.clamped_ui_font_size(),
+                store.config.clamped_code_font_size(),
+                store.config.code_theme,
+                store.config.code_font_family.clone(),
+                store.config.ui_typography.clone(),
+                store.font_inventory_generation,
+                store.active_locale(),
+                store.pending_scroll_to_bottom,
+                store.pending_restore_scroll_y,
+                store.command_palette_open,
+                store.command_palette_query.is_empty(),
+                store.model_picker_open,
+                store.model_picker_query.is_empty(),
+                store.ui_font_picker_target,
+                store.ui_font_picker_query.is_empty(),
+                store.terminal_open,
+                term_idle,
+                store.terminal_output_seq,
+                store.terminal_auto_scroll,
+            )
+        };
+        let resolved_mono_font = resolve_mono_font_family(code_font_pref.as_deref(), cx);
+        let resolved_ui_typography = resolve_ui_typography_live(&ui_typography_pref, cx);
+        let ui_typo_key = (ui_typography_pref, font_inv_gen);
+        let theme_changed = self.last_applied_theme != Some(resolved_theme);
+        if theme_changed {
+            self.last_applied_theme = Some(resolved_theme);
+            apply_t3_theme_resolved(resolved_theme, cx);
+        }
+        if theme_changed
+            || self.last_applied_font_size != Some(font_size_ui)
+            || self.last_applied_code_font != Some((font_size_code, resolved_mono_font))
+            || self.last_applied_ui_typography.as_ref() != Some(&ui_typo_key)
+        {
+            self.last_applied_font_size = Some(font_size_ui);
+            self.last_applied_code_font = Some((font_size_code, resolved_mono_font));
+            self.last_applied_ui_typography = Some(ui_typo_key);
+            apply_typography_to_gpui_theme(
+                font_size_ui,
+                font_size_code,
+                resolved_mono_font,
+                &resolved_ui_typography,
+                cx,
+            );
+            window.set_rem_size(rem_size_for_ui_font(font_size_ui));
+        }
+        if need_bottom || restore_y.is_some() {
+            self.app_state.update(cx, |s, _| {
+                s.store.pending_scroll_to_bottom = false;
+                s.store.pending_restore_scroll_y = None;
+            });
+            if need_bottom {
+                self.timeline_scroll.scroll_to_bottom();
+            } else if let Some(y) = restore_y {
+                self.timeline_scroll
+                    .set_offset(gpui_kit::point(px(0.0), px(y)));
+            }
+        }
+        if command_palette_open && !self.last_command_palette_open {
+            if command_palette_query_empty && !self.palette_input.read(cx).value().is_empty() {
+                self.palette_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            self.palette_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else if !command_palette_open
+            && self.last_command_palette_open
+            && (window.focused(cx).is_none()
+                || self
+                    .palette_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
+        {
+            self.focus_handle.focus(window, cx);
+        }
+        self.last_command_palette_open = command_palette_open;
+        if model_open && !self.last_model_picker_open {
+            if model_query_empty && !self.model_search_input.read(cx).value().is_empty() {
+                self.model_search_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            self.model_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        self.last_model_picker_open = model_open;
+        if ui_font_picker_target.is_some()
+            && self.last_ui_font_picker_target != ui_font_picker_target
+        {
+            if ui_font_query_empty && !self.ui_font_search_input.read(cx).value().is_empty() {
+                self.ui_font_search_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            self.ui_font_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        self.last_ui_font_picker_target = ui_font_picker_target;
+        let (summary_qadd_now, sched_seeds, branch_open_now, branch_query_empty, branch_create_now) = {
+            let store = &self.app_state.read(cx).store;
+            let has_seed = store.schedule_draft.seed_title.is_some()
+                || store.schedule_draft.seed_trigger.is_some()
+                || store.schedule_draft.seed_prompt.is_some();
+            (
+                store.summary_expand.quick_add_target,
+                has_seed,
+                store.branch_switcher_open,
+                store.branch_switcher_query.is_empty(),
+                store.branch_create_mode,
+            )
+        };
+        if branch_open_now && !self.last_branch_switcher_open {
+            if branch_query_empty && !self.branch_search_input.read(cx).value().is_empty() {
+                self.branch_search_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            self.branch_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        self.last_branch_switcher_open = branch_open_now;
+        if branch_create_now && !self.last_branch_create_mode {
+            self.new_branch_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.new_branch_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        self.last_branch_create_mode = branch_create_now;
+        if summary_qadd_now != self.last_summary_quick_add {
+            if summary_qadd_now.is_some() {
+                self.summary_quick_add_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.summary_quick_add_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
+            self.last_summary_quick_add = summary_qadd_now;
+        }
+        if sched_seeds {
+            let (st_t, st_tr, st_p) = self.app_state.update(cx, |s, _| {
+                (
+                    s.store.schedule_draft.seed_title.take(),
+                    s.store.schedule_draft.seed_trigger.take(),
+                    s.store.schedule_draft.seed_prompt.take(),
+                )
+            });
+            if let Some(v) = st_t {
+                self.schedule_title_input
+                    .update(cx, |i, cx| i.set_value(v, window, cx));
+            }
+            if let Some(v) = st_tr {
+                self.schedule_trigger_input
+                    .update(cx, |i, cx| i.set_value(v, window, cx));
+            }
+            if let Some(v) = st_p {
+                self.schedule_prompt_input
+                    .update(cx, |i, cx| i.set_value(v, window, cx));
+            }
+        }
+        if self.last_applied_locale != Some(active_locale) {
+            self.last_applied_locale = Some(active_locale);
+            self.apply_locale_placeholders(active_locale, window, cx);
+        }
+        if terminal_open_now {
+            if !self.last_terminal_open || active_terminal_idle {
+                self.app_state.update(cx, |s, cx| {
+                    s.ensure_active_terminal_pty(cx);
+                });
+            }
+            if !self.last_terminal_open {
+                self.terminal_focus.focus(window, cx);
+                self.terminal_scroll_follow_pending = true;
+            }
+            let term_bounds = self.terminal_scroll.bounds();
+            let bw = f32::from(term_bounds.size.width);
+            let bh = f32::from(term_bounds.size.height);
+            if bw > 80.0 && bh > 40.0 {
+                let ui_scale = (font_size_ui / 14.0).clamp(0.85, 1.5);
+                let font_px = (12.0 * ui_scale).clamp(10.0, 22.0);
+                let cell_w = (font_px * 0.605).max(6.0);
+                let row_h = (font_px * 1.42).round().max(15.0);
+                let inner_w = (bw - 28.0).max(80.0);
+                let inner_h = (bh - 16.0).max(32.0);
+                let cols = ((inner_w / cell_w).floor() as usize).clamp(40, 260);
+                let rows = ((inner_h / row_h).floor() as usize).clamp(4, 100);
+                if self.last_terminal_grid_size != Some((cols, rows)) {
+                    self.last_terminal_grid_size = Some((cols, rows));
+                    self.app_state.update(cx, |s, cx| {
+                        s.resize_active_terminal(cols, rows, cx);
+                    });
+                }
+            }
+            let cur_max_y = f32::from(self.terminal_scroll.max_offset().y);
+            let cur_off_y = f32::from(self.terminal_scroll.offset().y);
+            if !self.terminal_scroll_follow_pending
+                && (cur_off_y - self.last_terminal_scroll_y).abs() > 0.5
+            {
+                let at_bottom = crate::infra::terminal::is_scroll_at_bottom(cur_max_y, cur_off_y);
+                if at_bottom != terminal_auto_scroll {
+                    terminal_auto_scroll = at_bottom;
+                    self.app_state.update(cx, |s, _| {
+                        s.store.terminal_auto_scroll = at_bottom;
+                    });
+                }
+            }
+            let output_advanced = terminal_output_seq != self.last_terminal_output_seq;
+            if output_advanced {
+                self.last_terminal_output_seq = terminal_output_seq;
+            }
+            let grew = cur_max_y > self.last_terminal_max_y + 0.5;
+            if terminal_auto_scroll
+                && (output_advanced || self.terminal_scroll_follow_pending || grew)
+            {
+                self.terminal_scroll.scroll_to_bottom();
+                if output_advanced {
+                    self.terminal_scroll_follow_pending = true;
+                    window.refresh();
+                } else {
+                    self.terminal_scroll_follow_pending = false;
+                }
+            } else {
+                self.terminal_scroll_follow_pending = false;
+            }
+            self.last_terminal_scroll_y = f32::from(self.terminal_scroll.offset().y);
+            self.last_terminal_max_y = cur_max_y;
+        } else if self.last_terminal_open && self.terminal_focus.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+            self.terminal_scroll_follow_pending = false;
+        } else {
+            self.terminal_scroll_follow_pending = false;
+        }
+        self.last_terminal_open = terminal_open_now;
+        let palette = T3Palette::for_resolved(resolved_theme)
+            .with_font_size(font_size_ui)
+            .with_code_appearance(code_theme_pref, resolved_mono_font, font_size_code);
+        PreparedFrame {
+            system_is_dark,
+            resolved_ui_typography,
+            palette,
+        }
+    }
+
+    fn apply_locale_placeholders(
+        &self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_search_input.update(cx, |i, cx| {
+            i.set_placeholder(t(locale, UiText::SidebarSearchPlaceholder), window, cx);
+        });
+        self.settings_search_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Search settings...", "搜索设置…"), window, cx);
+        });
+        self.composer_input.update(cx, |i, cx| {
+            i.set_placeholder(t(locale, UiText::ComposerPlaceholder), window, cx);
+        });
+        self.palette_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Search QioQio", "搜索 QioQio"), window, cx);
+        });
+        self.commit_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "feat(desktop): add QioQio GPUI workspace",
+                    "提交说明（例如：feat(desktop): 完善功能）",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.add_provider_key_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "API key (stored in OS Keychain; optional for Ollama)",
+                    "API Key（存入系统密钥库；Ollama 本地服务可选）",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.provider_test_model_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Model ID for ping/pong test (e.g. glm-4.7, gpt-4o-mini)",
+                    "用于 Ping 测试的模型 ID（如 glm-4.7、gpt-4o-mini）",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.provider_key_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Paste API key (stored in OS Keychain)",
+                    "粘贴 API Key（安全存入本机密钥库）",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.provider_search_input.update(cx, |i, cx| {
+            i.set_placeholder(t(locale, UiText::ProvidersSearchPlaceholder), window, cx);
+        });
+        self.oauth_code_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Paste callback URL (http://localhost:1455/...) or code#state",
+                    "粘贴回调链接 (http://localhost:1455/...) 或授权码 code#state",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.remote_ws_url_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "ws://127.0.0.1:9090 or wss://host/ws",
+                    "ws://127.0.0.1:9090 或 wss://host/ws",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.remote_ws_token_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Session token (memory-only)",
+                    "会话令牌（仅保留在内存中）",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.blackboard_note_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "key=value (append Blackboard note)",
+                    "key=value（追加黑板记录）",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.model_search_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Search models...", "搜索模型…"), window, cx);
+        });
+        self.branch_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Search branches or worktrees...",
+                    "搜索分支或工作树…",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.new_branch_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(locale, "e.g. feat/new-branch", "例如：feat/new-branch"),
+                window,
+                cx,
+            );
+        });
+        self.ui_font_search_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Search fonts...", "搜索字体…"), window, cx);
+        });
+        self.modules_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(locale, "Filter M01–M13...", "搜索模块 M01–M13…"),
+                window,
+                cx,
+            );
+        });
+        self.file_tree_search_input.update(cx, |i, cx| {
+            i.set_placeholder(t(locale, UiText::FileTreeSearchPlaceholder), window, cx);
+        });
+        self.diff_filter_input.update(cx, |i, cx| {
+            i.set_placeholder(t(locale, UiText::DiffFilterPlaceholder), window, cx);
+        });
+        self.trace_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Search call trace content...",
+                    "搜索调用轨迹内容...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.summary_quick_add_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(locale, "Add item and press Enter...", "输入内容并回车添加…"),
+                window,
+                cx,
+            );
+        });
+        self.schedule_title_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(locale, "e.g. Nightly test sweep", "例如：每日测试巡检"),
+                window,
+                cx,
+            );
+        });
+        self.schedule_trigger_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "e.g. 30m or 0 9 * * 1-5",
+                    "例如：30m 或 0 9 * * 1-5",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.schedule_prompt_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Prompt to run when schedule triggers...",
+                    "定时触发时发送给 Agent 的指令…",
+                ),
+                window,
+                cx,
+            );
+        });
+    }
+}

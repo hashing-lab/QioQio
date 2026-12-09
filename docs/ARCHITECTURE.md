@@ -147,3 +147,17 @@ External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with au
   - `crates/cli/tests/e2e_v060_integration.rs` (pre-existing baseline suite failure)
   - Legacy pre-`a085b06` embedded-history `UserInput` records (preserved verbatim on resume)
   - Gateway / Daemon large-file modularization governance
+
+## 9. Desktop and Gateway Implementation Map
+
+The public entry points stay stable. Add code beside the responsibility it extends rather than growing a facade.
+
+| Area | Implementation |
+| --- | --- |
+| Desktop window | `crates/desktop/src/ui/shell/` separates the frame, input wiring, window actions, dock and overlays. |
+| Composer and handoff | `crates/desktop/src/state/app_state/composer_and_handoff/` separates drafts, model routing, submission, handoff, compaction and runtime updates. |
+| Desktop HTTP | `crates/desktop/src/infra/http_client/` separates gateway data, provider operations and protocol-specific probes. |
+| Desktop SQLite | `crates/desktop/src/infra/db/` separates ordered migrations, atomic workspace persistence and planning records. |
+| Gateway contract | `gateway/crates/qioqio-contract/src/api/` groups wire types by domain; callers still import them through `qioqio_contract::api`. |
+
+Run `python3 scripts/audit_code_size.py` before adding to an oversized module. The report is advisory; choose boundaries that can be named by responsibility and tested independently.

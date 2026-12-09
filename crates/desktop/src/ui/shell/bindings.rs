@@ -1,0 +1,423 @@
+//! Workspace keyboard shortcuts and shell-wide action dispatch.
+
+use gpui_kit::{
+    App, Context, Div, Focusable as _, InteractiveElement as _, KeyBinding, KeyDownEvent,
+};
+
+use crate::domain::RightDockTab;
+use crate::state::{AppState, PrimaryMode};
+use crate::ui::command_palette::{
+    activate_selected_quick_search_item, move_quick_search_selection, prompt_open_local_folder,
+};
+
+use super::consistency_banner::is_runtime_consistency_modal_open;
+use super::modals::set_textarea_and_focus_end;
+use super::{
+    CloseOverlays, CloseWindow, CycleWorkModeAction, DesktopShell, FindInView, MinimizeWindow,
+    NavigatePageBack, NewThread, OpenFolderAction, OpenSettings, QuitApp, ToggleCommandPalette,
+    ToggleDevPanel, ToggleDiffPanel, ToggleSidebar, ToggleSummaryPanel, ToggleTerminalDrawer,
+    ZoomWindow,
+};
+#[cfg(target_os = "macos")]
+use super::{HideApp, HideOthers};
+
+pub fn global_key_bindings() -> Vec<KeyBinding> {
+    #[cfg(target_os = "macos")]
+    let (b, d, shift_s, j, shift_d, k, o, comma, n) = (
+        "cmd-b",
+        "cmd-d",
+        "cmd-shift-s",
+        "cmd-j",
+        "cmd-shift-d",
+        "cmd-k",
+        "cmd-o",
+        "cmd-,",
+        "cmd-n",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (b, d, shift_s, j, shift_d, k, o, comma, n) = (
+        "ctrl-b",
+        "ctrl-d",
+        "ctrl-shift-s",
+        "ctrl-j",
+        "ctrl-shift-d",
+        "ctrl-k",
+        "ctrl-o",
+        "ctrl-,",
+        "ctrl-n",
+    );
+
+    let mut bindings = vec![
+        KeyBinding::new(b, ToggleSidebar, None),
+        KeyBinding::new(d, ToggleDiffPanel, None),
+        KeyBinding::new(shift_s, ToggleSummaryPanel, None),
+        KeyBinding::new(j, ToggleTerminalDrawer, None),
+        KeyBinding::new(shift_d, ToggleDevPanel, None),
+        KeyBinding::new(k, ToggleCommandPalette, None),
+        KeyBinding::new(o, OpenFolderAction, None),
+        KeyBinding::new(comma, OpenSettings, None),
+        KeyBinding::new(n, NewThread, None),
+        KeyBinding::new("shift-tab", CycleWorkModeAction, None),
+        KeyBinding::new("escape", CloseOverlays, Some("DesktopShell")),
+        KeyBinding::new("alt-left", NavigatePageBack, None),
+    ];
+
+    #[cfg(target_os = "macos")]
+    {
+        bindings.push(KeyBinding::new("cmd-f", FindInView, None));
+        bindings.push(KeyBinding::new("cmd-[", NavigatePageBack, None));
+        bindings.push(KeyBinding::new("cmd-q", QuitApp, None));
+        bindings.push(KeyBinding::new("cmd-h", HideApp, None));
+        bindings.push(KeyBinding::new("cmd-alt-h", HideOthers, None));
+        bindings.push(KeyBinding::new("cmd-w", CloseWindow, None));
+        bindings.push(KeyBinding::new("cmd-m", MinimizeWindow, None));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bindings.push(KeyBinding::new("ctrl-f", FindInView, None));
+        bindings.push(KeyBinding::new("ctrl-q", QuitApp, None));
+        bindings.push(KeyBinding::new("ctrl-w", CloseWindow, None));
+    }
+
+    bindings
+}
+
+pub fn bind_global_keys(cx: &mut App) {
+    cx.bind_keys(global_key_bindings());
+}
+
+pub(super) fn with_shell_actions(
+    shell: Div,
+    diff_review_expanded: bool,
+    cx: &mut Context<DesktopShell>,
+) -> Div {
+    shell
+        .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.store.sidebar_open = !s.store.sidebar_open;
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleDiffPanel, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.store.toggle_right_dock(RightDockTab::Diff);
+                if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::Diff {
+                    s.refresh_live_git_diff(cx);
+                }
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSummaryPanel, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.store.toggle_summary_panel_visibility();
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleTerminalDrawer, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.store.toggle_terminal_drawer();
+                if s.store.terminal_open {
+                    s.ensure_active_terminal_pty(cx);
+                }
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleDevPanel, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.store.dev_mock_mode = true;
+                s.store.toggle_right_dock(RightDockTab::DevPanel);
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleCommandPalette, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                if s.store.command_palette_open {
+                    s.store.close_quick_search();
+                } else {
+                    s.store.open_quick_search();
+                }
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &OpenFolderAction, _, cx| {
+            let locale = this.app_state.read(cx).store.active_locale();
+            prompt_open_local_folder(&this.app_state, locale, cx);
+        }))
+        .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+            let scroll_y = f32::from(this.timeline_scroll.offset().y);
+            this.app_state.update(cx, |s, cx| {
+                s.store
+                    .navigate_to_mode(PrimaryMode::Settings, scroll_y, false);
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &NavigatePageBack, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                if s.store.navigate_page_back().is_some() {
+                    cx.notify();
+                }
+            });
+        }))
+        .on_action(cx.listener(|this, _: &FindInView, window, cx| {
+            if this.app_state.read(cx).store.primary_mode == PrimaryMode::CallTrace {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.open_call_trace_search();
+                    cx.notify();
+                });
+                this.trace_search_input
+                    .update(cx, |i, cx| i.focus(window, cx));
+            }
+        }))
+        .on_action(cx.listener(|this, _: &NewThread, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.create_thread(None, None);
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(|this, _: &CycleWorkModeAction, _, cx| {
+            this.app_state.update(cx, |s, cx| {
+                s.store.cycle_work_mode();
+                cx.notify();
+            });
+        }))
+        .on_action(cx.listener(move |this, _: &CloseOverlays, window, cx| {
+            if this.app_state.read(cx).store.active_context_menu.is_some() {
+                crate::ui::context_menu::dismiss_context_menu(&this.app_state, window, cx);
+                return;
+            }
+            let (was_ctx_open, had_overlay) = {
+                let store = &this.app_state.read(cx).store;
+                let had = store.command_palette_open
+                    || store.settings_open
+                    || store.approvals_drawer_open
+                    || store.git_modal_open
+                    || store.schedule_modal_open
+                    || store.summary_expand.narrow_overlay_expanded
+                    || store.summary_expand.quick_add_target.is_some()
+                    || store.onboarding_open
+                    || store.model_picker_open
+                    || store.branch_switcher_open
+                    || store.project_switcher_open
+                    || store.env_switcher_open
+                    || store.ui_font_picker_target.is_some()
+                    || store.context_popover_open
+                    || store.add_provider_open
+                    || store.editing_provider_id.is_some()
+                    || store.credential_scan_modal_open
+                    || store.delete_confirm_modal.is_some()
+                    || store.attachment_preview.is_some()
+                    || store.modules_popup_target.is_some()
+                    || store.modules_active_popover.is_some()
+                    || store.pending_agent_switch.is_some()
+                    || store.pending_undo_confirm.is_some()
+                    || store.composer_popup.is_some()
+                    || (!store.runtime_consistency_repairing
+                        && is_runtime_consistency_modal_open(store));
+                (store.context_popover_open, had)
+            };
+            if !had_overlay {
+                if diff_review_expanded {
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.diff_review_expanded = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+                if this.app_state.read(cx).store.primary_mode == PrimaryMode::CallTrace {
+                    let (disp_open, search_open) = this
+                        .app_state
+                        .read(cx)
+                        .store
+                        .trace_inspector
+                        .as_ref()
+                        .map(|t| (t.display_popover_open, t.search_open))
+                        .unwrap_or((false, false));
+                    if disp_open {
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.toggle_call_trace_display_popover();
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    if search_open {
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.close_call_trace_search(false);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.close_call_trace();
+                        cx.notify();
+                    });
+                    return;
+                }
+                cx.propagate();
+                return;
+            }
+            this.app_state.update(cx, |s, cx| {
+                s.store.command_palette_open = false;
+                s.store.settings_open = false;
+                s.store.approvals_drawer_open = false;
+                s.store.git_modal_open = false;
+                s.store.close_schedule_modal();
+                s.store.summary_expand.narrow_overlay_expanded = false;
+                s.store.summary_expand.quick_add_target = None;
+                s.store.onboarding_open = false;
+                s.store.model_picker_open = false;
+                s.store.branch_switcher_open = false;
+                s.store.branch_create_mode = false;
+                s.store.branch_switcher_query.clear();
+                s.store.project_switcher_open = false;
+                s.store.env_switcher_open = false;
+                s.store.ui_font_picker_target = None;
+                s.store.ui_font_picker_focus_index = None;
+                s.store.context_popover_open = false;
+                s.store.add_provider_open = false;
+                s.store.editing_provider_id = None;
+                s.store.credential_scan_modal_open = false;
+                s.store.delete_confirm_modal = None;
+                s.store.attachment_preview = None;
+                s.store.modules_popup_target = None;
+                s.store.modules_active_popover = None;
+                s.store.pending_agent_switch = None;
+                s.store.pending_undo_confirm = None;
+                s.store.dismiss_composer_popup();
+                if !s.store.runtime_consistency_repairing
+                    && is_runtime_consistency_modal_open(&s.store)
+                {
+                    s.dismiss_runtime_consistency_banner(cx);
+                }
+                cx.notify();
+            });
+            if was_ctx_open {
+                this.composer_input.update(cx, |ta, cx| {
+                    ta.focus_handle(cx).focus(window, cx);
+                });
+            } else if window.focused(cx).is_none() {
+                this.focus_handle.focus(window, cx);
+            }
+        }))
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if this.app_state.read(cx).store.active_context_menu.is_some() {
+                let mods = event.keystroke.modifiers;
+                let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        crate::ui::context_menu::dismiss_context_menu(&this.app_state, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "up" if unmodified => {
+                        crate::ui::context_menu::move_context_menu_selection(
+                            &this.app_state,
+                            -1,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "down" if unmodified => {
+                        crate::ui::context_menu::move_context_menu_selection(
+                            &this.app_state,
+                            1,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "right" if unmodified => {
+                        if crate::ui::context_menu::open_selected_context_submenu(
+                            &this.app_state,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    "left" if unmodified => {
+                        if crate::ui::context_menu::close_context_submenu(&this.app_state, cx) {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    "enter" if unmodified => {
+                        if crate::ui::context_menu::activate_selected_context_menu_item(
+                            &this.app_state,
+                            window,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if this.app_state.read(cx).store.command_palette_open {
+                let mods = event.keystroke.modifiers;
+                let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.close_quick_search();
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "up" if unmodified => {
+                        move_quick_search_selection(&this.app_state, -1, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "down" if unmodified => {
+                        move_quick_search_selection(&this.app_state, 1, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "enter" if unmodified => {
+                        if activate_selected_quick_search_item(&this.app_state, cx) {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if this.app_state.read(cx).store.pending_undo_confirm.is_none() {
+                return;
+            }
+            let mods = event.keystroke.modifiers;
+            if event.keystroke.key == "enter"
+                && !mods.control
+                && !mods.platform
+                && !mods.alt
+                && !mods.shift
+            {
+                let reverted = this.app_state.update(cx, AppState::confirm_pending_undo);
+                if let Some(rev) = reverted {
+                    this.composer_input.update(cx, |inp, cx| {
+                        set_textarea_and_focus_end(inp, rev.text, window, cx);
+                    });
+                }
+                cx.stop_propagation();
+            } else if event.keystroke.key == "escape" {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.cancel_pending_undo();
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+        }))
+        .on_action(|_: &CloseWindow, window, _| {
+            window.remove_window();
+        })
+        .on_action(|_: &MinimizeWindow, window, _| {
+            window.minimize_window();
+        })
+        .on_action(|_: &ZoomWindow, window, _| {
+            window.zoom_window();
+        })
+}

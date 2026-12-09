@@ -1,0 +1,260 @@
+//! Schema initialization and ordered migrations for the desktop database.
+
+use anyhow::{Context, Result};
+use rusqlite::params;
+
+use super::DesktopDb;
+
+const SCHEMA_VERSION: i32 = 11;
+pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
+
+impl DesktopDb {
+    pub(super) fn configure_and_migrate(&self, enable_wal: bool) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        if enable_wal {
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+        }
+        let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if version < 1 {
+            conn.execute_batch(MIGRATION_0001)
+                .context("failed applying 0001_init.sql migration")?;
+            Self::record_audit(&conn, "MIGRATE", "Applied 0001_init.sql (schema v1)");
+        }
+        if version < SCHEMA_VERSION {
+            let mut has_agent_col = false;
+            let mut has_activity_col = false;
+            let mut has_created_at_col = false;
+            let mut has_pinned_at_col = false;
+            let mut has_archived_col = false;
+            let mut has_archived_at_col = false;
+            let mut has_last_input_col = false;
+            let mut has_last_turn_input_col = false;
+            let mut has_active_est_col = false;
+            let mut has_pending_compact_req_col = false;
+            let mut has_thread_modules_col = false;
+            let mut has_project_modules_col = false;
+            {
+                let mut stmt = conn.prepare("PRAGMA table_info(projects);")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(1)?;
+                    if name == "module_overrides_json" {
+                        has_project_modules_col = true;
+                    }
+                }
+            }
+            {
+                let mut stmt = conn.prepare("PRAGMA table_info(threads);")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(1)?;
+                    match name.as_str() {
+                        "agent_backend_json" => has_agent_col = true,
+                        "last_activity_ms" => has_activity_col = true,
+                        "created_at_ms" => has_created_at_col = true,
+                        "pinned_at_ms" => has_pinned_at_col = true,
+                        "archived" => has_archived_col = true,
+                        "archived_at_ms" => has_archived_at_col = true,
+                        "last_input_tokens" => has_last_input_col = true,
+                        "last_turn_input_tokens" => has_last_turn_input_col = true,
+                        "active_context_tokens_est" => has_active_est_col = true,
+                        "pending_compaction_request_id" => has_pending_compact_req_col = true,
+                        "module_overrides_json" => has_thread_modules_col = true,
+                        _ => {}
+                    }
+                }
+            }
+            if !has_project_modules_col {
+                conn.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
+                )
+                .context("failed adding module_overrides_json column to projects")?;
+            }
+            if !has_agent_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN agent_backend_json TEXT NOT NULL DEFAULT '\"Native\"';",
+                )
+                .context("failed adding agent_backend_json column to threads")?;
+            }
+            if !has_activity_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding last_activity_ms column to threads")?;
+            }
+            if !has_created_at_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0;
+                     UPDATE threads SET created_at_ms = last_activity_ms WHERE created_at_ms = 0 AND last_activity_ms > 0;",
+                )
+                .context("failed adding created_at_ms column to threads")?;
+            }
+            if !has_archived_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding archived column to threads")?;
+            }
+            if !has_archived_at_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN archived_at_ms INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding archived_at_ms column to threads")?;
+            }
+            if !has_pinned_at_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN pinned_at_ms INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding pinned_at_ms column to threads")?;
+            }
+            if !has_last_input_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN last_input_tokens INTEGER;",
+                )
+                .context("failed adding last_input_tokens column to threads")?;
+            }
+            if !has_last_turn_input_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN last_turn_input_tokens INTEGER;",
+                )
+                .context("failed adding last_turn_input_tokens column to threads")?;
+            }
+            if !has_active_est_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN active_context_tokens_est INTEGER;",
+                )
+                .context("failed adding active_context_tokens_est column to threads")?;
+            }
+            if !has_pending_compact_req_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN pending_compaction_request_id TEXT;",
+                )
+                .context("failed adding pending_compaction_request_id column to threads")?;
+            }
+            if !has_thread_modules_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
+                )
+                .context("failed adding module_overrides_json column to threads")?;
+            }
+            // Legacy v1..v5 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
+            // and hardcoded `context_limit_tokens = 200_000`.
+            // - Clear unverified usage/window placeholders when no runtime telemetry exists.
+            // - Also clear legacy hardcoded `200_000` window placeholders on unlisted models even
+            //   when partial telemetry already exists, while preserving verified catalog windows,
+            //   non-placeholder windows, real usage counters, and every `timeline_items` row.
+            if version > 0 && version < 6 {
+                conn.execute_batch(
+                    "UPDATE threads
+                     SET context_used_tokens = 0, context_limit_tokens = 0
+                     WHERE last_input_tokens IS NULL AND active_context_tokens_est IS NULL;",
+                )
+                .context("failed clearing unverified legacy context placeholders during v6 migration")?;
+
+                let stale_rows: Vec<(String, String)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, model_id FROM threads WHERE context_limit_tokens = 200000",
+                    )?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                let catalog = crate::domain::catalog_models();
+                for (tid, model_id) in stale_rows {
+                    let catalog_limit = catalog
+                        .iter()
+                        .find(|m| m.id == model_id)
+                        .map(|m| m.context_limit);
+                    match catalog_limit {
+                        Some(200_000) => {}
+                        Some(verified_limit) => {
+                            conn.execute(
+                                "UPDATE threads SET context_limit_tokens = ?1 WHERE id = ?2",
+                                params![verified_limit as i64, tid],
+                            )?;
+                        }
+                        None => {
+                            conn.execute(
+                                "UPDATE threads SET context_limit_tokens = 0 WHERE id = ?1",
+                                params![tid],
+                            )?;
+                        }
+                    }
+                }
+            }
+            if version > 0 && version < 7 {
+                conn.execute_batch(
+                    r#"UPDATE projects
+                       SET name = 'qioqio-control-plane'
+                       WHERE name = 't3-control-plane';
+                       UPDATE projects
+                       SET root_path = replace(root_path, 't3-control-plane', 'qioqio-control-plane')
+                       WHERE root_path LIKE '%t3-control-plane%';
+                       UPDATE threads
+                       SET title = 'Build GPUI desktop workspace'
+                       WHERE title = 'Build GPUI desktop crate matching T3 Code UI';
+                       UPDATE threads
+                       SET workspace_strategy_json = replace(workspace_strategy_json, '"t3code/', '"qioqio/')
+                       WHERE workspace_strategy_json LIKE '%"t3code/%';
+                       UPDATE timeline_items
+                       SET payload_json = replace(replace(payload_json, 'refs/t3/checkpoints/', 'refs/qioqio/checkpoints/'), 't3code/<slug>', 'qioqio/<slug>')
+                       WHERE payload_json LIKE '%refs/t3/checkpoints/%' OR payload_json LIKE '%t3code/<slug>%';"#,
+                )
+                .context("failed migrating legacy t3 seed strings during v7 migration")?;
+            }
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS thread_tasks (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    status_json TEXT NOT NULL,
+                    source_json TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_thread_tasks_thread_pos
+                    ON thread_tasks(thread_id, position);
+
+                CREATE TABLE IF NOT EXISTS thread_milestones (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    status_json TEXT NOT NULL,
+                    source_json TEXT NOT NULL,
+                    checkpoint_git_ref TEXT,
+                    reached_at_ms INTEGER,
+                    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_thread_milestones_thread_pos
+                    ON thread_milestones(thread_id, position);
+
+                CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '',
+                    thread_id TEXT,
+                    payload_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_project
+                    ON scheduled_tasks(project_id);
+                CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_thread
+                    ON scheduled_tasks(thread_id);
+                "#,
+            )
+            .context("failed applying v11 summary & schedule tables migration")?;
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            Self::record_audit(
+                &conn,
+                "MIGRATE",
+                "Migrated schema to v11 (thread_tasks, thread_milestones, scheduled_tasks)",
+            );
+        }
+        Ok(())
+    }
+}

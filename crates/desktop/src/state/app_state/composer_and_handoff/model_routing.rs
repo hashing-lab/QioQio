@@ -1,0 +1,469 @@
+//! Native and ACP routing plus model context-window metadata.
+
+use super::super::*;
+
+impl DesktopStore {
+    /// Resolves `(--provider, --model)` and optional `qioqiod` `/v1` proxy env overrides for a
+    /// Native (`QioQio`) `qioqio-harness` turn.
+    ///
+    /// When `qioqiod` is connected with a valid loopback control token and holds ready Keychain
+    /// providers or OAuth subscriptions (and no explicit direct API key override was injected via
+    /// `live_turn_env_overrides`), routes `qioqio-harness` through `qioqiod`'s CLIProxyAPI-style
+    /// `/v1/messages` (for Anthropic-protocol providers / `claude_oauth`) or `/v1/chat/completions`
+    /// (for OpenAI-compat providers / Codex OAuth subscriptions). Raw provider secrets never leave
+    /// `qioqiod`.
+    #[must_use]
+    pub fn resolve_native_harness_route(&self, raw_model_id: &str) -> NativeHarnessRoute {
+        let has_explicit_direct_key = self.live_turn_env_overrides.iter().any(|(k, v)| {
+            !v.trim().is_empty()
+                && matches!(
+                    k.as_str(),
+                    "OPENROUTER_API_KEY"
+                        | "OPENAI_API_KEY"
+                        | "ANTHROPIC_API_KEY"
+                        | "ANTHROPIC_AUTH_TOKEN"
+                        | "DEEPSEEK_API_KEY"
+                        | "GEMINI_API_KEY"
+                        | "ZHIPU_API_KEY"
+                )
+        });
+        if has_explicit_direct_key {
+            let (provider, model_id) = self.resolve_native_provider_and_model(raw_model_id);
+            return NativeHarnessRoute {
+                provider,
+                model_id,
+                extra_env: Vec::new(),
+            };
+        }
+
+        if let Some(gw) = self.http_client.gateway_config()
+            && let Some(token) = gw
+                .bearer_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        {
+            let base = gw.base_url.trim().trim_end_matches('/').to_owned();
+            let token_owned = token.to_owned();
+
+            let is_ready_provider = |p: &GatewayProviderSummary| {
+                p.enabled
+                    && !p.health.eq_ignore_ascii_case("down")
+                    && (p.key_stored || p.is_local())
+            };
+            let is_ready_subscription = |s: &qioqio_contract::api::SubscriptionAccount| {
+                s.enabled
+                    && s.token_stored
+                    && matches!(
+                        s.auth_status,
+                        qioqio_contract::api::SubscriptionAuthStatus::Active
+                            | qioqio_contract::api::SubscriptionAuthStatus::Expiring
+                            | qioqio_contract::api::SubscriptionAuthStatus::Expired
+                    )
+            };
+
+            let route_anthropic = |model: String| NativeHarnessRoute {
+                provider: Some("anthropic".to_owned()),
+                model_id: Some(model),
+                extra_env: vec![
+                    ("ANTHROPIC_BASE_URL".to_owned(), base.clone()),
+                    ("ANTHROPIC_API_KEY".to_owned(), token_owned.clone()),
+                ],
+            };
+            let route_openai = |model: String| NativeHarnessRoute {
+                provider: Some("openai".to_owned()),
+                model_id: Some(model),
+                extra_env: vec![
+                    ("OPENAI_BASE_URL".to_owned(), format!("{base}/v1")),
+                    ("OPENAI_API_KEY".to_owned(), token_owned.clone()),
+                ],
+            };
+            let route_for_provider = |p: &GatewayProviderSummary, model: String| {
+                if p.protocol.eq_ignore_ascii_case("anthropic") {
+                    route_anthropic(model)
+                } else {
+                    route_openai(model)
+                }
+            };
+            let route_for_subscription =
+                |s: &qioqio_contract::api::SubscriptionAccount, model: String| {
+                    if s.adapter_id == "claude_oauth" {
+                        route_anthropic(model)
+                    } else {
+                        route_openai(model)
+                    }
+                };
+
+            let has_ready_gw = self.live_providers.iter().any(is_ready_provider)
+                || self.live_subscriptions.iter().any(is_ready_subscription);
+
+            if has_ready_gw {
+                // 1. Exact model match in Gateway catalog -> ready provider
+                if let Some(cat) = self.live_model_catalog.iter().find(|m| m.id == raw_model_id) {
+                    for pid in &cat.providers {
+                        if let Some(ready) = self
+                            .live_providers
+                            .iter()
+                            .find(|p| p.id == *pid && is_ready_provider(p))
+                        {
+                            return route_for_provider(ready, raw_model_id.to_owned());
+                        }
+                    }
+                }
+
+                // 2. Exact model match in ready Gateway provider's discovered_models
+                if let Some(ready) = self.live_providers.iter().find(|p| {
+                    is_ready_provider(p)
+                        && p.discovered_models
+                            .as_ref()
+                            .is_some_and(|ms| ms.iter().any(|m| m == raw_model_id))
+                }) {
+                    return route_for_provider(ready, raw_model_id.to_owned());
+                }
+
+                // 3. Exact model match in active Gateway OAuth subscription
+                if let Some(sub) = self.live_subscriptions.iter().find(|s| {
+                    is_ready_subscription(s)
+                        && (s.available_models.iter().any(|m| m == raw_model_id)
+                            || s.discovered_models
+                                .iter()
+                                .any(|m| m.available && m.id == raw_model_id))
+                }) {
+                    return route_for_subscription(sub, raw_model_id.to_owned());
+                }
+
+                let m_low = raw_model_id.trim().to_ascii_lowercase();
+                let looks_claude = m_low.contains("claude")
+                    || m_low.contains("sonnet")
+                    || m_low.contains("opus")
+                    || m_low.contains("haiku");
+                let looks_codex = m_low.contains("gpt")
+                    || m_low.contains("codex")
+                    || m_low.starts_with("o1")
+                    || m_low.starts_with("o3")
+                    || m_low.starts_with("o4");
+                let is_untouched_default = raw_model_id == self.config.default_model_id
+                    && raw_model_id == "claude-sonnet-4-5";
+
+                // 4. Family match against ready subscriptions & providers
+                if looks_claude {
+                    if let Some(sub) = self
+                        .live_subscriptions
+                        .iter()
+                        .find(|s| is_ready_subscription(s) && s.adapter_id == "claude_oauth")
+                    {
+                        return route_for_subscription(sub, raw_model_id.to_owned());
+                    }
+                    if let Some(ready) = self.live_providers.iter().find(|p| {
+                        is_ready_provider(p)
+                            && (p.protocol.eq_ignore_ascii_case("anthropic")
+                                || p.id.to_ascii_lowercase().contains("anthropic")
+                                || p.id.to_ascii_lowercase().contains("claude"))
+                    }) {
+                        return route_for_provider(ready, raw_model_id.to_owned());
+                    }
+                }
+                if looks_codex {
+                    if let Some(sub) = self.live_subscriptions.iter().find(|s| {
+                        is_ready_subscription(s)
+                            && matches!(
+                                s.adapter_id.as_str(),
+                                "openai_chatgpt" | "openai_siwc" | "copilot"
+                            )
+                    }) {
+                        return route_for_subscription(sub, raw_model_id.to_owned());
+                    }
+                    if let Some(ready) = self.live_providers.iter().find(|p| {
+                        is_ready_provider(p)
+                            && (p.id.to_ascii_lowercase().contains("openai")
+                                || p.display_name().to_ascii_lowercase().contains("openai"))
+                    }) {
+                        return route_for_provider(ready, raw_model_id.to_owned());
+                    }
+                }
+
+                // 5. Fallback to any ready Gateway provider or subscription
+                if is_untouched_default {
+                    if let Some(ready) = self.live_providers.iter().find(|p| is_ready_provider(p)) {
+                        let model = ready
+                            .discovered_models
+                            .as_ref()
+                            .and_then(|ms| ms.first().cloned())
+                            .unwrap_or_else(|| raw_model_id.to_owned());
+                        return route_for_provider(ready, model);
+                    }
+                    if let Some(sub) = self
+                        .live_subscriptions
+                        .iter()
+                        .find(|s| is_ready_subscription(s))
+                    {
+                        let model = sub
+                            .available_models
+                            .first()
+                            .cloned()
+                            .or_else(|| {
+                                sub.discovered_models
+                                    .iter()
+                                    .find(|m| m.available)
+                                    .map(|m| m.id.clone())
+                            })
+                            .unwrap_or_else(|| raw_model_id.to_owned());
+                        return route_for_subscription(sub, model);
+                    }
+                }
+
+                if let Some(ready) = self.live_providers.iter().find(|p| is_ready_provider(p)) {
+                    return route_for_provider(ready, raw_model_id.to_owned());
+                }
+                if let Some(sub) = self
+                    .live_subscriptions
+                    .iter()
+                    .find(|s| is_ready_subscription(s))
+                {
+                    return route_for_subscription(sub, raw_model_id.to_owned());
+                }
+            }
+        }
+
+        let (provider, model_id) = self.resolve_native_provider_and_model(raw_model_id);
+        NativeHarnessRoute {
+            provider,
+            model_id,
+            extra_env: Vec::new(),
+        }
+    }
+
+    /// Resolves `--model` and optional `qioqiod` `/v1` proxy env overrides for an ACP backend turn.
+    ///
+    /// - `AcpAntigravity`: strictly official `agy acp` only — NEVER injects proxy env vars.
+    /// - If `raw_model_id` is natively owned by `backend`'s own live ACP model list: uses direct
+    ///   native ACP with zero proxy overrides.
+    /// - Otherwise, if `raw_model_id` belongs to the unified `qioqiod` Gateway pool and `qioqiod`
+    ///   is connected with a valid loopback token: routes `Claude Code`, `Codex`, `Pi`, or `ZCode`
+    ///   through `qioqiod`'s `/v1` bidirectional proxy so any agent can run any non-Antigravity model.
+    #[must_use]
+    pub fn resolve_acp_harness_route(
+        &self,
+        backend: AgentBackend,
+        raw_model_id: &str,
+    ) -> AcpHarnessRoute {
+        let clean = raw_model_id.trim();
+        let own_dynamic = self.dynamic_acp_models_for_backend(backend);
+        if !clean.is_empty() && own_dynamic.iter().any(|c| c.value == clean) {
+            return AcpHarnessRoute {
+                model_id: Some(clean.to_owned()),
+                extra_env: Vec::new(),
+            };
+        }
+
+        // Hard anti-abuse redline (AGENTS.md): Antigravity MUST NEVER use reverse-proxy routing.
+        if backend == AgentBackend::AcpAntigravity
+            || clean.is_empty()
+            || crate::infra::env_check::is_forbidden_abuse_provider_id(clean)
+        {
+            return AcpHarnessRoute::default();
+        }
+
+        if self.has_gateway_pool_model(clean)
+            && let Some(gw) = self.http_client.gateway_config()
+            && let Some(token) = gw
+                .bearer_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        {
+            let base = gw.base_url.trim().trim_end_matches('/').to_owned();
+            let v1_base = format!("{base}/v1");
+            let tok = token.to_owned();
+            match backend {
+                AgentBackend::AcpClaudeCode => {
+                    return AcpHarnessRoute {
+                        model_id: Some(clean.to_owned()),
+                        extra_env: vec![
+                            ("ANTHROPIC_BASE_URL".to_owned(), base),
+                            ("ANTHROPIC_AUTH_TOKEN".to_owned(), tok.clone()),
+                            ("ANTHROPIC_API_KEY".to_owned(), tok),
+                            ("ANTHROPIC_MODEL".to_owned(), clean.to_owned()),
+                            ("ANTHROPIC_DEFAULT_SONNET_MODEL".to_owned(), clean.to_owned()),
+                            ("ANTHROPIC_DEFAULT_OPUS_MODEL".to_owned(), clean.to_owned()),
+                            ("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_owned(), clean.to_owned()),
+                        ],
+                    };
+                }
+                AgentBackend::AcpCodex => {
+                    return AcpHarnessRoute {
+                        model_id: Some(clean.to_owned()),
+                        extra_env: vec![
+                            ("OPENAI_BASE_URL".to_owned(), v1_base),
+                            ("OPENAI_API_KEY".to_owned(), tok),
+                        ],
+                    };
+                }
+                AgentBackend::AcpPi => {
+                    return AcpHarnessRoute {
+                        model_id: Some(format!("qioqio-gateway/{clean}")),
+                        extra_env: vec![
+                            ("QIOQIO_ACP_GATEWAY_BASE_URL".to_owned(), v1_base),
+                            ("QIOQIO_ACP_GATEWAY_TOKEN".to_owned(), tok),
+                            ("QIOQIO_ACP_GATEWAY_MODEL".to_owned(), clean.to_owned()),
+                        ],
+                    };
+                }
+                AgentBackend::AcpZcode => {
+                    return AcpHarnessRoute {
+                        model_id: Some(clean.to_owned()),
+                        extra_env: vec![
+                            ("OPENAI_BASE_URL".to_owned(), v1_base.clone()),
+                            ("OPENAI_API_KEY".to_owned(), tok.clone()),
+                            ("ANTHROPIC_BASE_URL".to_owned(), base),
+                            ("ANTHROPIC_API_KEY".to_owned(), tok.clone()),
+                            ("QIOQIO_ACP_GATEWAY_BASE_URL".to_owned(), v1_base),
+                            ("QIOQIO_ACP_GATEWAY_TOKEN".to_owned(), tok),
+                            ("QIOQIO_ACP_GATEWAY_MODEL".to_owned(), clean.to_owned()),
+                        ],
+                    };
+                }
+                AgentBackend::Native | AgentBackend::AcpAntigravity => {}
+            }
+        }
+
+        AcpHarnessRoute::default()
+    }
+
+    /// Resolves `(--provider, --model)` for a Native (`QioQio`) `qioqio-harness` turn.
+    /// Prevents stale non-API CLI providers in `~/.qioqio/config.toml` (such as `codex-cli`)
+    /// from blocking turns when the user picked a model or already has a ready Gateway provider.
+    #[must_use]
+    pub fn resolve_native_provider_and_model(
+        &self,
+        raw_model_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        fn infer_canonical_provider(model_id: &str) -> Option<&'static str> {
+            let s = model_id.trim().to_ascii_lowercase();
+            if s.contains("claude")
+                || s.contains("sonnet")
+                || s.contains("opus")
+                || s.contains("haiku")
+            {
+                Some("anthropic")
+            } else if s.contains("gpt")
+                || s.contains("codex")
+                || s.starts_with("o1")
+                || s.starts_with("o3")
+                || s.starts_with("o4")
+            {
+                Some("openai")
+            } else if s.contains("deepseek") {
+                Some("deepseek")
+            } else if s.contains("gemini") {
+                Some("gemini")
+            } else if s.contains("glm") || s.contains("zhipu") {
+                Some("zhipu")
+            } else if s.contains("minimax") {
+                Some("minimax")
+            } else if s.contains("kimi") || s.contains("moonshot") {
+                Some("moonshot")
+            } else if s.contains("openrouter") {
+                Some("openrouter")
+            } else {
+                None
+            }
+        }
+
+        let is_ready_provider = |p: &&GatewayProviderSummary| {
+            p.enabled && !p.health.eq_ignore_ascii_case("down") && (p.key_stored || p.is_local())
+        };
+
+        // 1. Exact Gateway catalog model -> ready provider match
+        if let Some(cat) = self.live_model_catalog.iter().find(|m| m.id == raw_model_id) {
+            for pid in &cat.providers {
+                if let Some(ready) = self
+                    .live_providers
+                    .iter()
+                    .find(|p| p.id == *pid && is_ready_provider(p))
+                {
+                    return (Some(ready.id.clone()), Some(raw_model_id.to_owned()));
+                }
+            }
+        }
+
+        // 1b. Exact match in ready provider's discovered_models
+        if let Some(ready) = self.live_providers.iter().find(|p| {
+            is_ready_provider(p)
+                && p.discovered_models
+                    .as_ref()
+                    .is_some_and(|ms| ms.iter().any(|m| m == raw_model_id))
+        }) {
+            return (Some(ready.id.clone()), Some(raw_model_id.to_owned()));
+        }
+
+        let inferred = infer_canonical_provider(raw_model_id);
+        let is_untouched_default = raw_model_id == self.config.default_model_id
+            && raw_model_id == "claude-sonnet-4-5";
+
+        // 2. Match inferred canonical provider against ready Gateway providers
+        if let Some(canon) = inferred
+            && let Some(ready) = self.live_providers.iter().find(|p| {
+                is_ready_provider(p)
+                    && (p.id.eq_ignore_ascii_case(canon)
+                        || p.id.to_ascii_lowercase().contains(canon)
+                        || p.display_name().to_ascii_lowercase().contains(canon))
+            })
+        {
+            return (Some(ready.id.clone()), Some(raw_model_id.to_owned()));
+        }
+
+        // 3. Explicit user-selected model: forward both inferred provider and model id
+        if !is_untouched_default {
+            return (inferred.map(str::to_owned), Some(raw_model_id.to_owned()));
+        }
+
+        // 4. Untouched default model: if user has ANY ready Gateway provider, use it rather than
+        //    letting a stale CLI provider in `~/.qioqio/config.toml` fail closed.
+        if let Some(ready) = self.live_providers.iter().find(|p| is_ready_provider(p)) {
+            return (Some(ready.id.clone()), None);
+        }
+
+        (None, None)
+    }
+
+    /// Resolves a model's known context window capacity in tokens from live gateway metadata
+    /// or static catalog definitions, returning `0` when unknown (never fabricated).
+    #[must_use]
+    pub fn known_model_context_limit(&self, model_id: &str) -> u64 {
+        fn parse_ctx_str(raw: &str) -> Option<u64> {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(num) = trimmed.strip_suffix('k') {
+                return num
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| (v * 1_000.0).round() as u64);
+            }
+            if let Some(num) = trimmed.strip_suffix('m') {
+                return num
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| (v * 1_000_000.0).round() as u64);
+            }
+            trimmed.parse::<u64>().ok().filter(|n| *n > 0)
+        }
+        if let Some(live) = self
+            .live_model_catalog
+            .iter()
+            .find(|m| m.id == model_id)
+            .and_then(|m| parse_ctx_str(&m.context))
+        {
+            return live;
+        }
+        catalog_models()
+            .into_iter()
+            .find(|m| m.id == model_id)
+            .map(|m| m.context_limit)
+            .unwrap_or(0)
+    }
+}

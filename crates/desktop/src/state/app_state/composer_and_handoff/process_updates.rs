@@ -1,0 +1,298 @@
+//! Apply live events from a local harness subprocess.
+
+use super::super::*;
+use super::classify_live_turn_error;
+
+impl DesktopStore {
+    /// Applies a live streaming event from a real local `qioqio-harness` subprocess turn.
+    pub fn apply_live_turn_event(&mut self, ev: LiveTurnEvent) {
+        match ev {
+            LiveTurnEvent::ThinkingDelta {
+                thread_id,
+                turn_id,
+                delta,
+            } => {
+                let timing = self
+                    .active_turn_timings
+                    .entry(turn_id.clone())
+                    .or_insert_with(ActiveTurnTiming::start_now);
+                timing.raw_thinking_buf.push_str(&delta);
+                let cleaned = sanitize_thinking_text(&timing.raw_thinking_buf).to_owned();
+                if cleaned.is_empty() || is_partial_thinking_heartbeat(&cleaned) {
+                    return;
+                }
+                timing.mark_thinking_started();
+                let live_think_ms = timing
+                    .thinking_started_at
+                    .map_or(0, |s| s.elapsed().as_millis() as u64);
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            work_log,
+                            work_log_collapsed,
+                            segments,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
+                            let tb = thinking.get_or_insert_with(|| ThinkingBlock {
+                                text: String::new(),
+                                duration_ms: 0,
+                                expanded: true,
+                                is_active: true,
+                            });
+                            tb.text = cleaned.clone();
+                            tb.duration_ms = live_think_ms;
+                            tb.is_active = true;
+                            upsert_thinking_segment(segments, cleaned, live_think_ms);
+                            break;
+                        }
+                    }
+                }
+            }
+            LiveTurnEvent::MarkdownChunk {
+                thread_id,
+                turn_id,
+                chunk,
+            } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            work_log,
+                            work_log_collapsed,
+                            markdown,
+                            segments,
+                            tokens_out,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            let think_ms = self
+                                .active_turn_timings
+                                .get_mut(&turn_id)
+                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                            collapse_active_thinking(thinking, segments, think_ms);
+                            collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
+                            markdown.push_str(&chunk);
+                            append_markdown_segment(segments, &chunk);
+                            *tokens_out += (chunk.len() / 4).max(1) as u64;
+                            break;
+                        }
+                    }
+                }
+            }
+            LiveTurnEvent::ToolUpdate {
+                thread_id,
+                turn_id,
+                entry,
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = if entry.status == ToolStatus::Running {
+                        SessionStatus::RunningTools
+                    } else {
+                        SessionStatus::Streaming
+                    };
+                }
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            work_log,
+                            segments,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            let think_ms = self
+                                .active_turn_timings
+                                .get_mut(&turn_id)
+                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                            collapse_active_thinking(thinking, segments, think_ms);
+                            upsert_work_log_and_segment(work_log, segments, entry);
+                            break;
+                        }
+                    }
+                }
+            }
+            LiveTurnEvent::AcpCapabilities {
+                executor_id,
+                options,
+                ..
+            } => {
+                self.record_acp_capabilities(&executor_id, options);
+            }
+            LiveTurnEvent::TurnComplete {
+                thread_id,
+                turn_id,
+                final_text,
+                tokens_in,
+                tokens_out,
+            } => {
+                self.active_live_turn = None;
+                let mut timing = self.active_turn_timings.remove(&turn_id);
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            is_streaming,
+                            thinking,
+                            work_log,
+                            work_log_collapsed,
+                            markdown,
+                            segments,
+                            duration_ms,
+                            tokens_in: t_in,
+                            tokens_out: t_out,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            *is_streaming = false;
+                            if let Some(ref mut tm) = timing {
+                                if *duration_ms == 0 {
+                                    *duration_ms = tm.elapsed_ms();
+                                }
+                                let think_ms = tm.finish_thinking_ms();
+                                collapse_active_thinking(thinking, segments, Some(think_ms));
+                            }
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                            if markdown.trim().is_empty()
+                                && let Some(txt) = final_text
+                            {
+                                *markdown = txt.clone();
+                                if !segments.is_empty() && !txt.trim().is_empty() {
+                                    append_markdown_segment(segments, &txt);
+                                }
+                            }
+                            if tokens_in > 0 {
+                                *t_in = tokens_in;
+                            }
+                            if tokens_out > 0 {
+                                *t_out = tokens_out;
+                            }
+                            break;
+                        }
+                    }
+                    for item in items.iter_mut() {
+                        if let TimelineItem::SessionHandoff { status, .. } = item
+                            && *status == HandoffStatus::Pending
+                        {
+                            *status = HandoffStatus::Delivered;
+                        }
+                    }
+                }
+                let est_dir = self.thread_session_dir(&thread_id);
+                let projection = read_session_lineage_projection(&self.runtime, &est_dir);
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::Completed;
+                    t.last_activity_ms = Utc::now().timestamp_millis();
+                    if let Some(ref proj) = projection {
+                        if let Some(req_in) = proj.last_request_input_tokens {
+                            t.last_input_tokens = Some(req_in);
+                        }
+                        if let Some(turn_in) = proj
+                            .last_turn_input_tokens
+                            .or((tokens_in > 0).then_some(tokens_in))
+                        {
+                            t.last_turn_input_tokens = Some(turn_in);
+                        }
+                        if let Some(est) = proj.active_context_tokens_est {
+                            t.active_context_tokens_est = Some(est);
+                        }
+                    } else if tokens_in > 0 {
+                        // `tokens_in` from `qioqio-harness run` is cumulative across the turn;
+                        // do not mislabel it as a single HTTP request when no lineage log exists.
+                        t.last_turn_input_tokens = Some(tokens_in);
+                    }
+                    let thread_clone = t.clone();
+                    let items_slice = self
+                        .timelines
+                        .get(&thread_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let _ = self.db.commit_thread_and_timeline(&thread_clone, items_slice);
+                } else if let Some(items) = self.timelines.get(&thread_id) {
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
+                }
+                if projection.is_some() {
+                    self.reconcile_thread_projection_from_runtime(&thread_id);
+                }
+                self.refresh_db_stats();
+            }
+            LiveTurnEvent::TurnError {
+                thread_id,
+                turn_id,
+                message,
+            } => {
+                self.active_live_turn = None;
+                let mut timing = self.active_turn_timings.remove(&turn_id);
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            is_streaming,
+                            thinking,
+                            work_log,
+                            work_log_collapsed,
+                            segments,
+                            duration_ms,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            *is_streaming = false;
+                            if let Some(ref mut tm) = timing {
+                                if *duration_ms == 0 {
+                                    *duration_ms = tm.elapsed_ms();
+                                }
+                                let think_ms = tm.finish_thinking_ms();
+                                collapse_active_thinking(thinking, segments, Some(think_ms));
+                            }
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                            break;
+                        }
+                    }
+                    let (error_kind, title, enriched_detail) =
+                        classify_live_turn_error(&message);
+                    items.push(TimelineItem::ErrorBanner {
+                        id: format!("live-err-{}", &Uuid::new_v4().to_string()[..6]),
+                        error_kind,
+                        title: title.into(),
+                        detail: enriched_detail,
+                        recoverable: true,
+                        dismissed: false,
+                    });
+                    for item in items.iter_mut() {
+                        if let TimelineItem::SessionHandoff { status, .. } = item
+                            && *status == HandoffStatus::Pending
+                        {
+                            *status = HandoffStatus::Failed;
+                        }
+                    }
+                    let _ = self.db.replace_thread_timeline(&thread_id, items);
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::Error;
+                    let _ = self.db.upsert_thread(t);
+                }
+                self.push_toast(ToastLevel::Error, "Live Harness Turn Failed", Some(message));
+                self.refresh_db_stats();
+            }
+            LiveTurnEvent::PlanUpdated {
+                thread_id,
+                tasks,
+                milestones,
+                ..
+            } => {
+                self.apply_runtime_plan_update(&thread_id, tasks, milestones);
+            }
+            LiveTurnEvent::ScheduleUpdated { .. } => {}
+        }
+    }
+}

@@ -1,0 +1,200 @@
+//! Floating workspace overlays, captured before layout so rendering order stays deterministic.
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{Context, Div, ParentElement as _, Window};
+
+use crate::state::{
+    AttachmentPreviewTarget, DeleteConfirmTarget, DesktopStore, ModulesPopupTarget,
+    PendingAgentSwitch, PendingUndoConfirm,
+};
+use crate::theme::T3Palette;
+use crate::ui::attachment_preview::render_attachment_preview_modal;
+use crate::ui::command_palette::render_command_palette;
+use crate::ui::git_modal::render_git_modal;
+use crate::ui::modules_popup::render_modules_popup_modal;
+use crate::ui::provider_modal::{
+    render_credential_scan_modal, render_delete_confirm_modal, render_provider_modal,
+};
+use crate::ui::schedule_modal::render_schedule_modal;
+use crate::ui::settings_modal::render_settings_modal;
+use crate::ui::welcome_view::render_welcome_view;
+
+use super::DesktopShell;
+use super::consistency_banner::render_runtime_consistency_modal;
+use super::modals::{render_agent_switch_modal, render_undo_confirm_modal};
+
+pub(super) struct OverlayState {
+    command_palette_open: bool,
+    settings_open: bool,
+    git_modal_open: bool,
+    schedule_modal_open: bool,
+    onboarding_open: bool,
+    add_provider_open: bool,
+    credential_scan_modal_open: bool,
+    delete_confirm_modal: Option<DeleteConfirmTarget>,
+    attachment_preview: Option<AttachmentPreviewTarget>,
+    modules_popup_target: Option<ModulesPopupTarget>,
+    pending_agent_switch: Option<PendingAgentSwitch>,
+    pending_undo_confirm: Option<PendingUndoConfirm>,
+}
+
+impl OverlayState {
+    pub(super) fn capture(store: &DesktopStore) -> Self {
+        Self {
+            command_palette_open: store.command_palette_open,
+            settings_open: store.settings_open,
+            git_modal_open: store.git_modal_open,
+            schedule_modal_open: store.schedule_modal_open,
+            onboarding_open: store.onboarding_open,
+            add_provider_open: store.add_provider_open,
+            credential_scan_modal_open: store.credential_scan_modal_open,
+            delete_confirm_modal: store.delete_confirm_modal.clone(),
+            attachment_preview: store.attachment_preview.clone(),
+            modules_popup_target: store.modules_popup_target.clone(),
+            pending_agent_switch: store.pending_agent_switch.clone(),
+            pending_undo_confirm: store.pending_undo_confirm.clone(),
+        }
+    }
+}
+
+impl DesktopShell {
+    pub(super) fn with_overlays(
+        &self,
+        root: Div,
+        overlays: OverlayState,
+        palette: &T3Palette,
+        timeline_scroll_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let OverlayState {
+            command_palette_open,
+            settings_open,
+            git_modal_open,
+            schedule_modal_open,
+            onboarding_open,
+            add_provider_open,
+            credential_scan_modal_open,
+            delete_confirm_modal,
+            attachment_preview,
+            modules_popup_target,
+            pending_agent_switch,
+            pending_undo_confirm,
+        } = overlays;
+        root
+            // Floating Modal Overlays
+            .when(command_palette_open, |this| {
+                this.child(render_command_palette(
+                    &self.app_state,
+                    &self.palette_input,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(settings_open, |this| {
+                this.child(render_settings_modal(&self.app_state, palette, window, cx))
+            })
+            .when_some(pending_agent_switch, |this, pending| {
+                this.child(render_agent_switch_modal(
+                    &self.app_state,
+                    &pending,
+                    palette,
+                    cx,
+                ))
+            })
+            .when_some(pending_undo_confirm, |this, pending| {
+                this.child(render_undo_confirm_modal(
+                    &self.app_state,
+                    &self.composer_input,
+                    &pending,
+                    palette,
+                    cx,
+                ))
+            })
+            .when_some(
+                render_runtime_consistency_modal(&self.app_state, palette, cx),
+                gpui_kit::ParentElement::child,
+            )
+            .when(git_modal_open, |this| {
+                this.child(render_git_modal(
+                    &self.app_state,
+                    &self.commit_input,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(schedule_modal_open, |this| {
+                this.child(render_schedule_modal(
+                    &self.app_state,
+                    &self.schedule_title_input,
+                    &self.schedule_trigger_input,
+                    &self.schedule_prompt_input,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(onboarding_open, |this| {
+                this.child(render_welcome_view(&self.app_state, palette, window, cx))
+            })
+            .when(add_provider_open, |this| {
+                this.child(render_provider_modal(
+                    &self.app_state,
+                    &self.provider_name_input,
+                    &self.provider_url_input,
+                    &self.add_provider_key_input,
+                    &self.provider_test_model_input,
+                    &self.oauth_code_input,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(credential_scan_modal_open, |this| {
+                this.child(render_credential_scan_modal(
+                    &self.app_state,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when_some(delete_confirm_modal, |this, target| {
+                this.child(render_delete_confirm_modal(
+                    &self.app_state,
+                    &target,
+                    palette,
+                    cx,
+                ))
+            })
+            .when_some(attachment_preview, |this, target| {
+                this.child(render_attachment_preview_modal(
+                    &self.app_state,
+                    &target,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when_some(modules_popup_target, |this, target| {
+                this.child(render_modules_popup_modal(
+                    &self.app_state,
+                    &target,
+                    timeline_scroll_y,
+                    palette,
+                    cx,
+                ))
+            })
+            // Unified floating right-click context menu overlay (topmost deferred layer)
+            .when_some(
+                crate::ui::context_menu::render_active_context_menu_overlay(
+                    &self.app_state,
+                    palette,
+                    window,
+                    cx,
+                ),
+                gpui_kit::ParentElement::child,
+            )
+    }
+}

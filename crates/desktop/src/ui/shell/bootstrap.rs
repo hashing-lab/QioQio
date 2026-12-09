@@ -1,0 +1,492 @@
+//! Shell construction, state observation and registrations shared by the workspace.
+
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::{AppContext as _, Context, Entity, ScrollHandle, Window};
+
+use crate::i18n::{UiText, t, tr};
+use crate::state::{AppState, SummaryQuickAddTarget};
+
+use super::DesktopShell;
+use super::input_handlers::{PickerInputs, subscribe_composer, subscribe_pickers};
+
+impl DesktopShell {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let terminal_focus = cx.focus_handle();
+        let font_stepper_focus = cx.focus_handle();
+        let code_font_stepper_focus = cx.focus_handle();
+
+        let initial_locale = app_state.read(cx).store.active_locale();
+        let sidebar_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t(
+                initial_locale,
+                crate::i18n::UiText::SidebarSearchPlaceholder,
+            ))
+        });
+        let settings_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search settings...",
+                "搜索设置…",
+            ))
+        });
+        let composer_thread_id = app_state.read(cx).store.active_thread_id.clone();
+        let composer_input = cx.new(|cx| {
+            let mut input =
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 7)
+                    .placeholder(crate::i18n::t(
+                        initial_locale,
+                        crate::i18n::UiText::ComposerPlaceholder,
+                    ));
+            let draft = app_state
+                .read(cx)
+                .store
+                .composer_draft_text(composer_thread_id.as_deref())
+                .to_owned();
+            if !draft.is_empty() {
+                input.set_value(draft, window, cx);
+            }
+            input
+        });
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search QioQio",
+                "搜索 QioQio",
+            ))
+        });
+        let commit_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "feat(desktop): add QioQio GPUI workspace",
+                "提交说明（例如：feat(desktop): 完善功能）",
+            ))
+        });
+        let provider_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Anthropic"));
+        let provider_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.anthropic.com"));
+        let add_provider_key_input = cx.new(|cx| {
+            InputState::new(window, cx).masked(true).placeholder(tr(
+                initial_locale,
+                "API key (stored in OS Keychain; optional for Ollama)",
+                "API Key（存入系统密钥库；Ollama 本地服务可选）",
+            ))
+        });
+        let provider_test_model_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Model ID for ping/pong test (e.g. glm-4.7, gpt-4o-mini)",
+                "用于 Ping 测试的模型 ID（如 glm-4.7、gpt-4o-mini）",
+            ))
+        });
+        let provider_key_input = cx.new(|cx| {
+            InputState::new(window, cx).masked(true).placeholder(tr(
+                initial_locale,
+                "Paste API key (stored in OS Keychain)",
+                "粘贴 API Key（安全存入本机密钥库）",
+            ))
+        });
+        let provider_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, UiText::ProvidersSearchPlaceholder))
+        });
+        let oauth_code_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Paste callback URL (http://localhost:1455/...) or code#state",
+                "粘贴回调链接 (http://localhost:1455/...) 或授权码 code#state",
+            ))
+        });
+        let dry_run_model_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("api.anthropic.com"));
+        let remote_ws_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "ws://127.0.0.1:9090 or wss://host/ws",
+                "ws://127.0.0.1:9090 或 wss://host/ws",
+            ))
+        });
+        let remote_ws_token_input = cx.new(|cx| {
+            InputState::new(window, cx).masked(true).placeholder(tr(
+                initial_locale,
+                "Session token (memory-only)",
+                "会话令牌（仅保留在内存中）",
+            ))
+        });
+        let blackboard_note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "key=value (append Blackboard note)",
+                "key=value（追加黑板记录）",
+            ))
+        });
+        let model_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search models...",
+                "搜索模型…",
+            ))
+        });
+        let ui_font_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search fonts...",
+                "搜索字体…",
+            ))
+        });
+        let modules_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Filter M01–M13...",
+                "搜索模块 M01–M13…",
+            ))
+        });
+        let file_tree_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, UiText::FileTreeSearchPlaceholder))
+        });
+        let diff_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, UiText::DiffFilterPlaceholder))
+        });
+        let trace_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search call trace content...",
+                "搜索调用轨迹内容...",
+            ))
+        });
+        let summary_quick_add_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Add item and press Enter...",
+                "输入内容并回车添加…",
+            ))
+        });
+        let schedule_title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "e.g. Nightly test sweep",
+                "例如：每日测试巡检",
+            ))
+        });
+        let schedule_trigger_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "e.g. 30m or 0 9 * * 1-5",
+                "例如：30m 或 0 9 * * 1-5",
+            ))
+        });
+        let schedule_prompt_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Prompt to run when schedule triggers...",
+                "定时触发时发送给 Agent 的指令…",
+            ))
+        });
+        let branch_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search branches or worktrees...",
+                "搜索分支或工作树…",
+            ))
+        });
+        let new_branch_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "e.g. feat/new-branch",
+                "例如：feat/new-branch",
+            ))
+        });
+
+        let mut subs = Vec::new();
+
+        subs.push(cx.observe_in(&app_state, window, |this, app, window, cx| {
+            let store = &app.read(cx).store;
+            if store.active_thread_id != this.composer_thread_id {
+                this.composer_thread_id = store.active_thread_id.clone();
+                let draft = store
+                    .composer_draft_text(this.composer_thread_id.as_deref())
+                    .to_owned();
+                // set_value also clears undo history so Ctrl+Z in the new session cannot expose a
+                // previous session's draft, even when the current text happens to be blank.
+                this.composer_input
+                    .update(cx, |input, cx| input.set_value(draft, window, cx));
+            }
+            cx.notify();
+        }));
+
+        let st_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_search.update(cx, |s, cx| {
+                        s.store.sidebar_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_set_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &settings_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_set_search.update(cx, |s, cx| {
+                        s.store.settings_search_query = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_mod_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &modules_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_mod_search.update(cx, |s, cx| {
+                        s.store.modules_search_query = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_ft_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &file_tree_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_ft_search.update(cx, |s, cx| {
+                        s.store.file_tree_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_diff_filter = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &diff_filter_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_diff_filter.update(cx, |s, cx| {
+                        s.store.diff_filter = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let composer_popup_scroll =
+            subscribe_composer(&app_state, &composer_input, &mut subs, window, cx);
+
+        let st_pal = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &palette_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_pal.update(cx, |s, cx| {
+                        s.store.command_palette_query = q;
+                        s.store.command_palette_selected = 0;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        subscribe_pickers(
+            &app_state,
+            PickerInputs {
+                model_search: &model_search_input,
+                branch_search: &branch_search_input,
+                new_branch: &new_branch_input,
+                font_search: &ui_font_search_input,
+            },
+            &mut subs,
+            window,
+            cx,
+        );
+
+        let st_prov_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &provider_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_prov_search.update(cx, |s, cx| {
+                        s.store.provider_search_query = q;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_trace_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &trace_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    st_trace_search.update(cx, |s, cx| {
+                        s.store.set_call_trace_search_query(q);
+                        cx.notify();
+                    });
+                }
+                InputEvent::PressEnter { secondary, shift } => {
+                    let delta = if *shift || *secondary { -1 } else { 1 };
+                    st_trace_search.update(cx, |s, cx| {
+                        s.store.step_call_trace_search_hit(delta);
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            },
+        ));
+
+        let st_sum_add = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &summary_quick_add_input,
+            window,
+            move |_, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = input.read(cx).value().to_string();
+                    if !text.trim().is_empty() {
+                        st_sum_add.update(cx, |s, cx| {
+                            match s.store.summary_expand.quick_add_target {
+                                Some(SummaryQuickAddTarget::Task) => {
+                                    s.store.add_user_task(&text);
+                                }
+                                Some(SummaryQuickAddTarget::Milestone) => {
+                                    s.store.add_milestone(&text);
+                                }
+                                None => {}
+                            }
+                            s.store.summary_expand.quick_add_target = None;
+                            cx.notify();
+                        });
+                        input.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                }
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &schedule_trigger_input,
+            window,
+            move |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        let enable_schedule_ticker = !app_state.read(cx).store.config.use_in_memory_db;
+        if enable_schedule_ticker {
+            let weak_sched = app_state.downgrade();
+            cx.spawn(async move |_, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(5))
+                        .await;
+                    let ok = weak_sched.update(cx, |s, cx| {
+                        s.tick_schedules_live(cx);
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        app_state.update(cx, |s, cx| {
+            s.refresh_live_git_diff(cx);
+            s.refresh_env_self_check(cx);
+            s.refresh_schedules_from_daemon(cx);
+            if s.store.terminal_open {
+                s.ensure_active_terminal_pty(cx);
+            }
+        });
+
+        focus_handle.focus(window, cx);
+
+        Self {
+            app_state,
+            focus_handle,
+            terminal_focus,
+            font_stepper_focus,
+            code_font_stepper_focus,
+            timeline_scroll: ScrollHandle::new(),
+            terminal_scroll: ScrollHandle::new(),
+            trace_stream_scroll: ScrollHandle::new(),
+            composer_popup_scroll,
+            sidebar_search_input,
+            settings_search_input,
+            composer_input,
+            composer_thread_id,
+            palette_input,
+            commit_input,
+            provider_name_input,
+            provider_url_input,
+            add_provider_key_input,
+            provider_test_model_input,
+            provider_key_input,
+            provider_search_input,
+            oauth_code_input,
+            dry_run_model_input,
+            remote_ws_url_input,
+            remote_ws_token_input,
+            blackboard_note_input,
+            model_search_input,
+            branch_search_input,
+            new_branch_input,
+            ui_font_search_input,
+            modules_search_input,
+            file_tree_search_input,
+            diff_filter_input,
+            trace_search_input,
+            summary_quick_add_input,
+            schedule_title_input,
+            schedule_trigger_input,
+            schedule_prompt_input,
+            last_applied_theme: None,
+            last_applied_font_size: None,
+            last_applied_code_font: None,
+            last_applied_ui_typography: None,
+            last_applied_locale: Some(initial_locale),
+            last_command_palette_open: false,
+            last_model_picker_open: false,
+            last_branch_switcher_open: false,
+            last_branch_create_mode: false,
+            last_terminal_open: false,
+            last_terminal_output_seq: 0,
+            last_terminal_scroll_y: 0.0,
+            last_terminal_max_y: 0.0,
+            terminal_scroll_follow_pending: false,
+            last_terminal_grid_size: None,
+            last_ui_font_picker_target: None,
+            last_summary_quick_add: None,
+            scheduled_toast_ids: std::collections::HashSet::new(),
+            _subscriptions: subs,
+        }
+    }
+}
