@@ -23,7 +23,7 @@ use crate::domain::{
 };
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 
 use super::dialogue_blocks::{BlockSearchHighlight, render_dialogue_block_card};
 
@@ -42,7 +42,7 @@ pub(super) fn render_conversation_stream(
     expanded_sys_prefix_calls: &HashSet<String>,
     stream_scroll: &ScrollHandle,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let has_query = !search_index.query.is_empty();
     let visible_turns: Vec<&RenderedTraceTurn> = turns
@@ -160,7 +160,7 @@ fn render_stream_turn_card(
     history_expanded: bool,
     sys_prefix_expanded: bool,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let is_block_collapsed = |key: &str| {
         if toggled_blocks.contains(key) {

@@ -10,7 +10,7 @@ use gpui_kit::{
 use crate::domain::{ApprovalDecision, ApprovalTier};
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, PrimaryMode, SettingsTab};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 /// Flat, non-blocking right Approvals Drawer uniting Harness Tool HITL and Gateway Capability
@@ -20,7 +20,7 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 /// standard rectangular desktop buttons, and restrained Danger styling.
 pub fn render_approvals_drawer(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &Window,
     cx: &App,
 ) -> impl IntoElement {

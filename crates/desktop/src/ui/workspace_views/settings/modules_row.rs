@@ -42,7 +42,7 @@ pub(crate) fn render_module_row(
     allow_expand: bool,
     is_last: bool,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let pal = *palette;
     let spec = state.spec;

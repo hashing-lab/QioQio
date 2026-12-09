@@ -23,7 +23,7 @@ use crate::i18n::{Locale, tr};
 use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
 use crate::infra::syntax::global_highlighter;
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::code_view::{
     render_selectable_code_body_compact, render_treesitter_code_card, try_parse_json_structure,
 };
@@ -43,7 +43,7 @@ pub(super) fn render_highlighted_text(
     query: &str,
     active_match_index: Option<usize>,
     is_mono: bool,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let segments = split_highlight_segments(text, query, active_match_index);
     let match_bg: Hsla = if pal.is_dark {
@@ -110,7 +110,7 @@ pub(super) fn render_markdown_or_highlighted(
     markdown: &str,
     search: Option<BlockSearchHighlight<'_>>,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     if let Some(s) = search
         && !s.query.is_empty()
@@ -201,7 +201,7 @@ pub(super) fn render_dialogue_block_card(
     collapsed: bool,
     search: Option<BlockSearchHighlight<'_>>,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let title_color = block_title_color(block.kind, block.is_error, pal);
     let has_active_hit = search.is_some_and(|s| s.active_match_index.is_some());
@@ -434,7 +434,7 @@ fn render_block_body(
     block: &DialogueBlock,
     search: Option<BlockSearchHighlight<'_>>,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let ct = pal.code_theme;
     let search_hits_here = search.is_some_and(|s| !s.query.is_empty() && s.hit_count > 0);
@@ -572,7 +572,7 @@ fn render_block_body(
     }
 }
 
-fn block_title_color(kind: DialogueBlockKind, is_error: bool, pal: &T3Palette) -> Hsla {
+fn block_title_color(kind: DialogueBlockKind, is_error: bool, pal: &DesktopPalette) -> Hsla {
     if is_error {
         return pal.danger;
     }

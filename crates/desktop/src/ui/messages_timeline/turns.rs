@@ -9,7 +9,7 @@ pub(super) fn render_user_message(
     chips: &[ContextChip],
     project_root: Option<&str>,
     timestamp: &str,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let copy_user = text.to_string();
@@ -301,7 +301,7 @@ pub(super) fn render_session_handoff_card(
     status: HandoffStatus,
     timestamp: &str,
     expanded: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let toggle_id = id.to_owned();
@@ -549,32 +549,19 @@ pub(super) fn render_session_handoff_card(
         .test_support()
 }
 
-fn render_thinking_indicator(palette: &T3Palette, pulse_id: Option<ElementId>) -> AnyElement {
-    let color = if pulse_id.is_some() {
-        palette.accent
-    } else {
-        palette.text_muted
-    };
-    let frame = palette.icon(13.0);
-    let dot = palette.icon(2.1);
-    let gap = palette.icon(1.5);
-    let matrix = v_flex()
-        .w(frame)
-        .h(frame)
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .gap(gap)
-        .children((0..3).map(|_| {
-            h_flex().gap(gap).children(
-                (0..3).map(|_| div().w(dot).h(dot).rounded_full().bg(color)),
-            )
-        }));
+fn render_thinking_indicator(palette: &DesktopPalette, pulse_id: Option<ElementId>) -> AnyElement {
+    let icon = Icon::new(LucideIcon::Brain)
+        .size(palette.icon(13.0))
+        .text_color(if pulse_id.is_some() {
+            palette.accent
+        } else {
+            palette.text_muted.opacity(0.82)
+        });
 
     if let Some(id) = pulse_id {
-        motion::animate_pulse(matrix, id, 0.55, 1300).into_any_element()
+        motion::animate_pulse(icon, id, 0.45, 1300).into_any_element()
     } else {
-        matrix.into_any_element()
+        icon.into_any_element()
     }
 }
 
@@ -586,7 +573,7 @@ fn render_thinking_disclosure(
     is_primary: bool,
     tb: &ThinkingBlock,
     clean_text: String,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let think_label = if tb.is_active {
@@ -623,7 +610,7 @@ fn render_thinking_disclosure(
     let st_think = app_state.clone();
 
     v_flex()
-        .gap_1p5()
+        .gap_1()
         .child(
             h_flex()
                 .child(
@@ -632,17 +619,15 @@ fn render_thinking_disclosure(
                         .cursor_pointer()
                         .items_center()
                         .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded_lg()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_md()
                         .bg(if tb.is_active {
                             palette.accent_soft.opacity(0.45)
-                        } else if tb.expanded {
-                            palette.bg_sidebar
                         } else {
                             gpui_kit::transparent_black()
                         })
-                        .text_size(palette.fonts.xs)
+                        .text_size(palette.fs(11.5))
                         .font_weight(if tb.is_active {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
@@ -653,7 +638,10 @@ fn render_thinking_disclosure(
                         } else {
                             palette.text_muted
                         })
-                        .hover(|s| s.bg(palette.bg_row_hover).text_color(palette.text_primary))
+                        .hover(|s| {
+                            s.bg(palette.bg_row_hover.opacity(0.65))
+                                .text_color(palette.text_primary)
+                        })
                         .on_click(move |_, _, cx| {
                             let t = tid.clone();
                             st_think.update(cx, |s, cx| {
@@ -677,8 +665,8 @@ fn render_thinking_disclosure(
                                 } else {
                                     LucideIcon::ChevronRight
                                 })
-                                .size(palette.icon(12.5))
-                                .text_color(palette.text_muted),
+                                .size(palette.icon(11.5))
+                                .text_color(palette.text_muted.opacity(0.7)),
                             )
                         })
                         .test_support(),
@@ -686,30 +674,23 @@ fn render_thinking_disclosure(
         )
         .when(tb.expanded, |box_el| {
             box_el.child(motion::animate_expand_reveal(
-                h_flex()
+                div()
                     .w_full()
-                    .rounded_xl()
-                    .bg(palette.bg_sidebar.opacity(0.68))
-                    .border_1()
+                    .min_w_0()
+                    .ml(px(10.0))
+                    .pl_3()
+                    .py_1()
+                    .border_l_1()
                     .border_color(palette.border_subtle)
-                    .overflow_hidden()
                     .child(
-                        div()
-                            .w(px(2.5))
-                            .flex_shrink_0()
-                            .bg(palette.accent.opacity(0.45)),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().px_3p5().py_2p5().child(
-                            TextView::markdown(ElementId::Name(sel_id), clean_text)
-                                .selectable(true)
-                                .style(markdown_text_view_style(palette))
-                                .inline_code_style(markdown_inline_code_refinement(palette))
-                                .blockquote_style(markdown_blockquote_refinement(palette))
-                                .line_height(gpui_kit::relative(1.62))
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_secondary),
-                        ),
+                        TextView::markdown(ElementId::Name(sel_id), clean_text)
+                            .selectable(true)
+                            .style(markdown_text_view_style(palette))
+                            .inline_code_style(markdown_inline_code_refinement(palette))
+                            .blockquote_style(markdown_blockquote_refinement(palette))
+                            .line_height(gpui_kit::relative(1.6))
+                            .text_size(palette.fs(11.5))
+                            .text_color(palette.text_secondary),
                     ),
                 ElementId::Name(body_anim_id),
             ))
@@ -722,7 +703,7 @@ fn render_markdown_chunk_group(
     id_prefix: &str,
     markdown: &str,
     highlighter: &SyntaxHighlighter,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let segments = split_markdown_preserving_tables(markdown);
@@ -778,7 +759,7 @@ pub(super) fn render_assistant_turn(
     cached_tokens: u64,
     cost_usd: f64,
     highlighter: &SyntaxHighlighter,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let mut thinking = thinking;
@@ -835,7 +816,7 @@ pub(super) fn render_assistant_turn(
     v_flex()
         .id(ElementId::Name(format!("asst-{id}").into()))
         .w_full()
-        .gap_2p5()
+        .gap_1p5()
         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
             let md = ctx_copy_text.clone();
@@ -903,6 +884,7 @@ pub(super) fn render_assistant_turn(
         .when(use_segments, |this| {
             let mut seen_primary_think = false;
             let mut seen_primary_wl = false;
+            let mut prev_was_process = false;
             this.children(segments.into_iter().enumerate().filter_map(|(seg_idx, seg)| {
                 match seg {
                     TurnSegment::Thinking(tb) => {
@@ -912,6 +894,7 @@ pub(super) fn render_assistant_turn(
                         }
                         let is_primary = !seen_primary_think;
                         seen_primary_think = true;
+                        prev_was_process = true;
                         Some(
                             render_thinking_disclosure(
                                 app_state,
@@ -940,6 +923,7 @@ pub(super) fn render_assistant_turn(
                         }
                         let is_primary = !seen_primary_wl;
                         seen_primary_wl = true;
+                        prev_was_process = true;
                         Some(
                             render_tool_group(
                                 app_state,
@@ -959,16 +943,22 @@ pub(super) fn render_assistant_turn(
                         if text.trim().is_empty() {
                             return None;
                         }
+                        let needs_breathing = prev_was_process;
+                        prev_was_process = false;
                         Some(
-                            render_markdown_chunk_group(
-                                app_state,
-                                &format!("{id}-{seg_id}"),
-                                &text,
-                                highlighter,
-                                palette,
-                                locale,
-                            )
-                            .into_any_element(),
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when(needs_breathing, gpui_kit::Styled::pt_2)
+                                .child(render_markdown_chunk_group(
+                                    app_state,
+                                    &format!("{id}-{seg_id}"),
+                                    &text,
+                                    highlighter,
+                                    palette,
+                                    locale,
+                                ))
+                                .into_any_element(),
                         )
                     }
                 }
@@ -976,6 +966,7 @@ pub(super) fn render_assistant_turn(
         })
         // Legacy flat turns (saved SQLite turns & presets without `segments`)
         .when(!use_segments, |this| {
+            let has_process_prefix = cleaned_thinking.is_some() || has_work_log;
             this.when_some(cleaned_thinking, |col, (tb, clean_text)| {
                 col.child(render_thinking_disclosure(
                     app_state, id, None, true, &tb, clean_text, palette, locale,
@@ -996,14 +987,20 @@ pub(super) fn render_assistant_turn(
                 ))
             })
             .when(has_markdown, |col| {
-                col.child(render_markdown_chunk_group(
-                    app_state,
-                    id,
-                    markdown,
-                    highlighter,
-                    palette,
-                    locale,
-                ))
+                col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .when(has_process_prefix, gpui_kit::Styled::pt_2)
+                        .child(render_markdown_chunk_group(
+                            app_state,
+                            id,
+                            markdown,
+                            highlighter,
+                            palette,
+                            locale,
+                        )),
+                )
             })
         })
         .when(show_stream_cursor, |this| {
@@ -1041,7 +1038,7 @@ pub(super) fn render_assistant_turn(
                 h_flex()
                     .w_full()
                     .min_w_0()
-                    .pt_0p5()
+                    .pt_1p5()
                     .items_center()
                     .justify_between()
                     .gap_2()

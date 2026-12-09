@@ -9,7 +9,7 @@ pub(super) fn build_effort_popover(
     support: ReasoningEffortSupport,
     trigger_max_w: Option<gpui_kit::Pixels>,
     locale: Locale,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> FloatingPopover {
     let app = app_state.clone();
     let header_title = format!("{} · {model_label}", t(locale, UiText::ThinkingEffortLabel));
@@ -118,7 +118,7 @@ pub(super) fn build_backend_popover(
     statuses: Vec<AcpBackendStatus>,
     timeline_scroll_y: f32,
     trigger_max_w: Option<gpui_kit::Pixels>,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> FloatingPopover {
     let app = app_state.clone();
 
@@ -369,7 +369,7 @@ pub(super) fn build_mode_popover(
     current: WorkMode,
     mode_text: &str,
     trigger_max_w: Option<gpui_kit::Pixels>,
-    palette: T3Palette,
+    palette: DesktopPalette,
     locale: Locale,
     cx: &App,
 ) -> FloatingPopover {

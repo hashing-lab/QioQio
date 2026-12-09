@@ -20,7 +20,7 @@ pub(super) fn build_modules_project_picker(
     selected_project_id: Option<&str>,
     is_open: bool,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -143,7 +143,7 @@ pub(super) fn build_modules_session_picker(
     selected_thread_id: Option<&str>,
     is_open: bool,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -278,7 +278,7 @@ pub(super) fn build_modules_preset_picker(
     is_open: bool,
     disabled: bool,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let app = app_state.clone();
     let st_open = app_state.clone();

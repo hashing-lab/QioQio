@@ -22,7 +22,7 @@ use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
 use crate::infra::service::AgentBackend;
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
 pub use crate::ui::code_view::{render_selectable_code_body, render_treesitter_code_card};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
@@ -231,7 +231,7 @@ pub fn render_messages_timeline(
     composer_input: &Entity<TextareaState>,
     summary_quick_add_input: &Entity<InputState>,
     scroll_handle: &ScrollHandle,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -651,7 +651,7 @@ pub fn render_messages_timeline(
 /// Official unredrawn Cat-Q mark + welcoming title + quiet folder/project picker.
 pub fn render_empty_hero_header(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -775,7 +775,7 @@ fn empty_thread_step(store: &crate::state::DesktopStore) -> EmptyThreadStep {
 /// One primary next step on an empty thread; secondary tools stay quiet.
 pub fn render_empty_quick_actions(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -940,7 +940,7 @@ fn render_timeline_item(
     awaiting_action: bool,
     project_root: Option<&str>,
     highlighter: &SyntaxHighlighter,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
     let item_id = match &item {

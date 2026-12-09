@@ -17,7 +17,7 @@ use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::env_check::{DetectedCredentialKind, DetectedLocalCredential};
 use crate::infra::http_client::{CreateGatewayProviderRequest, UpdateGatewayProviderRequest};
 use crate::state::{AppState, DeleteConfirmTarget, ProviderModalTab};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
@@ -234,7 +234,7 @@ pub fn render_provider_modal(
     add_provider_key: &Entity<InputState>,
     provider_test_model: &Entity<InputState>,
     oauth_code: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -1426,7 +1426,7 @@ pub fn render_provider_modal(
 /// Centered Detected Local Credentials Scan & Import Modal (`w(px(620.0))`, zero horizontal overflow).
 pub fn render_credential_scan_modal(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -1676,7 +1676,7 @@ fn render_detected_credential_row(
     cred: &DetectedLocalCredential,
     already_imported: bool,
     is_busy: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let cred_clone = cred.clone();
@@ -1810,7 +1810,7 @@ fn render_detected_credential_row(
 pub fn render_delete_confirm_modal(
     app_state: &Entity<AppState>,
     target: &DeleteConfirmTarget,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();

@@ -11,7 +11,7 @@ use gpui_kit::{
 use crate::domain::{RightDockTab, SummaryPanelMode};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_brand_wordmark;
 use crate::ui::context_menu::open_context_menu;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
@@ -23,7 +23,7 @@ use crate::ui::window_drag::use_unified_top_titlebar;
 /// Workspace location on the left; explicit actions and panel toggles on the right.
 pub fn render_chat_header(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {

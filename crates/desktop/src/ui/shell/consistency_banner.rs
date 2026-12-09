@@ -13,7 +13,7 @@ use crate::infra::version_consistency::{
     ComponentIdentityCheck, RuntimeConsistencyReport,
 };
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 use crate::ui::motion;
 
@@ -51,7 +51,7 @@ pub(super) fn is_runtime_consistency_modal_open(store: &crate::state::DesktopSto
 /// or when the Desktop window itself requires a restart.
 pub(super) fn render_runtime_consistency_modal(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> Option<AnyElement> {
     let store = &app_state.read(cx).store;
@@ -390,7 +390,7 @@ pub(super) fn render_runtime_consistency_modal(
 /// `Settings → Environment` using natural flex sizing so badges and fingerprints never overlap.
 pub(crate) fn render_consistency_component_rows(
     checks: Vec<ComponentIdentityCheck>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
     v_flex()
@@ -529,7 +529,7 @@ pub(crate) fn render_consistency_component_rows(
 /// Renders the persistent Build Consistency section card inside `Settings → Environment`.
 pub(crate) fn render_consistency_settings_card(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;

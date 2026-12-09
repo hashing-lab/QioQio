@@ -13,12 +13,12 @@ use crate::domain::*;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::http_client::MockHttpMode;
 use crate::state::AppState;
-use crate::theme::{T3Palette, apply_t3_theme};
+use crate::theme::{DesktopPalette, apply_desktop_theme};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 pub fn render_dev_panel(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -99,7 +99,7 @@ pub fn render_dev_panel(
         )
 }
 
-fn section_title(text: &str, palette: &T3Palette) -> gpui_kit::Div {
+fn section_title(text: &str, palette: &DesktopPalette) -> gpui_kit::Div {
     div()
         .text_size(palette.fs(10.0))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -109,7 +109,7 @@ fn section_title(text: &str, palette: &T3Palette) -> gpui_kit::Div {
 
 fn render_presets_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -271,7 +271,7 @@ fn render_presets_tab(
 
 fn render_state_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -522,7 +522,7 @@ fn render_state_tab(
 
 fn render_inject_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -889,7 +889,7 @@ fn render_inject_tab(
 
 fn render_layout_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -941,7 +941,7 @@ fn render_layout_tab(
                                 cx.notify();
                                 m
                             });
-                            apply_t3_theme(next, cx);
+                            apply_desktop_theme(next, cx);
                         }),
                 )
                 .child(
@@ -1198,7 +1198,7 @@ fn render_layout_tab(
 
 fn render_inspectors_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;

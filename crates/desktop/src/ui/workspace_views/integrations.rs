@@ -3,7 +3,7 @@ use super::*;
 /// Primary `Integrations` surface (External Agents / Skills & MCP / Browser Extension / Endpoints & Bypass).
 pub fn render_integrations_view(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;

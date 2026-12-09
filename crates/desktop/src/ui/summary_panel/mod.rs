@@ -25,7 +25,7 @@ use crate::domain::{
 };
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
 use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, style_floating_bubble};
 use crate::ui::motion::{self, SessionDotKind};
@@ -402,7 +402,7 @@ pub fn render_thread_summary_overlay(
     quick_add_input: &Entity<InputState>,
     layout: SummaryLayoutDecision,
     scroll: &ScrollHandle,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -463,7 +463,7 @@ fn render_summary_pill(
     is_narrow_auto: bool,
     anim_gen: u64,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let now_ms = Utc::now().timestamp_millis();
     let st_click = app_state.clone();
@@ -671,7 +671,7 @@ fn render_summary_card(
     viewport_h: f32,
     anim_gen: u64,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;

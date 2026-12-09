@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::domain::ToastLevel;
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, AttachmentPreviewTarget};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::composer::attachments::{
     AttachmentPreviewData, attachment_icon_for_path, format_file_size,
     load_attachment_preview_data,
@@ -57,7 +57,7 @@ pub(crate) fn compute_lightbox_image_size(
 pub fn render_attachment_preview_modal(
     app_state: &Entity<AppState>,
     target: &AttachmentPreviewTarget,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
@@ -98,7 +98,7 @@ fn render_pure_image_lightbox(
     ext: &str,
     size_bytes: u64,
     dimensions: Option<(u32, u32)>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
     window: &Window,
 ) -> impl IntoElement {
@@ -226,7 +226,7 @@ fn render_file_preview_modal(
     app_state: &Entity<AppState>,
     target: &AttachmentPreviewTarget,
     data: AttachmentPreviewData,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let (resolved_path_opt, meta_badge, copy_text_opt, display_path) = match &data {

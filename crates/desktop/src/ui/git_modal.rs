@@ -9,13 +9,13 @@ use gpui_kit::{
 
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 pub fn render_git_modal(
     app_state: &Entity<AppState>,
     commit_input: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {

@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn render_session_tree_panel(
     app_state: &Entity<AppState>,
     blackboard_note_input: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;

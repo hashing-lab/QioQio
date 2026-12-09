@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use crate::domain::RightDockTab;
 use crate::i18n::{Locale, UiText, t, tr};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 use crate::ui::dev_panel::render_dev_panel;
 use crate::ui::diff_panel::render_diff_panel;
@@ -33,7 +33,7 @@ impl DesktopShell {
     pub(super) fn render_right_dock(
         &self,
         frame: RightDockFrame,
-        palette: &T3Palette,
+        palette: &DesktopPalette,
         window: &mut Window,
         cx: &App,
     ) -> impl IntoElement + use<> {

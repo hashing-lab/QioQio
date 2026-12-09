@@ -34,7 +34,7 @@ pub(super) fn render_project_section_bar(
     sort_order: SidebarSortOrder,
     timeline_scroll_y: f32,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> impl IntoElement {
     let proj_menu_items = projects.to_vec();
     let active_pid_menu = active_project_filter.clone();
@@ -458,7 +458,7 @@ fn add_project_menu_row(
     id: &'static str,
     icon: LucideIcon,
     label: &str,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let pal = *palette;
@@ -509,7 +509,7 @@ pub(super) fn render_project_grouped_threads(
     timeline_scroll_y: f32,
     density: UiDensity,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;

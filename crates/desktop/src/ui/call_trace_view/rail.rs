@@ -16,7 +16,7 @@ use crate::domain::{
 };
 use crate::i18n::Locale;
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_sequence_rail(
@@ -27,7 +27,7 @@ pub(super) fn render_sequence_rail(
     selected_id: Option<&str>,
     search_index: &TraceSearchIndex,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let filter_bar = h_flex()
         .w_full()
@@ -109,7 +109,7 @@ fn render_sequence_card(
     is_selected: bool,
     hit_count: usize,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let item_id = item.id().to_owned();
     let elem_id = ElementId::Name(format!("trace-item-{item_id}").into());
@@ -276,7 +276,7 @@ fn render_llm_sequence_card(
     hit_count: usize,
     st: Entity<AppState>,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let usage = call.usage();
     let tool_calls_len = call.response.as_ref().map_or(0, |r| r.tool_calls.len());

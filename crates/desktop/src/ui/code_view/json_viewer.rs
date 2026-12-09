@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::domain::{JsonViewMode, bounded_pretty_json};
 use crate::i18n::{Locale, tr};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 
 use super::code_block::{render_selectable_code_body, render_selectable_code_body_compact};
 use super::json_tree::{render_json_tree, try_parse_json_structure};
@@ -67,7 +67,7 @@ pub fn render_json_card(
     state: JsonViewerStateRef<'_>,
     dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let ct = pal.code_theme;
     let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
@@ -458,7 +458,7 @@ pub fn render_smart_payload_card(
     state: JsonViewerStateRef<'_>,
     dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let parsed = try_parse_json_structure(content);
     let forced_raw = state.smart_raw_cards.contains(card_id);

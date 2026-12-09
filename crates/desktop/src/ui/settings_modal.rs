@@ -12,14 +12,14 @@ use crate::domain::{UiDensity, catalog_models};
 use crate::i18n::{Locale, tr};
 use crate::infra::http_client::CreateGatewayProviderRequest;
 use crate::state::{AppState, SettingsTab};
-use crate::theme::{T3Palette, apply_t3_theme};
+use crate::theme::{DesktopPalette, apply_desktop_theme};
 use crate::ui::controls::{
     ControlSize, ControlTone, action_button, icon_button, numeric_stepper_with_reset,
 };
 
 pub fn render_settings_modal(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -188,7 +188,7 @@ pub fn render_settings_modal(
 fn render_settings_tab_body(
     app_state: &Entity<AppState>,
     tab: SettingsTab,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -291,7 +291,7 @@ fn render_settings_tab_body(
                                 cx.notify();
                                 m
                             });
-                            apply_t3_theme(next, cx);
+                            apply_desktop_theme(next, cx);
                         }),
                 )
                 .child(

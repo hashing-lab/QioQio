@@ -4,7 +4,7 @@ use gpui_kit::{Context, Focusable as _, Window, px};
 
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::theme::{
-    ResolvedUiTypography, T3Palette, apply_t3_theme_resolved, apply_typography_to_gpui_theme,
+    ResolvedUiTypography, DesktopPalette, apply_desktop_theme_resolved, apply_typography_to_gpui_theme,
     rem_size_for_ui_font, resolve_mono_font_family, resolve_ui_typography_live,
 };
 
@@ -13,7 +13,7 @@ use super::DesktopShell;
 pub(super) struct PreparedFrame {
     pub(super) system_is_dark: bool,
     pub(super) resolved_ui_typography: ResolvedUiTypography,
-    pub(super) palette: T3Palette,
+    pub(super) palette: DesktopPalette,
 }
 
 impl DesktopShell {
@@ -87,7 +87,7 @@ impl DesktopShell {
         let theme_changed = self.last_applied_theme != Some(resolved_theme);
         if theme_changed {
             self.last_applied_theme = Some(resolved_theme);
-            apply_t3_theme_resolved(resolved_theme, cx);
+            apply_desktop_theme_resolved(resolved_theme, cx);
         }
         if theme_changed
             || self.last_applied_font_size != Some(font_size_ui)
@@ -301,7 +301,7 @@ impl DesktopShell {
             self.terminal_scroll_follow_pending = false;
         }
         self.last_terminal_open = terminal_open_now;
-        let palette = T3Palette::for_resolved(resolved_theme)
+        let palette = DesktopPalette::for_resolved(resolved_theme)
             .with_font_size(font_size_ui)
             .with_code_appearance(code_theme_pref, resolved_mono_font, font_size_code);
         PreparedFrame {

@@ -16,7 +16,7 @@ use crate::domain::{
 };
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::code_view::{
     JsonViewerAction, JsonViewerDispatch, JsonViewerStateRef, render_json_card,
     render_smart_payload_card,
@@ -43,7 +43,7 @@ pub(super) fn render_llm_detail(
     json_state: JsonViewerStateRef<'_>,
     json_dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let usage = call.usage();
     let finish_label = call
@@ -337,7 +337,7 @@ fn render_response_tab(
     json_state: JsonViewerStateRef<'_>,
     json_dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let mut col = v_flex().w_full().min_w_0().gap_3p5();
 
@@ -573,7 +573,7 @@ fn render_raw_json_tab(
     json_state: JsonViewerStateRef<'_>,
     json_dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let dialogue_blocks = extract_dialogue_blocks_from_json(call_id, raw_json, fallback_ts);
     let has_dialogue = dialogue_blocks.is_some();
@@ -704,7 +704,7 @@ pub(super) fn render_tool_detail(
     json_state: JsonViewerStateRef<'_>,
     json_dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let args_str = serde_json::to_string_pretty(&tool.arguments)
         .unwrap_or_else(|_| tool.arguments.to_string());
@@ -799,7 +799,7 @@ pub(super) fn render_external_detail(
     json_state: JsonViewerStateRef<'_>,
     json_dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     v_flex()
         .id("trace-detail-scroll")
@@ -881,7 +881,7 @@ pub(super) fn copy_chip_button(
     value: String,
     toast_title: &'static str,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let st = app_state.clone();
     h_flex()
@@ -916,7 +916,7 @@ pub(super) fn copy_chip_button(
         .into_any_element()
 }
 
-pub(super) fn meta_chip(label: &str, fg: gpui_kit::Hsla, bg: gpui_kit::Hsla, pal: &T3Palette) -> AnyElement {
+pub(super) fn meta_chip(label: &str, fg: gpui_kit::Hsla, bg: gpui_kit::Hsla, pal: &DesktopPalette) -> AnyElement {
     div()
         .flex_shrink_0()
         .px_1p5()
@@ -931,7 +931,7 @@ pub(super) fn meta_chip(label: &str, fg: gpui_kit::Hsla, bg: gpui_kit::Hsla, pal
         .into_any_element()
 }
 
-pub(super) fn kv_inline(key: &str, value: String, pal: &T3Palette) -> AnyElement {
+pub(super) fn kv_inline(key: &str, value: String, pal: &DesktopPalette) -> AnyElement {
     h_flex()
         .items_center()
         .gap_1()

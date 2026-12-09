@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn render_integrations_agents_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;

@@ -8,13 +8,13 @@ use gpui_kit::{
 use crate::domain::RightDockTab;
 use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, IntegrationsTab, PrimaryMode};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 
 /// `Open a surface` right-pane launcher:
 /// clean centered list of workspace surfaces with single-letter `kbd` badges.
 pub fn render_surface_picker(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {

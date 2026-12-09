@@ -15,7 +15,7 @@ use gpui_kit::{
 use crate::domain::{ContextChipKind, ToastLevel};
 use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, FileTreeSearchMode};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
 };
@@ -199,7 +199,7 @@ pub fn render_file_tree_panel(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
     composer_input: &Entity<TextareaState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -466,15 +466,11 @@ pub fn render_file_tree_panel(
                                             .min_w_0()
                                             .gap_1p5()
                                             .items_center()
-                                            .child(
-                                                Icon::new(LucideIcon::FileText)
-                                                    .size(palette.icon(12.5))
-                                                    .text_color(if is_sel {
-                                                        palette.accent
-                                                    } else {
-                                                        palette.text_muted
-                                                    }),
-                                            )
+                                            .child(crate::ui::file_icons::render_file_type_icon(
+                                                &rel_path,
+                                                palette.icon(13.0),
+                                                palette,
+                                            ))
                                             .child(
                                                 div()
                                                     .flex_1()

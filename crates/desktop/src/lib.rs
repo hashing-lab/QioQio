@@ -24,7 +24,7 @@ use crate::infra::instance::{
 use crate::infra::logging::init_desktop_tracing;
 use crate::infra::service;
 use crate::state::{AppState, DesktopStore, IntegrationsTab, PrimaryMode};
-use crate::theme::apply_t3_theme;
+use crate::theme::apply_desktop_theme;
 use crate::ui::{
     CloseWindow, DesktopShell, HideApp, HideOthers, MinimizeWindow, NewThread, OpenSettings,
     QuitApp, ShowAllApps, ToggleCommandPalette, ToggleDiffPanel, ToggleSidebar,
@@ -315,7 +315,7 @@ pub fn run_desktop_app() {
         if crate::ui::motion::detect_system_reduce_motion() {
             cx.set_reduce_motion(true);
         }
-        apply_t3_theme(initial_theme, cx);
+        apply_desktop_theme(initial_theme, cx);
         bind_global_keys(cx);
         cx.on_action(|_: &QuitApp, cx| cx.quit());
         cx.on_action(|_: &HideApp, cx| cx.hide());

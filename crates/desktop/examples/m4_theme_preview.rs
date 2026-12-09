@@ -485,7 +485,7 @@ impl M4PreviewApp {
                                             .child(
                                                 v_flex()
                                                     .gap_1p5()
-                                                    .child(self.tool_step_row("Read", "crates/desktop/src/theme/t3_theme.rs", "18ms", t.success, ext, cx))
+                                                    .child(self.tool_step_row("Read", "crates/desktop/src/theme/palette.rs", "18ms", t.success, ext, cx))
                                                     .child(self.tool_step_row("Edit", "crates/desktop/src/ui/messages_timeline.rs (+24 -9)", "64ms", t.success, ext, cx))
                                                     .child(self.tool_step_row("Bash", "cargo test -p qioqio-desktop --offline (15/15 passed)", "330ms", t.success, ext, cx)),
                                             ),

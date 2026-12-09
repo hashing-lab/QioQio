@@ -2,7 +2,7 @@ use super::super::*;
 
 pub(super) fn render_settings_git_worktrees_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -584,7 +584,7 @@ pub(super) fn render_settings_git_worktrees_tab(
 
 pub(super) fn render_settings_storage_toml_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;

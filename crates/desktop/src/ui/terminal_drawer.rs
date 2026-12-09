@@ -19,7 +19,7 @@ use crate::infra::terminal::{
     evaluate_terminal_scroll_wheel, extract_selection_text, line_plain_text, word_bounds_at,
 };
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, icon_button};
 
 const MAX_SCROLLBACK_RENDER_LINES: usize = 500;
@@ -33,7 +33,7 @@ pub fn render_terminal_drawer(
     app_state: &Entity<AppState>,
     terminal_focus: &FocusHandle,
     terminal_scroll: &ScrollHandle,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -878,7 +878,7 @@ fn render_terminal_line(
     mono_font_px: Pixels,
     row_min_h: Pixels,
     sel_bg: gpui_kit::Hsla,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> impl IntoElement {
     let mut row = h_flex()
         .h(row_min_h)
@@ -974,7 +974,7 @@ fn push_subspan_with_selection(
     base_idx: usize,
     sel_opt: Option<(usize, usize)>,
     sel_bg: gpui_kit::Hsla,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> gpui_kit::Div {
     let len = text.chars().count();
     let Some((sf, st)) = sel_opt else {
@@ -1047,7 +1047,7 @@ fn render_span_text(
     span: &TerminalSpan,
     text: String,
     selection_bg: Option<Hsla>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> gpui_kit::Div {
     let (fg, bg_opt) =
         palette.terminal_cell_colors(span.fg, span.bg, is_powerline_glyph_run(&text));
@@ -1064,7 +1064,7 @@ fn render_span_text(
     el
 }
 
-fn render_cursor_cell(cell: &str, focused: bool, palette: &T3Palette) -> impl IntoElement {
+fn render_cursor_cell(cell: &str, focused: bool, palette: &DesktopPalette) -> impl IntoElement {
     let text = if cell.is_empty() {
         " ".to_string()
     } else {

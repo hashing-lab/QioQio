@@ -29,7 +29,7 @@ use qioqio_desktop::infra::logging::TracingRingBuffer;
 use qioqio_desktop::state::{
     AppState, DesktopStore, IntegrationsTab, PrimaryMode, ResourcesTab, SettingsTab,
 };
-use qioqio_desktop::theme::apply_t3_theme;
+use qioqio_desktop::theme::apply_desktop_theme;
 use qioqio_desktop::ui::brand_icons::QioQioAssets;
 use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
 
@@ -81,7 +81,7 @@ impl ShotHarness {
         cx.allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_t3_theme(theme, cx);
+            apply_desktop_theme(theme, cx);
             bind_global_keys(cx);
         });
 

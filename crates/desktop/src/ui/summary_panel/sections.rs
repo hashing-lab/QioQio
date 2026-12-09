@@ -21,7 +21,7 @@ use crate::domain::{
 };
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::motion;
 
 use super::SummaryRowBudget;
@@ -30,7 +30,7 @@ fn static_section_header_row(
     icon: LucideIcon,
     title: &'static str,
     meta: Option<String>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     h_flex()
         .w_full()
@@ -76,7 +76,7 @@ fn collapsible_section_header_row(
     trailing: Option<AnyElement>,
     app_state: &Entity<AppState>,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let st_toggle = app_state.clone();
     let tip = if collapsed {
@@ -154,7 +154,7 @@ pub(super) fn render_current_task_section(
     app_state: &Entity<AppState>,
     snap: &ThreadSummarySnapshot,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let Some(ref cur) = snap.current_task else {
         return div().into_any_element();
@@ -271,7 +271,7 @@ pub(super) fn render_schedule_section(
     snap: &ThreadSummarySnapshot,
     budget: SummaryRowBudget,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -582,7 +582,7 @@ pub(super) fn render_next_steps_section(
     snap: &ThreadSummarySnapshot,
     budget: SummaryRowBudget,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -816,7 +816,7 @@ pub(super) fn render_milestones_section(
     snap: &ThreadSummarySnapshot,
     budget: SummaryRowBudget,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -1059,7 +1059,7 @@ fn render_inline_quick_add(
     quick_add_input: &Entity<InputState>,
     target: SummaryQuickAddTarget,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let st_ok = app_state.clone();
     let inp_ok = quick_add_input.clone();

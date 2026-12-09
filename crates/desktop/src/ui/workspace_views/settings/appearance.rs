@@ -7,7 +7,7 @@ pub(super) fn render_settings_appearance_tab(
     code_font_stepper_focus: Option<&FocusHandle>,
     ui_font_search: Option<&Entity<InputState>>,
     resolved_ui: Option<&ResolvedUiTypography>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     system_is_dark: bool,
     cx: &App,
 ) -> AnyElement {
@@ -67,7 +67,7 @@ pub(super) fn render_settings_appearance_tab(
                                     s.store.set_theme_mode(ThemePreference::Light);
                                     cx.notify();
                                 });
-                                apply_t3_theme_resolved(
+                                apply_desktop_theme_resolved(
                                     ThemePreference::Light.resolve(system_is_dark),
                                     cx,
                                 );
@@ -87,7 +87,7 @@ pub(super) fn render_settings_appearance_tab(
                                     s.store.set_theme_mode(ThemePreference::Dark);
                                     cx.notify();
                                 });
-                                apply_t3_theme_resolved(
+                                apply_desktop_theme_resolved(
                                     ThemePreference::Dark.resolve(system_is_dark),
                                     cx,
                                 );
@@ -107,7 +107,7 @@ pub(super) fn render_settings_appearance_tab(
                                     s.store.set_theme_mode(next_qio_pref);
                                     cx.notify();
                                 });
-                                apply_t3_theme_resolved(
+                                apply_desktop_theme_resolved(
                                     next_qio_pref.resolve(system_is_dark),
                                     cx,
                                 );
@@ -184,7 +184,7 @@ pub(super) fn render_settings_appearance_tab(
                                     s.store.set_theme_mode(next_pref);
                                     cx.notify();
                                 });
-                                apply_t3_theme_resolved(
+                                apply_desktop_theme_resolved(
                                     next_pref.resolve(system_is_dark),
                                     cx,
                                 );

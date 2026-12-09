@@ -42,7 +42,7 @@ use qioqio_desktop::state::{
     AppState, DesktopStore, PendingAgentSwitch, PrimaryMode, SettingsTab,
 };
 use qioqio_desktop::theme::{
-    CodeThemeId, CodeThemePreference, T3Palette, UiFontMode, UiTypographySettings, apply_t3_theme,
+    CodeThemeId, CodeThemePreference, DesktopPalette, UiFontMode, UiTypographySettings, apply_desktop_theme,
     cached_font_inventory,
 };
 use qioqio_desktop::ui::brand_icons::QioQioAssets;
@@ -88,7 +88,7 @@ impl HeadlessHarness {
         cx.allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_t3_theme(theme, cx);
+            apply_desktop_theme(theme, cx);
             bind_global_keys(cx);
         });
 
@@ -1781,6 +1781,48 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("tool_disclosure_light.png"));
     }
 
+    if should_run(&filter, "timeline_craft_polish") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::Light,
+            PresetId::MultiFileDiffAndCheckpoints,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.right_dock_open = false;
+            s.terminal_open = false;
+            if let Some(tid) = s.active_thread_id.clone()
+                && let Some(items) = s.timelines.get_mut(&tid)
+            {
+                for item in items.iter_mut() {
+                    if let TimelineItem::AssistantTurn {
+                        work_log,
+                        work_log_collapsed,
+                        ..
+                    } = item
+                        && !work_log.is_empty()
+                    {
+                        *work_log_collapsed = false;
+                        if let Some(last) = work_log.last_mut() {
+                            last.expanded = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        h.scroll("copy-turn-msg-a1", 460.0);
+        h.capture_png(&out_dir.join("timeline_craft_light.png"));
+
+        h.update_store(|s| {
+            s.set_theme_mode(ThemePreference::QioQioCream);
+            s.right_dock_open = true;
+            s.right_dock_tab = RightDockTab::Diff;
+        });
+        h.capture_png(&out_dir.join("timeline_craft_cream_diff.png"));
+    }
+
     if should_run(&filter, "queue_tray_and_consistency") {
         let mut h = HeadlessHarness::launch(
             std_size,
@@ -2657,7 +2699,7 @@ fn capture_headless_showcase_screenshots() {
 }
 
 struct ControlMatrixView {
-    palette: T3Palette,
+    palette: DesktopPalette,
     theme_title: &'static str,
     input_normal: Entity<InputState>,
     input_focused: Entity<InputState>,
@@ -2670,7 +2712,7 @@ impl ControlMatrixView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let palette = T3Palette::for_mode(theme);
+        let palette = DesktopPalette::for_mode(theme);
         let input_normal = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter models or providers...")
@@ -2695,7 +2737,7 @@ impl ControlMatrixView {
 impl Render for ControlMatrixView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let card = |title: &str, pal: &T3Palette| {
+        let card = |title: &str, pal: &DesktopPalette| {
             v_flex()
                 .w_full()
                 .p_4()
@@ -2928,7 +2970,7 @@ fn capture_control_matrix(theme: ThemePreference, theme_title: &'static str, out
     cx.allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_t3_theme(theme, cx);
+        apply_desktop_theme(theme, cx);
     });
     let viewport = size(px(1180.0), px(760.0));
     let handle: AnyWindowHandle = cx

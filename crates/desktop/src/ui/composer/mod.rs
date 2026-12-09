@@ -21,7 +21,7 @@ use crate::state::{
     AppState, ComposerPopupKind, IntegrationsTab, PrimaryMode, ReasoningEffortSupport,
     ResourcesTab,
 };
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
 use crate::ui::controls::{
     ControlSize, ControlTone, action_button, icon_button, toolbar_select_trigger,
@@ -72,7 +72,7 @@ pub fn render_composer(
     new_branch_input: &Entity<InputState>,
     popup_scroll: &ScrollHandle,
     timeline_scroll_y: f32,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {

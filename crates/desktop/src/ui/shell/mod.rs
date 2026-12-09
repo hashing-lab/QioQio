@@ -17,7 +17,7 @@ use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{
     AppState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, SummaryQuickAddTarget,
 };
-use crate::theme::{T3Palette, UiFontRole, UiTypographySettings};
+use crate::theme::{DesktopPalette, UiFontRole, UiTypographySettings};
 use crate::ui::approvals_drawer::render_approvals_drawer;
 use crate::ui::brand_icons::render_agent_runtime_icon;
 use crate::ui::call_trace_view::render_call_trace_view;

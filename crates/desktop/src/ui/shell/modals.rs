@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn render_agent_switch_modal(
     app_state: &Entity<AppState>,
     pending: &PendingAgentSwitch,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();
@@ -339,7 +339,7 @@ pub(super) fn render_undo_confirm_modal(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     pending: &PendingUndoConfirm,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();
@@ -497,11 +497,11 @@ pub(super) fn render_undo_confirm_modal(
                                             .items_center()
                                             .gap_2()
                                             .min_w_0()
-                                            .child(
-                                                Icon::new(LucideIcon::FileText)
-                                                    .size(palette.icon(13.0))
-                                                    .text_color(palette.text_muted),
-                                            )
+                                            .child(crate::ui::file_icons::render_file_type_icon(
+                                                &f.path,
+                                                palette.icon(13.0),
+                                                palette,
+                                            ))
                                             .child(
                                                 div()
                                                     .text_size(palette.fonts.xs)

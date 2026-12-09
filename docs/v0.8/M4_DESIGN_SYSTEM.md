@@ -46,12 +46,12 @@ Anchored directly to the existing **QioQio Cat-Q Logo** (`gateway/app/src-tauri/
 
 ### 2.2 Visual Direction Comparison (Before vs M4 Warm Native Tech)
 
-| Dimension | Legacy v0.7/D1–D3 (T3 Code Clone) | M4 Revised (**Warm Native Tech**) |
+| Dimension | Legacy v0.7/D1–D3 (Early Prototype) | M4 Revised (**Warm Native Tech**) |
 |---|---|---|
 | Dark Canvas / Surface | Pure `#000000` / `#111113` (harsh cold contrast) | **QioQio Midnight**: `#15181D` / `#20242B` (ink-charcoal with warm ivory text `#F3ECE3`) |
 | Light Canvas / Surface | Generic `#FFFFFF` / `#F4F4F5` (cool zinc) | **QioQio Cream**: `#FAF7F2` / `#FFFCF8` (warm paper cream with ink text `#22252C`) |
 | Primary Interactive Accent | Generic `#3B63F6` neon blue | Logo **Qio Cat-Eye Blue**: `#78B4E5` (Midnight, `OnAccent #141A20`) / `#326DA0` (Cream, `OnAccent #FFFFFF`) |
-| Theme Engine | Parallel `T3Palette` struct duplicating colors | **Native `gpui-kit 0.11.0` `ThemeColor`** as primary authority + minimal `QioQioBrandExt` (8 tokens) |
+| Theme Engine | Parallel `DesktopPalette` struct duplicating colors | **Native `gpui-kit 0.11.0` `ThemeColor`** as primary authority + minimal `QioQioBrandExt` (8 tokens) |
 | Navigation | Gateway buried in `SettingsModal` & `DevPanel` | Unified 4-mode AI Workspace (`Workspace` / `Resources` / `Integrations` / `Settings`) |
 
 ### 2.3 QioQio Signature Themes (Mapped Directly onto `gpui-kit 0.11.0` `ThemeColor`)
@@ -227,13 +227,13 @@ Real GPUI screenshot capture is built into **daily M4 development**, not left to
 
 ## 8. Finalized Anti-AI UI Principles (User-Approved M4.0 Review)
 
-QioQio Desktop MUST feel like a mature native desktop tool (Zed / Linear / Raycast / legacy T3 Code), never an AI-generated Web Admin Dashboard:
+QioQio Desktop MUST feel like a mature native desktop tool (Zed / Linear / Raycast), never an AI-generated Web Admin Dashboard:
 
 1. **Core Heuristics**:
    - **Flat by default**: Use surface contrast and hairline dividers (`1px` subtle borders) instead of stacked bordered boxes (`GroupBox` / card-inside-card).
    - **Text before badge**: Plain text, icons, and typographic hierarchy always win over rounded pills/tags. Never wrap file paths, model names, Git branches, worktree names, active session counts, `Keychain`, `unpriced`, or execution states in pills.
    - **Space before border**: Prefer generous whitespace (`16px–24px` section rhythm, `12px–14px` row padding) over boxing every group.
-   - **Native before dashboard**: Keep the mature legacy T3 Code Workspace (`sidebar.rs`, `messages_timeline.rs`, `composer.rs`, `diff_panel.rs`, `terminal_drawer.rs`) intact; combine **Legacy mature Workspace UX + QioQio Midnight/Cream Themes + Unified 4-Mode IA**.
+   - **Native before dashboard**: Keep the mature desktop Workspace (`sidebar.rs`, `messages_timeline.rs`, `composer.rs`, `diff_panel.rs`, `terminal_drawer.rs`) intact; combine **Mature Workspace UX + QioQio Midnight/Cream Themes + Unified 4-Mode IA**.
    - **Neutral by default**: Ordinary metadata stays neutral; color is reserved for true accent focus (`#78B4E5` / `#326DA0`) and genuine warnings/errors.
 2. **Concrete Component Boundaries**:
    - **Left Rail (48px)**: Official unredrawn Cat-Q logo aligned to the 48px TitleBar hairline, `Workspace` / `Resources` / `Integrations` at top, **`Settings` pinned at bottom**. Zero duplicate `Settings` gear in Sidebar footer; zero duplicate mode tabs in TitleBar.
@@ -258,7 +258,7 @@ QioQio Desktop MUST feel like a mature native desktop tool (Zed / Linear / Rayca
 
 Validated against `qioqio-gpui-visual-reference.html` and verified via real Linux KWin Wayland GPU screenshots:
 
-### 10.1 Three Theme Families & Four Concrete Palettes (`theme/t3_theme.rs`, `domain/models.rs`)
+### 10.1 Three Theme Families & Four Concrete Palettes (`theme/palette.rs`, `domain/models.rs`)
 Future agents MUST preserve all three families and default `QioQioCream`:
 1. **`Light` (`ThemePreference::Light`)**: `#FFFFFF` canvas, `#F5F5F5` sidebar/status bar, `#202124` primary text, `#26282C` graphite accent, `#E7E8EA` active row.
 2. **`Night` (`ThemePreference::Dark`)**: `#08090A` canvas, `#101112` sidebar/status bar, `#151617` surface, `#202123` elevated, `#F1F1F1` text, `#E4E5E8` silver accent, `#26272A` active row.

@@ -10,7 +10,7 @@ pub(super) fn render_checkpoint_marker(
     added: usize,
     removed: usize,
     summary: &str,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let st_diff = app_state.clone();
@@ -44,23 +44,33 @@ pub(super) fn render_checkpoint_marker(
                         }),
                 )
                 .child(
-                    div()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .child({
-                            let clean_sum = summary.trim();
-                            let files_lbl = match locale {
-                                Locale::EnUs => format!("{files_changed} files"),
-                                Locale::ZhCn => format!("{files_changed} 个文件"),
-                            };
-                            if clean_sum.is_empty()
-                                || clean_sum.starts_with("Auto-checkpoint before turn")
-                            {
-                                files_lbl
-                            } else {
-                                format!("{files_lbl} · {clean_sum}")
-                            }
-                        }),
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Icon::new(LucideIcon::FileDiff)
+                                .size(palette.icon(12.0))
+                                .text_color(palette.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child({
+                                    let clean_sum = summary.trim();
+                                    let files_lbl = match locale {
+                                        Locale::EnUs => format!("{files_changed} files"),
+                                        Locale::ZhCn => format!("{files_changed} 个文件"),
+                                    };
+                                    if clean_sum.is_empty()
+                                        || clean_sum.starts_with("Auto-checkpoint before turn")
+                                    {
+                                        files_lbl
+                                    } else {
+                                        format!("{files_lbl} · {clean_sum}")
+                                    }
+                                }),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -123,7 +133,7 @@ pub(super) fn render_approval_card(
     preview: &str,
     reason: &str,
     resolution: Option<ApprovalDecision>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let is_high = tier == ApprovalTier::HighRisk;
@@ -327,7 +337,7 @@ pub(super) fn render_ask_user_card(
     options: &[QuestionOption],
     selected_ids: &[String],
     submitted: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let cid_sub = id.to_string();
@@ -469,7 +479,7 @@ pub(super) fn render_plan_card(
     steps: &[PlanStep],
     status: PlanStatus,
     highlighter: &SyntaxHighlighter,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let segments = split_markdown_preserving_tables(markdown);
@@ -616,7 +626,7 @@ struct ErrorDiagnostics {
     detail: String,
     badge: &'static str,
     locale: Locale,
-    palette: T3Palette,
+    palette: DesktopPalette,
 }
 
 impl gpui_kit::RenderOnce for ErrorDiagnostics {
@@ -703,7 +713,7 @@ pub(super) fn render_error_banner(
     title: &str,
     detail: &str,
     recoverable: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let id_dismiss = id.to_string();
@@ -873,7 +883,7 @@ pub(super) fn render_context_compaction_card(
     after_estimated_tokens: Option<u64>,
     timestamp: &str,
     expanded: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let toggle_id = id.to_owned();

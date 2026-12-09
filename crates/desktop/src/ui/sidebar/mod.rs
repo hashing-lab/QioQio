@@ -15,7 +15,7 @@ use crate::domain::{Project, Thread, UiDensity};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::service::AgentBackend;
 use crate::state::{AppState, PrimaryMode, SettingsTab};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
@@ -36,7 +36,7 @@ use settings_sidebar::render_settings_sidebar;
 use thread_row::*;
 
 /// Clean folder icon for project headers and breadcrumbs.
-pub fn project_folder_icon(open: bool, palette: &T3Palette) -> Icon {
+pub fn project_folder_icon(open: bool, palette: &DesktopPalette) -> Icon {
     Icon::new(if open {
         LucideIcon::FolderOpen
     } else {
@@ -56,7 +56,7 @@ pub fn render_sidebar(
     _search_input: &Entity<InputState>,
     settings_search_input: &Entity<InputState>,
     timeline_scroll_y: f32,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
@@ -802,7 +802,7 @@ fn render_collapsible_group_header(
     label: &str,
     count: usize,
     expanded: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_toggle: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()

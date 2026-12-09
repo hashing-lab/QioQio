@@ -29,7 +29,7 @@ fn format_delta_paren(added: usize, removed: usize, locale: Locale) -> String {
 pub(super) fn render_settings_modules_tab(
     app_state: &Entity<AppState>,
     modules_search: Option<&Entity<InputState>>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;

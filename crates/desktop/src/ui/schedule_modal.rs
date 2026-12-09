@@ -25,7 +25,7 @@ use crate::i18n::{Locale, tr};
 use crate::state::{
     AppState, DesktopStore, ScheduleScope, ScheduleTriggerKind, local_tz_offset_secs,
 };
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
     style_floating_bubble,
@@ -37,7 +37,7 @@ pub fn render_schedule_modal(
     title_input: &Entity<InputState>,
     trigger_input: &Entity<InputState>,
     prompt_input: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {

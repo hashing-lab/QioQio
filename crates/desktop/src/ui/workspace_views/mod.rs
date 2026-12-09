@@ -30,7 +30,7 @@ use crate::state::{
     SettingsTab,
 };
 use crate::theme::{
-    CodeThemePreference, ResolvedUiTypography, T3Palette, apply_t3_theme_resolved,
+    CodeThemePreference, ResolvedUiTypography, DesktopPalette, apply_desktop_theme_resolved,
     available_mono_fonts, resolve_mono_font_family,
 };
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
@@ -107,7 +107,7 @@ fn display_host(url: &str) -> String {
         .to_owned()
 }
 
-fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &T3Palette) -> impl IntoElement {
+fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &DesktopPalette) -> impl IntoElement {
     let hint = format!("{} {} {}", prov.id, prov.display_name(), prov.base_url);
     let brand = BrandIcon::for_provider_or_model(&hint);
 
@@ -130,7 +130,7 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
     title: &'static str,
     items: &[(T, &'static str)],
     active: T,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_select: impl Fn(T, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
     h_flex()
@@ -175,7 +175,7 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
 }
 
 /// Flat hairline-separated list container (zero rounded box / card-in-card borders).
-fn settings_group_card(palette: &T3Palette) -> gpui_kit::Div {
+fn settings_group_card(palette: &DesktopPalette) -> gpui_kit::Div {
     v_flex()
         .w_full()
         .min_w_0()
@@ -183,7 +183,7 @@ fn settings_group_card(palette: &T3Palette) -> gpui_kit::Div {
         .border_color(palette.border_subtle)
 }
 
-fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette) -> impl IntoElement {
+fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &DesktopPalette) -> impl IntoElement {
     v_flex()
         .gap_1()
         .pb_1()
@@ -221,7 +221,7 @@ pub use resources::render_resources_view;
 pub use settings::render_settings_view;
 pub(crate) use settings::modules_row::render_module_row;
 
-fn detail_kv(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
+fn detail_kv(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {
     v_flex()
         .gap_0p5()
         .child(
@@ -238,7 +238,7 @@ fn detail_kv(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement 
         )
 }
 
-fn flat_info_row(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
+fn flat_info_row(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {
     h_flex()
         .py_3()
         .justify_between()
@@ -265,7 +265,7 @@ fn setting_toggle_row(
     subtitle: &str,
     id: &'static str,
     checked: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_change: impl Fn(bool, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()
@@ -297,7 +297,7 @@ fn setting_toggle_row(
         )
 }
 
-fn metric_col(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
+fn metric_col(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {
     v_flex()
         .flex_1()
         .min_w_0()
@@ -332,7 +332,7 @@ fn theme_option(
     fg_accent: gpui_kit::Hsla,
     border_col: gpui_kit::Hsla,
     selected: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_click: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
     v_flex()

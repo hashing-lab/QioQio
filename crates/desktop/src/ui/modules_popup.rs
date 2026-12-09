@@ -14,7 +14,7 @@ use crate::domain::{
 use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
 use crate::state::{AppState, ModulesPopupTarget};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
 };
@@ -27,7 +27,7 @@ pub fn render_modules_popup_modal(
     app_state: &Entity<AppState>,
     target: &ModulesPopupTarget,
     timeline_scroll_y: f32,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;

@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::domain::QueuedMessage;
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, icon_button};
 
 use super::set_textarea_history_end;
@@ -46,7 +46,7 @@ pub(super) fn render_queue_tray(
     composer_input: &Entity<TextareaState>,
     queued: Vec<QueuedMessage>,
     compacting: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
     _window: &mut Window,
     cx: &App,

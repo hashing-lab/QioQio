@@ -7,7 +7,7 @@ use crate::state::{
     AttachmentPreviewTarget, DeleteConfirmTarget, DesktopStore, ModulesPopupTarget,
     PendingAgentSwitch, PendingUndoConfirm,
 };
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::attachment_preview::render_attachment_preview_modal;
 use crate::ui::command_palette::render_command_palette;
 use crate::ui::git_modal::render_git_modal;
@@ -62,7 +62,7 @@ impl DesktopShell {
         &self,
         root: Div,
         overlays: OverlayState,
-        palette: &T3Palette,
+        palette: &DesktopPalette,
         timeline_scroll_y: f32,
         window: &mut Window,
         cx: &mut Context<Self>,

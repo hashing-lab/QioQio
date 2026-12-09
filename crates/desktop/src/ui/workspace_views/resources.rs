@@ -5,7 +5,7 @@ use super::*;
 pub fn render_resources_view(
     app_state: &Entity<AppState>,
     inputs: WorkspaceViewInputs<'_>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {

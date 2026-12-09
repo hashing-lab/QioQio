@@ -23,7 +23,7 @@ pub(super) fn build_model_popover(
     viewport_w: f32,
     trigger_max_w: gpui_kit::Pixels,
     trigger_locale: Locale,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> FloatingPopover {
     let active_id = active_model_id.to_string();
     let app = app_state.clone();

@@ -2,7 +2,7 @@ use super::super::{details::Details, *};
 
 pub(super) fn render_settings_environment_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -223,7 +223,11 @@ pub(super) fn render_settings_environment_tab(
         )
         .child(Details::new(
             "set-env-build-details",
-            if store.runtime_consistency.as_ref().is_some_and(|report| report.has_mismatch()) {
+            if store
+                .runtime_consistency
+                .as_ref()
+                .is_some_and(crate::infra::version_consistency::RuntimeConsistencyReport::has_mismatch)
+            {
                 tr(locale, "Component versions differ · Details", "组件版本不一致 · 详情")
             } else {
                 tr(locale, "Component build details", "组件构建详情")
@@ -385,7 +389,7 @@ pub(super) fn render_settings_environment_tab(
 
 pub(super) fn render_settings_gateway_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -522,7 +526,7 @@ pub(super) fn render_settings_models_tab(
     app_state: &Entity<AppState>,
     remote_url_in: &Entity<InputState>,
     remote_tok_in: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;

@@ -9,7 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px, rgba,
 };
 
-use crate::theme::{CodeThemePalette, T3Palette};
+use crate::theme::{CodeThemePalette, DesktopPalette};
 
 /// Unified sizing tiers for QioQio desktop controls, scaled gently with `palette.controls`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub fn action_button(
     label: impl Into<SharedString>,
     tone: ControlTone,
     size: ControlSize,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> Button {
     let label_str: SharedString = label.into();
     let m = palette.controls;
@@ -76,7 +76,7 @@ pub fn icon_button(
     id: impl Into<ElementId>,
     icon: LucideIcon,
     size: ControlSize,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> Button {
     let m = palette.controls;
     let (box_sz, icon_sz, radius, kit_size) = match size {
@@ -117,7 +117,7 @@ pub fn select_trigger(
     leading: Option<AnyElement>,
     label: impl Into<SharedString>,
     min_w: Pixels,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> Button {
     let m = palette.controls;
     let pal = *palette;
@@ -172,7 +172,7 @@ pub fn toolbar_select_trigger(
     tint_bg: Option<Hsla>,
     text_color: Hsla,
     max_w: Option<Pixels>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> Button {
     let m = palette.controls;
     let label_str: SharedString = label.into();
@@ -217,7 +217,7 @@ pub fn select_menu_row(
     trailing_meta: Option<SharedString>,
     selected: bool,
     mono_font: Option<&'static str>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let pal = *palette;
@@ -291,7 +291,7 @@ pub fn segmented_control(
     options: Vec<SegmentedOption>,
     selected_index: usize,
     size: ControlSize,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let pal = *palette;
@@ -371,7 +371,7 @@ pub fn numeric_stepper(
     value_label: impl Into<SharedString>,
     can_dec: bool,
     can_inc: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_dec: impl Fn(&mut Window, &mut App) + 'static,
     on_inc: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -401,7 +401,7 @@ pub fn numeric_stepper_with_reset(
     can_reset: bool,
     reset_tooltip: impl Into<SharedString>,
     focus_handle: Option<&FocusHandle>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_dec: impl Fn(&mut Window, &mut App) + 'static,
     on_inc: impl Fn(&mut Window, &mut App) + 'static,
     on_reset: impl Fn(&mut Window, &mut App) + 'static,
@@ -599,7 +599,7 @@ pub const FLOATING_BUBBLE_ROW_RADIUS: f32 = 7.0;
 /// Calibrated 1px border color for elevated floating bubbles (subtle bright rim on dark themes,
 /// clean hairline border on Light / Cream themes).
 #[must_use]
-pub fn floating_bubble_border(palette: &T3Palette) -> Hsla {
+pub fn floating_bubble_border(palette: &DesktopPalette) -> Hsla {
     if palette.is_dark {
         rgba(0xFFFF_FF1A).into()
     } else {
@@ -612,7 +612,7 @@ pub fn floating_bubble_border(palette: &T3Palette) -> Hsla {
 /// GPUI's box-shadow blur radius is Gaussian sigma (`CSS blur / 2`), so tight radii (`9px`/`2.5px`)
 /// produce a crisp ambient lift without muddy gray haze.
 #[must_use]
-pub fn floating_bubble_shadow(palette: &T3Palette) -> Vec<BoxShadow> {
+pub fn floating_bubble_shadow(palette: &DesktopPalette) -> Vec<BoxShadow> {
     if palette.is_dark {
         vec![
             BoxShadow::new(px(0.0), px(8.0), hsla(0.0, 0.0, 0.0, 0.42))
@@ -637,7 +637,7 @@ pub fn floating_bubble_shadow(palette: &T3Palette) -> Vec<BoxShadow> {
 /// Applies the unified QioQio floating bubble container surface (`12px` radius, elevated surface,
 /// crisp 1px rim, calibrated dual-layer shadow).
 #[must_use]
-pub fn style_floating_bubble<E: gpui_kit::Styled>(el: E, palette: &T3Palette) -> E {
+pub fn style_floating_bubble<E: gpui_kit::Styled>(el: E, palette: &DesktopPalette) -> E {
     el.rounded(px(FLOATING_BUBBLE_RADIUS))
         .bg(palette.bg_surface_elevated)
         .border_1()
@@ -647,7 +647,7 @@ pub fn style_floating_bubble<E: gpui_kit::Styled>(el: E, palette: &T3Palette) ->
 
 /// Refined 1px inset hairline divider for floating menus and popover bubbles.
 #[must_use]
-pub fn bubble_divider(palette: &T3Palette) -> AnyElement {
+pub fn bubble_divider(palette: &DesktopPalette) -> AnyElement {
     div()
         .w_auto()
         .h(px(1.0))

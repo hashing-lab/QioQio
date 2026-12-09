@@ -6,7 +6,7 @@ pub(super) fn render_provider_inspector(
     key_input: &Entity<InputState>,
     test_res: Option<qioqio_contract::api::ProviderTestResult>,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> impl IntoElement {
     let pid_close = app_state.clone();
     let pid_toggle = prov.id.clone();

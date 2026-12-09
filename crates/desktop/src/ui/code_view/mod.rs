@@ -10,7 +10,7 @@ pub mod json_viewer;
 
 pub use code_block::{
     render_code_card_with_header, render_selectable_code_body, render_selectable_code_body_compact,
-    render_treesitter_code_card,
+    render_selectable_terminal_text, render_treesitter_code_card,
 };
 pub use json_tree::{format_collapsed_preview, json_path_child, try_parse_json_structure};
 pub use json_viewer::{

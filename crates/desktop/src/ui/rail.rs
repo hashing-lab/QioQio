@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::state::{AppState, PrimaryMode};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
 
 pub(crate) fn brand_logo_path() -> PathBuf {
@@ -35,7 +35,7 @@ pub(crate) fn brand_logo_path() -> PathBuf {
 /// Bottom-pinned: `Settings`. Approvals stay in the TitleBar trigger + drawer + in-session HITL.
 pub fn render_primary_rail(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {

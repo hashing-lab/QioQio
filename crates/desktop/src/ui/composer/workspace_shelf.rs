@@ -24,7 +24,7 @@ pub(super) fn render_workspace_top_shelf(
     branch_label: &str,
     locale: Locale,
     viewport_w: f32,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -175,7 +175,7 @@ fn build_env_popover(
     can_create_worktree: bool,
     open: bool,
     locale: Locale,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> FloatingPopover {
     let app = app_state.clone();
     let st_open = app_state.clone();
@@ -484,7 +484,7 @@ fn build_project_popover(
     open: bool,
     locale: Locale,
     viewport_w: f32,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> FloatingPopover {
     let app = app_state.clone();
     let st_open = app_state.clone();
@@ -685,7 +685,7 @@ fn build_branch_switcher_popover(
     op_busy: bool,
     locale: Locale,
     viewport_w: f32,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> FloatingPopover {
     let app = app_state.clone();
     let st_open = app_state.clone();
@@ -1462,7 +1462,7 @@ fn render_previous_worktree_row(
     app: &Entity<AppState>,
     pop: &Entity<gpui_kit::base::PopoverState>,
     locale: Locale,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> gpui_kit::AnyElement {
     let is_attached =
         active_workdir.is_some_and(|ad| paths_refer_to_same_dir(&wt.path, ad));
@@ -1590,7 +1590,7 @@ fn render_previous_worktree_row(
         .into_any_element()
 }
 
-fn section_heading(label: impl Into<gpui_kit::SharedString>, palette: &T3Palette) -> gpui_kit::AnyElement {
+fn section_heading(label: impl Into<gpui_kit::SharedString>, palette: &DesktopPalette) -> gpui_kit::AnyElement {
     div()
         .px_2()
         .pt_1()
@@ -1610,7 +1610,7 @@ fn two_line_menu_row(
     title: impl Into<gpui_kit::SharedString>,
     subtitle: impl Into<gpui_kit::SharedString>,
     selected: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui_kit::AnyElement {
     let pal = *palette;
@@ -1679,7 +1679,7 @@ fn mini_pill_action(
     label: &'static str,
     fg: gpui_kit::Hsla,
     bg: gpui_kit::Hsla,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui_kit::AnyElement {
     let border = palette.border_subtle;

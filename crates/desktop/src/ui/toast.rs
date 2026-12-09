@@ -11,7 +11,7 @@ use gpui_kit::{
 use crate::domain::{ToastLevel, ToastMessage};
 use crate::i18n::{UiText, t};
 use crate::state::{AppState, PrimaryMode};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::motion;
 
 /// Fixed width of the floating toast notification stack across Workspace and secondary views.
@@ -85,7 +85,7 @@ pub fn render_toast_stack(
     toasts: Vec<ToastMessage>,
     primary_mode: PrimaryMode,
     workspace_center_left: Option<f32>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();

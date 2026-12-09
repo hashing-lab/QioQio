@@ -26,7 +26,7 @@ use crate::domain::{
 };
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::code_view::{JsonViewerAction, JsonViewerDispatch, JsonViewerStateRef};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
@@ -46,7 +46,7 @@ pub fn render_call_trace_view(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
     stream_scroll: &ScrollHandle,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -325,7 +325,7 @@ fn render_empty_trace_state(
     app_state: &Entity<AppState>,
     trace: &SessionCallTrace,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let expected_path = trace.trace_file_path.display().to_string();
     let expected_copy = expected_path.clone();
@@ -439,7 +439,7 @@ fn render_empty_trace_state(
 fn render_missing_inspector(
     app_state: &Entity<AppState>,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let st_back = app_state.clone();
     v_flex()

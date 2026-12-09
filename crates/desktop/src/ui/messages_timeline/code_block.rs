@@ -3,23 +3,56 @@
 //! Shared selectable code blocks (`render_selectable_code_body`, `render_treesitter_code_card`)
 //! now live in `crate::ui::code_view` and are re-exported from `messages_timeline::mod`.
 
+use gpui_kit::base::text::TextViewStyle as BaseTextViewStyle;
+
 use super::*;
 
-pub(super) fn markdown_text_view_style(palette: &T3Palette) -> TextViewStyle {
+fn editorial_heading_size(level: u8, base: gpui_kit::Pixels) -> gpui_kit::Pixels {
+    let base_px = f32::from(base);
+    let factor = match level {
+        1 => 1.32,
+        2 => 1.18,
+        3 => 1.07,
+        4 => 1.00,
+        _ => 0.94,
+    };
+    px(((base_px * factor) * 2.0).round() / 2.0)
+}
+
+fn table_frame_refinement(palette: &DesktopPalette) -> StyleRefinement {
     let mut table = StyleRefinement::default()
         .rounded_lg()
+        .border_1()
         .border_color(palette.border_subtle);
     table.overflow.x = Some(Overflow::Scroll);
-    let table_head = StyleRefinement::default()
-        .bg(palette.bg_surface)
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(palette.text_primary);
-    let table_cell = StyleRefinement::default().px_3().py_2();
+    table
+}
+
+fn table_head_refinement(palette: &DesktopPalette) -> StyleRefinement {
+    StyleRefinement::default()
+        .bg(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.6 }))
+        .text_size(palette.fs(11.5))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(palette.text_secondary)
+}
+
+fn table_cell_refinement(palette: &DesktopPalette) -> StyleRefinement {
+    // Transparent cell border suppresses heavy vertical Excel-style column dividers while
+    // preserving clean horizontal hairline row separators from `style.border()`.
+    StyleRefinement::default()
+        .px_3()
+        .py_1p5()
+        .text_size(palette.fs(12.5))
+        .border_color(gpui_kit::transparent_black())
+}
+
+pub(super) fn markdown_text_view_style(palette: &DesktopPalette) -> TextViewStyle {
     let mut style = TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.75))
-        .table(table)
-        .table_head(table_head)
-        .table_cell(table_cell)
+        .paragraph_gap(gpui_kit::rems(0.7))
+        .heading_font_size(editorial_heading_size)
+        .table(table_frame_refinement(palette))
+        .table_head(table_head_refinement(palette))
+        .table_cell(table_cell_refinement(palette))
         .inline_code(HighlightStyle {
             background_color: Some(palette.bg_code_inline),
             color: Some(palette.text_primary),
@@ -30,20 +63,53 @@ pub(super) fn markdown_text_view_style(palette: &T3Palette) -> TextViewStyle {
     style
 }
 
-pub(super) fn markdown_inline_code_refinement(palette: &T3Palette) -> StyleRefinement {
-    StyleRefinement::default()
-        .font_family(palette.mono_font_family)
-        .bg(palette.bg_code_inline)
-        .text_color(palette.text_primary)
-        .border_1()
-        .border_color(palette.border_subtle)
-        .rounded_sm()
+fn base_markdown_text_view_style(
+    font_size: gpui_kit::Pixels,
+    text_color: Hsla,
+    palette: &DesktopPalette,
+) -> BaseTextViewStyle {
+    let heading_fg = palette.text_primary;
+    BaseTextViewStyle::default()
+        .with_foreground(text_color)
+        .with_muted_foreground(palette.text_muted)
+        .with_link(palette.accent)
+        .with_selection(palette.accent.opacity(if palette.is_dark { 0.34 } else { 0.22 }))
+        .with_code_background(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.6 }))
+        .with_border(palette.border_subtle)
+        .with_paragraph_gap(gpui_kit::rems(0.7))
+        .with_heading(move |level| {
+            StyleRefinement::default()
+                .text_size(editorial_heading_size(level, font_size))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(heading_fg)
+        })
+        .with_table(table_frame_refinement(palette))
+        .with_table_head(table_head_refinement(palette))
+        .with_table_cell(table_cell_refinement(palette))
+        .with_table_row_hover(palette.bg_row_hover.opacity(if palette.is_dark { 0.35 } else { 0.45 }))
+        .with_inline_code(HighlightStyle {
+            background_color: Some(palette.bg_code_inline),
+            color: Some(palette.text_primary),
+            ..Default::default()
+        })
+        .with_dark(palette.is_dark)
 }
 
-pub(super) fn markdown_blockquote_refinement(palette: &T3Palette) -> StyleRefinement {
+pub(super) fn markdown_inline_code_refinement(palette: &DesktopPalette) -> StyleRefinement {
+    StyleRefinement::default()
+        .font_family(palette.mono_font_family)
+        .text_size(palette.fs(12.5))
+        .bg(palette.bg_code_inline)
+        .text_color(palette.text_primary)
+        .border_0()
+        .px_1()
+        .rounded(px(4.0))
+}
+
+pub(super) fn markdown_blockquote_refinement(palette: &DesktopPalette) -> StyleRefinement {
     StyleRefinement::default()
         .border_l_2()
-        .border_color(palette.border_focus)
+        .border_color(palette.border)
         .pl_3()
         .text_color(palette.text_secondary)
 }
@@ -56,14 +122,14 @@ pub(crate) fn render_selectable_markdown_chunk(
     font_size: gpui_kit::Pixels,
     text_color: Hsla,
     line_height: gpui_kit::DefiniteLength,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let st_tbl = app_state.clone();
     let pal = *palette;
-    TextView::markdown(ElementId::Name(id.to_owned().into()), chunk)
+    BaseTextView::markdown(ElementId::Name(id.to_owned().into()), chunk)
         .selectable(true)
-        .style(markdown_text_view_style(palette))
+        .style(base_markdown_text_view_style(font_size, text_color, palette))
         .inline_code_style(markdown_inline_code_refinement(palette))
         .blockquote_style(markdown_blockquote_refinement(palette))
         .line_height(line_height)

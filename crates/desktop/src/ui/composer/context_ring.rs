@@ -23,7 +23,7 @@ pub(super) fn build_context_ring_popover(
     usage: ContextUsageView,
     compaction: SessionCompactionCapability,
     locale: Locale,
-    palette: T3Palette,
+    palette: DesktopPalette,
 ) -> FloatingPopover {
     let pct_val = usage.percent.unwrap_or(0);
     let ring_color = if usage.percent.is_none() {

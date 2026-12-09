@@ -18,7 +18,7 @@ use crate::domain::{
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
 };
@@ -26,7 +26,7 @@ use crate::ui::controls::{
 pub fn render_diff_panel(
     app_state: &Entity<AppState>,
     filter_input: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -333,6 +333,11 @@ pub fn render_diff_panel(
                                         .text_color(badge_color)
                                         .child(file.status.badge()),
                                 )
+                                .child(crate::ui::file_icons::render_file_type_icon(
+                                    &file.path,
+                                    palette.icon(13.0),
+                                    palette,
+                                ))
                                 .child(
                                     div()
                                         .text_size(palette.fonts.xs)
@@ -518,7 +523,7 @@ fn render_diff_file_hunks(
     mode: DiffViewMode,
     highlighter: &SyntaxHighlighter,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> impl IntoElement {
     v_flex()
         .gap_3()

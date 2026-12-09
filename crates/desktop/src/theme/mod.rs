@@ -1,11 +1,11 @@
 pub mod code_theme;
 pub mod font_resolver;
-pub mod t3_theme;
+pub mod palette;
 pub mod typography;
 
 pub use code_theme::{CodeThemeId, CodeThemePalette, CodeThemePreference};
-pub use t3_theme::{
-    T3Palette, UiTypography, apply_t3_theme, apply_t3_theme_resolved,
+pub use palette::{
+    DesktopPalette, UiTypography, apply_desktop_theme, apply_desktop_theme_resolved,
     apply_typography_to_gpui_theme, apply_ui_font_size, available_mono_fonts,
     rem_size_for_ui_font, resolve_mono_font_family,
 };

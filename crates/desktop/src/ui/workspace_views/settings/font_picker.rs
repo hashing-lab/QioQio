@@ -12,7 +12,7 @@ pub(super) fn build_font_picker_popover(
     trigger_label: &str,
     is_open: bool,
     search_input: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let (trigger_id, popover_id) = match role {
         UiFontRole::Latin => ("set-ui-latin-font-btn", "set-ui-latin-font-popover"),
@@ -334,7 +334,7 @@ fn render_font_picker_row(
     role: UiFontRole,
     app_state: &Entity<AppState>,
     pop: &Entity<gpui_kit::component::popover::PopoverState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let pal = *palette;
     let fam_owned = family.to_owned();

@@ -15,7 +15,7 @@ use gpui_kit::{
 
 use crate::domain::SessionStatus;
 use crate::infra::service::AgentBackend;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 
 /// Composite `AssetSource` serving embedded LobeHub brand SVGs under `brands/*.svg`
 /// while delegating all standard Lucide/gpui-kit assets to `gpui_kit::assets::AllAssets`.
@@ -201,7 +201,7 @@ impl BrandIcon {
     }
 
     #[must_use]
-    pub fn tint(self, palette: &T3Palette) -> Hsla {
+    pub fn tint(self, palette: &DesktopPalette) -> Hsla {
         match self {
             Self::Claude | Self::Anthropic => rgb(0xD97757).into(),
             Self::Gemini => if palette.is_dark { rgb(0x60A5FA) } else { rgb(0x3B82F6) }.into(),
@@ -224,7 +224,7 @@ impl BrandIcon {
 
 /// Renders the horizontal `QioQio` vector wordmark SVG tinted with `palette.text_primary`
 /// (crisp ink on Cream/Light, crisp ivory/white on Midnight/Night).
-pub fn render_brand_wordmark(height_px: Pixels, palette: &T3Palette) -> AnyElement {
+pub fn render_brand_wordmark(height_px: Pixels, palette: &DesktopPalette) -> AnyElement {
     svg()
         .path("brands/qioqio-wordmark.svg")
         .w(height_px * 4.0)
@@ -235,7 +235,7 @@ pub fn render_brand_wordmark(height_px: Pixels, palette: &T3Palette) -> AnyEleme
 }
 
 /// Renders an authentic LobeHub SVG brand icon (or inline monochrome agent SVG) at `size_px`.
-pub fn render_brand_icon(brand: BrandIcon, size_px: Pixels, palette: &T3Palette) -> AnyElement {
+pub fn render_brand_icon(brand: BrandIcon, size_px: Pixels, palette: &DesktopPalette) -> AnyElement {
     if let Some(path) = brand.svg_path() {
         return svg()
             .path(path)
@@ -257,7 +257,7 @@ pub fn render_brand_icon(brand: BrandIcon, size_px: Pixels, palette: &T3Palette)
 pub fn render_agent_runtime_icon(
     backend: AgentBackend,
     size_px: Pixels,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     render_brand_icon(BrandIcon::for_agent_backend(backend), size_px, palette)
 }
@@ -276,7 +276,7 @@ const AGENT_WAITING_HALO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg
 /// `Svg::with_timed_transformation` identically to every other brand SVG.
 const PI_TERMINAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>"#;
 
-fn brand_svg_element(brand: BrandIcon, size_px: Pixels, palette: &T3Palette) -> gpui_kit::Svg {
+fn brand_svg_element(brand: BrandIcon, size_px: Pixels, palette: &DesktopPalette) -> gpui_kit::Svg {
     let base = if let Some(path) = brand.svg_path() {
         svg().path(path)
     } else {
@@ -299,7 +299,7 @@ pub fn render_agent_runtime_icon_with_activity(
     status: SessionStatus,
     size_px: Pixels,
     surface_bg: Hsla,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let brand = BrandIcon::for_agent_backend(backend);
     match status {
@@ -419,8 +419,8 @@ mod tests {
             BrandIcon::QioQio
         );
         assert_eq!(BrandIcon::QioQio.svg_path(), Some("brands/qioqio-cat-q.svg"));
-        let cream = T3Palette::qioqio_cream();
-        let midnight = T3Palette::qioqio_midnight();
+        let cream = DesktopPalette::qioqio_cream();
+        let midnight = DesktopPalette::qioqio_midnight();
         assert_eq!(BrandIcon::QioQio.tint(&cream), cream.text_primary);
         assert_eq!(BrandIcon::QioQio.tint(&midnight), midnight.text_primary);
         let wordmark = QioQioAssets

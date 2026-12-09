@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{
     FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, bubble_divider, style_floating_bubble,
 };
@@ -46,7 +46,7 @@ fn render_leaf_item_row(
     is_selected: bool,
     has_icon_column: bool,
     is_submenu_child: bool,
-    pal: T3Palette,
+    pal: DesktopPalette,
 ) -> AnyElement {
     let (text_color, icon_color, shortcut_color, hover_bg, active_bg) = if disabled {
         (
@@ -209,7 +209,7 @@ fn render_submenu_bubble(
     generation: u64,
     entries: &[ContextMenuEntry],
     submenu_selected_index: Option<usize>,
-    pal: T3Palette,
+    pal: DesktopPalette,
 ) -> AnyElement {
     let has_icons = entries_have_icon_column(entries);
     let mut rows: Vec<AnyElement> = Vec::with_capacity(entries.len());
@@ -281,7 +281,7 @@ fn render_submenu_bubble(
 /// layer of `DesktopShell`.
 pub fn render_active_context_menu_overlay(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {

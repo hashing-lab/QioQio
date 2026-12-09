@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode, SettingsTab};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
 
@@ -104,7 +104,7 @@ const SETTINGS_GROUPS: &[SettingsNavGroup] = &[
 pub(super) fn render_settings_sidebar(
     app_state: &Entity<AppState>,
     settings_search_input: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {

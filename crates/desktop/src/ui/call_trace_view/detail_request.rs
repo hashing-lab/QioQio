@@ -13,7 +13,7 @@ use qioqio_core::{ChatMessage, Role};
 use crate::domain::LlmCallTraceEntry;
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::code_view::{
     JsonViewerDispatch, JsonViewerStateRef, render_json_card, render_selectable_code_body_compact,
     try_parse_json_structure,
@@ -31,7 +31,7 @@ pub(super) fn render_request_tab(
     expanded_msgs: &HashSet<usize>,
     expand_all_msgs: bool,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let mut col = v_flex().w_full().min_w_0().gap_3p5();
 
@@ -235,7 +235,7 @@ fn render_message_card(
     msg: &ChatMessage,
     is_expanded: bool,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let (role_label, role_fg, role_bg) = match msg.role {
         Role::System => ("system", pal.text_secondary, pal.bg_canvas),
@@ -484,7 +484,7 @@ pub(super) fn render_tools_tab(
     json_state: JsonViewerStateRef<'_>,
     json_dispatch: JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let visible_set: HashSet<&str> = call
         .request

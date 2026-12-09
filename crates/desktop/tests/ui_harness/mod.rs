@@ -25,7 +25,7 @@ use tempfile::TempDir;
 use qioqio_desktop::domain::{PresetId, SessionStatus, TimelineItem};
 use qioqio_desktop::infra::logging::TracingRingBuffer;
 use qioqio_desktop::state::{AppState, DesktopStore, PrimaryMode};
-use qioqio_desktop::theme::apply_t3_theme;
+use qioqio_desktop::theme::apply_desktop_theme;
 use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
 
 /// Default viewport matching standard desktop verification (`1360x900`).
@@ -68,7 +68,7 @@ impl UiDriver {
 
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_t3_theme(initial_theme, cx);
+            apply_desktop_theme(initial_theme, cx);
             bind_global_keys(cx);
         });
 

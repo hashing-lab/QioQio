@@ -6,7 +6,7 @@ use crate::ui::rail::brand_logo_path;
 /// Settings -> About / 关于 tab displaying application version, build metadata, and runtime info.
 pub(super) fn render_settings_about_tab(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let locale = app_state.read(cx).store.active_locale();

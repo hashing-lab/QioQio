@@ -18,7 +18,7 @@ use crate::domain::{
 };
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 #[allow(clippy::too_many_arguments)]
@@ -39,7 +39,7 @@ pub(super) fn render_trace_header(
     display_opts: TraceDisplayOptions,
     display_popover_open: bool,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
     _window: &mut Window,
 ) -> AnyElement {
     let st_back = app_state.clone();
@@ -486,7 +486,7 @@ fn toolbar_icon_btn(
     icon: LucideIcon,
     active: bool,
     tooltip: &'static str,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> gpui_kit::component::button::Button {
     let mut btn = icon_button(id, icon, ControlSize::Compact, pal).tooltip(tooltip);
     if active {
@@ -499,7 +499,7 @@ fn render_display_options_strip(
     app_state: &Entity<AppState>,
     opts: TraceDisplayOptions,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let chip =
         |id: &'static str, label: &'static str, enabled: bool, next_opts: TraceDisplayOptions| {
@@ -619,7 +619,7 @@ fn render_inline_search_bar(
     search_index: &TraceSearchIndex,
     active_hit_idx: usize,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let total = search_index.total_hits();
     let counter_text = if total == 0 {

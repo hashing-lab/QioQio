@@ -26,7 +26,7 @@ use crate::infra::syntax::{
     LanguageRegistry, SyntaxHighlighter, TokenScope, global_highlighter, wrap_in_markdown_fence,
 };
 use crate::state::AppState;
-use crate::theme::{CodeThemeId, CodeThemePalette, T3Palette};
+use crate::theme::{CodeThemeId, CodeThemePalette, DesktopPalette};
 
 type SharedCodeHighlighterFn =
     Arc<dyn Fn(&BaseCodeBlock) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync>;
@@ -261,7 +261,7 @@ impl Element for WrappedCodeWithGutter {
     }
 }
 
-fn build_code_text_el(key: &str, language: &str, body: &str, palette: &T3Palette) -> AnyElement {
+fn build_code_text_el(key: &str, language: &str, body: &str, palette: &DesktopPalette) -> AnyElement {
     let ct = palette.code_theme;
     let code_style = BaseTextViewStyle::default()
         .with_foreground(ct.fg)
@@ -304,7 +304,7 @@ pub fn render_selectable_code_body(
     key: &str,
     language: &str,
     code: &str,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let ct = palette.code_theme;
     let body = code.strip_suffix('\n').unwrap_or(code);
@@ -336,10 +336,59 @@ pub fn render_selectable_code_body_compact(
     key: &str,
     language: &str,
     code: &str,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let body = code.strip_suffix('\n').unwrap_or(code);
     build_code_text_el(key, language, body, palette)
+}
+
+/// Renders a quiet, selectable monospace terminal snippet (command input or muted stdout/stderr)
+/// with custom foreground color, scaled font size, and tighter terminal line height.
+pub fn render_selectable_terminal_text(
+    key: &str,
+    language: &str,
+    code: &str,
+    fg: Hsla,
+    font_size: Pixels,
+    highlight: bool,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let ct = palette.code_theme;
+    let body = code.strip_suffix('\n').unwrap_or(code);
+    let code_style = BaseTextViewStyle::default()
+        .with_foreground(fg)
+        .with_selection(palette.accent.opacity(if ct.is_dark { 0.34 } else { 0.22 }))
+        .with_code_background(gpui_kit::transparent_black())
+        .with_border(gpui_kit::transparent_black())
+        .with_paragraph_gap(gpui_kit::rems(0.0))
+        .with_code_block(
+            StyleRefinement::default()
+                .p_0()
+                .border_0()
+                .bg(gpui_kit::transparent_black())
+                .font_family(palette.mono_font_family)
+                .text_size(font_size)
+                .line_height(gpui_kit::relative(1.5))
+                .text_color(fg),
+        );
+
+    let mut view = BaseTextView::markdown(
+        ElementId::Name(format!("code-sel-{key}").into()),
+        wrap_in_markdown_fence(body),
+    )
+    .selectable(true)
+    .style(code_style);
+    if highlight && !language.trim().is_empty() {
+        view = view.shared_code_block_highlighter(cached_code_highlighter(ct, language));
+    }
+
+    div()
+        .id(ElementId::Name(format!("code-sel-wrap-{key}").into()))
+        .flex_1()
+        .min_w_0()
+        .child(view)
+        .test_support()
+        .into_any_element()
 }
 
 /// Renders a polished `CodeThemePalette` card with header badge, optional extra actions,
@@ -355,7 +404,7 @@ pub fn render_code_card_with_header(
     accent_left: bool,
     show_line_numbers: bool,
     extra_header_controls: Option<AnyElement>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
     let copy_code = copy_payload.unwrap_or_else(|| code.to_owned());
@@ -486,7 +535,7 @@ pub fn render_treesitter_code_card(
     language: &str,
     code: &str,
     _highlighter: &SyntaxHighlighter,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
     render_code_card_with_header(

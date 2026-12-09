@@ -8,7 +8,7 @@ pub(super) struct Details {
     id: ElementId,
     label: gpui_kit::SharedString,
     content: AnyElement,
-    palette: T3Palette,
+    palette: DesktopPalette,
 }
 
 impl Details {
@@ -16,7 +16,7 @@ impl Details {
         id: impl Into<ElementId>,
         label: impl Into<gpui_kit::SharedString>,
         content: impl IntoElement,
-        palette: &T3Palette,
+        palette: &DesktopPalette,
     ) -> Self {
         Self {
             id: id.into(),

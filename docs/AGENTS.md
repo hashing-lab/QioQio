@@ -13,7 +13,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
 - `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 14 CLI subcommands (incl. headless `compact` & `curate`), `src/{commands/,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
-- `crates/desktop/` (`qioqio-desktop` -> `qioqio-desktop`): GPUI + `gpui-kit` desktop client replicating the T3 Code UI (`TitleBar`, `Sidebar`, `ChatView`, `MessagesTimeline`, `ChatComposer`, `DiffPanel`, `ThreadTerminalDrawer`, `CommandPalette`, `SettingsModal`, `GitModal`) with a 5-tab Developer Panel, 10 mock presets, `rusqlite` WAL persistence, TOML config, `reqwest` mock transport, `tracing` ring logs, `pulldown-cmark`, `tree-sitter`, and `alacritty_terminal`.
+- `crates/desktop/` (`qioqio-desktop` -> `qioqio-desktop`): GPUI + `gpui-kit` native desktop client (`TitleBar`, `Sidebar`, `ChatView`, `MessagesTimeline`, `ChatComposer`, `DiffPanel`, `ThreadTerminalDrawer`, `CommandPalette`, `SettingsModal`, `GitModal`) with a 5-tab Developer Panel, 10 mock presets, `rusqlite` WAL persistence, TOML config, `reqwest` mock transport, `tracing` ring logs, `pulldown-cmark`, `tree-sitter`, and `alacritty_terminal`.
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.
@@ -78,7 +78,7 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 ## Engineering Quality & Multi-Agent Governance
 - **File Scale & Audit**: Target `100–500` lines/file (`>800` review boundary, `>1,000` split by domain/ownership, `>2,000` high maintenance risk unless justified by protocol/fixture/generated code). Run `python3 scripts/audit_code_size.py` to track production vs test LOC without artificial splitting or visibility widening.
 - **Test Separation**: Inline `#[cfg(test)]` under `100` lines may stay inline; `>=200` lines should use `#[cfg(test)] mod tests;` child modules preserving 1:1 assertions and private-item access.
-- **Desktop Boundaries**: Keep shared controls in `crates/desktop/src/ui/controls.rs` and `ControlMetrics` in `theme/t3_theme.rs` (zero `.xsmall()`, zero hardcoded font sizes); keep split modules (`ui/{shell,sidebar,messages_timeline,composer,workspace_views}/`, `state/app_state/`) separated cleanly so parallel agents avoid merge hotspots.
+- **Desktop Boundaries**: Keep shared controls in `crates/desktop/src/ui/controls.rs` and `ControlMetrics` in `theme/palette.rs` (zero `.xsmall()`, zero hardcoded font sizes); keep split modules (`ui/{shell,sidebar,messages_timeline,composer,workspace_views}/`, `state/app_state/`) separated cleanly so parallel agents avoid merge hotspots.
 - **UI Gate**: Run `./crates/desktop/scripts/run-ui-tests.sh --all` and `./crates/desktop/scripts/capture-headless.sh` for control/layout changes.
 
 ## Versioning & Automated Releases

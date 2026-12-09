@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn render_providers_tab(
     app_state: &Entity<AppState>,
     inputs: &WorkspaceViewInputs<'_>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;

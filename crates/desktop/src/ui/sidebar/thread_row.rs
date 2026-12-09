@@ -97,7 +97,7 @@ pub(super) fn render_orca_thread_row(
     timeline_scroll_y: f32,
     density: UiDensity,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> impl IntoElement {
     let tid = thread.id.clone();
     let tid_mid = thread.id.clone();

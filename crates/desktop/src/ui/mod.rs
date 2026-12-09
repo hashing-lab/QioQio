@@ -10,6 +10,7 @@ pub mod context_menu;
 pub mod controls;
 pub mod dev_panel;
 pub mod diff_panel;
+pub mod file_icons;
 pub mod file_tree_panel;
 pub mod git_modal;
 pub mod messages_timeline;

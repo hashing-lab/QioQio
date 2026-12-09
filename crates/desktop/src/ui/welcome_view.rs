@@ -9,7 +9,7 @@ use gpui_kit::{
 
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
@@ -17,7 +17,7 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button};
 /// onboarding flow for Agents (incl. ACP Registry), Project Import, and Remote Daemon/Phone.
 pub fn render_welcome_view(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -387,7 +387,7 @@ fn render_agent_toggle_cell(
     name: &'static str,
     enabled: bool,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> impl IntoElement {
     let st = app_state.clone();
     let display_name = if name == "QioQio Native" {

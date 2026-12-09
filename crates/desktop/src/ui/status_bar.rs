@@ -12,7 +12,7 @@ use gpui_kit::{
 use crate::domain::{RightDockTab, ThemePreference};
 use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
-use crate::theme::{T3Palette, apply_t3_theme_resolved};
+use crate::theme::{DesktopPalette, apply_desktop_theme_resolved};
 use crate::ui::motion;
 use crate::ui::popover::FloatingPopover;
 
@@ -23,7 +23,7 @@ use crate::ui::popover::FloatingPopover;
 ///   switcher and Context ring already displayed directly above in the Composer toolbar.
 pub fn render_status_bar(
     app_state: &Entity<AppState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -270,7 +270,7 @@ fn build_status_theme_popover(
     current_pref: ThemePreference,
     resolved: crate::domain::ResolvedTheme,
     system_is_dark: bool,
-    palette: T3Palette,
+    palette: DesktopPalette,
     locale: Locale,
 ) -> FloatingPopover {
     let st_open = app_state.clone();
@@ -368,7 +368,7 @@ fn build_status_theme_popover(
                                         s.store.set_theme_mode(target_pref);
                                         cx.notify();
                                     });
-                                    apply_t3_theme_resolved(
+                                    apply_desktop_theme_resolved(
                                         target_pref.resolve(system_is_dark),
                                         cx,
                                     );

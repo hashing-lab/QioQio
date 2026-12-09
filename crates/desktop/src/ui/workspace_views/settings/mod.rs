@@ -26,7 +26,7 @@ use workspace_and_storage::{
 pub fn render_settings_view(
     app_state: &Entity<AppState>,
     inputs: WorkspaceViewInputs<'_>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     system_is_dark: bool,
     cx: &App,
 ) -> impl IntoElement {

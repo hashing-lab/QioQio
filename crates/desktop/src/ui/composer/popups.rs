@@ -20,7 +20,7 @@ fn render_highlighted_span(
     text: &str,
     ranges: &[Range<usize>],
     base_color: Hsla,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     font_size: Pixels,
     weight: FontWeight,
     is_mono: bool,
@@ -54,7 +54,7 @@ fn render_highlighted_span(
     el.into_any_element()
 }
 
-fn render_keycap_hint(key: &'static str, label: &'static str, palette: &T3Palette) -> AnyElement {
+fn render_keycap_hint(key: &'static str, label: &'static str, palette: &DesktopPalette) -> AnyElement {
     h_flex()
         .items_center()
         .gap_1()
@@ -155,7 +155,7 @@ fn render_popup_row(
     item: ComposerPopupItem,
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let st_hover = app_state.clone();
     let st_click = app_state.clone();
@@ -368,7 +368,7 @@ pub(super) fn render_composer_popup(
     composer_input: &Entity<TextareaState>,
     popup_scroll: &ScrollHandle,
     kind: ComposerPopupKind,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;

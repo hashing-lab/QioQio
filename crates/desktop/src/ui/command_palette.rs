@@ -14,7 +14,7 @@ use crate::domain::{PresetId, RightDockTab, SessionStatus, Thread, TimelineItem}
 use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::infra::config::DesktopConfig;
 use crate::state::{AppState, DesktopStore, PrimaryMode, SettingsTab};
-use crate::theme::{T3Palette, apply_t3_theme};
+use crate::theme::{DesktopPalette, apply_desktop_theme};
 use crate::ui::controls::{
     ControlSize, FLOATING_BUBBLE_ROW_RADIUS, icon_button, style_floating_bubble,
 };
@@ -695,7 +695,7 @@ fn execute_quick_search_action(
                 cx.notify();
                 m
             });
-            apply_t3_theme(next, cx);
+            apply_desktop_theme(next, cx);
         }
         QuickSearchAction::SwitchLang(pref) => {
             app_state.update(cx, |s, cx| {
@@ -796,7 +796,7 @@ pub fn activate_selected_quick_search_item(app_state: &Entity<AppState>, cx: &mu
 pub fn render_command_palette(
     app_state: &Entity<AppState>,
     palette_input: &Entity<InputState>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -953,7 +953,7 @@ pub fn render_command_palette(
 fn render_section(
     title: &str,
     rows: Vec<AnyElement>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> impl IntoElement {
     v_flex()
         .w_full()
@@ -975,7 +975,7 @@ fn render_quick_search_row(
     entry: QuickSearchEntry,
     idx: usize,
     selected: bool,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let st_click = app_state.clone();
     let st_hover = app_state.clone();
@@ -1021,7 +1021,7 @@ fn render_quick_search_row(
         .w_full()
         .min_w_0()
         .min_h(px(36.0))
-        .when(project.is_some(), |el| el.py_1())
+        .when(project.is_some(), gpui_kit::Styled::py_1)
         .px_2p5()
         .gap_2p5()
         .items_center()

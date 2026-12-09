@@ -22,7 +22,7 @@ use gpui_kit::{
 use serde_json::Value;
 
 use crate::i18n::{Locale, tr};
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 
 use super::json_viewer::{JsonViewerAction, JsonViewerDispatch};
 
@@ -202,7 +202,7 @@ struct TreeRenderCtx<'a> {
     expanded_strings: &'a HashSet<String>,
     dispatch: &'a JsonViewerDispatch,
     locale: Locale,
-    pal: &'a T3Palette,
+    pal: &'a DesktopPalette,
     rendered_nodes: usize,
     budget_hit: bool,
 }
@@ -216,7 +216,7 @@ pub(crate) fn render_json_tree(
     expanded_strings: &HashSet<String>,
     dispatch: &JsonViewerDispatch,
     locale: Locale,
-    pal: &T3Palette,
+    pal: &DesktopPalette,
 ) -> AnyElement {
     let mut ctx = TreeRenderCtx {
         card_id,
@@ -646,7 +646,7 @@ fn render_primitive_row(
         .into_any_element()
 }
 
-fn render_key_fragment(key: &str, pal: &T3Palette) -> AnyElement {
+fn render_key_fragment(key: &str, pal: &DesktopPalette) -> AnyElement {
     let ct = pal.code_theme;
     h_flex()
         .flex_shrink_0()

@@ -2413,7 +2413,7 @@ fn ui_four_long_toasts_1024x680_20px_never_overlap_composer_and_keep_errors_visi
 fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut TestAppContext) {
     use gpui_kit::component::ActiveTheme as _;
     use qioqio_desktop::domain::ResolvedTheme;
-    use qioqio_desktop::theme::apply_t3_theme_resolved;
+    use qioqio_desktop::theme::apply_desktop_theme_resolved;
 
     // 1. Verify Close button hover/active foreground contrast across all 4 themes
     for resolved in [
@@ -2424,7 +2424,7 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
     ] {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_t3_theme_resolved(resolved, cx);
+            apply_desktop_theme_resolved(resolved, cx);
             let theme = cx.theme();
             let fg_l = theme.danger_foreground.l;
             let bg_l = theme.danger.l;
@@ -2697,7 +2697,7 @@ fn launch_real_font_shell(
     };
     use qioqio_desktop::infra::logging::TracingRingBuffer;
     use qioqio_desktop::state::{AppState, DesktopStore};
-    use qioqio_desktop::theme::apply_t3_theme;
+    use qioqio_desktop::theme::apply_desktop_theme;
     use qioqio_desktop::ui::brand_icons::QioQioAssets;
     use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
 
@@ -2728,7 +2728,7 @@ fn launch_real_font_shell(
     cx.allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_t3_theme(initial_theme, cx);
+        apply_desktop_theme(initial_theme, cx);
         bind_global_keys(cx);
     });
     let app_state = cx.update(|cx| cx.new(|_| AppState::new(store)));

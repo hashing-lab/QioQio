@@ -187,7 +187,7 @@ impl ControlMetrics {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct T3Palette {
+pub struct DesktopPalette {
     pub theme: ResolvedTheme,
     pub is_dark: bool,
     pub ui_scale: f32,
@@ -233,7 +233,7 @@ pub struct T3Palette {
     pub diff_del_fg: Hsla,
 }
 
-impl T3Palette {
+impl DesktopPalette {
     pub fn for_mode(mode: ThemePreference) -> Self {
         Self::for_preference(mode, false)
     }
@@ -339,8 +339,8 @@ impl T3Palette {
             border_subtle: rgb(0x2B3037).into(),
             border_focus: rgb(0x78B4E5).into(),
             text_primary: rgb(0xF3ECE3).into(),
-            text_secondary: rgb(0xBFC1C6).into(),
-            text_muted: rgb(0x969BA3).into(),
+            text_secondary: rgb(0xB7BAC1).into(),
+            text_muted: rgb(0x7E8490).into(),
             accent: rgb(0x78B4E5).into(),
             on_accent: rgb(0x141A20).into(),
             accent_soft: rgb(0x263748).into(),
@@ -395,7 +395,7 @@ impl T3Palette {
             border_focus: rgb(0x326DA0).into(),
             text_primary: rgb(0x22252C).into(),
             text_secondary: rgb(0x545B65).into(),
-            text_muted: rgb(0x62666C).into(),
+            text_muted: rgb(0x7E828A).into(),
             accent: rgb(0x326DA0).into(),
             on_accent: rgb(0xFFFFFF).into(),
             accent_soft: rgb(0xE3EDF5).into(),
@@ -445,11 +445,11 @@ impl T3Palette {
             bg_code_inline: rgb(0xF3F4F5).into(),
             bg_terminal: rgb(0xF8F9FA).into(),
             border: rgb(0xDADCE0).into(),
-            border_subtle: rgb(0xEAEAEA).into(),
+            border_subtle: rgb(0xECEEEF).into(),
             border_focus: rgb(0x26282C).into(),
             text_primary: rgb(0x202124).into(),
             text_secondary: rgb(0x50545B).into(),
-            text_muted: rgb(0x686D75).into(),
+            text_muted: rgb(0x7D828C).into(),
             accent: rgb(0x26282C).into(),
             on_accent: rgb(0xFFFFFF).into(),
             accent_soft: rgb(0xE7E8EA).into(),
@@ -502,8 +502,8 @@ impl T3Palette {
             border_subtle: rgb(0x242527).into(),
             border_focus: rgb(0xE4E5E8).into(),
             text_primary: rgb(0xF1F1F1).into(),
-            text_secondary: rgb(0xBFC0C2).into(),
-            text_muted: rgb(0x9C9DA1).into(),
+            text_secondary: rgb(0xB8BAC0).into(),
+            text_muted: rgb(0x80838B).into(),
             accent: rgb(0xE4E5E8).into(),
             on_accent: rgb(0x101112).into(),
             accent_soft: rgb(0x26272A).into(),
@@ -743,12 +743,12 @@ pub fn rem_size_for_ui_font(font_size_ui: f32) -> Pixels {
 
 /// Synchronizes `gpui-kit 0.11.0`'s native global `Theme` tokens with the active resolved theme
 /// (`QioQioCream`, `QioQioMidnight`, `Light`, or `Night`).
-pub fn apply_t3_theme(mode: ThemePreference, cx: &mut App) {
-    apply_t3_theme_resolved(mode.resolve(false), cx);
+pub fn apply_desktop_theme(mode: ThemePreference, cx: &mut App) {
+    apply_desktop_theme_resolved(mode.resolve(false), cx);
 }
 
-pub fn apply_t3_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
-    let p = T3Palette::for_resolved(resolved);
+pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
+    let p = DesktopPalette::for_resolved(resolved);
     let gpui_mode = if p.is_dark {
         ThemeMode::Dark
     } else {
@@ -934,7 +934,7 @@ mod tests {
             ResolvedTheme::QioQioCream,
             ResolvedTheme::QioQioMidnight,
         ] {
-            let p = T3Palette::for_resolved(theme);
+            let p = DesktopPalette::for_resolved(theme);
             let run = p
                 .session_dot_color(SessionStatus::Streaming)
                 .expect("running status dot color");
@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn terminal_theme_colors_adapt_to_light_cream_and_dark_palettes() {
         for theme in [ResolvedTheme::Light, ResolvedTheme::QioQioCream] {
-            let p = T3Palette::for_resolved(theme);
+            let p = DesktopPalette::for_resolved(theme);
             assert!(p.bg_terminal.l > 0.90, "{theme:?} terminal bg must be light");
             let (default_fg, bg) =
                 p.terminal_cell_colors(TerminalColor::DefaultFg, TerminalColor::DefaultBg, false);
@@ -1018,7 +1018,7 @@ mod tests {
         }
 
         for theme in [ResolvedTheme::Night, ResolvedTheme::QioQioMidnight] {
-            let p = T3Palette::for_resolved(theme);
+            let p = DesktopPalette::for_resolved(theme);
             assert!(p.bg_terminal.l < 0.15, "{theme:?} terminal bg must be dark");
             let (default_fg, _) =
                 p.terminal_cell_colors(TerminalColor::DefaultFg, TerminalColor::DefaultBg, false);

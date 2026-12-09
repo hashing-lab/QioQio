@@ -7,7 +7,7 @@ pub(super) fn render_ui_typography_section(
     font_stepper_focus: Option<&FocusHandle>,
     ui_font_search: Option<&Entity<InputState>>,
     resolved_ui: Option<&ResolvedUiTypography>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -101,7 +101,7 @@ fn render_script_font_row(
     ui_font_search: Option<&Entity<InputState>>,
     open_target: Option<UiFontRole>,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let (row_id, val_id, title, desc) = match role {
         UiFontRole::Latin => (
@@ -225,7 +225,7 @@ fn render_ui_font_size_row(
     current_font: f32,
     font_stepper_focus: Option<&FocusHandle>,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let can_dec = current_font > UI_FONT_SIZE_MIN + 0.01;
     let can_inc = current_font < UI_FONT_SIZE_MAX - 0.01;
@@ -302,7 +302,7 @@ fn render_ui_font_size_row(
 fn render_ui_font_preview(
     resolved: &ResolvedUiTypography,
     locale: Locale,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
 ) -> AnyElement {
     let meta_summary = if resolved.latin_is_fallback || resolved.cjk_is_fallback {
         match locale {

@@ -16,7 +16,7 @@ use gpui_kit::{
 use crate::domain::{ContextChip, ContextChipKind};
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
-use crate::theme::T3Palette;
+use crate::theme::DesktopPalette;
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_TEXT_PREVIEW_LINES: usize = 400;
@@ -329,7 +329,7 @@ pub(super) fn render_composer_attachments(
     app_state: &Entity<AppState>,
     chips: Vec<ContextChip>,
     project_root: Option<String>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     h_flex()
@@ -384,7 +384,7 @@ fn render_composer_image_card(
     app_state: &Entity<AppState>,
     chip: ContextChip,
     resolved_path: Option<PathBuf>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _locale: Locale,
 ) -> impl IntoElement {
     let cid = chip.id.clone();
@@ -489,7 +489,7 @@ fn render_composer_file_card(
     app_state: &Entity<AppState>,
     chip: ContextChip,
     resolved_path: Option<PathBuf>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let cid = chip.id.clone();
@@ -618,7 +618,7 @@ fn render_composer_meta_pill(
     app_state: &Entity<AppState>,
     chip: ContextChip,
     resolved_path: Option<PathBuf>,
-    palette: &T3Palette,
+    palette: &DesktopPalette,
     _locale: Locale,
 ) -> impl IntoElement {
     let cid = chip.id.clone();
