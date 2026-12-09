@@ -4,10 +4,13 @@ pub mod live_turn;
 pub mod mock_engine;
 
 pub use app_state::{
-    AppState, CompactionSupport, ComposerPopupKind, DeleteConfirmTarget, DesktopStore,
-    FileTreeSearchMode, IntegrationsTab, NavSnapshot, PendingAgentSwitch, PendingUndoConfirm,
-    PrimaryMode, ProviderModalTab, ReasoningEffortSupport, ResourcesTab, RevertedPrompt,
-    SessionCompactionCapability, SettingsTab, UndoChangedFile, supported_reasoning_efforts,
+    AppState, AttachmentPreviewTarget, CompactionSupport, ComposerPopupKind, DeleteConfirmTarget,
+    DesktopStore, FileTreeSearchMode, IntegrationsTab, ModulesPopover, ModulesPopupTarget,
+    NavSnapshot, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, ProviderModalTab,
+    ReasoningEffortSupport, ResourcesTab, RevertedPrompt, ScheduleDraftState, ScheduleScope,
+    ScheduleTriggerKind, SessionCompactionCapability, SettingsTab, SummaryPanelExpandState,
+    SummaryQuickAddTarget, SummarySectionKind, ThreadCopyTargets, TraceInspectorState,
+    UndoChangedFile, local_tz_offset_secs, sanitize_thinking_text, supported_reasoning_efforts,
 };
 pub use harness_bridge::{HarnessSessionBridge, HarnessUiDelta, translate_server_frame};
 pub use live_turn::{

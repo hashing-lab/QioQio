@@ -403,6 +403,7 @@ impl ActorState {
             | SlashCommand::Undo
             | SlashCommand::Focus(_)
             | SlashCommand::Kill(_)
+            | SlashCommand::Spawn(_)
             | SlashCommand::Team(_)
             | SlashCommand::Retest(_)
             | SlashCommand::Graph

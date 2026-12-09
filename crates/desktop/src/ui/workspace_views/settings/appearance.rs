@@ -242,11 +242,10 @@ pub(super) fn render_settings_appearance_tab(
                                     ),
                             )
                             .child(
-                                Popover::new("set-lang-popover")
-                                    .anchor(Anchor::BottomRight)
-                                    .offset(px(4.0))
-                                    .p_0()
-                                    .overflow_hidden()
+                                FloatingPopover::new("set-lang-popover")
+                                    .placement(Placement::Bottom)
+                                    .align(Align::End)
+                                    .offset(px(6.0))
                                     .trigger(select_trigger(
                                         "set-lang-btn",
                                         Some(
@@ -261,34 +260,39 @@ pub(super) fn render_settings_appearance_tab(
                                     ))
                                     .content(move |_, _, cx| {
                                         let pop = cx.entity();
-                                        v_flex()
-                                            .w(px(220.0))
-                                            .bg(pal_lang.bg_surface_elevated)
-                                            .p_1()
-                                            .gap_0p5()
-                                            .children(LanguagePreference::ALL.iter().copied().map(|pref| {
-                                                let pop_row = pop.clone();
-                                                let st_l = st_lang_pop.clone();
-                                                let active = current_lang == pref;
-                                                select_menu_row(
-                                                    ElementId::Name(
-                                                        format!("set-lang-{}", pref.id_slug()).into(),
-                                                    ),
-                                                    None,
-                                                    lang_label(pref),
-                                                    None,
-                                                    active,
-                                                    None,
-                                                    &pal_lang,
-                                                    move |window, cx| {
-                                                        st_l.update(cx, |s, cx| {
-                                                            s.store.set_language(pref);
-                                                            cx.notify();
-                                                        });
-                                                        pop_row.update(cx, |p, cx| p.dismiss(window, cx));
-                                                    },
-                                                )
-                                            }))
+                                        crate::ui::motion::animate_popover(
+                                            crate::ui::controls::style_floating_bubble(
+                                                v_flex()
+                                                    .w(px(220.0))
+                                                    .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                                                    .gap(px(2.0))
+                                                    .children(LanguagePreference::ALL.iter().copied().map(|pref| {
+                                                        let pop_row = pop.clone();
+                                                        let st_l = st_lang_pop.clone();
+                                                        let active = current_lang == pref;
+                                                        select_menu_row(
+                                                            ElementId::Name(
+                                                                format!("set-lang-{}", pref.id_slug()).into(),
+                                                            ),
+                                                            None,
+                                                            lang_label(pref),
+                                                            None,
+                                                            active,
+                                                            None,
+                                                            &pal_lang,
+                                                            move |window, cx| {
+                                                                st_l.update(cx, |s, cx| {
+                                                                    s.store.set_language(pref);
+                                                                    cx.notify();
+                                                                });
+                                                                pop_row.update(cx, |p, cx| p.dismiss(window, cx));
+                                                            },
+                                                        )
+                                                    })),
+                                                &pal_lang,
+                                            ),
+                                            "anim-set-lang-popover",
+                                        )
                                     }),
                             )
                             .test_support()
@@ -340,7 +344,8 @@ pub(super) fn render_settings_appearance_tab(
                 let pal_ct = *palette;
                 let pal_cf = *palette;
                 let fonts_for_pop = mono_fonts.clone();
-                let preview_highlighter = SyntaxHighlighter::new();
+                let preview_highlighter = crate::infra::syntax::global_highlighter();
+                let preview_lang = store.settings_code_preview_lang;
 
                 settings_group_card(palette)
                     .child(
@@ -373,11 +378,10 @@ pub(super) fn render_settings_appearance_tab(
                                     ),
                             )
                             .child(
-                                Popover::new("set-code-theme-popover")
-                                    .anchor(Anchor::BottomRight)
-                                    .offset(px(4.0))
-                                    .p_0()
-                                    .overflow_hidden()
+                                FloatingPopover::new("set-code-theme-popover")
+                                    .placement(Placement::Bottom)
+                                    .align(Align::End)
+                                    .offset(px(6.0))
                                     .trigger(select_trigger(
                                         "set-code-theme-btn",
                                         Some(code_theme_mini_swatch(
@@ -390,53 +394,58 @@ pub(super) fn render_settings_appearance_tab(
                                     ))
                                     .content(move |_, _, cx| {
                                         let pop = cx.entity();
-                                        v_flex()
-                                            .id("set-code-theme-scroll")
-                                            .w(px(276.0))
-                                            .max_h(px(340.0))
-                                            .overflow_y_scrollbar()
-                                            .bg(pal_ct.bg_surface_elevated)
-                                            .p_1()
-                                            .gap_0p5()
-                                            .children(CodeThemePreference::ALL.iter().copied().map(
-                                                |pref| {
-                                                    let pop_row = pop.clone();
-                                                    let st_row = st_ct.clone();
-                                                    let selected = code_pref == pref;
-                                                    let resolved = pref.resolve(pal_ct.theme);
-                                                    let swatch_pal = resolved.palette();
-                                                    let title = if pref == CodeThemePreference::Auto {
-                                                        format!(
-                                                            "{} ({})",
-                                                            t(locale, UiText::SettingsCodeThemeAuto),
-                                                            resolved.display_name()
-                                                        )
-                                                    } else {
-                                                        pref.label_en().to_owned()
-                                                    };
-                                                    select_menu_row(
-                                                        ElementId::Name(
-                                                            format!("set-code-theme-{}", pref.id_slug()).into(),
-                                                        ),
-                                                        Some(code_theme_mini_swatch(
-                                                            swatch_pal,
-                                                            pal_ct.border,
-                                                        )),
-                                                        title,
-                                                        None,
-                                                        selected,
-                                                        None,
-                                                        &pal_ct,
-                                                        move |window, cx| {
-                                                            st_row.update(cx, |s, cx| {
-                                                                s.store.set_code_theme(pref);
-                                                                cx.notify();
-                                                            });
-                                                            pop_row.update(cx, |p, cx| p.dismiss(window, cx));
+                                        crate::ui::motion::animate_popover(
+                                            crate::ui::controls::style_floating_bubble(
+                                                v_flex()
+                                                    .id("set-code-theme-scroll")
+                                                    .w(px(276.0))
+                                                    .max_h(px(340.0))
+                                                    .overflow_y_scrollbar()
+                                                    .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                                                    .gap(px(2.0))
+                                                    .children(CodeThemePreference::ALL.iter().copied().map(
+                                                        |pref| {
+                                                            let pop_row = pop.clone();
+                                                            let st_row = st_ct.clone();
+                                                            let selected = code_pref == pref;
+                                                            let resolved = pref.resolve(pal_ct.theme);
+                                                            let swatch_pal = resolved.palette();
+                                                            let title = if pref == CodeThemePreference::Auto {
+                                                                format!(
+                                                                    "{} ({})",
+                                                                    t(locale, UiText::SettingsCodeThemeAuto),
+                                                                    resolved.display_name()
+                                                                )
+                                                            } else {
+                                                                pref.label_en().to_owned()
+                                                            };
+                                                            select_menu_row(
+                                                                ElementId::Name(
+                                                                    format!("set-code-theme-{}", pref.id_slug()).into(),
+                                                                ),
+                                                                Some(code_theme_mini_swatch(
+                                                                    swatch_pal,
+                                                                    pal_ct.border,
+                                                                )),
+                                                                title,
+                                                                None,
+                                                                selected,
+                                                                None,
+                                                                &pal_ct,
+                                                                move |window, cx| {
+                                                                    st_row.update(cx, |s, cx| {
+                                                                        s.store.set_code_theme(pref);
+                                                                        cx.notify();
+                                                                    });
+                                                                    pop_row.update(cx, |p, cx| p.dismiss(window, cx));
+                                                                },
+                                                            )
                                                         },
-                                                    )
-                                                },
-                                            ))
+                                                    )),
+                                                &pal_ct,
+                                            ),
+                                            "anim-set-code-theme-popover",
+                                        )
                                     }),
                             ),
                     )
@@ -474,11 +483,10 @@ pub(super) fn render_settings_appearance_tab(
                                     ),
                             )
                             .child(
-                                Popover::new("set-code-font-popover")
-                                    .anchor(Anchor::BottomRight)
-                                    .offset(px(4.0))
-                                    .p_0()
-                                    .overflow_hidden()
+                                FloatingPopover::new("set-code-font-popover")
+                                    .placement(Placement::Bottom)
+                                    .align(Align::End)
+                                    .offset(px(6.0))
                                     .trigger(select_trigger(
                                         "set-code-font-btn",
                                         None,
@@ -491,52 +499,60 @@ pub(super) fn render_settings_appearance_tab(
                                         let is_auto = current_mono.is_none();
                                         let pop_auto = pop.clone();
                                         let st_auto = st_cf.clone();
-                                        v_flex()
-                                            .w(px(236.0))
-                                            .bg(pal_cf.bg_surface_elevated)
-                                            .p_1()
-                                            .gap_0p5()
-                                            .child(select_menu_row(
-                                                "set-code-font-auto",
-                                                None,
-                                                tr(
-                                                    locale,
-                                                    "Auto (System Mono)",
-                                                    "自动（系统等宽字体）",
-                                                ),
-                                                None,
-                                                is_auto,
-                                                None,
+                                        crate::ui::motion::animate_popover(
+                                            crate::ui::controls::style_floating_bubble(
+                                                v_flex()
+                                                    .id("set-code-font-scroll")
+                                                    .w(px(236.0))
+                                                    .max_h(px(320.0))
+                                                    .overflow_y_scrollbar()
+                                                    .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                                                    .gap(px(2.0))
+                                                    .child(select_menu_row(
+                                                        "set-code-font-auto",
+                                                        None,
+                                                        tr(
+                                                            locale,
+                                                            "Auto (System Mono)",
+                                                            "自动（系统等宽字体）",
+                                                        ),
+                                                        None,
+                                                        is_auto,
+                                                        None,
+                                                        &pal_cf,
+                                                        move |window, cx| {
+                                                            st_auto.update(cx, |s, cx| {
+                                                                s.store.set_code_font_family(None);
+                                                                cx.notify();
+                                                            });
+                                                            pop_auto.update(cx, |p, cx| p.dismiss(window, cx));
+                                                        },
+                                                    ))
+                                                    .children(fonts_for_pop.iter().enumerate().map(|(i, &font_name)| {
+                                                        let pop_f = pop.clone();
+                                                        let st_f = st_cf.clone();
+                                                        let selected = current_mono.as_deref() == Some(font_name);
+                                                        select_menu_row(
+                                                            ElementId::Name(format!("set-code-font-{i}").into()),
+                                                            None,
+                                                            font_name,
+                                                            None,
+                                                            selected,
+                                                            Some(font_name),
+                                                            &pal_cf,
+                                                            move |window, cx| {
+                                                                st_f.update(cx, |s, cx| {
+                                                                    s.store.set_code_font_family(Some(font_name.to_owned()));
+                                                                    cx.notify();
+                                                                });
+                                                                pop_f.update(cx, |p, cx| p.dismiss(window, cx));
+                                                            },
+                                                        )
+                                                    })),
                                                 &pal_cf,
-                                                move |window, cx| {
-                                                    st_auto.update(cx, |s, cx| {
-                                                        s.store.set_code_font_family(None);
-                                                        cx.notify();
-                                                    });
-                                                    pop_auto.update(cx, |p, cx| p.dismiss(window, cx));
-                                                },
-                                            ))
-                                            .children(fonts_for_pop.iter().enumerate().map(|(i, &font_name)| {
-                                                let pop_f = pop.clone();
-                                                let st_f = st_cf.clone();
-                                                let selected = current_mono.as_deref() == Some(font_name);
-                                                select_menu_row(
-                                                    ElementId::Name(format!("set-code-font-{i}").into()),
-                                                    None,
-                                                    font_name,
-                                                    None,
-                                                    selected,
-                                                    Some(font_name),
-                                                    &pal_cf,
-                                                    move |window, cx| {
-                                                        st_f.update(cx, |s, cx| {
-                                                            s.store.set_code_font_family(Some(font_name.to_owned()));
-                                                            cx.notify();
-                                                        });
-                                                        pop_f.update(cx, |p, cx| p.dismiss(window, cx));
-                                                    },
-                                                )
-                                            }))
+                                            ),
+                                            "anim-set-code-font-popover",
+                                        )
                                     }),
                             ),
                     )
@@ -639,24 +655,94 @@ pub(super) fn render_settings_appearance_tab(
                                             .child(t(locale, UiText::SettingsCodePreviewLabel)),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .child(format!(
-                                                "{} · tm-themes v1.12.12 · MIT",
-                                                palette.code_theme.id.display_name()
-                                            )),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .p(px(2.0))
+                                                    .gap(px(2.0))
+                                                    .rounded_md()
+                                                    .bg(palette.bg_surface)
+                                                    .border_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .children(
+                                                        [
+                                                            ("rust", "Rust"),
+                                                            ("json", "JSON"),
+                                                            ("toml", "TOML"),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(lang_id, label)| {
+                                                            let active = preview_lang == lang_id;
+                                                            let st_lang = app_state.clone();
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    format!(
+                                                                        "settings-code-preview-lang-{lang_id}"
+                                                                    )
+                                                                    .into(),
+                                                                ))
+                                                                .cursor_pointer()
+                                                                .px_2()
+                                                                .py(px(1.5))
+                                                                .rounded_sm()
+                                                                .bg(if active {
+                                                                    palette.accent_soft
+                                                                } else {
+                                                                    gpui_kit::transparent_black()
+                                                                })
+                                                                .text_size(palette.fonts.micro)
+                                                                .font_weight(if active {
+                                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    gpui_kit::FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if active {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.text_muted
+                                                                })
+                                                                .on_click(move |_, _, cx| {
+                                                                    st_lang.update(cx, |s, cx| {
+                                                                        s.store
+                                                                            .settings_code_preview_lang =
+                                                                            lang_id;
+                                                                        cx.notify();
+                                                                    });
+                                                                })
+                                                                .child(label)
+                                                                .test_support()
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!(
+                                                        "{} · tm-themes v1.12.12 · MIT",
+                                                        palette.code_theme.id.display_name()
+                                                    )),
+                                            ),
                                     ),
                             )
-                            .child(render_treesitter_code_card(
-                                app_state,
-                                "settings-code-preview",
-                                "rust",
-                                SETTINGS_CODE_PREVIEW_SNIPPET,
-                                &preview_highlighter,
-                                palette,
-                                locale,
-                            )),
+                            .child({
+                                let snippet = match preview_lang {
+                                    "json" => SETTINGS_JSON_PREVIEW_SNIPPET,
+                                    "toml" => SETTINGS_TOML_PREVIEW_SNIPPET,
+                                    _ => SETTINGS_CODE_PREVIEW_SNIPPET,
+                                };
+                                render_treesitter_code_card(
+                                    app_state,
+                                    &format!("settings-code-preview-{preview_lang}"),
+                                    preview_lang,
+                                    snippet,
+                                    preview_highlighter,
+                                    palette,
+                                    locale,
+                                )
+                            }),
                     )
             })
             .child(

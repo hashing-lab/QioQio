@@ -712,10 +712,15 @@ fn provider_defaults_for_id(
             "openai-compat",
         )
     } else if lower.contains("zhipu") || lower.contains("bigmodel") || lower.contains("glm") {
+        let url = if lower.contains("coding") {
+            "https://open.bigmodel.cn/api/coding/paas/v4"
+        } else {
+            "https://open.bigmodel.cn/api/paas/v4"
+        };
         (
             "bigmodel-glm",
             "BigModel (GLM Official)",
-            "https://open.bigmodel.cn/api/coding/paas/v4",
+            url,
             "openai-compat",
         )
     } else if lower.contains("moonshot") || lower.contains("kimi") {
@@ -739,6 +744,20 @@ fn provider_defaults_for_id(
             "https://ark.cn-beijing.volces.com/api/v3",
             "openai-compat",
         )
+    } else if lower.contains("siliconflow") {
+        (
+            "siliconflow",
+            "SiliconFlow",
+            "https://api.siliconflow.cn/v1",
+            "openai-compat",
+        )
+    } else if lower.contains("qwen") || lower.contains("dashscope") {
+        (
+            "dashscope-qwen",
+            "Alibaba Qwen (DashScope)",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "openai-compat",
+        )
     } else if lower.contains("opencode-go") {
         (
             "opencode-go",
@@ -752,7 +771,8 @@ fn provider_defaults_for_id(
 }
 
 /// Hard anti-abuse redline (AGENTS.md): applies strictly to Antigravity only.
-fn is_forbidden_abuse_provider_id(raw: &str) -> bool {
+#[must_use]
+pub fn is_forbidden_abuse_provider_id(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     lower.contains("antigravity") || lower == "agy" || lower.starts_with("agy-") || lower.starts_with("agy_")
 }
@@ -1204,6 +1224,51 @@ pub fn scan_codex_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
     out
 }
 
+fn collect_zcode_models_from_value(val: &Value, out: &mut Vec<String>) {
+    let mut push = |s: &str| {
+        let clean = s.trim();
+        if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+            out.push(clean.to_owned());
+        }
+    };
+    match val {
+        Value::String(s) => push(s),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push(s);
+                } else if let Some(obj) = item.as_object()
+                    && let Some(id) = obj
+                        .get("id")
+                        .or_else(|| obj.get("modelId"))
+                        .or_else(|| obj.get("model"))
+                        .or_else(|| obj.get("name"))
+                        .and_then(Value::as_str)
+                {
+                    push(id);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if v.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                if let Some(id) = v
+                    .get("id")
+                    .or_else(|| v.get("modelId"))
+                    .and_then(Value::as_str)
+                {
+                    push(id);
+                } else {
+                    push(k);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Scans a ZCode home directory (`$ZCODE_HOME` or `~/.zcode`) for:
 /// 1. `v2/provider_config.json` (`config.providerConfigRules.providerRules[]`)
 /// 2. `v2/config.json` (`provider.<id>.options.{apiKey, baseURL}`)
@@ -1243,7 +1308,13 @@ pub fn scan_zcode_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
             };
             let access = cfg.get("access").and_then(Value::as_object);
             let Some(api_key) = access
-                .and_then(|a| a.get("apiKey").or_else(|| a.get("api_key")))
+                .and_then(|a| {
+                    a.get("apiKey")
+                        .or_else(|| a.get("api_key"))
+                        .or_else(|| a.get("authToken"))
+                        .or_else(|| a.get("token"))
+                        .or_else(|| a.get("accessToken"))
+                })
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1269,7 +1340,9 @@ pub fn scan_zcode_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
                 .and_then(|a| a.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let protocol = if api_type.contains("anthropic") {
+            let protocol = if api_type.contains("anthropic")
+                || template_id.to_ascii_lowercase().contains("messages")
+            {
                 "anthropic".to_owned()
             } else if api_type.contains("gemini") {
                 "gemini".to_owned()
@@ -1286,15 +1359,17 @@ pub fn scan_zcode_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
                 .unwrap_or(raw_id);
             let provider_id = format!("zcode-{}", slugify_cred_id(raw_id, "provider"));
             let mut models = Vec::new();
-            for field in ["personalModelIds", "modelOrder"] {
-                if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
-                    for m in arr {
-                        if let Some(s) = m.as_str().map(str::trim).filter(|s| !s.is_empty())
-                            && !models.iter().any(|x| x == s)
-                        {
-                            models.push(s.to_owned());
-                        }
-                    }
+            for field in [
+                "personalModelIds",
+                "modelOrder",
+                "models",
+                "modelList",
+                "availableModels",
+                "customModels",
+                "defaultModel",
+            ] {
+                if let Some(mv) = cfg.get(field) {
+                    collect_zcode_models_from_value(mv, &mut models);
                 }
             }
             out.push(DetectedLocalCredential {
@@ -1330,28 +1405,38 @@ pub fn scan_zcode_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
             };
             let opts = obj.get("options").and_then(Value::as_object);
             let Some(api_key) = opts
-                .and_then(|o| o.get("apiKey").or_else(|| o.get("api_key")))
+                .and_then(|o| {
+                    o.get("apiKey")
+                        .or_else(|| o.get("api_key"))
+                        .or_else(|| o.get("authToken"))
+                        .or_else(|| o.get("token"))
+                })
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
                 continue;
             };
-            let Some(base_url) = opts
+            let (_, _, def_url, def_proto) = provider_defaults_for_id(key);
+            let base_url = opts
                 .and_then(|o| o.get("baseURL").or_else(|| o.get("baseUrl")))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            else {
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| def_url.to_owned());
+            if base_url.is_empty() {
                 continue;
-            };
+            }
             let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
             let protocol = if kind.eq_ignore_ascii_case("anthropic") {
                 "anthropic".to_owned()
             } else if kind.eq_ignore_ascii_case("gemini") {
                 "gemini".to_owned()
-            } else {
+            } else if !kind.is_empty() {
                 "openai-compat".to_owned()
+            } else {
+                def_proto.to_owned()
             };
             let name = obj
                 .get("name")
@@ -1359,16 +1444,17 @@ pub fn scan_zcode_dir(dir: &std::path::Path) -> Vec<DetectedLocalCredential> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(key);
-            let models = obj
-                .get("models")
-                .and_then(Value::as_object)
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
+            let mut models = Vec::new();
+            for field in ["models", "modelList", "availableModels", "defaultModel"] {
+                if let Some(mv) = obj.get(field) {
+                    collect_zcode_models_from_value(mv, &mut models);
+                }
+            }
             out.push(DetectedLocalCredential {
                 kind: DetectedCredentialKind::ApiKey,
                 provider_id: format!("zcode-cfg-{}", slugify_cred_id(key, "provider")),
                 display_name: format!("{name} (ZCode)"),
-                base_url: base_url.to_owned(),
+                base_url,
                 protocol,
                 local: false,
                 source_label: "ZCode · ~/.zcode/v2/config.json".to_owned(),

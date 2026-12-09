@@ -812,9 +812,11 @@ async fn route(
         (&Method::DELETE, ["providers", id]) => delete_provider_handler(rt, id, query, cors),
         (&Method::PUT, ["providers", id, "key"]) => put_provider_key_handler(rt, id, body, cors),
         (&Method::DELETE, ["providers", id, "key"]) => delete_provider_key_handler(rt, id, cors),
-        (&Method::POST, ["providers", id, "test"]) => test_provider_handler(rt, id, cors).await,
+        (&Method::POST, ["providers", id, "test"]) => {
+            test_provider_handler(rt, id, body, cors).await
+        }
         (&Method::POST, ["providers", id, "discover-models"]) => {
-            test_provider_handler(rt, id, cors).await
+            test_provider_handler(rt, id, None, cors).await
         }
         (&Method::GET, ["models"]) => {
             json_response(StatusCode::OK, rt.models.selection_snapshot(), cors)
@@ -912,6 +914,18 @@ async fn route(
         }
         (&Method::POST, ["extension", "pair", "reject"]) => {
             decide_extension_pair_handler(rt, body, false, cors)
+        }
+        (&Method::GET, ["schedules"]) => list_schedules_handler(rt, query, cors),
+        (&Method::POST, ["schedules"]) => create_schedule_handler(rt, body, cors),
+        (&Method::POST, ["schedules", "client-lease"]) => {
+            claim_client_schedules_handler(rt, body, cors)
+        }
+        (&Method::GET, ["schedules", id]) => get_schedule_handler(rt, id, cors),
+        (&Method::PATCH, ["schedules", id]) => update_schedule_handler(rt, id, body, cors),
+        (&Method::DELETE, ["schedules", id]) => delete_schedule_handler(rt, id, cors),
+        (&Method::POST, ["schedules", id, "run"]) => run_schedule_now_handler(rt, id, cors),
+        (&Method::POST, ["schedules", id, "report"]) => {
+            report_schedule_run_handler(rt, id, body, cors)
         }
         (method, _) => {
             if let Some(detail) = known_unimplemented(method, path) {
@@ -4474,6 +4488,8 @@ struct CreateProviderReq {
     auth_type: Option<String>,
     #[serde(default)]
     config_source: Option<String>,
+    #[serde(default)]
+    discovered_models: Option<Vec<String>>,
 }
 
 fn default_provider_protocol() -> qioqio_contract::ProviderProtocol {
@@ -4549,6 +4565,16 @@ fn create_provider_handler(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&format!("invalid provider payload: {err}"), cors),
     };
+    let clean_discovered = req.discovered_models.and_then(|list| {
+        let mut out = Vec::new();
+        for m in list {
+            let clean = m.trim();
+            if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                out.push(clean.to_string());
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    });
     let meta = qioqio_policy::providers::ProviderMeta {
         id: req.id,
         name: req.name,
@@ -4560,11 +4586,27 @@ fn create_provider_handler(
         price: req.price,
         auth_type: req.auth_type,
         config_source: req.config_source,
+        discovered_models: clean_discovered,
         ..qioqio_policy::providers::ProviderMeta::default()
     };
     let now_ms = crate::events::now_unix_ms() as f64;
     match crate::providers::create_provider(meta, &rt.plane, &rt.paths.providers_file(), now_ms) {
         Ok(created) => {
+            if let Some(ref mods) = created.discovered_models
+                && !mods.is_empty()
+            {
+                rt.models.merge_discovered(
+                    &created.id,
+                    api_family_for_protocol(created.protocol),
+                    mods,
+                );
+                rt.bus.publish(
+                    "models.updated",
+                    qioqio_contract::RuntimeEventSource::Control,
+                    qioqio_contract::RuntimeEventScope::System,
+                    json!({ "providerId": created.id, "discoveredCount": mods.len() }),
+                );
+            }
             let view = rt
                 .plane
                 .providers()
@@ -4611,6 +4653,15 @@ fn patch_provider_handler(
         now_ms,
     ) {
         Ok(Some(updated)) => {
+            if let Some(ref mods) = updated.discovered_models
+                && !mods.is_empty()
+            {
+                rt.models.merge_discovered(
+                    &updated.id,
+                    api_family_for_protocol(updated.protocol),
+                    mods,
+                );
+            }
             let view = rt
                 .plane
                 .providers()
@@ -4753,6 +4804,7 @@ fn delete_provider_key_handler(
 async fn test_provider_handler(
     rt: &Arc<DaemonRuntime>,
     raw_id: &str,
+    body: Option<Value>,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let id = percent_decode(raw_id);
@@ -4763,14 +4815,53 @@ async fn test_provider_handler(
             cors,
         );
     };
-    match crate::providers::probe_provider(
-        &id,
-        &rt.plane,
-        &rt.key_store,
-        &rt.paths.providers_file(),
-    )
-    .await
-    {
+    let wants_ping = body.as_ref().is_some_and(|v| {
+        v.get("mode")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.eq_ignore_ascii_case("ping") || m.eq_ignore_ascii_case("chat"))
+            || v.get("ping").and_then(Value::as_bool).unwrap_or(false)
+    });
+    let outcome = if wants_ping {
+        let model = body
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let base_url = body
+            .as_ref()
+            .and_then(|v| v.get("baseUrl").or_else(|| v.get("base_url")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let protocol = body
+            .as_ref()
+            .and_then(|v| v.get("protocol"))
+            .and_then(|v| serde_json::from_value::<qioqio_contract::ProviderProtocol>(v.clone()).ok());
+        crate::providers::ping_provider(
+            &id,
+            crate::providers::ProviderPingOptions {
+                model,
+                base_url,
+                protocol,
+            },
+            &rt.plane,
+            &rt.key_store,
+            &rt.paths.providers_file(),
+        )
+        .await
+    } else {
+        crate::providers::probe_provider(
+            &id,
+            &rt.plane,
+            &rt.key_store,
+            &rt.paths.providers_file(),
+        )
+        .await
+    };
+    match outcome {
         Ok(result) => {
             if let Some(ref discovered) = result.discovered_models
                 && !discovered.is_empty()
@@ -9341,6 +9432,7 @@ async fn onboarding_provider_handler(
                     price: None,
                     auth_type: None,
                     health: None,
+                    discovered_models: meta.discovered_models.clone(),
                 },
                 &rt.plane,
                 &rt.paths.providers_file(),
@@ -9895,6 +9987,207 @@ fn decide_extension_pair_handler(
             cors,
         ),
     }
+}
+
+fn list_schedules_handler(
+    rt: &Arc<DaemonRuntime>,
+    query: Option<&str>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let params = query_params(query);
+    let project_id = param_str(&params, "projectId");
+    let thread_id = param_str(&params, "threadId");
+    let snap = rt
+        .schedules
+        .snapshot(project_id.as_deref(), thread_id.as_deref());
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(snap).unwrap_or_default(),
+        cors,
+    )
+}
+
+fn get_schedule_handler(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    match rt.schedules.get(id) {
+        Some((schedule, recent_runs)) => json_response(
+            StatusCode::OK,
+            json!({ "schedule": schedule, "recentRuns": recent_runs }),
+            cors,
+        ),
+        None => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found("schedule not found"),
+            cors,
+        ),
+    }
+}
+
+fn create_schedule_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: qioqio_contract::CreateScheduleRequest = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid schedule payload: {err}"), cors),
+    };
+    let now_ms = crate::schedules::now_unix_i64();
+    match rt.schedules.create(req, now_ms) {
+        Ok(created) => {
+            crate::schedules::publish_schedule_event(&rt.bus, "schedule.created", &created);
+            json_response(
+                StatusCode::CREATED,
+                json!({ "schedule": created }),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+fn update_schedule_handler(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: qioqio_contract::UpdateScheduleRequest = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid schedule update payload: {err}"), cors),
+    };
+    let now_ms = crate::schedules::now_unix_i64();
+    match rt.schedules.update(id, req, now_ms) {
+        Ok(updated) => {
+            crate::schedules::publish_schedule_event(&rt.bus, "schedule.updated", &updated);
+            json_response(StatusCode::OK, json!({ "schedule": updated }), cors)
+        }
+        Err(err) if err.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(err),
+            cors,
+        ),
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+fn delete_schedule_handler(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let existed = rt.schedules.get(id).map(|(t, _)| t);
+    if rt.schedules.delete(id) {
+        if let Some(removed) = existed {
+            crate::schedules::publish_schedule_event(&rt.bus, "schedule.deleted", &removed);
+        }
+        json_response(StatusCode::OK, json!({ "deleted": true, "id": id }), cors)
+    } else {
+        error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found("schedule not found"),
+            cors,
+        )
+    }
+}
+
+fn run_schedule_now_handler(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let now_ms = crate::schedules::now_unix_i64();
+    let Some((existing, _)) = rt.schedules.get(id) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found("schedule not found"),
+            cors,
+        );
+    };
+    let active_ui = rt.schedules.has_active_client_for(&existing, now_ms);
+    let executor = if active_ui { "desktop" } else { "qioqiod" };
+    match rt.schedules.claim_manual_run(id, now_ms, executor) {
+        Ok((claimed, record)) => {
+            crate::schedules::publish_schedule_event(&rt.bus, "schedule.triggered", &claimed);
+            if !active_ui {
+                crate::schedules::spawn_headless_schedule_execution(
+                    Arc::clone(rt),
+                    claimed.clone(),
+                );
+            }
+            json_response(
+                StatusCode::ACCEPTED,
+                json!({
+                    "schedule": claimed,
+                    "run": record,
+                    "dispatchedBy": executor,
+                }),
+                cors,
+            )
+        }
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+fn report_schedule_run_handler(
+    rt: &Arc<DaemonRuntime>,
+    id: &str,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: qioqio_contract::ReportScheduleRunRequest = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid schedule report payload: {err}"), cors),
+    };
+    let now_ms = crate::schedules::now_unix_i64();
+    match rt.schedules.report_run(id, req, now_ms) {
+        Ok(updated) => {
+            crate::schedules::publish_schedule_event(&rt.bus, "schedule.completed", &updated);
+            json_response(StatusCode::OK, json!({ "schedule": updated }), cors)
+        }
+        Err(err) if err.contains("not found") => error_response(
+            StatusCode::NOT_FOUND,
+            &ApiError::not_found(err),
+            cors,
+        ),
+        Err(err) => bad_request(&err, cors),
+    }
+}
+
+fn claim_client_schedules_handler(
+    rt: &Arc<DaemonRuntime>,
+    body: Option<Value>,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    let Some(body) = body else {
+        return bad_request("missing JSON body", cors);
+    };
+    let req: qioqio_contract::ClientLeaseRequest = match serde_json::from_value(body) {
+        Ok(r) => r,
+        Err(err) => return bad_request(&format!("invalid client-lease payload: {err}"), cors),
+    };
+    let now_ms = crate::schedules::now_unix_i64();
+    let resp = rt.schedules.heartbeat_and_claim_for_client(req, now_ms);
+    for claimed in &resp.claimed {
+        crate::schedules::publish_schedule_event(&rt.bus, "schedule.triggered", claimed);
+    }
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(resp).unwrap_or_default(),
+        cors,
+    )
 }
 
 #[cfg(test)]

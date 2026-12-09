@@ -31,6 +31,7 @@ impl DesktopStore {
                 work_log: Vec::new(),
                 work_log_collapsed: false,
                 markdown: "### Injected Rich Markdown Turn\n\nRendered via **`pulldown-cmark`** + **`tree-sitter`**:\n\n```typescript\nexport async function syncThread(id: string): Promise<number> {\n  const res = await fetch(`/v1/threads/${id}`);\n  return res.status;\n}\n```\n\n- [x] Verified syntax tokens\n- [x] Verified dark/light palette".into(),
+                segments: Vec::new(),
                 is_streaming: false,
                 duration_ms: 1_920,
                 tokens_in: 3_100,
@@ -71,10 +72,15 @@ impl DesktopStore {
         if let Some(TimelineItem::AssistantTurn {
             work_log,
             work_log_collapsed,
+            segments,
             ..
         }) = timeline.last_mut()
         {
-            work_log.push(entry);
+            if !segments.is_empty() {
+                upsert_work_log_and_segment(work_log, segments, entry);
+            } else {
+                work_log.push(entry);
+            }
             *work_log_collapsed = false;
         } else {
             timeline.push(TimelineItem::AssistantTurn {
@@ -85,6 +91,7 @@ impl DesktopStore {
                 work_log: vec![entry],
                 work_log_collapsed: false,
                 markdown: "Injected work-log turn from Developer Panel.".into(),
+                segments: Vec::new(),
                 is_streaming: status == ToolStatus::Running,
                 duration_ms: 340,
                 tokens_in: 1_200,
@@ -202,7 +209,7 @@ impl DesktopStore {
             .push(TimelineItem::CheckpointMarker {
                 id: format!("inj-cp-{}", &Uuid::new_v4().to_string()[..6]),
                 turn_index: next_turn,
-                git_ref: format!("refs/t3/checkpoints/turn-{next_turn}"),
+                git_ref: format!("refs/qioqio/checkpoints/turn-{next_turn}"),
                 files_changed: 3,
                 added: 44,
                 removed: 9,
@@ -241,6 +248,10 @@ impl DesktopStore {
                 "Provider Token Expired (401)".into(),
                 "Re-authenticate credentials in Settings -> Models.".into(),
             ),
+            ErrorKind::ExecutionFailed => (
+                "Agent Execution Failed".into(),
+                "The underlying harness or external ACP agent exited with an error.".into(),
+            ),
         };
         self.timelines
             .entry(tid)
@@ -270,14 +281,20 @@ impl DesktopStore {
     }
 
     pub fn add_terminal_tab(&mut self) {
-        let idx = self.terminals.len() + 1;
+        self.terminal_tab_counter = self
+            .terminal_tab_counter
+            .max(self.terminals.len())
+            .saturating_add(1);
+        let idx = self.terminal_tab_counter;
         let cwd = self
-            .active_project()
-            .map(|p| p.root_path.clone())
-            .unwrap_or_else(|| "~/qioqio-harness".into());
+            .active_workdir()
+            .unwrap_or_else(|| resolve_terminal_cwd(None))
+            .display()
+            .to_string();
+        let shell = default_shell_name();
         self.terminals.push(EmbeddedTerminal::new(
             format!("term-{idx}"),
-            format!("shell #{idx}"),
+            format!("{shell} #{idx}"),
             cwd,
         ));
         self.active_terminal_idx = self.terminals.len() - 1;

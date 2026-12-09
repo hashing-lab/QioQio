@@ -1,7 +1,9 @@
 # Build outputs
 /target/
+crates/desktop/target/
 /.cargo/config.toml
 /dist/
+/qa-output/
 
 # Agent tooling session state
 .zcode/

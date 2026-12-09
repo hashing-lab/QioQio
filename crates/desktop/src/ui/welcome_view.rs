@@ -14,7 +14,7 @@ use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
-/// T3 Code-inspired Welcome & Setup view (Image 1): clean left-label / right-content
+/// Welcome & Setup view: clean left-label / right-content
 /// onboarding flow for Agents (incl. ACP Registry), Project Import, and Remote Daemon/Phone.
 pub fn render_welcome_view(
     app_state: &Entity<AppState>,

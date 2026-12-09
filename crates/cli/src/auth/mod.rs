@@ -5,6 +5,7 @@ pub mod migrate_gateway;
 pub mod model_discovery;
 pub mod scanner;
 mod scanner_agents;
+mod scanner_zcode;
 pub mod store;
 #[cfg(test)]
 mod tests_auth;
@@ -153,6 +154,7 @@ pub enum CredSourceKind {
     Codex,
     Claude,
     Gemini,
+    ZCode,
     Aider,
     Env,
     Ollama,
@@ -169,6 +171,7 @@ impl CredSourceKind {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
             Self::Gemini => "Gemini",
+            Self::ZCode => "ZCode",
             Self::Aider => "Aider",
             Self::Env => "env",
             Self::Ollama => "ollama",
@@ -182,6 +185,7 @@ impl CredSourceKind {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Gemini => "gemini",
+            Self::ZCode => "zcode",
             Self::Aider => "aider",
             Self::Env => "env",
             Self::StoreImported => "imported",

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -285,7 +285,7 @@ impl SidebarFilter {
     }
 }
 
-/// 3-tier execution mode matching qioqio-harness `WorkMode` & T3 Code permission modes.
+/// 3-tier execution mode matching qioqio-harness `WorkMode` permission modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkMode {
@@ -405,10 +405,13 @@ pub struct Project {
     pub default_branch: String,
     pub git_remote: String,
     pub collapsed: bool,
+    /// Project-level hot-pluggable Harness module overrides (`module_id -> enabled`).
+    #[serde(default)]
+    pub module_overrides: BTreeMap<String, bool>,
 }
 
 impl Project {
-    /// Two-letter monogram badge matching T3 Code's project icon (e.g. `QH`, `T3`, `AB`).
+    /// Two-letter monogram badge for the project icon (e.g. `QH`, `QC`, `AB`).
     pub fn monogram(&self) -> String {
         let parts: Vec<&str> = self
             .name
@@ -480,10 +483,19 @@ pub struct Thread {
     pub diff_removed: usize,
     pub updated_at: String,
     #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
     pub last_activity_ms: i64,
     #[serde(default)]
     pub pinned_at_ms: i64,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub archived_at_ms: i64,
     pub unread: bool,
+    /// Session-level hot-pluggable Harness module overrides (`module_id -> enabled`).
+    #[serde(default)]
+    pub module_overrides: BTreeMap<String, bool>,
 }
 
 impl Thread {
@@ -549,10 +561,30 @@ impl Thread {
 #[serde(rename_all = "snake_case")]
 pub enum ContextChipKind {
     File,
+    Image,
     Skill,
     PullRequest,
     Paste,
     Agent,
+}
+
+/// Returns `true` when `path` has an image file extension natively renderable by GPUI `img(...)`.
+#[must_use]
+pub fn is_image_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(ext) = std::path::Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "avif" | "tif" | "tiff"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +593,15 @@ pub struct ContextChip {
     pub kind: ContextChipKind,
     pub label: String,
     pub detail: String,
+}
+
+impl ContextChip {
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        matches!(self.kind, ContextChipKind::Image)
+            || is_image_path(&self.detail)
+            || is_image_path(&self.label)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -650,6 +691,25 @@ pub struct ThinkingBlock {
     pub is_active: bool,
 }
 
+/// Chronological segment inside a single `AssistantTurn`, allowing prose, reasoning, and
+/// grouped tool disclosures to interleave in true execution order while remaining backwards-
+/// compatible with persisted turns that leave `segments` empty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnSegment {
+    Thinking(ThinkingBlock),
+    ToolGroup {
+        id: String,
+        entry_ids: Vec<String>,
+        #[serde(default)]
+        collapsed: bool,
+    },
+    Markdown {
+        id: String,
+        text: String,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalTier {
@@ -724,6 +784,7 @@ pub enum ErrorKind {
     ContextOverflow,
     SandboxTimeout,
     AuthExpired,
+    ExecutionFailed,
 }
 
 impl ErrorKind {
@@ -737,6 +798,7 @@ impl ErrorKind {
             Self::ContextOverflow => tr(locale, "CONTEXT LIMIT", "上下文超限"),
             Self::SandboxTimeout => tr(locale, "SANDBOX TIMEOUT", "沙箱超时"),
             Self::AuthExpired => tr(locale, "AUTH EXPIRED", "认证失效"),
+            Self::ExecutionFailed => tr(locale, "EXECUTION FAILED", "执行失败"),
         }
     }
 }
@@ -798,6 +860,8 @@ pub enum TimelineItem {
         work_log: Vec<WorkLogEntry>,
         work_log_collapsed: bool,
         markdown: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        segments: Vec<TurnSegment>,
         is_streaming: bool,
         duration_ms: u64,
         tokens_in: u64,
@@ -943,6 +1007,8 @@ pub struct QueuedMessage {
     pub id: String,
     pub text: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<ContextChip>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1003,6 +1069,28 @@ pub enum SidebarViewMode {
     #[default]
     Workbench,
     Projects,
+}
+
+/// Controls how threads are grouped in the All Projects sidebar view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarOrganizeMode {
+    /// Group non-pinned threads under collapsible project folders (default).
+    #[default]
+    ByProject,
+    /// Flat chronological list across all projects.
+    ChronologicalList,
+}
+
+/// Controls thread sort order in the sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarSortOrder {
+    /// Most recently active thread first (default).
+    #[default]
+    RecentlyUpdated,
+    /// Most recently created thread first.
+    Created,
 }
 
 impl SidebarViewMode {

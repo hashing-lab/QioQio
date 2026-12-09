@@ -1,15 +1,21 @@
 use super::*;
 
+mod about;
 mod appearance;
 mod environment_and_models;
 mod font_picker;
+pub(crate) mod modules;
+mod modules_pickers;
+pub(crate) mod modules_row;
 mod typography_panel;
 mod workspace_and_storage;
 
+use about::render_settings_about_tab;
 use appearance::render_settings_appearance_tab;
 use environment_and_models::{
     render_settings_environment_tab, render_settings_gateway_tab, render_settings_models_tab,
 };
+use modules::render_settings_modules_tab;
 use typography_panel::render_ui_typography_section;
 use workspace_and_storage::{
     render_settings_git_worktrees_tab, render_settings_storage_toml_tab,
@@ -31,12 +37,6 @@ pub fn render_settings_view(
         SettingsTab::Appearance => SettingsTab::General,
         other => other,
     };
-    let locale = store.active_locale();
-    let st_nav = app_state.clone();
-    let subnav_items: Vec<(SettingsTab, &'static str)> = SettingsTab::ALL
-        .into_iter()
-        .map(|tab| (tab, tab.label_for(locale)))
-        .collect();
 
     v_flex()
         .flex_1()
@@ -50,32 +50,11 @@ pub fn render_settings_view(
         .child(
             v_flex()
                 .w_full()
+                .min_w_0()
                 .max_w(px(940.0))
                 .mx_auto()
                 .pb_16()
                 .gap_6()
-                .child(render_page_subtabs(
-                    t(locale, UiText::ModeSettings),
-                    &subnav_items,
-                    active_tab,
-                    palette,
-                    move |tab, cx| {
-                        st_nav.update(cx, |s, cx| {
-                            s.store.settings_tab = tab;
-                            if tab == SettingsTab::Environment {
-                                s.refresh_env_self_check(cx);
-                            }
-                            if matches!(
-                                tab,
-                                SettingsTab::Gateway | SettingsTab::Models | SettingsTab::StorageToml
-                            ) && s.store.http_client.gateway_config().is_some()
-                            {
-                                s.refresh_gateway_control(cx);
-                            }
-                            cx.notify();
-                        });
-                    },
-                ))
                 .child(match active_tab {
                     SettingsTab::General | SettingsTab::Appearance => {
                         render_settings_appearance_tab(
@@ -92,6 +71,12 @@ pub fn render_settings_view(
                     SettingsTab::Environment => {
                         render_settings_environment_tab(app_state, palette, cx)
                     }
+                    SettingsTab::Modules => render_settings_modules_tab(
+                        app_state,
+                        inputs.modules_search,
+                        palette,
+                        cx,
+                    ),
                     SettingsTab::Gateway => {
                         render_settings_gateway_tab(app_state, palette, cx)
                     }
@@ -107,6 +92,9 @@ pub fn render_settings_view(
                     }
                     SettingsTab::StorageToml => {
                         render_settings_storage_toml_tab(app_state, palette, cx)
+                    }
+                    SettingsTab::About => {
+                        render_settings_about_tab(app_state, palette, cx)
                     }
                 }),
         )

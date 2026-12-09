@@ -13,8 +13,12 @@ use qioqio_daemon::{
 };
 use tokio::sync::mpsc;
 
-use crate::domain::{ApprovalTier, ToolKind, ToolStatus, WorkLogEntry};
-use crate::state::live_turn::{AcpDynamicConfigOption, parse_acp_config_options};
+use crate::domain::{
+    ApprovalTier, TaskSource, ThreadMilestone, ThreadTaskItem, ToolKind, ToolStatus, WorkLogEntry,
+};
+use crate::state::live_turn::{
+    AcpDynamicConfigOption, parse_acp_config_options, parse_plan_update_payload,
+};
 
 /// Structured live event emitted by [`HarnessSessionBridge`] toward `DesktopStore`.
 #[derive(Clone, Debug)]
@@ -66,6 +70,15 @@ pub enum HarnessUiDelta {
     AcpCapabilities {
         executor_id: String,
         options: Vec<AcpDynamicConfigOption>,
+    },
+    PlanUpdated {
+        thread_id: String,
+        tasks: Vec<ThreadTaskItem>,
+        milestones: Vec<ThreadMilestone>,
+    },
+    ScheduleUpdated {
+        thread_id: String,
+        action: String,
     },
     TurnComplete {
         thread_id: String,
@@ -310,7 +323,11 @@ fn classify_tool_kind(tool_name: &str) -> ToolKind {
         ToolKind::Edit
     } else if lower.contains("rg") || lower.contains("search") || lower.contains("grep") {
         ToolKind::Search
-    } else if lower.contains("subagent") || lower.contains("agent") {
+    } else if lower.contains("subagent")
+        || lower.contains("spawn")
+        || lower.contains("orchestrate")
+        || lower.contains("agent")
+    {
         ToolKind::SubAgent
     } else if lower.contains("mcp") {
         ToolKind::Mcp
@@ -403,6 +420,18 @@ pub fn translate_server_frame_with_baseline(
                                 options,
                             });
                         }
+                    } else if matches!(stream.as_str(), "plan" | "plan_update")
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
+                    {
+                        let (tasks, milestones) =
+                            parse_plan_update_payload(thread_id, TaskSource::AcpPlan, &val);
+                        if !tasks.is_empty() || !milestones.is_empty() {
+                            out.push(HarnessUiDelta::PlanUpdated {
+                                thread_id: thread_id.to_owned(),
+                                tasks,
+                                milestones,
+                            });
+                        }
                     }
                     if stream == "stdout" && is_final {
                         out.push(HarnessUiDelta::TurnComplete {
@@ -461,31 +490,62 @@ pub fn translate_server_frame_with_baseline(
                     tool_name,
                     output,
                     duration_ms,
-                } => vec![HarnessUiDelta::ToolUpdate {
-                    thread_id: thread_id.to_owned(),
-                    turn_id: turn_id.to_owned(),
-                    entry: WorkLogEntry {
-                        id: call_id.as_str().to_owned(),
-                        kind: classify_tool_kind(&tool_name),
-                        title: tool_name.clone(),
-                        target: tool_name,
-                        status: if output.is_error {
-                            ToolStatus::Failed
-                        } else {
-                            ToolStatus::Success
+                } => {
+                    let mut deltas = Vec::new();
+                    if !output.is_error && tool_name == "update_plan"
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&output.content)
+                    {
+                        let (tasks, milestones) =
+                            parse_plan_update_payload(thread_id, TaskSource::NativePlan, &val);
+                        if !tasks.is_empty() || !milestones.is_empty() {
+                            deltas.push(HarnessUiDelta::PlanUpdated {
+                                thread_id: thread_id.to_owned(),
+                                tasks,
+                                milestones,
+                            });
+                        }
+                    }
+                    if !output.is_error && tool_name == "schedule" {
+                        let action = serde_json::from_str::<serde_json::Value>(&output.content)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("action")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| "updated".to_owned());
+                        deltas.push(HarnessUiDelta::ScheduleUpdated {
+                            thread_id: thread_id.to_owned(),
+                            action,
+                        });
+                    }
+                    deltas.push(HarnessUiDelta::ToolUpdate {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        entry: WorkLogEntry {
+                            id: call_id.as_str().to_owned(),
+                            kind: classify_tool_kind(&tool_name),
+                            title: tool_name.clone(),
+                            target: tool_name,
+                            status: if output.is_error {
+                                ToolStatus::Failed
+                            } else {
+                                ToolStatus::Success
+                            },
+                            duration_ms,
+                            summary: if output.is_error {
+                                "Tool returned error".to_owned()
+                            } else {
+                                "Completed".to_owned()
+                            },
+                            detail_output: output.content,
+                            expanded: false,
+                            diff_stats: None,
+                            delegated_agent: None,
                         },
-                        duration_ms,
-                        summary: if output.is_error {
-                            "Tool returned error".to_owned()
-                        } else {
-                            "Completed".to_owned()
-                        },
-                        detail_output: output.content,
-                        expanded: false,
-                        diff_stats: None,
-                        delegated_agent: None,
-                    },
-                }],
+                    });
+                    deltas
+                }
                 EventPayload::VerificationResult {
                     verifier,
                     passed,

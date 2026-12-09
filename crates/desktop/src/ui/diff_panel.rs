@@ -1,7 +1,9 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use crate::ui::context_menu::{
+    ContextMenuBuilder, open_context_menu, with_input_edit_context_menu,
+};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -85,58 +87,81 @@ pub fn render_diff_panel(
         .min_h_0()
         .w_full()
         .overflow_hidden()
-        // Diff Toolbar
+        // Diff Toolbar (two compact rows so narrow dock widths never overlap diffstat/actions)
         .child(
-            h_flex()
+            v_flex()
+                .w_full()
+                .min_w_0()
                 .px_3()
                 .py_2()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .child(
                     h_flex()
-                        .items_center()
-                        .gap_1p5()
+                        .w_full()
                         .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
-                            action_button(
-                                "diff-branch-btn",
-                                branch_name,
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::GitBranch))
-                            .on_click(move |_, _, cx| {
-                                st_branch.update(cx, |s, cx| {
-                                    s.store.git_modal_open = true;
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "diff-scope-cycle",
-                                scope.label_for(locale),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                st_scope.update(cx, |s, cx| {
-                                    s.store.diff_scope = match s.store.diff_scope {
-                                        DiffScope::Uncommitted => DiffScope::Checkpoint(2),
-                                        DiffScope::Checkpoint(_) => DiffScope::BranchVsMain,
-                                        DiffScope::BranchVsMain => DiffScope::Uncommitted,
-                                    };
-                                    cx.notify();
-                                });
-                            }),
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            action_button(
+                                                "diff-branch-btn",
+                                                branch_name,
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .min_w_0()
+                                            .max_w_full()
+                                            .overflow_hidden()
+                                            .icon(Icon::new(LucideIcon::GitBranch))
+                                            .on_click(move |_, _, cx| {
+                                                st_branch.update(cx, |s, cx| {
+                                                    s.store.git_modal_open = true;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    action_button(
+                                        "diff-scope-cycle",
+                                        scope.label_for(locale),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .flex_shrink_0()
+                                    .on_click(move |_, _, cx| {
+                                        st_scope.update(cx, |s, cx| {
+                                            s.store.diff_scope = match s.store.diff_scope {
+                                                DiffScope::Uncommitted => DiffScope::Checkpoint(2),
+                                                DiffScope::Checkpoint(_) => DiffScope::BranchVsMain,
+                                                DiffScope::BranchVsMain => DiffScope::Uncommitted,
+                                            };
+                                            cx.notify();
+                                        });
+                                    }),
+                                ),
                         )
                         .child(
                             h_flex()
+                                .id("diff-toolbar-stat")
+                                .flex_shrink_0()
+                                .items_center()
                                 .gap_1()
                                 .text_size(palette.fs(11.0))
                                 .child(
@@ -148,13 +173,17 @@ pub fn render_diff_panel(
                                     div()
                                         .text_color(palette.diff_del_fg)
                                         .child(format!("-{total_del}")),
-                                ),
+                                )
+                                .test_support(),
                         ),
                 )
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
-                        .gap_1p5()
+                        .justify_between()
+                        .gap_2()
                         .child(segmented_control(
                             "diff-mode-seg",
                             vec![
@@ -185,33 +214,39 @@ pub fn render_diff_panel(
                             },
                         ))
                         .child(
-                            icon_button(
-                                "diff-refresh-btn",
-                                LucideIcon::RefreshCw,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .tooltip(t(locale, UiText::DiffRefreshTooltip))
-                            .on_click(move |_, _, cx| {
-                                st_refresh.update(cx, |s, cx| {
-                                    s.refresh_live_git_diff(cx);
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "diff-commit-btn",
-                                t(locale, UiText::DiffCommitBtn),
-                                ControlTone::Primary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                st_git.update(cx, |s, cx| {
-                                    s.store.git_modal_open = true;
-                                    cx.notify();
-                                });
-                            }),
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    icon_button(
+                                        "diff-refresh-btn",
+                                        LucideIcon::RefreshCw,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .tooltip(t(locale, UiText::DiffRefreshTooltip))
+                                    .on_click(move |_, _, cx| {
+                                        st_refresh.update(cx, |s, cx| {
+                                            s.refresh_live_git_diff(cx);
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    action_button(
+                                        "diff-commit-btn",
+                                        t(locale, UiText::DiffCommitBtn),
+                                        ControlTone::Primary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_git.update(cx, |s, cx| {
+                                            s.store.git_modal_open = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                                ),
                         ),
                 ),
         )
@@ -223,7 +258,11 @@ pub fn render_diff_panel(
                 .py_1p5()
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .child(Input::new(filter_input).small())
+                .child(with_input_edit_context_menu(
+                    Input::new(filter_input).small(),
+                    filter_input,
+                    app_state,
+                ))
                 .test_support(),
         )
         // Changed Files List
@@ -341,30 +380,34 @@ pub fn render_diff_panel(
                                         }),
                                 ),
                         )
-                        .context_menu(move |menu, _, _| {
+                        .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                            cx.stop_propagation();
                             let st_s = st_ctx.clone();
                             let st_c = st_ctx.clone();
                             let st_r = st_ctx.clone();
                             let fid = fid_ctx_stage.clone();
                             let p_copy = path_copy.clone();
-                            menu.item(
-                                PopupMenuItem::new(if is_staged {
-                                    tr(locale, "Unstage file", "取消暂存文件")
-                                } else {
-                                    tr(locale, "Stage file", "暂存文件")
-                                })
-                                .icon(Icon::new(LucideIcon::Check))
-                                .on_click(move |_, _, cx| {
-                                    let id = fid.clone();
-                                    st_s.update(cx, |s, cx| {
-                                        s.toggle_diff_file_staged_live(id, cx);
-                                    });
-                                }),
-                            )
-                            .item(
-                                PopupMenuItem::new(tr(locale, "Copy path", "复制路径"))
-                                    .icon(Icon::new(LucideIcon::Copy))
-                                    .on_click(move |_, _, cx| {
+                            let menu = ContextMenuBuilder::new("diff-file-menu")
+                                .item(
+                                    "diff-stage",
+                                    if is_staged {
+                                        tr(locale, "Unstage", "取消暂存")
+                                    } else {
+                                        tr(locale, "Stage", "暂存")
+                                    },
+                                    Some(LucideIcon::Check),
+                                    move |_, cx| {
+                                        let id = fid.clone();
+                                        st_s.update(cx, |s, cx| {
+                                            s.toggle_diff_file_staged_live(id, cx);
+                                        });
+                                    },
+                                )
+                                .item(
+                                    "diff-copy-path",
+                                    tr(locale, "Copy path", "复制路径"),
+                                    Some(LucideIcon::Copy),
+                                    move |_, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             p_copy.clone(),
                                         ));
@@ -376,18 +419,20 @@ pub fn render_diff_panel(
                                             );
                                             cx.notify();
                                         });
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                PopupMenuItem::new(tr(locale, "Refresh Git diff", "刷新 Git 变更"))
-                                    .icon(Icon::new(LucideIcon::RefreshCw))
-                                    .on_click(move |_, _, cx| {
+                                    },
+                                )
+                                .separator()
+                                .item(
+                                    "diff-refresh",
+                                    tr(locale, "Refresh", "刷新"),
+                                    Some(LucideIcon::RefreshCw),
+                                    move |_, cx| {
                                         st_r.update(cx, |s, cx| {
                                             s.refresh_live_git_diff(cx);
                                         });
-                                    }),
-                            )
+                                    },
+                                );
+                            open_context_menu(&st_ctx, ev.position, menu, window, cx);
                         })
                 })),
             )
@@ -600,15 +645,18 @@ fn render_diff_file_hunks(
                                 .font_family(palette.mono_font_family)
                                 .text_size(palette.fs(11.5))
                                 .line_height(gpui_kit::relative(1.55))
-                                .context_menu(move |menu, _, _| {
+                                .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                                    cx.stop_propagation();
                                     let l_txt = line_copy.clone();
                                     let h_txt = hunk_ctx.clone();
                                     let st_l = st_line_cp.clone();
                                     let st_h = st_line_cp.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(tr(locale, "Copy line", "复制该行"))
-                                            .icon(Icon::new(LucideIcon::Copy))
-                                            .on_click(move |_, _, cx| {
+                                    let menu = ContextMenuBuilder::new("diff-hunk-menu")
+                                        .item(
+                                            "diff-copy-line",
+                                            tr(locale, "Copy line", "复制行"),
+                                            Some(LucideIcon::Copy),
+                                            move |_, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     l_txt.clone(),
                                                 ));
@@ -620,12 +668,13 @@ fn render_diff_file_hunks(
                                                     );
                                                     cx.notify();
                                                 });
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(tr(locale, "Copy hunk", "复制差异块"))
-                                            .icon(Icon::new(LucideIcon::Files))
-                                            .on_click(move |_, _, cx| {
+                                            },
+                                        )
+                                        .item(
+                                            "diff-copy-hunk",
+                                            tr(locale, "Copy hunk", "复制差异块"),
+                                            Some(LucideIcon::Files),
+                                            move |_, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     h_txt.clone(),
                                                 ));
@@ -641,8 +690,9 @@ fn render_diff_file_hunks(
                                                     );
                                                     cx.notify();
                                                 });
-                                            }),
-                                    )
+                                            },
+                                        );
+                                    open_context_menu(&st_line_cp, ev.position, menu, window, cx);
                                 })
                                 .child(
                                     div()

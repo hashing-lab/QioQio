@@ -161,6 +161,12 @@ pub(super) fn render_settings_environment_tab(
                         ),
                 ),
         )
+        // Runtime build-fingerprint consistency card (Desktop / CLI / Daemon)
+        .child(
+            crate::ui::shell::consistency_banner::render_consistency_settings_card(
+                app_state, palette, cx,
+            ),
+        )
         // Honest top summary banner + counts
         .child(
             v_flex()
@@ -855,12 +861,20 @@ pub(super) fn render_settings_models_tab(
                             div()
                                 .flex_1()
                                 .min_w(px(220.0))
-                                .child(Input::new(remote_url_in).small()),
+                                .child(with_input_edit_context_menu(
+                                    Input::new(remote_url_in).small(),
+                                    remote_url_in,
+                                    app_state,
+                                )),
                         )
                         .child(
                             div()
                                 .w(px(270.0))
-                                .child(Input::new(remote_tok_in).small()),
+                                .child(with_input_edit_context_menu(
+                                    Input::new(remote_tok_in).small(),
+                                    remote_tok_in,
+                                    app_state,
+                                )),
                         ),
                 )
                 .child(

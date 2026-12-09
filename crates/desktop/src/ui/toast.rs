@@ -14,6 +14,9 @@ use crate::state::{AppState, PrimaryMode};
 use crate::theme::T3Palette;
 use crate::ui::motion;
 
+/// Fixed width of the floating toast notification stack across Workspace and secondary views.
+pub const TOAST_WIDTH_PX: f32 = 340.0;
+
 /// Maximum simultaneously rendered toast cards so long multi-toast bursts stay strictly above
 /// the Workspace Composer row even at compact `1024×680` / `20px` font scale.
 pub const MAX_VISIBLE_TOASTS: usize = 2;
@@ -94,14 +97,17 @@ pub fn render_toast_stack(
     let mut stack = v_flex()
         .id("toast-stack")
         .absolute()
-        .w(px(320.0))
+        .w(px(TOAST_WIDTH_PX))
         .gap_1p5();
     stack = match primary_mode {
         PrimaryMode::Workspace => stack
             .top(px(56.0))
             .left(px(workspace_center_left.unwrap_or(16.0)))
             .items_center(),
-        PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations => stack
+        PrimaryMode::Settings
+        | PrimaryMode::Resources
+        | PrimaryMode::Integrations
+        | PrimaryMode::CallTrace => stack
             .right_4()
             .bottom(px(36.0))
             .items_end(),
@@ -116,14 +122,15 @@ pub fn render_toast_stack(
                         row.child(
                             div()
                                 .id("toast-overflow-badge")
-                                .h(px(24.0))
+                                .h(px(22.0))
                                 .px_2()
                                 .flex()
                                 .items_center()
                                 .rounded_full()
                                 .bg(card_bg)
                                 .border_1()
-                                .border_color(palette.border)
+                                .border_color(palette.border_subtle)
+                                .when(!palette.is_dark, gpui_kit::Styled::shadow_sm)
                                 .text_size(palette.fonts.micro)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
@@ -135,14 +142,14 @@ pub fn render_toast_stack(
                         h_flex()
                             .id("toast-clear-all")
                             .cursor_pointer()
-                            .h(px(24.0))
+                            .h(px(22.0))
                             .px_2p5()
                             .gap_1()
                             .items_center()
                             .rounded_full()
                             .bg(card_bg)
                             .border_1()
-                            .border_color(palette.border)
+                            .border_color(palette.border_subtle)
                             .when(!palette.is_dark, gpui_kit::Styled::shadow_sm)
                             .text_size(palette.fonts.micro)
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -177,6 +184,12 @@ pub fn render_toast_stack(
                 ),
                 ToastLevel::Error => (palette.danger, palette.danger_soft, LucideIcon::CircleX),
             };
+            let card_border = match toast.level {
+                ToastLevel::Warning | ToastLevel::Error => {
+                    accent.opacity(if palette.is_dark { 0.40 } else { 0.32 })
+                }
+                ToastLevel::Info | ToastLevel::Success => palette.border,
+            };
             let tid_dismiss = toast.id.clone();
             let tid_anim = toast.id.clone();
             let tid_prog = toast.id.clone();
@@ -200,79 +213,67 @@ pub fn render_toast_stack(
                     .id(ElementId::Name(format!("toast-{}", toast.id).into()))
                     .w_full()
                     .rounded_xl()
-                    .overflow_hidden()
                     .bg(card_bg)
                     .border_1()
-                    .border_color(palette.border)
+                    .border_color(card_border)
                     .when(!palette.is_dark, gpui_kit::Styled::shadow_lg)
+                    .when(palette.is_dark, gpui_kit::Styled::shadow_md)
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .items_stretch()
-                            // Subtle 3px left semantic accent bar (no harsh full-outline saturation)
-                            .child(div().w(px(3.0)).flex_shrink_0().bg(accent))
+                            .px_3p5()
+                            .pt_2p5()
+                            .pb(px(if auto_ms.is_some() { 8.0 } else { 10.0 }))
+                            .gap_1()
                             .child(
                                 h_flex()
-                                    .flex_1()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2p5()
                                     .min_w_0()
-                                    .px_2p5()
-                                    .py_2()
-                                    .gap_2()
-                                    .items_start()
                                     .child(
                                         h_flex()
-                                            .size(px(28.0))
+                                            .size(px(24.0))
                                             .flex_shrink_0()
-                                            .rounded_lg()
+                                            .rounded_full()
                                             .bg(accent_soft)
                                             .items_center()
                                             .justify_center()
                                             .child(
                                                 Icon::new(icon)
-                                                    .size(palette.icon(15.0))
+                                                    .size(palette.icon(13.5))
                                                     .text_color(accent),
                                             ),
                                     )
                                     .child(
-                                        v_flex()
+                                        h_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .gap_0p5()
+                                            .items_center()
+                                            .gap_1p5()
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1p5()
+                                                div()
                                                     .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .text_size(palette.fonts.sm)
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .text_color(palette.text_primary)
-                                                            .truncate()
-                                                            .child(toast.title),
-                                                    )
-                                                    .when(toast.repeat_count > 1, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .text_size(palette.fonts.micro)
-                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                .text_color(palette.text_muted)
-                                                                .child(format!("×{}", toast.repeat_count)),
-                                                        )
-                                                    }),
+                                                    .text_size(palette.fonts.sm)
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .truncate()
+                                                    .child(toast.title),
                                             )
-                                            .when_some(detail_clamped, |col, detail| {
-                                                col.child(
+                                            .when(toast.repeat_count > 1, |row| {
+                                                row.child(
                                                     div()
-                                                        .min_w_0()
-                                                        .w_full()
-                                                        .overflow_hidden()
-                                                        .truncate()
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(palette.text_secondary)
-                                                        .child(detail),
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(palette.bg_surface)
+                                                        .border_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .text_size(palette.fonts.micro)
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(palette.text_muted)
+                                                        .child(format!("×{}", toast.repeat_count)),
                                                 )
                                             }),
                                     )
@@ -289,11 +290,14 @@ pub fn render_toast_stack(
                                                             format!("toast-copy-{tid_copy}").into(),
                                                         ))
                                                         .cursor_pointer()
-                                                        .size(px(24.0))
+                                                        .size(px(22.0))
                                                         .rounded_md()
+                                                        .opacity(0.75)
                                                         .items_center()
                                                         .justify_center()
-                                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                                        .hover(|s| {
+                                                            s.opacity(1.0).bg(palette.bg_row_hover)
+                                                        })
                                                         .tooltip(move |window, cx| {
                                                             Tooltip::new(copy_tip).build(window, cx)
                                                         })
@@ -306,7 +310,7 @@ pub fn render_toast_stack(
                                                         })
                                                         .child(
                                                             Icon::new(LucideIcon::Copy)
-                                                                .size(palette.icon(12.5))
+                                                                .size(palette.icon(12.0))
                                                                 .text_color(palette.text_muted),
                                                         )
                                                         .test_support(),
@@ -318,11 +322,14 @@ pub fn render_toast_stack(
                                                         format!("toast-x-{}", toast.id).into(),
                                                     ))
                                                     .cursor_pointer()
-                                                    .size(px(24.0))
+                                                    .size(px(22.0))
                                                     .rounded_md()
+                                                    .opacity(0.75)
                                                     .items_center()
                                                     .justify_center()
-                                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                                    .hover(|s| {
+                                                        s.opacity(1.0).bg(palette.bg_row_hover)
+                                                    })
                                                     .tooltip(move |window, cx| {
                                                         Tooltip::new(dismiss_tip).build(window, cx)
                                                     })
@@ -341,7 +348,20 @@ pub fn render_toast_stack(
                                                     .test_support(),
                                             ),
                                     ),
-                            ),
+                            )
+                            .when_some(detail_clamped, |col, detail| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .pl(px(34.0))
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_size(palette.fonts.xs)
+                                        .text_color(palette.text_secondary)
+                                        .child(detail),
+                                )
+                            }),
                     )
                     .when_some(auto_ms, |card, ms| {
                         card.child(motion::animate_toast_progress(

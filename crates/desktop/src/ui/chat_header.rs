@@ -5,22 +5,24 @@ use gpui_kit::component::{Icon, TitleBar, h_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::RightDockTab;
+use crate::domain::{RightDockTab, SummaryPanelMode};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::T3Palette;
+use crate::ui::brand_icons::render_brand_wordmark;
+use crate::ui::context_menu::open_context_menu;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 use crate::ui::motion;
-use crate::ui::rail::brand_logo_path;
 use crate::ui::sidebar::project_folder_icon;
+use crate::ui::summary_panel::build_summary_context_menu;
 use crate::ui::window_drag::use_unified_top_titlebar;
 
 /// Minimalist 44px Orca-inspired top TitleBar:
-/// Left: `[Folder] Project / Thread` + muted branch badge
-/// Right: 4 quiet engineering panel toggles (`Files`, `Diff`, `Terminal`, `Right Sidebar`) + conditional pending HITL indicator
+/// Left: `[Folder] Project / Thread`
+/// Right: 2 quiet engineering panel toggles (`Terminal`, `Right Sidebar`) + conditional pending HITL indicator
 pub fn render_chat_header(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
@@ -68,8 +70,6 @@ pub fn render_chat_header(
             Locale::ZhCn => format!("显示侧边栏 ({mod_key}B)"),
         }
     };
-    let files_tip = t(locale, UiText::HeaderFiles);
-    let diff_tip = format!("{} ({mod_key}D)", t(locale, UiText::HeaderDiff));
     let term_tip = format!("{} ({mod_key}J)", t(locale, UiText::HeaderTerminal));
 
     let right_dock_open = store.right_dock_open;
@@ -78,53 +78,55 @@ pub fn render_chat_header(
     } else {
         tr(locale, "Show Right Sidebar", "显示右侧栏")
     };
-    let files_open = right_dock_open && store.right_dock_tab == RightDockTab::Files;
-    let diff_open = right_dock_open && store.right_dock_tab == RightDockTab::Diff;
     let terminal_open = store.terminal_open;
+    let summary_mode = store.config.summary_panel_mode;
+    let summary_sections = store.config.summary_sections;
+    let summary_visible = summary_mode.is_visible();
+    let summary_has_badge = store
+        .active_thread()
+        .is_some_and(|t| t.status.is_active_work())
+        || store.scheduled_tasks.iter().any(|s| s.enabled);
+    let summary_tip = match locale {
+        Locale::EnUs => format!("Summary Panel ({mod_key}⇧S · right-click for modes)"),
+        Locale::ZhCn => format!("摘要面板 ({mod_key}⇧S · 右键切换模式)"),
+    };
     let pending_approvals = store.pending_approvals_count();
     let approvals_open = store.approvals_drawer_open;
-    let sub_title = match primary_mode {
+    let sub_title: Option<String> = match primary_mode {
         PrimaryMode::Workspace => None,
-        PrimaryMode::Resources => Some(store.resources_tab.label_for(locale)),
-        PrimaryMode::Integrations => Some(store.integrations_tab.label_for(locale)),
-        PrimaryMode::Settings => Some(store.settings_tab.label_for(locale)),
+        PrimaryMode::Resources => Some(store.resources_tab.label_for(locale).to_owned()),
+        PrimaryMode::Integrations => Some(store.integrations_tab.label_for(locale).to_owned()),
+        PrimaryMode::Settings => Some(store.settings_tab.label_for(locale).to_owned()),
+        PrimaryMode::CallTrace => store.trace_inspector.as_ref().map(|tr_state| {
+            store
+                .threads
+                .iter()
+                .find(|th| th.id == tr_state.thread_id)
+                .map(|th| th.title.clone())
+                .unwrap_or_else(|| tr_state.thread_id.clone())
+        }),
     };
 
     let project_name = store
         .active_project()
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "qioqio-harness".into());
-    let (thread_title, branch_label, diff_add, diff_del) = store
+    let thread_title = store
         .active_thread()
-        .map(|th| {
-            (
-                th.title.clone(),
-                th.workspace_strategy.short_badge_for(locale),
-                th.diff_added,
-                th.diff_removed,
-            )
-        })
-        .unwrap_or_else(|| {
-            (
-                t(locale, UiText::HeaderNewThread).to_owned(),
-                tr(locale, "local", "本地").to_owned(),
-                0,
-                0,
-            )
-        });
+        .map(|th| th.title.clone())
+        .unwrap_or_else(|| t(locale, UiText::HeaderNewThread).to_owned());
 
     let st_sb = app_state.clone();
     let st_page_back = app_state.clone();
     let st_back = app_state.clone();
     let st_fwd = app_state.clone();
     let st_new_in_proj = app_state.clone();
-    let st_git = app_state.clone();
     let st_appr = app_state.clone();
-    let st_files = app_state.clone();
-    let st_diff = app_state.clone();
+    let st_summary = app_state.clone();
+    let st_summary_ctx = app_state.clone();
     let st_term = app_state.clone();
     let st_right_dock = app_state.clone();
-    let logo_path = brand_logo_path();
+    let st_brand_ws = app_state.clone();
 
     TitleBar::new()
         .h(px(48.0))
@@ -159,7 +161,7 @@ pub fn render_chat_header(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                // Left: Sidebar open toggle (when collapsed) + `[Folder] Project / Thread` + branch badge
+                // Left: Sidebar open toggle (when collapsed) + `[Folder] Project / Thread`
                 .child(
                     h_flex()
                         .items_center()
@@ -169,13 +171,26 @@ pub fn render_chat_header(
                         .overflow_hidden()
                         .when(unified_top, |this| {
                             this.child(
-                                div()
+                                h_flex()
+                                    .id("hdr-brand-wordmark")
                                     .flex_shrink_0()
-                                    .w(px(22.0))
-                                    .h(px(22.0))
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .px_1()
+                                    .py_0p5()
                                     .rounded_md()
-                                    .overflow_hidden()
-                                    .child(img(logo_path.clone()).size(px(22.0))),
+                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_brand_ws.update(cx, |s, cx| {
+                                            s.store.primary_mode = PrimaryMode::Workspace;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(render_brand_wordmark(px(19.0), palette))
+                                    .test_support(),
                             )
                             .when(primary_mode == PrimaryMode::Workspace, |row| {
                                 row.child(
@@ -289,7 +304,9 @@ pub fn render_chat_header(
                                 )
                             },
                         )
-                        .when(has_page_back, |this| {
+                        .when(
+                            has_page_back && !(primary_mode == PrimaryMode::Settings && sidebar_open),
+                            |this| {
                             let st_pb = st_page_back.clone();
                             let back_tip = if cfg!(target_os = "macos") {
                                 tr(locale, "Back (⌘[ / Alt+←)", "返回上一页 (⌘[ / Alt+←)")
@@ -377,41 +394,6 @@ pub fn render_chat_header(
                                     .truncate()
                                     .child(thread_title.clone()),
                             )
-                            .child(
-                                h_flex()
-                                    .id("hdr-branch-badge")
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .px_1p5()
-                                    .py(px(2.0))
-                                    .gap_1()
-                                    .items_center()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        st_git.update(cx, |s, cx| {
-                                            s.store.git_modal_open = true;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::GitBranch)
-                                            .size(palette.icon(11.0))
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .when(approx_bar_w < 680.0, |d| {
-                                                d.max_w(px(116.0)).truncate()
-                                            })
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .child(branch_label),
-                                    ),
-                            )
                         })
                         .when_some(sub_title, |this, sub| {
                             this.child(
@@ -435,7 +417,7 @@ pub fn render_chat_header(
                             )
                         }),
                 )
-                // Right: Conditional urgent Approvals indicator + 3 quiet workspace toggles (Files / Diff / Terminal)
+                // Right: Conditional urgent Approvals indicator + 2 quiet panel toggles (Terminal / Right Sidebar)
                 .child(
                     h_flex()
                         .items_center()
@@ -490,104 +472,67 @@ pub fn render_chat_header(
                         .when(primary_mode == PrimaryMode::Workspace, |this| {
                             this.child(
                                 h_flex()
-                                    .id("hdr-toggle-files")
+                                    .id("hdr-toggle-summary")
+                                    .relative()
                                     .cursor_pointer()
                                     .size(px(28.0))
                                     .rounded_md()
                                     .items_center()
                                     .justify_center()
-                                    .bg(if files_open {
+                                    .bg(if summary_visible {
                                         palette.bg_row_active
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
                                     .hover(|s| s.bg(palette.bg_row_hover))
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(files_tip).build(window, cx)
+                                        Tooltip::new(summary_tip.clone()).build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
                                     })
+                                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                        let menu = build_summary_context_menu(
+                                            &st_summary_ctx,
+                                            summary_mode,
+                                            summary_sections,
+                                            locale,
+                                        );
+                                        open_context_menu(
+                                            &st_summary_ctx,
+                                            ev.position,
+                                            menu,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(move |_, _, cx| {
-                                        st_files.update(cx, |s, cx| {
-                                            s.store.toggle_right_dock(RightDockTab::Files);
-                                            if s.store.right_dock_open
-                                                && s.store.right_dock_tab == RightDockTab::Files
-                                            {
-                                                s.refresh_live_git_diff(cx);
-                                            }
+                                        st_summary.update(cx, |s, cx| {
+                                            s.store.toggle_summary_panel_visibility();
                                             cx.notify();
                                         });
                                     })
                                     .child(
-                                        Icon::new(LucideIcon::FolderOpen)
+                                        Icon::new(LucideIcon::ListTodo)
                                             .size(palette.icon(14.5))
-                                            .text_color(if files_open {
+                                            .text_color(if summary_mode == SummaryPanelMode::Expanded {
                                                 palette.text_primary
+                                            } else if summary_mode == SummaryPanelMode::Pill {
+                                                palette.accent
                                             } else {
                                                 palette.text_muted
                                             }),
                                     )
-                                    .test_support(),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("hdr-diff-toggle")
-                                    .cursor_pointer()
-                                    .h(px(28.0))
-                                    .min_w(px(28.0))
-                                    .px_1p5()
-                                    .rounded_md()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_1()
-                                    .bg(if diff_open {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(diff_tip.clone()).build(window, cx)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        st_diff.update(cx, |s, cx| {
-                                            s.store.toggle_right_dock(RightDockTab::Diff);
-                                            if s.store.right_dock_open
-                                                && s.store.right_dock_tab == RightDockTab::Diff
-                                            {
-                                                s.refresh_live_git_diff(cx);
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::Diff)
-                                            .size(palette.icon(14.5))
-                                            .text_color(if diff_open {
-                                                palette.text_primary
-                                            } else {
-                                                palette.text_muted
-                                            }),
-                                    )
-                                    .when(diff_add > 0 || diff_del > 0, |this| {
-                                        this.child(
-                                            h_flex()
-                                                .gap_1()
-                                                .text_size(palette.fonts.micro)
-                                                .child(
-                                                    div()
-                                                        .text_color(palette.diff_add_fg)
-                                                        .child(format!("+{diff_add}")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(palette.diff_del_fg)
-                                                        .child(format!("-{diff_del}")),
-                                                ),
+                                    .when(summary_has_badge, |btn| {
+                                        btn.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(4.0))
+                                                .right(px(4.0))
+                                                .size(px(5.0))
+                                                .rounded_full()
+                                                .bg(palette.accent),
                                         )
                                     })
                                     .test_support(),

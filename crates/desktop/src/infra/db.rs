@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,12 +8,13 @@ use chrono::Utc;
 use rusqlite::{Connection, params};
 
 use crate::domain::{
-    DiffFile, Project, ReasoningEffort, SessionStatus, Thread, ThreadId, TimelineItem, WorkMode,
-    WorkspaceSnapshot, WorkspaceStrategy,
+    DiffFile, MilestoneSource, MilestoneStatus, Project, ReasoningEffort, ScheduledTask,
+    SessionStatus, TaskSource, TaskStepStatus, Thread, ThreadId, ThreadMilestone, ThreadTaskItem,
+    TimelineItem, WorkMode, WorkspaceSnapshot, WorkspaceStrategy,
 };
 use crate::infra::service::AgentBackend;
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 11;
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,11 +87,26 @@ impl DesktopDb {
         if version < SCHEMA_VERSION {
             let mut has_agent_col = false;
             let mut has_activity_col = false;
+            let mut has_created_at_col = false;
             let mut has_pinned_at_col = false;
+            let mut has_archived_col = false;
+            let mut has_archived_at_col = false;
             let mut has_last_input_col = false;
             let mut has_last_turn_input_col = false;
             let mut has_active_est_col = false;
             let mut has_pending_compact_req_col = false;
+            let mut has_thread_modules_col = false;
+            let mut has_project_modules_col = false;
+            {
+                let mut stmt = conn.prepare("PRAGMA table_info(projects);")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(1)?;
+                    if name == "module_overrides_json" {
+                        has_project_modules_col = true;
+                    }
+                }
+            }
             {
                 let mut stmt = conn.prepare("PRAGMA table_info(threads);")?;
                 let mut rows = stmt.query([])?;
@@ -99,14 +115,24 @@ impl DesktopDb {
                     match name.as_str() {
                         "agent_backend_json" => has_agent_col = true,
                         "last_activity_ms" => has_activity_col = true,
+                        "created_at_ms" => has_created_at_col = true,
                         "pinned_at_ms" => has_pinned_at_col = true,
+                        "archived" => has_archived_col = true,
+                        "archived_at_ms" => has_archived_at_col = true,
                         "last_input_tokens" => has_last_input_col = true,
                         "last_turn_input_tokens" => has_last_turn_input_col = true,
                         "active_context_tokens_est" => has_active_est_col = true,
                         "pending_compaction_request_id" => has_pending_compact_req_col = true,
+                        "module_overrides_json" => has_thread_modules_col = true,
                         _ => {}
                     }
                 }
+            }
+            if !has_project_modules_col {
+                conn.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
+                )
+                .context("failed adding module_overrides_json column to projects")?;
             }
             if !has_agent_col {
                 conn.execute_batch(
@@ -119,6 +145,25 @@ impl DesktopDb {
                     "ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;",
                 )
                 .context("failed adding last_activity_ms column to threads")?;
+            }
+            if !has_created_at_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0;
+                     UPDATE threads SET created_at_ms = last_activity_ms WHERE created_at_ms = 0 AND last_activity_ms > 0;",
+                )
+                .context("failed adding created_at_ms column to threads")?;
+            }
+            if !has_archived_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding archived column to threads")?;
+            }
+            if !has_archived_at_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN archived_at_ms INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding archived_at_ms column to threads")?;
             }
             if !has_pinned_at_col {
                 conn.execute_batch(
@@ -149,6 +194,12 @@ impl DesktopDb {
                     "ALTER TABLE threads ADD COLUMN pending_compaction_request_id TEXT;",
                 )
                 .context("failed adding pending_compaction_request_id column to threads")?;
+            }
+            if !has_thread_modules_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
+                )
+                .context("failed adding module_overrides_json column to threads")?;
             }
             // Legacy v1..v5 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
             // and hardcoded `context_limit_tokens = 200_000`.
@@ -196,11 +247,75 @@ impl DesktopDb {
                     }
                 }
             }
+            if version > 0 && version < 7 {
+                conn.execute_batch(
+                    r#"UPDATE projects
+                       SET name = 'qioqio-control-plane'
+                       WHERE name = 't3-control-plane';
+                       UPDATE projects
+                       SET root_path = replace(root_path, 't3-control-plane', 'qioqio-control-plane')
+                       WHERE root_path LIKE '%t3-control-plane%';
+                       UPDATE threads
+                       SET title = 'Build GPUI desktop workspace'
+                       WHERE title = 'Build GPUI desktop crate matching T3 Code UI';
+                       UPDATE threads
+                       SET workspace_strategy_json = replace(workspace_strategy_json, '"t3code/', '"qioqio/')
+                       WHERE workspace_strategy_json LIKE '%"t3code/%';
+                       UPDATE timeline_items
+                       SET payload_json = replace(replace(payload_json, 'refs/t3/checkpoints/', 'refs/qioqio/checkpoints/'), 't3code/<slug>', 'qioqio/<slug>')
+                       WHERE payload_json LIKE '%refs/t3/checkpoints/%' OR payload_json LIKE '%t3code/<slug>%';"#,
+                )
+                .context("failed migrating legacy t3 seed strings during v7 migration")?;
+            }
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS thread_tasks (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    status_json TEXT NOT NULL,
+                    source_json TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_thread_tasks_thread_pos
+                    ON thread_tasks(thread_id, position);
+
+                CREATE TABLE IF NOT EXISTS thread_milestones (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    status_json TEXT NOT NULL,
+                    source_json TEXT NOT NULL,
+                    checkpoint_git_ref TEXT,
+                    reached_at_ms INTEGER,
+                    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_thread_milestones_thread_pos
+                    ON thread_milestones(thread_id, position);
+
+                CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '',
+                    thread_id TEXT,
+                    payload_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_project
+                    ON scheduled_tasks(project_id);
+                CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_thread
+                    ON scheduled_tasks(thread_id);
+                "#,
+            )
+            .context("failed applying v11 summary & schedule tables migration")?;
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated threads schema to v6 (pending_compaction_request_id + legacy 200k window cleanup)",
+                "Migrated schema to v11 (thread_tasks, thread_milestones, scheduled_tasks)",
             );
         }
         Ok(())
@@ -235,8 +350,8 @@ impl DesktopDb {
 
         for (idx, proj) in snapshot.projects.iter().enumerate() {
             tx.execute(
-                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order, module_overrides_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     proj.id,
                     proj.name,
@@ -245,6 +360,7 @@ impl DesktopDb {
                     proj.git_remote,
                     i32::from(proj.collapsed),
                     idx as i64,
+                    serde_json::to_string(&proj.module_overrides)?,
                 ],
             )?;
         }
@@ -257,8 +373,9 @@ impl DesktopDb {
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                     updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
-                    pending_compaction_request_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                    pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
+                    module_overrides_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -283,6 +400,10 @@ impl DesktopDb {
                     thread.last_turn_input_tokens.map(|v| v as i64),
                     thread.active_context_tokens_est.map(|v| v as i64),
                     thread.pending_compaction_request_id,
+                    if thread.created_at_ms > 0 { thread.created_at_ms } else { thread.last_activity_ms },
+                    i32::from(thread.archived),
+                    thread.archived_at_ms,
+                    serde_json::to_string(&thread.module_overrides)?,
                 ],
             )?;
         }
@@ -333,11 +454,14 @@ impl DesktopDb {
     pub fn load_workspace(&self) -> Result<Option<WorkspaceSnapshot>> {
         let conn = self.lock_conn()?;
         let mut proj_stmt = conn.prepare(
-            "SELECT id, name, root_path, default_branch, git_remote, collapsed
+            "SELECT id, name, root_path, default_branch, git_remote, collapsed, module_overrides_json
              FROM projects ORDER BY sort_order ASC",
         )?;
         let projects: Vec<Project> = proj_stmt
             .query_map([], |row| {
+                let raw_mods: String = row.get(6)?;
+                let parsed_mods =
+                    serde_json::from_str::<BTreeMap<String, bool>>(&raw_mods).unwrap_or_default();
                 Ok(Project {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -345,6 +469,7 @@ impl DesktopDb {
                     default_branch: row.get(3)?,
                     git_remote: row.get(4)?,
                     collapsed: row.get::<_, i32>(5)? != 0,
+                    module_overrides: crate::domain::sanitize_module_overrides(&parsed_mods),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -359,7 +484,8 @@ impl DesktopDb {
                     context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                     updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms,
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
-                    pending_compaction_request_id
+                    pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
+                    module_overrides_json
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
@@ -390,6 +516,10 @@ impl DesktopDb {
                     row.get::<_, Option<i64>>(19)?.map(|v| v.max(0) as u64),
                     row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
                     row.get::<_, Option<String>>(21)?,
+                    row.get::<_, i64>(22)?,
+                    row.get::<_, i32>(23)? != 0,
+                    row.get::<_, i64>(24)?,
+                    row.get::<_, String>(25)?,
                 ),
             ))
         })?;
@@ -421,10 +551,21 @@ impl DesktopDb {
                     last_turn_input_tokens,
                     active_context_tokens_est,
                     pending_compaction_request_id,
+                    created_at_ms_raw,
+                    archived,
+                    archived_at_ms,
+                    module_overrides_json,
                 ),
             ) = row?;
             let agent_backend =
                 serde_json::from_str::<AgentBackend>(&agent_backend_json).unwrap_or_default();
+            let parsed_mods = serde_json::from_str::<BTreeMap<String, bool>>(&module_overrides_json)
+                .unwrap_or_default();
+            let created_at_ms = if created_at_ms_raw > 0 {
+                created_at_ms_raw
+            } else {
+                last_activity_ms
+            };
             threads.push(Thread {
                 id,
                 project_id,
@@ -445,9 +586,13 @@ impl DesktopDb {
                 diff_added,
                 diff_removed,
                 updated_at,
+                created_at_ms,
                 last_activity_ms,
                 pinned_at_ms,
+                archived,
+                archived_at_ms,
                 unread,
+                module_overrides: crate::domain::sanitize_module_overrides(&parsed_mods),
             });
         }
 
@@ -497,14 +642,15 @@ impl DesktopDb {
     pub fn upsert_project(&self, project: &Project) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE((SELECT MAX(sort_order) + 1 FROM projects), 0))
+            "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order, module_overrides_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE((SELECT MAX(sort_order) + 1 FROM projects), 0), ?7)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 root_path = excluded.root_path,
                 default_branch = excluded.default_branch,
                 git_remote = excluded.git_remote,
-                collapsed = excluded.collapsed",
+                collapsed = excluded.collapsed,
+                module_overrides_json = excluded.module_overrides_json",
             params![
                 project.id,
                 project.name,
@@ -512,6 +658,7 @@ impl DesktopDb {
                 project.default_branch,
                 project.git_remote,
                 i32::from(project.collapsed),
+                serde_json::to_string(&project.module_overrides)?,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_PROJECT", &project.id);
@@ -534,8 +681,9 @@ impl DesktopDb {
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
-                pending_compaction_request_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
+                module_overrides_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -556,7 +704,11 @@ impl DesktopDb {
                 last_input_tokens = excluded.last_input_tokens,
                 last_turn_input_tokens = excluded.last_turn_input_tokens,
                 active_context_tokens_est = excluded.active_context_tokens_est,
-                pending_compaction_request_id = excluded.pending_compaction_request_id",
+                pending_compaction_request_id = excluded.pending_compaction_request_id,
+                created_at_ms = CASE WHEN threads.created_at_ms > 0 THEN threads.created_at_ms ELSE excluded.created_at_ms END,
+                archived = excluded.archived,
+                archived_at_ms = excluded.archived_at_ms,
+                module_overrides_json = excluded.module_overrides_json",
             params![
                 thread.id,
                 thread.project_id,
@@ -580,6 +732,10 @@ impl DesktopDb {
                 thread.last_turn_input_tokens.map(|v| v as i64),
                 thread.active_context_tokens_est.map(|v| v as i64),
                 thread.pending_compaction_request_id,
+                if thread.created_at_ms > 0 { thread.created_at_ms } else { thread.last_activity_ms },
+                i32::from(thread.archived),
+                thread.archived_at_ms,
+                serde_json::to_string(&thread.module_overrides)?,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
@@ -630,8 +786,9 @@ impl DesktopDb {
                 context_used_tokens, context_limit_tokens, diff_added, diff_removed,
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
-                pending_compaction_request_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
+                module_overrides_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -652,7 +809,11 @@ impl DesktopDb {
                 last_input_tokens = excluded.last_input_tokens,
                 last_turn_input_tokens = excluded.last_turn_input_tokens,
                 active_context_tokens_est = excluded.active_context_tokens_est,
-                pending_compaction_request_id = excluded.pending_compaction_request_id",
+                pending_compaction_request_id = excluded.pending_compaction_request_id,
+                created_at_ms = CASE WHEN threads.created_at_ms > 0 THEN threads.created_at_ms ELSE excluded.created_at_ms END,
+                archived = excluded.archived,
+                archived_at_ms = excluded.archived_at_ms,
+                module_overrides_json = excluded.module_overrides_json",
             params![
                 thread.id,
                 thread.project_id,
@@ -676,6 +837,10 @@ impl DesktopDb {
                 thread.last_turn_input_tokens.map(|v| v as i64),
                 thread.active_context_tokens_est.map(|v| v as i64),
                 thread.pending_compaction_request_id,
+                if thread.created_at_ms > 0 { thread.created_at_ms } else { thread.last_activity_ms },
+                i32::from(thread.archived),
+                thread.archived_at_ms,
+                serde_json::to_string(&thread.module_overrides)?,
             ],
         )?;
         tx.execute(
@@ -705,6 +870,190 @@ impl DesktopDb {
             "DELETE FROM diff_files; DELETE FROM timeline_items; DELETE FROM threads; DELETE FROM projects;",
         )?;
         Self::record_audit(&conn, "RESET", "Cleared all workspace tables");
+        Ok(())
+    }
+
+    pub fn load_all_thread_tasks(&self) -> Result<HashMap<ThreadId, Vec<ThreadTaskItem>>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, title, status_json, source_json, detail, updated_at_ms
+             FROM thread_tasks ORDER BY thread_id, position ASC",
+        )?;
+        let mut out: HashMap<ThreadId, Vec<ThreadTaskItem>> = HashMap::new();
+        let rows = stmt.query_map([], |row| {
+            let status_raw: String = row.get(3)?;
+            let source_raw: String = row.get(4)?;
+            let status: TaskStepStatus =
+                serde_json::from_str(&status_raw).unwrap_or(TaskStepStatus::Pending);
+            let source: TaskSource =
+                serde_json::from_str(&source_raw).unwrap_or(TaskSource::User);
+            Ok(ThreadTaskItem {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                title: row.get(2)?,
+                status,
+                source,
+                detail: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        for item in rows {
+            let item = item?;
+            out.entry(item.thread_id.clone()).or_default().push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_thread_tasks(&self, thread_id: &str, items: &[ThreadTaskItem]) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM thread_tasks WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        for (idx, item) in items.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO thread_tasks (id, thread_id, position, title, status_json, source_json, detail, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    item.id,
+                    thread_id,
+                    idx as i64,
+                    item.title,
+                    serde_json::to_string(&item.status)?,
+                    serde_json::to_string(&item.source)?,
+                    item.detail,
+                    item.updated_at_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_all_thread_milestones(&self) -> Result<HashMap<ThreadId, Vec<ThreadMilestone>>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, title, status_json, source_json, checkpoint_git_ref, reached_at_ms
+             FROM thread_milestones ORDER BY thread_id, position ASC",
+        )?;
+        let mut out: HashMap<ThreadId, Vec<ThreadMilestone>> = HashMap::new();
+        let rows = stmt.query_map([], |row| {
+            let status_raw: String = row.get(3)?;
+            let source_raw: String = row.get(4)?;
+            let status: MilestoneStatus =
+                serde_json::from_str(&status_raw).unwrap_or(MilestoneStatus::Planned);
+            let source: MilestoneSource =
+                serde_json::from_str(&source_raw).unwrap_or(MilestoneSource::User);
+            Ok(ThreadMilestone {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                title: row.get(2)?,
+                status,
+                source,
+                checkpoint_git_ref: row.get(5)?,
+                reached_at_ms: row.get(6)?,
+            })
+        })?;
+        for item in rows {
+            let item = item?;
+            out.entry(item.thread_id.clone()).or_default().push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn replace_thread_milestones(
+        &self,
+        thread_id: &str,
+        items: &[ThreadMilestone],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM thread_milestones WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        for (idx, item) in items.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO thread_milestones (id, thread_id, position, title, status_json, source_json, checkpoint_git_ref, reached_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    item.id,
+                    thread_id,
+                    idx as i64,
+                    item.title,
+                    serde_json::to_string(&item.status)?,
+                    serde_json::to_string(&item.source)?,
+                    item.checkpoint_git_ref,
+                    item.reached_at_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_scheduled_tasks(&self) -> Result<Vec<ScheduledTask>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM scheduled_tasks ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            let raw = raw?;
+            if let Ok(task) = serde_json::from_str::<ScheduledTask>(&raw) {
+                out.push(task);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn replace_scheduled_tasks(&self, tasks: &[ScheduledTask]) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM scheduled_tasks", [])?;
+        for task in tasks {
+            tx.execute(
+                "INSERT INTO scheduled_tasks (id, project_id, thread_id, payload_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    task.id,
+                    task.project_id,
+                    task.thread_id,
+                    serde_json::to_string(task)?,
+                    task.updated_at_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO scheduled_tasks (id, project_id, thread_id, payload_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                thread_id = excluded.thread_id,
+                payload_json = excluded.payload_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                task.id,
+                task.project_id,
+                task.thread_id,
+                serde_json::to_string(task)?,
+                task.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_scheduled_task(&self, id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -918,6 +1267,7 @@ mod tests {
                 work_log: vec![],
                 work_log_collapsed: false,
                 markdown: "Done".into(),
+                segments: Vec::new(),
                 is_streaming: false,
                 duration_ms: 420,
                 tokens_in: 12,
@@ -1182,5 +1532,236 @@ mod tests {
             )
             .expect("select raw payload");
         assert_eq!(stored_payload, raw_payload);
+    }
+
+    #[test]
+    fn v6_migration_updates_legacy_seed_branding_while_preserving_custom_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v6.db");
+        let custom_strategy =
+            serde_json::to_string(&WorkspaceStrategy::Worktree {
+                branch: "custom/my-branch".into(),
+                path: ".worktrees/my-branch".into(),
+            })
+            .expect("custom strategy");
+        let legacy_strategy =
+            serde_json::to_string(&WorkspaceStrategy::Worktree {
+                branch: "t3code/gpui-desktop".into(),
+                path: ".worktrees/gpui-desktop".into(),
+            })
+            .expect("legacy strategy");
+        let legacy_cp = serde_json::to_string(&TimelineItem::CheckpointMarker {
+            id: "cp-legacy".into(),
+            turn_index: 2,
+            git_ref: "refs/t3/checkpoints/turn-2".into(),
+            files_changed: 1,
+            added: 5,
+            removed: 2,
+            summary: "legacy checkpoint".into(),
+        })
+        .expect("cp payload");
+        let custom_msg = serde_json::to_string(&TimelineItem::UserMessage {
+            id: "u-custom".into(),
+            text: "Keep my custom branch & note intact".into(),
+            chips: Vec::new(),
+            timestamp: "09:01".into(),
+        })
+        .expect("custom msg");
+
+        {
+            let conn = Connection::open(&db_path).expect("open v6 db");
+            conn.execute_batch(MIGRATION_0001).expect("seed v1");
+            conn.execute_batch(
+                "ALTER TABLE threads ADD COLUMN agent_backend_json TEXT NOT NULL DEFAULT '\"Native\"';
+                 ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN pinned_at_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN last_input_tokens INTEGER;
+                 ALTER TABLE threads ADD COLUMN last_turn_input_tokens INTEGER;
+                 ALTER TABLE threads ADD COLUMN active_context_tokens_est INTEGER;
+                 ALTER TABLE threads ADD COLUMN pending_compaction_request_id TEXT;
+                 PRAGMA user_version = 6;",
+            )
+            .expect("upgrade to v6");
+
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+                 VALUES ('proj-legacy', 't3-control-plane', '~/workspace/t3-control-plane', 'main', '', 0, 0)",
+                [],
+            )
+            .expect("insert legacy project");
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+                 VALUES ('proj-custom', 'my-app', '~/workspace/my-app', 'main', '', 0, 1)",
+                [],
+            )
+            .expect("insert custom project");
+
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms
+                 ) VALUES ('th-legacy', 'proj-legacy', 'Build GPUI desktop crate matching T3 Code UI', 0, '\"idle\"', '\"act\"',
+                           ?1, 'claude-sonnet-4-5', '\"high\"', 0, 200000, 0, 0, '1m', 0, 0, '\"Native\"', 1000, 0)",
+                params![legacy_strategy],
+            )
+            .expect("insert legacy thread");
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms
+                 ) VALUES ('th-custom', 'proj-custom', 'My custom thread', 0, '\"idle\"', '\"act\"',
+                           ?1, 'claude-sonnet-4-5', '\"high\"', 0, 200000, 0, 0, '2m', 0, 1, '\"Native\"', 900, 0)",
+                params![custom_strategy],
+            )
+            .expect("insert custom thread");
+
+            conn.execute(
+                "INSERT INTO timeline_items (id, thread_id, position, payload_json)
+                 VALUES ('th-legacy::cp-legacy', 'th-legacy', 0, ?1)",
+                params![legacy_cp],
+            )
+            .expect("insert legacy cp");
+            conn.execute(
+                "INSERT INTO timeline_items (id, thread_id, position, payload_json)
+                 VALUES ('th-custom::u-custom', 'th-custom', 0, ?1)",
+                params![custom_msg],
+            )
+            .expect("insert custom msg");
+        }
+
+        let db = DesktopDb::open_file(&db_path).expect("migrate v6 -> v7");
+        let loaded = db.load_workspace().expect("load").expect("non-empty");
+
+        let legacy_proj = loaded
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-legacy")
+            .expect("legacy proj");
+        assert_eq!(legacy_proj.name, "qioqio-control-plane");
+        assert_eq!(legacy_proj.root_path, "~/workspace/qioqio-control-plane");
+
+        let custom_proj = loaded
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-custom")
+            .expect("custom proj");
+        assert_eq!(custom_proj.name, "my-app");
+
+        let legacy_th = loaded
+            .threads
+            .iter()
+            .find(|t| t.id == "th-legacy")
+            .expect("legacy thread");
+        assert_eq!(legacy_th.title, "Build GPUI desktop workspace");
+        assert_eq!(
+            legacy_th.workspace_strategy,
+            WorkspaceStrategy::Worktree {
+                branch: "qioqio/gpui-desktop".into(),
+                path: ".worktrees/gpui-desktop".into(),
+            }
+        );
+
+        let custom_th = loaded
+            .threads
+            .iter()
+            .find(|t| t.id == "th-custom")
+            .expect("custom thread");
+        assert_eq!(custom_th.title, "My custom thread");
+        assert_eq!(
+            custom_th.workspace_strategy,
+            WorkspaceStrategy::Worktree {
+                branch: "custom/my-branch".into(),
+                path: ".worktrees/my-branch".into(),
+            }
+        );
+
+        let cp_items = loaded.timelines.get("th-legacy").expect("legacy timeline");
+        match &cp_items[0] {
+            TimelineItem::CheckpointMarker { git_ref, .. } => {
+                assert_eq!(git_ref, "refs/qioqio/checkpoints/turn-2");
+            }
+            other => panic!("unexpected timeline item: {other:?}"),
+        }
+
+        let custom_items = loaded.timelines.get("th-custom").expect("custom timeline");
+        match &custom_items[0] {
+            TimelineItem::UserMessage { text, .. } => {
+                assert_eq!(text, "Keep my custom branch & note intact");
+            }
+            other => panic!("unexpected timeline item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v8_to_v9_migration_adds_archive_columns_and_roundtrips_archived_threads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_v8.db");
+        let strategy_json =
+            serde_json::to_string(&WorkspaceStrategy::Local).expect("serialize strategy");
+        {
+            let conn = Connection::open(&db_path).expect("open v8 db");
+            conn.execute_batch(MIGRATION_0001).expect("seed v1");
+            conn.execute_batch(
+                "ALTER TABLE threads ADD COLUMN agent_backend_json TEXT NOT NULL DEFAULT '\"Native\"';
+                 ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN pinned_at_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE threads ADD COLUMN last_input_tokens INTEGER;
+                 ALTER TABLE threads ADD COLUMN last_turn_input_tokens INTEGER;
+                 ALTER TABLE threads ADD COLUMN active_context_tokens_est INTEGER;
+                 ALTER TABLE threads ADD COLUMN pending_compaction_request_id TEXT;
+                 ALTER TABLE threads ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 8;",
+            )
+            .expect("upgrade to v8");
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+                 VALUES ('p-v8', 'ArchiveProj', '/tmp/archive-proj', 'main', '', 0, 0)",
+                [],
+            )
+            .expect("insert project");
+            conn.execute(
+                "INSERT INTO threads (
+                    id, project_id, title, pinned, status_json, work_mode_json,
+                    workspace_strategy_json, model_id, reasoning_effort_json,
+                    context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                    updated_at, unread, sort_order, agent_backend_json, last_activity_ms,
+                    pinned_at_ms, created_at_ms
+                 ) VALUES ('t-v8', 'p-v8', 'Pre-archive thread', 0, '\"idle\"', '\"act\"',
+                           ?1, 'claude-sonnet-4-5', '\"medium\"',
+                           0, 200000, 0, 0, '5m', 0, 0, '\"Native\"', 1700000000000, 0, 1700000000000)",
+                params![strategy_json],
+            )
+            .expect("insert v8 thread");
+        }
+
+        let db = DesktopDb::open_file(&db_path).expect("migrate v8 -> v9");
+        let loaded = db.load_workspace().expect("load").expect("non-empty");
+        let mut th = loaded
+            .threads
+            .into_iter()
+            .find(|t| t.id == "t-v8")
+            .expect("migrated thread");
+        assert!(!th.archived, "migrated v8 threads must default to unarchived");
+        assert_eq!(th.archived_at_ms, 0);
+
+        // Persist archived state and reload from disk to verify v9 round-trip.
+        th.archived = true;
+        th.archived_at_ms = 1_760_000_000_123;
+        db.upsert_thread(&th).expect("persist archived state");
+        drop(db);
+
+        let reopened = DesktopDb::open_file(&db_path).expect("reopen v9 db");
+        let reloaded = reopened.load_workspace().expect("reload").expect("non-empty");
+        let persisted = reloaded
+            .threads
+            .iter()
+            .find(|t| t.id == "t-v8")
+            .expect("reloaded thread");
+        assert!(persisted.archived);
+        assert_eq!(persisted.archived_at_ms, 1_760_000_000_123);
     }
 }

@@ -183,6 +183,21 @@ async fn stream_json_flushes_redacted_sse_deltas_before_the_provider_finishes() 
     assert_eq!(&all[..early.len()], &early);
     let (last, deltas) = all.split_last().expect("final_result");
     assert!(deltas.iter().all(|e| e["type"] != "final_result"));
+    assert!(
+        deltas
+            .iter()
+            .any(|e| e["type"] == "tool_call" && e["name"] == "read" && e["arguments"]["path"] == "fixture.txt"),
+        "expected persisted tool_call event with arguments in stream-json: {deltas:?}"
+    );
+    assert!(
+        deltas.iter().any(|e| {
+            e["type"] == "tool_result"
+                && e["name"] == "read"
+                && e["is_error"] == false
+                && e["output"].as_str().is_some_and(|s| !s.is_empty())
+        }),
+        "expected persisted tool_result event in stream-json: {deltas:?}"
+    );
     assert_eq!(last["type"], "final_result");
     assert_eq!(last["result"]["final_output"], "Read finished. [REDACTED]");
     assert_eq!(last["result"]["verified"], true);

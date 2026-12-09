@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::adapter::{
     AcpAgentAdapter, AcpCancelGuard, PiIsolatedAgentDir, RunResultSlot, StreamItem,
-    merge_usage_max, spec_to_acp_mcp, usage_delta,
+    ZcodeIsolatedHomeDir, merge_usage_max, spec_to_acp_mcp, usage_delta,
 };
 use super::types::AcpMcpInjectionMode;
 
@@ -24,6 +24,7 @@ use super::types::AcpMcpInjectionMode;
 pub(super) struct ExecPhaseState {
     pub(super) _cancel_guard: AcpCancelGuard,
     pub(super) _pi_dir_guard: Option<PiIsolatedAgentDir>,
+    pub(super) _zcode_dir_guard: Option<ZcodeIsolatedHomeDir>,
     pub(super) task_token: CancellationToken,
     pub(super) stream_tx: mpsc::UnboundedSender<StreamItem>,
     pub(super) drain_stop_tx: watch::Sender<bool>,
@@ -67,10 +68,12 @@ impl AcpAgentAdapter {
             }
             AcpMcpInjectionMode::PiMcpJson => Vec::new(),
         };
+        let has_gateway_model_override = merged_env.contains_key("QIOQIO_ACP_GATEWAY_BASE_URL")
+            || std::env::var_os("QIOQIO_ACP_GATEWAY_BASE_URL").is_some_and(|v| !v.is_empty());
         let _pi_dir_guard = if matches!(
             self.config.mcp_injection_mode,
             AcpMcpInjectionMode::PiMcpJson | AcpMcpInjectionMode::Both
-        ) && !mcp_specs.is_empty()
+        ) && (!mcp_specs.is_empty() || has_gateway_model_override)
         {
             let pi_dir = PiIsolatedAgentDir::create(&mcp_specs, &merged_env)?;
             merged_env.insert(
@@ -78,6 +81,15 @@ impl AcpAgentAdapter {
                 pi_dir.path().display().to_string(),
             );
             Some(pi_dir)
+        } else {
+            None
+        };
+        let _zcode_dir_guard = if self.config.adapter_name.eq_ignore_ascii_case("zcode-acp")
+            && has_gateway_model_override
+        {
+            let zdir = ZcodeIsolatedHomeDir::create(&merged_env)?;
+            merged_env.insert("ZCODE_HOME".to_owned(), zdir.path().display().to_string());
+            Some(zdir)
         } else {
             None
         };
@@ -205,6 +217,7 @@ impl AcpAgentAdapter {
             ExecPhaseState {
                 _cancel_guard,
                 _pi_dir_guard,
+                _zcode_dir_guard,
                 task_token,
                 stream_tx,
                 drain_stop_tx,

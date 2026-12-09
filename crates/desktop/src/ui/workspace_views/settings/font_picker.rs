@@ -23,11 +23,10 @@ pub(super) fn build_font_picker_popover(
     let search_in = search_input.clone();
     let pal = *palette;
 
-    Popover::new(popover_id)
-        .anchor(Anchor::BottomRight)
-        .offset(px(4.0))
-        .p_0()
-        .overflow_hidden()
+    FloatingPopover::new(popover_id)
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(6.0))
         .open(is_open)
         .on_open_change(move |open, _, cx| {
             st_open.update(cx, |s, cx| {
@@ -205,11 +204,13 @@ pub(super) fn build_font_picker_popover(
                 );
             }
 
+            let app_font_search = app.clone();
             motion::animate_popover(
-                v_flex()
-                    .id("set-font-picker-panel")
-                    .w(px(300.0))
-                    .bg(pal.bg_surface_elevated)
+                crate::ui::controls::style_floating_bubble(
+                    v_flex()
+                        .id("set-font-picker-panel")
+                        .w(px(304.0))
+                        .overflow_hidden()
                     .capture_key_down(move |ev: &gpui_kit::KeyDownEvent, window, cx| {
                         let key = ev.keystroke.key.as_str();
                         if key == "down" || key == "up" {
@@ -279,12 +280,14 @@ pub(super) fn build_font_picker_popover(
                                     .id("set-font-picker-search")
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
+                                    .child(with_input_edit_context_menu(
                                         Input::new(&search_el)
                                             .appearance(false)
                                             .bordered(false)
                                             .small(),
-                                    )
+                                        &search_el,
+                                        &app_font_search,
+                                    ))
                                     .test_support(),
                             )
                             .child(
@@ -313,6 +316,8 @@ pub(super) fn build_font_picker_popover(
                             .child(list_col),
                     )
                     .test_support(),
+                    &pal,
+                ),
                 "anim-ui-font-picker",
             )
         })

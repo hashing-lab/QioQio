@@ -100,6 +100,7 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
                 base_url: "http://127.0.0.1:19999".to_owned(),
                 protocol: "openai-compat".to_owned(),
                 local: true,
+                discovered_models: None,
             })
             .await
             .expect("create provider via live Control API");

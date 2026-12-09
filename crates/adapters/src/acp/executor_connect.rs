@@ -11,7 +11,8 @@ use agent_client_protocol::v1::schema::{
     NewSessionRequest, PromptRequest, RequestPermissionRequest, RequestPermissionResponse,
     SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigValueId, SessionId as AcpSessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, TextContent, ToolCallStatus,
+    SetSessionConfigOptionRequest, TextContent, ToolCallContent, ToolCallLocation, ToolCallStatus,
+    ToolKind,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, LineDirection};
 use qioqio_core::{
@@ -27,10 +28,46 @@ use super::adapter::{
 };
 use super::policy::{
     evaluate_sync_policy, extract_content_text, resolve_permission_outcome, to_permission_view,
+    tool_kind_to_str,
 };
 use super::types::{AcpPermissionDecision, AcpPermissionPolicy};
 
-pub(super) type ActiveToolMap = Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>;
+const MAX_ACP_TOOL_META_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub(super) struct ActiveToolState {
+    pub(super) name: String,
+    pub(super) started: std::time::Instant,
+    pub(super) streamed_output: String,
+}
+
+impl ActiveToolState {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            started: std::time::Instant::now(),
+            streamed_output: String::new(),
+        }
+    }
+
+    fn append_output(&mut self, chunk: &str) {
+        if chunk.is_empty() || self.streamed_output.len() >= MAX_ACP_TOOL_META_OUTPUT_BYTES {
+            return;
+        }
+        let rem = MAX_ACP_TOOL_META_OUTPUT_BYTES.saturating_sub(self.streamed_output.len());
+        if chunk.len() <= rem {
+            self.streamed_output.push_str(chunk);
+        } else {
+            let mut end = rem;
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.streamed_output.push_str(&chunk[..end]);
+        }
+    }
+}
+
+pub(super) type ActiveToolMap = Arc<Mutex<HashMap<String, ActiveToolState>>>;
 
 /// Formats an ACP RPC error for the user. `authRequired` errors (e.g. pi-acp's
 /// "Configure an API key or log in") are translated into an actionable login
@@ -68,6 +105,20 @@ pub(super) fn format_acp_error_with_stderr(
         return base;
     }
 
+    let is_root_cause = |line: &str| {
+        line.contains("Error [")
+            || line.contains("No such built-in module")
+            || line.contains("Cannot find module")
+            || line.contains("Node.js v")
+            || line.contains("panic")
+            || line.contains("FATAL")
+    };
+    let is_exit_summary = |line: &str| {
+        line.contains("exited code=")
+            || line.contains("exited with")
+            || line.contains("killed by signal")
+    };
+    let is_code_frame = |line: &str| line.contains("throw new ");
     let is_diagnostic = |line: &str| {
         line.contains("ERR_")
             || line.contains("Error")
@@ -77,21 +128,63 @@ pub(super) fn format_acp_error_with_stderr(
             || line.contains("exited")
     };
 
-    let mut picked: Vec<&str> = Vec::new();
-    for line in stderr_tail {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !is_diagnostic(trimmed) {
-            continue;
-        }
-        if !picked.contains(&trimmed) {
-            picked.push(trimmed);
+    fn push_unique<'a>(target: &mut Vec<&'a str>, line: &'a str) {
+        if !target.contains(&line) {
+            target.push(line);
         }
     }
+
+    let mut root_causes: Vec<&str> = Vec::new();
+    let mut exit_lines: Vec<&str> = Vec::new();
+    let mut diag_lines: Vec<&str> = Vec::new();
+    for line in stderr_tail {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_root_cause(trimmed) {
+            push_unique(&mut root_causes, trimmed);
+        }
+        if is_exit_summary(trimmed) {
+            push_unique(&mut exit_lines, trimmed);
+        }
+        if is_diagnostic(trimmed) {
+            push_unique(&mut diag_lines, trimmed);
+        }
+    }
+
+    let mut picked: Vec<&str> = Vec::new();
+    if !root_causes.is_empty() {
+        let primary_cause = root_causes
+            .iter()
+            .rev()
+            .copied()
+            .find(|l| !l.contains("Node.js v"))
+            .unwrap_or_else(|| root_causes[root_causes.len() - 1]);
+        push_unique(&mut picked, primary_cause);
+        if let Some(&exit_line) = exit_lines.last() {
+            push_unique(&mut picked, exit_line);
+        } else if let Some(&node_ver) = root_causes.iter().rev().find(|l| l.contains("Node.js v")) {
+            push_unique(&mut picked, node_ver);
+        }
+    } else if !diag_lines.is_empty() {
+        let non_frame: Vec<&str> = diag_lines
+            .iter()
+            .copied()
+            .filter(|l| !is_code_frame(l))
+            .collect();
+        picked = if non_frame.is_empty() {
+            diag_lines
+        } else {
+            non_frame
+        };
+    }
+
     if picked.is_empty() {
         for line in stderr_tail.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev() {
             let trimmed = line.trim();
-            if !trimmed.is_empty() && !picked.contains(&trimmed) {
-                picked.push(trimmed);
+            if !trimmed.is_empty() {
+                push_unique(&mut picked, trimmed);
             }
         }
     }
@@ -354,17 +447,14 @@ pub(super) fn dispatch_session_notification(
                 .or_else(|| (!tc.title.trim().is_empty()).then(|| tc.title.clone()))
                 .unwrap_or_else(|| "acp_tool".to_owned());
             if let Ok(mut active) = notif_active_tools.lock() {
-                active.insert(
-                    call_id_str.clone(),
-                    (tool_name.clone(), std::time::Instant::now()),
-                );
+                active.insert(call_id_str.clone(), ActiveToolState::new(tool_name.clone()));
             }
-            let args = tc.raw_input.clone().unwrap_or_else(|| {
-                json!({
-                    "title": tc.title,
-                    "status": format!("{:?}", tc.status),
-                })
-            });
+            let args = build_acp_tool_arguments(
+                tc.raw_input.as_ref(),
+                (!tc.title.trim().is_empty()).then_some(tc.title.as_str()),
+                Some(tc.kind),
+                (!tc.locations.is_empty()).then_some(tc.locations.as_slice()),
+            );
             let _ = notif_tx.send(StreamItem::Event(EventPayload::ToolCall {
                 call_id: ToolCallId::from_string(call_id_str),
                 tool_name,
@@ -372,20 +462,68 @@ pub(super) fn dispatch_session_notification(
             }));
         }
         SessionUpdate::ToolCallUpdate(tcu) => {
+            let call_id_str = tcu.tool_call_id.to_string();
             let status = tcu.fields.status;
             let is_terminal = matches!(
                 status,
                 Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
             );
+            if let Some(meta_out) = extract_acp_meta_tool_output(tcu.meta.as_ref())
+                && let Ok(mut active) = notif_active_tools.lock()
+            {
+                let entry = active.entry(call_id_str.clone()).or_insert_with(|| {
+                    let fallback_name = tcu
+                        .fields
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
+                        .unwrap_or_else(|| "acp_tool".to_owned());
+                    ActiveToolState::new(fallback_name)
+                });
+                entry.append_output(&meta_out);
+            }
+            let has_call_meta = tcu.fields.raw_input.is_some()
+                || tcu.fields.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || tcu.fields.kind.is_some()
+                || tcu.fields.locations.as_ref().is_some_and(|l| !l.is_empty());
+            if has_call_meta {
+                let tracked_name = notif_active_tools
+                    .lock()
+                    .ok()
+                    .and_then(|active| active.get(&call_id_str).map(|s| s.name.clone()));
+                let tool_name = tcu
+                    .fields
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .or(tracked_name)
+                    .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
+                    .unwrap_or_else(|| "acp_tool".to_owned());
+                let args = build_acp_tool_arguments(
+                    tcu.fields.raw_input.as_ref(),
+                    tcu.fields.title.as_deref(),
+                    tcu.fields.kind,
+                    tcu.fields.locations.as_deref(),
+                );
+                let _ = notif_tx.send(StreamItem::Event(EventPayload::ToolCall {
+                    call_id: ToolCallId::from_string(call_id_str.clone()),
+                    tool_name,
+                    arguments: args,
+                }));
+            }
             if is_terminal || tcu.fields.raw_output.is_some() {
-                let call_id_str = tcu.tool_call_id.to_string();
                 let tracked = notif_active_tools
                     .lock()
                     .ok()
                     .and_then(|mut active| active.remove(&call_id_str));
-                let (tracked_name, duration_ms) = match tracked {
-                    Some((name, started)) => (Some(name), started.elapsed().as_millis() as u64),
-                    None => (None, 0),
+                let (tracked_name, duration_ms, buffered_output) = match tracked {
+                    Some(st) => (
+                        Some(st.name),
+                        st.started.elapsed().as_millis() as u64,
+                        st.streamed_output,
+                    ),
+                    None => (None, 0, String::new()),
                 };
                 let tool_name = tcu
                     .fields
@@ -395,11 +533,11 @@ pub(super) fn dispatch_session_notification(
                     .or(tracked_name)
                     .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
                     .unwrap_or_else(|| "acp_tool".to_owned());
-                let content = tcu
-                    .fields
-                    .raw_output
-                    .as_ref()
-                    .map_or_else(|| format!("{:?}", status), ToString::to_string);
+                let content = extract_acp_tool_result_text_with_buffered(
+                    tcu.fields.raw_output.as_ref(),
+                    tcu.fields.content.as_deref(),
+                    &buffered_output,
+                );
                 let output = if matches!(status, Some(ToolCallStatus::Failed)) {
                     ToolOutput::err(content)
                 } else {
@@ -411,7 +549,7 @@ pub(super) fn dispatch_session_notification(
                     output,
                     duration_ms,
                 }));
-            } else {
+            } else if !has_call_meta {
                 let summary =
                     serde_json::to_string(&tcu).unwrap_or_else(|_| "tool_call_update".to_owned());
                 let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
@@ -605,8 +743,7 @@ impl AcpAgentAdapter {
 
         let notif_tx = stream_tx.clone();
         let notif_exec_id = executor_id.clone();
-        let active_tools: Arc<std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>> =
-            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let active_tools: ActiveToolMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let notif_active_tools = Arc::clone(&active_tools);
 
         let perm_policy = self.config.permission_policy.clone();
@@ -785,12 +922,201 @@ impl AcpAgentAdapter {
     }
 }
 
+fn build_acp_tool_arguments(
+    raw_input: Option<&serde_json::Value>,
+    title: Option<&str>,
+    kind: Option<ToolKind>,
+    locations: Option<&[ToolCallLocation]>,
+) -> serde_json::Value {
+    let mut map = match raw_input {
+        Some(serde_json::Value::Object(obj)) => obj.clone(),
+        Some(other) if !other.is_null() => {
+            let mut m = serde_json::Map::new();
+            m.insert("input".to_owned(), other.clone());
+            m
+        }
+        _ => serde_json::Map::new(),
+    };
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        map.entry("_acp_title".to_owned())
+            .or_insert_with(|| serde_json::Value::String(t.to_owned()));
+    }
+    if let Some(k) = kind {
+        map.insert(
+            "_acp_kind".to_owned(),
+            serde_json::Value::String(tool_kind_to_str(k)),
+        );
+    }
+    if let Some(locs) = locations
+        && !locs.is_empty()
+    {
+        let arr: Vec<serde_json::Value> = locs
+            .iter()
+            .map(|l| serde_json::Value::String(l.path.display().to_string()))
+            .collect();
+        map.insert("_acp_locations".to_owned(), serde_json::Value::Array(arr));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn extract_acp_meta_tool_output(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let map = meta?;
+    // Codex ACP streams terminal chunks in `_meta.terminal_output_delta.data`
+    if let Some(delta) = map
+        .get("terminal_output_delta")
+        .and_then(|v| v.get("data"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(delta.to_owned());
+    }
+    // Claude Code ACP emits structured `{ stdout, stderr }` under `_meta.claudeCode.toolResponse`
+    if let Some(resp) = map
+        .get("claudeCode")
+        .and_then(|v| v.get("toolResponse"))
+        .and_then(serde_json::Value::as_object)
+    {
+        let stdout = resp.get("stdout").and_then(serde_json::Value::as_str);
+        let stderr = resp.get("stderr").and_then(serde_json::Value::as_str);
+        let mut parts = Vec::new();
+        if let Some(out) = stdout.filter(|s| !s.trim().is_empty()) {
+            parts.push(out.to_owned());
+        }
+        if let Some(err) = stderr.filter(|s| !s.trim().is_empty()) {
+            parts.push(err.to_owned());
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn is_exit_code_only_raw_output(val: &serde_json::Value) -> Option<i64> {
+    let obj = val.as_object()?;
+    let exit_code = obj.get("exit_code").and_then(serde_json::Value::as_i64)?;
+    let has_text = obj.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "stdout" | "stderr" | "output" | "text" | "content" | "result" | "message"
+        )
+    });
+    (!has_text).then_some(exit_code)
+}
+
+fn extract_acp_tool_result_text_with_buffered(
+    raw_output: Option<&serde_json::Value>,
+    content: Option<&[ToolCallContent]>,
+    buffered_meta_output: &str,
+) -> String {
+    let exit_only = raw_output.and_then(is_exit_code_only_raw_output);
+    if exit_only.is_none() {
+        let primary = extract_acp_tool_result_text(raw_output, content);
+        if !primary.trim().is_empty() {
+            return primary;
+        }
+    } else if let Some(items) = content {
+        let from_content = extract_acp_tool_result_text(None, Some(items));
+        if !from_content.trim().is_empty() {
+            return from_content;
+        }
+    }
+    if !buffered_meta_output.trim().is_empty() {
+        if let Some(code) = exit_only
+            && code != 0
+        {
+            return format!("{}\n(exit code {code})", buffered_meta_output.trim_end());
+        }
+        return buffered_meta_output.to_owned();
+    }
+    extract_acp_tool_result_text(raw_output, content)
+}
+
+fn extract_acp_tool_result_text(
+    raw_output: Option<&serde_json::Value>,
+    content: Option<&[ToolCallContent]>,
+) -> String {
+    if let Some(val) = raw_output {
+        let extracted = format_raw_output_value(val);
+        if !extracted.trim().is_empty() {
+            return extracted;
+        }
+    }
+    if let Some(items) = content {
+        let mut parts = Vec::new();
+        for item in items {
+            match item {
+                ToolCallContent::Content(c) => {
+                    let txt = extract_content_text(&c.content);
+                    if !txt.trim().is_empty() {
+                        parts.push(txt);
+                    }
+                }
+                ToolCallContent::Diff(diff) => {
+                    let old_lines = diff
+                        .old_text
+                        .as_deref()
+                        .map_or(0, |s| s.lines().count());
+                    let new_lines = diff.new_text.lines().count();
+                    parts.push(format!(
+                        "{} (+{new_lines} -{old_lines})",
+                        diff.path.display()
+                    ));
+                }
+                ToolCallContent::Terminal(_) | ToolCallContent::Session(_) => {}
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    String::new()
+}
+
+fn format_raw_output_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(map) => {
+            let stdout = map.get("stdout").and_then(serde_json::Value::as_str);
+            let stderr = map.get("stderr").and_then(serde_json::Value::as_str);
+            if stdout.is_some() || stderr.is_some() {
+                let mut joined = Vec::new();
+                if let Some(out) = stdout.filter(|s| !s.trim().is_empty()) {
+                    joined.push(out.to_owned());
+                }
+                if let Some(err) = stderr.filter(|s| !s.trim().is_empty()) {
+                    joined.push(err.to_owned());
+                }
+                return joined.join("\n");
+            }
+            for key in ["output", "text", "content", "result", "message"] {
+                if let Some(s) = map
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return s.to_owned();
+                }
+            }
+            serde_json::to_string_pretty(val).unwrap_or_default()
+        }
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod auth_error_tests {
     use agent_client_protocol::ErrorCode;
     use serde_json::json;
 
-    use super::{format_acp_error, format_acp_error_with_stderr};
+    use super::{
+        build_acp_tool_arguments, extract_acp_meta_tool_output, extract_acp_tool_result_text,
+        extract_acp_tool_result_text_with_buffered, format_acp_error, format_acp_error_with_stderr,
+    };
 
     fn pi_style_auth_required() -> agent_client_protocol::Error {
         let mut err = agent_client_protocol::Error::auth_required();
@@ -881,6 +1207,114 @@ mod auth_error_tests {
         assert_eq!(
             format_acp_error_with_stderr("ACP prompt failed", &auth_err, &stderr),
             format_acp_error("ACP prompt failed", &auth_err)
+        );
+    }
+
+    #[test]
+    fn format_acp_error_with_stderr_prioritizes_root_cause_over_throw_code_frame() {
+        let mut err = agent_client_protocol::Error::internal_error();
+        err.message = "Internal error: {\"details\":\"backend generation changed during create\"}"
+            .to_owned();
+        let stderr = vec![
+            "[zcode-acp] backend: stderr| node:internal/modules/cjs/loader:978".to_owned(),
+            "[zcode-acp] backend: stderr|       throw new ERR_UNKNOWN_BUILTIN_MODULE(request);"
+                .to_owned(),
+            "[zcode-acp] backend: stderr|       ^".to_owned(),
+            "[zcode-acp] backend: stderr| Error [ERR_UNKNOWN_BUILTIN_MODULE]: No such built-in module: node:sqlite"
+                .to_owned(),
+            "[zcode-acp] backend: stderr|     at Module._load (node:internal/modules/cjs/loader:978:13)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Module.require (node:internal/modules/cjs/loader:1235:19)".to_owned(),
+            "[zcode-acp] backend: stderr|     at require (node:internal/modules/helpers:176:18)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Object.<anonymous> (/data/git/zcode-acp/dist/cli.js:1:1)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Module._compile (node:internal/modules/cjs/loader:1376:14)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Module._extensions..js (node:internal/modules/cjs/loader:1435:10)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Module.load (node:internal/modules/cjs/loader:1207:32)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Module._load (node:internal/modules/cjs/loader:1023:12)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Function.Module._load (node:internal/modules/cjs/loader:1023:12)".to_owned(),
+            "[zcode-acp] backend: stderr|     at Function.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:135:12)".to_owned(),
+            "[zcode-acp] backend: stderr| Node.js v20.11.0".to_owned(),
+            "[zcode-acp] backend: zcode exited code=1 signal=null (self-exit (no bridge-initiated close in flight))"
+                .to_owned(),
+        ];
+
+        let enriched = format_acp_error_with_stderr("ACP prompt failed", &err, &stderr);
+        assert!(
+            enriched.contains("No such built-in module: node:sqlite"),
+            "enriched={enriched}"
+        );
+        assert!(
+            !enriched.contains("throw new ERR_UNKNOWN_BUILTIN_MODULE(request);"),
+            "code frame should not crowd out root cause: enriched={enriched}"
+        );
+        assert!(enriched.contains("zcode exited code=1"), "enriched={enriched}");
+    }
+
+    #[test]
+    fn acp_tool_arguments_and_result_extract_metadata_and_standard_content() {
+        use agent_client_protocol::v1::schema::{
+            Content, ContentBlock, Diff, ToolCallContent, ToolCallLocation, ToolKind,
+        };
+
+        let args = build_acp_tool_arguments(
+            Some(&json!({"command": "date"})),
+            Some("Run date"),
+            Some(ToolKind::Execute),
+            Some(&[ToolCallLocation::new("/tmp/test.txt")]),
+        );
+        assert_eq!(args["command"], "date");
+        assert_eq!(args["_acp_title"], "Run date");
+        assert_eq!(args["_acp_kind"], "execute");
+        assert_eq!(args["_acp_locations"][0], "/tmp/test.txt");
+
+        assert_eq!(
+            extract_acp_tool_result_text(Some(&json!("Tue Dec 8 18:31:18 CST 2026\n")), None),
+            "Tue Dec 8 18:31:18 CST 2026\n"
+        );
+        assert_eq!(
+            extract_acp_tool_result_text(Some(&json!({"stdout": "ok\n", "stderr": ""})), None),
+            "ok\n"
+        );
+        let content_items = vec![
+            ToolCallContent::Content(Content::new(ContentBlock::from("38 passed"))),
+            ToolCallContent::Diff(Diff::new("/repo/src/lib.rs", "fn a() {}\nfn b() {}\n")),
+        ];
+        let text = extract_acp_tool_result_text(None, Some(&content_items));
+        assert!(text.contains("38 passed"), "text={text}");
+        assert!(text.contains("/repo/src/lib.rs (+2 -0)"), "text={text}");
+        assert_eq!(extract_acp_tool_result_text(None, None), "");
+
+        // Codex `_meta.terminal_output_delta` + exit-code-only `raw_output`
+        let codex_meta = json!({
+            "terminal_output_delta": { "data": "Cargo.toml\nsrc/\n" }
+        });
+        let codex_chunk = extract_acp_meta_tool_output(codex_meta.as_object()).unwrap();
+        assert_eq!(codex_chunk, "Cargo.toml\nsrc/\n");
+        assert_eq!(
+            extract_acp_tool_result_text_with_buffered(
+                Some(&json!({"exit_code": 0})),
+                None,
+                &codex_chunk,
+            ),
+            "Cargo.toml\nsrc/\n"
+        );
+        assert_eq!(
+            extract_acp_tool_result_text_with_buffered(
+                Some(&json!({"exit_code": 2})),
+                None,
+                "permission denied\n",
+            ),
+            "permission denied\n(exit code 2)"
+        );
+
+        // Claude Code `_meta.claudeCode.toolResponse`
+        let claude_meta = json!({
+            "claudeCode": {
+                "toolResponse": { "stdout": "755 .agents/\n755 .git/", "stderr": "" }
+            }
+        });
+        assert_eq!(
+            extract_acp_meta_tool_output(claude_meta.as_object()).as_deref(),
+            Some("755 .agents/\n755 .git/")
         );
     }
 }

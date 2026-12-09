@@ -36,6 +36,11 @@ impl Locale {
         }
     }
 
+    /// Synchronizes `gpui-kit` built-in widget translations (`Input`, `Tooltip`, etc.) with this locale.
+    pub fn sync_gpui_kit(self) {
+        gpui_kit::component::set_locale(self.tag());
+    }
+
     /// Native language name shown inside language pickers regardless of active locale.
     #[must_use]
     pub const fn native_name(self) -> &'static str {

@@ -143,7 +143,7 @@ impl SandboxProvider for GitWorktreeProvider {
         let worktree_base = match &self.worktree_base_dir {
             Some(dir) if dir.is_relative() => repo_root.join(dir),
             Some(dir) => dir.clone(),
-            None => repo_root.join(".qioqio-worktrees"),
+            None => resolve_default_worktree_base(&repo_root),
         };
         std::fs::create_dir_all(&worktree_base)?;
         let canon_worktree_base = std::fs::canonicalize(&worktree_base)?;
@@ -602,5 +602,70 @@ impl WorktreeMergeQueue for GitWorktreeProvider {
             conflict_report: None,
             message: format!("rebased '{source_branch}' onto '{target_branch}' and fast-forwarded"),
         })
+    }
+}
+
+/// Resolves the canonical external worktree base directory (`$QIOQIO_WORKTREES_DIR/<repo>` or
+/// `$QIOQIO_HOME/worktrees/<repo>`, defaulting to `~/.qioqio/worktrees/<repo>`).
+/// Falls back to `<repo_root>/.qioqio-worktrees` when the external location cannot be created
+/// or written (e.g. inside a read-only `$HOME` test sandbox).
+fn resolve_default_worktree_base(repo_root: &Path) -> PathBuf {
+    let fallback = repo_root.join(".qioqio-worktrees");
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let repo_slug: String = repo_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches(|c| c == '-' || c == '.')
+        .to_owned();
+    let repo_slug = if repo_slug.is_empty() || repo_slug == "." || repo_slug == ".." {
+        "repo".to_owned()
+    } else {
+        repo_slug
+    };
+
+    let candidate_root = if let Ok(raw) = std::env::var("QIOQIO_WORKTREES_DIR")
+        && !raw.trim().is_empty()
+    {
+        Some(PathBuf::from(raw.trim()))
+    } else if let Ok(home) = std::env::var("QIOQIO_HOME")
+        && !home.trim().is_empty()
+    {
+        Some(PathBuf::from(home.trim()).join("worktrees"))
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        Some(PathBuf::from(home.trim()).join(".qioqio").join("worktrees"))
+    } else {
+        None
+    };
+
+    let Some(root) = candidate_root else {
+        return fallback;
+    };
+    let candidate = root.join(repo_slug);
+    if std::fs::create_dir_all(&candidate).is_err() {
+        return fallback;
+    }
+    let probe = candidate.join(format!(".qioqio-probe-{}", Uuid::new_v4().simple()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            candidate
+        }
+        Err(_) => fallback,
     }
 }

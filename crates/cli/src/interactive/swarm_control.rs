@@ -1,9 +1,14 @@
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use qioqio_core::{AgentId, ToolContext};
+use qioqio_tools::{
+    MAX_SUBAGENT_MAX_STEPS, SubagentRequest, SubagentStrategy, validate_subagent_executor,
+};
 
-use crate::i18n::{TextKey, tr};
+use crate::i18n::{Locale, TextKey, tr};
 use crate::interactive::backend_hook::{BackendHookContext, TeamPreset};
 use crate::interactive::controller::{
     ActorState, ControllerEvent, RunUiState, TranscriptEntry, TranscriptKind,
@@ -335,6 +340,103 @@ impl ActorState {
         Ok(SlashOutcome::Output(outcome.message))
     }
 
+    pub(super) async fn execute_spawn_slash(
+        &mut self,
+        raw: &str,
+        has_active_turn: bool,
+    ) -> Result<SlashOutcome> {
+        if has_active_turn {
+            bail!("{}", tr(self.locale, TextKey::SettingsActiveTurnRejected));
+        }
+        let req = parse_cli_spawn_request(raw, self.locale)?;
+        if self.plan_plugin.is_active() && req.strategy == SubagentStrategy::CompileExec {
+            match self.locale {
+                Locale::ZhCn => {
+                    bail!("规划模式为只读模式：请去掉 --exec 以只读方式创建子代理，或先退出规划模式。")
+                }
+                Locale::EnUs => {
+                    bail!("Plan Mode is read-only: omit --exec for a read-only subagent, or exit Plan Mode first.")
+                }
+            }
+        }
+        let Some(m11) = self.orchestrator.clone() else {
+            match self.locale {
+                Locale::ZhCn => bail!(
+                    "当前会话未启用 M11 多智能体编排模块；请先执行 /plugins enable m11，或以 --profile software-dev 启动。"
+                ),
+                Locale::EnUs => bail!(
+                    "M11 multi-agent orchestrator is not enabled in this session; run '/plugins enable m11' or start with '--profile software-dev'."
+                ),
+            }
+        };
+
+        let role_label = req
+            .roster_role
+            .as_deref()
+            .unwrap_or("subagent")
+            .to_owned();
+        let lane_label = capitalize_role(&role_label);
+        self.hud.set_lane(&lane_label, "running");
+        self.emit_hud_updated();
+
+        let tctx = ToolContext {
+            session_id: self.session_id.clone(),
+            agent_id: AgentId::from_string(format!("subagent-{role_label}")),
+            workspace_root: self.base_ctx.workspace_root.clone(),
+            work_dir: self.workdir.clone(),
+            read_only: self.plan_plugin.is_active(),
+            env: self.base_ctx.env.clone(),
+            sandbox: self.base_ctx.sandbox.clone(),
+            sandbox_handle: self.base_ctx.sandbox_handle.clone(),
+            cancel: self.base_ctx.cancel_rx.clone(),
+            tool_runner: None,
+        };
+        let outcome = match m11.subagent_delegate().spawn(&tctx, req).await {
+            Ok(out) => out,
+            Err(err) => {
+                self.hud.set_lane(&lane_label, "failed");
+                self.emit_hud_updated();
+                return Err(err.into());
+            }
+        };
+
+        let status = if outcome.aborted { "aborted" } else { "done" };
+        self.hud.set_lane(&lane_label, status);
+        let preview = outcome
+            .summary
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("(empty summary)");
+        self.hud
+            .push_agent_line(&role_label, format!("[{status}] {preview}"));
+        self.refresh_hud_from_blackboard().await;
+        self.emit_hud_updated();
+
+        let mut msg = String::new();
+        match self.locale {
+            Locale::ZhCn => {
+                let _ = writeln!(
+                    msg,
+                    "子代理 '{role_label}' 执行结束（状态={status}，步数={}，tokens={}）:",
+                    outcome.used_steps, outcome.used_tokens
+                );
+            }
+            Locale::EnUs => {
+                let _ = writeln!(
+                    msg,
+                    "Subagent '{role_label}' finished (status={status}, steps={}, tokens={}):",
+                    outcome.used_steps, outcome.used_tokens
+                );
+            }
+        }
+        msg.push_str(outcome.summary.trim());
+        if !outcome.file_line_refs.is_empty() {
+            let _ = write!(msg, "\nRefs: {}", outcome.file_line_refs.join(", "));
+        }
+        Ok(SlashOutcome::Output(msg))
+    }
+
     pub(super) async fn execute_retest_slash(
         &mut self,
         target: Option<&str>,
@@ -376,4 +478,99 @@ impl ActorState {
         self.emit_hud_updated();
         Ok(SlashOutcome::Output(res.message))
     }
+}
+
+pub(crate) fn parse_cli_spawn_request(raw: &str, locale: Locale) -> Result<SubagentRequest> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.is_empty() || matches!(tokens[0], "--help" | "-h") {
+        bail!("{}", tr(locale, TextKey::SpawnUsage));
+    }
+
+    let mut strategy = SubagentStrategy::StaticSearch;
+    let mut roster_role: Option<String> = None;
+    let mut executor = "native".to_owned();
+    let mut max_steps: Option<u32> = None;
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "--" {
+            idx += 1;
+            break;
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+        if matches!(tok, "--exec" | "--write") {
+            strategy = SubagentStrategy::CompileExec;
+            idx += 1;
+        } else if matches!(tok, "--readonly" | "--read-only") {
+            strategy = SubagentStrategy::StaticSearch;
+            idx += 1;
+        } else if matches!(tok, "--role" | "-r") {
+            let Some(val) = tokens.get(idx + 1).copied().filter(|s| !s.is_empty()) else {
+                bail!("{}", tr(locale, TextKey::SpawnUsage));
+            };
+            roster_role = Some(val.to_owned());
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--role=") {
+            if val.trim().is_empty() {
+                bail!("{}", tr(locale, TextKey::SpawnUsage));
+            }
+            roster_role = Some(val.trim().to_owned());
+            idx += 1;
+        } else if tok == "--executor" {
+            let Some(val) = tokens.get(idx + 1).copied().filter(|s| !s.is_empty()) else {
+                bail!("{}", tr(locale, TextKey::SpawnUsage));
+            };
+            validate_subagent_executor(val)?;
+            executor = val.to_owned();
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--executor=") {
+            validate_subagent_executor(val)?;
+            executor = val.trim().to_owned();
+            idx += 1;
+        } else if matches!(tok, "--steps" | "--max-steps") {
+            let Some(val) = tokens.get(idx + 1).copied() else {
+                bail!("{}", tr(locale, TextKey::SpawnUsage));
+            };
+            max_steps = Some(parse_cli_spawn_steps(val)?);
+            idx += 2;
+        } else if let Some(val) = tok
+            .strip_prefix("--steps=")
+            .or_else(|| tok.strip_prefix("--max-steps="))
+        {
+            max_steps = Some(parse_cli_spawn_steps(val)?);
+            idx += 1;
+        } else {
+            bail!("unknown /spawn option '{tok}' ({})", tr(locale, TextKey::SpawnUsage));
+        }
+    }
+
+    let task = tokens[idx..].join(" ").trim().to_owned();
+    if task.is_empty() {
+        bail!("{}", tr(locale, TextKey::SpawnUsage));
+    }
+
+    Ok(SubagentRequest {
+        task,
+        executor,
+        strategy,
+        max_steps,
+        token_budget_pct: None,
+        target_files: Vec::new(),
+        roster_role,
+        context_notes: None,
+    })
+}
+
+fn parse_cli_spawn_steps(raw: &str) -> Result<u32> {
+    let parsed = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("invalid --steps '{raw}' (expected 1..={MAX_SUBAGENT_MAX_STEPS})"))?;
+    if !(1..=MAX_SUBAGENT_MAX_STEPS).contains(&parsed) {
+        bail!("--steps {parsed} out of range (expected 1..={MAX_SUBAGENT_MAX_STEPS})");
+    }
+    Ok(parsed)
 }

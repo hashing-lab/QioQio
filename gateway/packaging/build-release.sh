@@ -6,7 +6,7 @@ set -euo pipefail
 GATEWAY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKSPACE_ROOT="$(cd "$GATEWAY_ROOT/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$WORKSPACE_ROOT/target}"
-VERSION="$(grep -m1 '^version' "$WORKSPACE_ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
+VERSION="$(python3 "$WORKSPACE_ROOT/scripts/version.py" current)"
 TARGET_TRIPLE="$(uname -m)-$(uname | tr '[:upper:]' '[:lower:]')"
 OUT_ROOT="${QIOQIO_PACK_OUT:-$WORKSPACE_ROOT/target/pack}"
 STAGE_DIR="$OUT_ROOT/qioqio-rust-$VERSION-unsigned-$(date +%Y%m%d-%H%M%S)"

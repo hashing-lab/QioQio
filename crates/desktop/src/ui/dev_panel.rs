@@ -863,6 +863,7 @@ fn render_inject_tab(
                             ErrorKind::ContextOverflow,
                             ErrorKind::SandboxTimeout,
                             ErrorKind::AuthExpired,
+                            ErrorKind::ExecutionFailed,
                         ]
                         .into_iter()
                         .map(|ek| {
@@ -978,6 +979,9 @@ fn render_layout_tab(
                             let val = *checked;
                             st_term.update(cx, |s, cx| {
                                 s.store.terminal_open = val;
+                                if val {
+                                    s.ensure_active_terminal_pty(cx);
+                                }
                                 cx.notify();
                             });
                         }),

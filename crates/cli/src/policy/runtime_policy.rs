@@ -13,9 +13,10 @@ use qioqio_profiles::ProfileConfig;
 use serde_json::Value;
 
 use super::guards::{
-    ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS, effective_role_prompt, extract_patch_target_paths,
-    extract_raw_p_patch_targets, is_default_readonly_orchestrator_planner,
-    policy_canonicalize_nearest, policy_normalize_rule_path, policy_path_within_writable,
+    ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS, effective_role_prompt, effective_role_visible_tools,
+    extract_patch_target_paths, extract_raw_p_patch_targets,
+    is_default_readonly_orchestrator_planner, policy_canonicalize_nearest,
+    policy_normalize_rule_path, policy_path_within_writable,
 };
 use super::redactor::SecretRedactor;
 
@@ -298,10 +299,7 @@ impl HarnessPlugin for RuntimePolicyPlugin {
                 )),
             );
         }
-        if let Some(binding) = profile.roles.get(model_ctx.role)
-            && let Some(role_visible) = &binding.visible_tools
-        {
-            let role_set: BTreeSet<String> = role_visible.iter().cloned().collect();
+        if let Some(role_set) = effective_role_visible_tools(&profile, model_ctx.role) {
             match model_ctx.visible_tool_mask {
                 Some(existing) => {
                     existing.retain(|name| role_set.contains(name));
@@ -423,12 +421,9 @@ impl HarnessPlugin for RuntimePolicyPlugin {
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or(&profile.scenario.default_role);
-        let explicit_visible = profile
-            .roles
-            .get(role_name)
-            .and_then(|binding| binding.visible_tools.as_ref());
+        let explicit_visible = effective_role_visible_tools(&profile, role_name);
         if let Some(role_visible) = explicit_visible {
-            if !role_visible.iter().any(|n| n == &call.name) {
+            if !role_visible.contains(&call.name) {
                 return Ok(ToolOutput::err(format!(
                     "tool '{}' is blocked by role '{role_name}' visible_tools policy",
                     call.name

@@ -74,10 +74,12 @@ impl DesktopStore {
             .as_str()
         {
             "env" | "environment" | "check" | "doctor" => SettingsTab::Environment,
+            "modules" | "plugins" | "hotplug" => SettingsTab::Modules,
             "security" | "approvals" | "gateway" => SettingsTab::Gateway,
             "network" | "service" => SettingsTab::Models,
             "workspace" | "git" => SettingsTab::GitWorktrees,
             "diagnostics" | "advanced" => SettingsTab::StorageToml,
+            "about" => SettingsTab::About,
             _ => SettingsTab::General,
         };
         let initial_selected_provider = std::env::var("QIOQIO_DESKTOP_SELECT_PROVIDER")
@@ -139,15 +141,47 @@ impl DesktopStore {
             }
         };
         let last_db_stats = db.stats().unwrap_or_default();
+        let initial_thread_tasks = db.load_all_thread_tasks().unwrap_or_default();
+        let initial_thread_milestones = db.load_all_thread_milestones().unwrap_or_default();
+        let initial_scheduled_tasks = db.load_scheduled_tasks().unwrap_or_default();
+        let initial_summary_mode = config.summary_panel_mode;
+        let desktop_client_id = format!("desktop-{}", &Uuid::new_v4().to_string()[..8]);
 
         let http_client = AgentHttpClient::new(config.mock_network_latency_ms);
         if let Some(gw_cfg) = config.resolve_gateway_endpoint() {
             http_client.configure_gateway(Some(gw_cfg));
         }
-        let terminals = vec![
-            EmbeddedTerminal::new("term-1", "zsh · worktree", "~/qioqio-harness"),
-            EmbeddedTerminal::new("term-2", "cargo watch", "~/qioqio-harness"),
-        ];
+        let initial_term_cwd = {
+            let active_thread = snapshot
+                .active_thread_id
+                .as_deref()
+                .and_then(|tid| snapshot.threads.iter().find(|t| t.id == tid));
+            let active_proj_root = active_thread
+                .and_then(|th| snapshot.projects.iter().find(|p| p.id == th.project_id))
+                .or_else(|| snapshot.projects.first())
+                .and_then(|p| resolve_existing_dir(&p.root_path));
+            let preferred = active_thread
+                .and_then(|th| match &th.workspace_strategy {
+                    WorkspaceStrategy::Worktree { path, .. } => resolve_existing_dir(path)
+                        .or_else(|| {
+                            active_proj_root
+                                .as_ref()
+                                .map(|r| r.join(path))
+                                .filter(|p| p.is_dir())
+                        }),
+                    WorkspaceStrategy::Local => None,
+                })
+                .or(active_proj_root);
+            preferred
+                .unwrap_or_else(|| resolve_terminal_cwd(None))
+                .display()
+                .to_string()
+        };
+        let terminals = vec![EmbeddedTerminal::new(
+            "term-1",
+            default_shell_name(),
+            initial_term_cwd,
+        )];
 
         let selected_diff_file_id = snapshot
             .active_thread_id
@@ -169,6 +203,7 @@ impl DesktopStore {
             "qioqio-desktop store bootstrapped"
         );
 
+        config.language.resolve().sync_gpui_kit();
         let initial_history: Vec<ThreadId> = snapshot.active_thread_id.iter().cloned().collect();
         let initial_thread_backends: HashMap<ThreadId, AgentBackend> = snapshot
             .threads
@@ -190,16 +225,30 @@ impl DesktopStore {
             db,
             http_client,
             logs,
-            highlighter: SyntaxHighlighter::new(),
+            highlighter: crate::infra::syntax::global_highlighter().clone(),
             projects: snapshot.projects,
             threads: snapshot.threads,
             active_thread_id: snapshot.active_thread_id,
             timelines: snapshot.timelines,
             diffs: snapshot.diffs,
             queued_messages: snapshot.queued_messages,
+            thread_tasks: initial_thread_tasks,
+            thread_milestones: initial_thread_milestones,
+            scheduled_tasks: initial_scheduled_tasks,
+            schedule_recent_runs: Vec::new(),
+            summary_expand: SummaryPanelExpandState::default(),
+            summary_prev_mode: initial_summary_mode,
+            summary_anim_generation: 0,
+            schedule_modal_open: false,
+            schedule_draft: ScheduleDraftState::default(),
+            desktop_client_id,
             composer_chips: Vec::new(),
             terminals,
             active_terminal_idx: 0,
+            terminal_output_seq: 0,
+            terminal_auto_scroll: true,
+            terminal_selection: None,
+            terminal_tab_counter: 1,
             primary_mode: initial_mode,
             resources_tab: initial_resources_tab,
             integrations_tab: initial_integrations_tab,
@@ -210,8 +259,10 @@ impl DesktopStore {
             dev_mock_mode: DesktopConfig::dev_mock_enabled(),
             sidebar_view_mode: SidebarViewMode::Workbench,
             sidebar_project_filter: None,
+            expanded_project_lists: std::collections::HashSet::new(),
             pinned_group_open: true,
             recent_group_open: true,
+            archived_group_open: false,
             sidebar_search: String::new(),
             sidebar_filter: SidebarFilter::All,
             settled_shelf_open: true,
@@ -231,8 +282,23 @@ impl DesktopStore {
             model_picker_focus_index: None,
             command_palette_open: false,
             command_palette_query: String::new(),
+            command_palette_selected: 0,
             settings_open: false,
             settings_tab: initial_settings_tab,
+            settings_search_query: String::new(),
+            modules_scope: ModuleScope::Global,
+            modules_selected_project_id: None,
+            modules_selected_thread_id: None,
+            modules_filter: ModuleFilter::All,
+            modules_only_overridden: false,
+            modules_search_query: String::new(),
+            modules_expanded_id: None,
+            modules_active_popover: None,
+            modules_popup_target: None,
+            modules_popup_only_overridden: false,
+            modules_last_profile_sync: None,
+            trace_inspector: None,
+            settings_code_preview_lang: "rust",
             git_modal_open: false,
             onboarding_open: false,
             onboarding_agents_expanded: true,
@@ -248,6 +314,10 @@ impl DesktopStore {
             font_inventory_generation: 0,
             composer_popup: None,
             composer_popup_query: String::new(),
+            composer_popup_selected: 0,
+            composer_popup_token_range: None,
+            active_context_menu: None,
+            attachment_preview: None,
             provider_search_query: String::new(),
             workspace_files: Vec::new(),
             file_tree_search: String::new(),
@@ -258,6 +328,13 @@ impl DesktopStore {
             diff_filter: String::new(),
             local_skills: discover_local_skills(None),
             git_branches: Vec::new(),
+            git_worktrees: Vec::new(),
+            branch_switcher_open: false,
+            branch_switcher_query: String::new(),
+            branch_create_mode: false,
+            project_switcher_open: false,
+            env_switcher_open: false,
+            worktree_op_in_flight: false,
             recent_git_commits: Vec::new(),
             prompt_history: Vec::new(),
             prompt_history_cursor: None,
@@ -281,6 +358,7 @@ impl DesktopStore {
             last_db_stats,
             active_harness_bridge: None,
             active_live_turn: None,
+            active_turn_timings: HashMap::new(),
             compaction_in_flight: None,
             unpersisted_compaction_projections: HashMap::new(),
             pending_initial_daemon_sync: HashMap::new(),
@@ -303,6 +381,9 @@ impl DesktopStore {
             detected_local_credentials: Vec::new(),
             scanning_local_credentials: false,
             importing_credential_id: None,
+            live_providers_loaded: false,
+            auto_sync_in_flight: false,
+            auto_synced_credential_ids: std::collections::HashSet::new(),
             provider_confirm_remove_id: None,
             provider_test_results: HashMap::new(),
             live_subscriptions: Vec::new(),
@@ -337,9 +418,20 @@ impl DesktopStore {
             env_check_running: false,
             env_fix_busy_id: None,
             high_risk_confirm_id: None,
+            runtime_consistency: None,
+            runtime_consistency_checking: false,
+            runtime_consistency_repairing: false,
+            runtime_consistency_silent_upgrading: false,
+            runtime_consistency_auto_attempted_sig: None,
+            runtime_consistency_last_error: None,
+            runtime_consistency_dismissed_sig: None,
+            runtime_consistency_details_open: false,
+            resolved_harness_bin_override: None,
         };
         store.deduplicate_empty_draft_threads();
+        store.hydrate_projects_from_profile_toml();
         if !in_memory_db && !store.config.use_in_memory_db {
+            store.reconcile_phantom_legacy_worktrees();
             store.refresh_persisted_thread_context_limits();
             store.reconcile_all_persisted_threads_from_runtime();
         }
@@ -394,7 +486,7 @@ impl DesktopStore {
             let src_tid = store
                 .threads
                 .iter()
-                .find(|t| t.id == "th-t3-term")
+                .find(|t| t.id == "th-ctrl-term")
                 .map(|t| t.id.clone())
                 .unwrap_or_else(|| "th-desktop-ui".to_owned());
             let payload = store.build_session_handoff_prompt(
@@ -483,6 +575,7 @@ impl DesktopStore {
                     work_log: Vec::new(),
                     work_log_collapsed: false,
                     markdown: "已补充针对并发窗口边界的回归测试用例并验证通过。".into(),
+                    segments: Vec::new(),
                     is_streaming: false,
                     duration_ms: 680,
                     tokens_in: 1_840,
@@ -492,6 +585,7 @@ impl DesktopStore {
                 },
             );
         }
+        store.calibrate_local_missed_schedules(Utc::now().timestamp_millis());
         store.refresh_local_skills();
         store.refresh_discovered_sessions();
         store
@@ -896,7 +990,11 @@ impl DesktopStore {
             .active_thread()
             .map(|t| t.model_id.clone())
             .unwrap_or_default();
-        if model_opt.choices.iter().any(|c| c.value == current_model) {
+        if model_opt.choices.iter().any(|c| c.value == current_model)
+            || (backend != AgentBackend::AcpAntigravity
+                && !current_model.trim().is_empty()
+                && self.has_gateway_pool_model(&current_model))
+        {
             self.reconcile_active_reasoning_effort();
             return;
         }
@@ -926,6 +1024,12 @@ impl DesktopStore {
             if raw.is_empty() {
                 return self.config.default_model_id.clone();
             }
+            return raw.to_owned();
+        }
+        if backend != AgentBackend::AcpAntigravity
+            && !raw.is_empty()
+            && self.has_gateway_pool_model(raw)
+        {
             return raw.to_owned();
         }
         let live_opts = self.acp_config_options.get(&backend).and_then(|opts| {
@@ -960,7 +1064,40 @@ impl DesktopStore {
     /// Switches UI language preference immediately and persists it silently to `desktop.toml`.
     pub fn set_language(&mut self, pref: LanguagePreference) {
         self.config.language = pref;
+        self.config.language.resolve().sync_gpui_kit();
         let _ = self.config.save(&self.config_path);
+    }
+
+    /// Switches sidebar project grouping mode (`ByProject` / `ChronologicalList`) and persists immediately.
+    pub fn set_sidebar_organize_mode(&mut self, mode: crate::domain::SidebarOrganizeMode) {
+        self.config.sidebar_organize_mode = mode;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Switches sidebar thread sort order (`RecentlyUpdated` / `Created`) and persists immediately.
+    pub fn set_sidebar_sort_order(&mut self, order: crate::domain::SidebarSortOrder) {
+        self.config.sidebar_sort_order = order;
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Toggles per-project "Show more" / "Show less" thread pagination in the grouped sidebar.
+    pub fn toggle_project_list_expanded(&mut self, project_id: &str) {
+        if !self.expanded_project_lists.remove(project_id) {
+            self.expanded_project_lists.insert(project_id.to_owned());
+        }
+    }
+
+    /// Opens the ChatGPT/Codex-style centered Quick Search & Command Palette modal.
+    pub fn open_quick_search(&mut self) {
+        self.command_palette_open = true;
+        self.command_palette_query.clear();
+        self.command_palette_selected = 0;
+    }
+
+    /// Closes the Quick Search & Command Palette modal and clears transient selection state.
+    pub fn close_quick_search(&mut self) {
+        self.command_palette_open = false;
+        self.command_palette_selected = 0;
     }
 
     /// Persists the interface font size (`14.0..=20.0`, default `16.0`).
@@ -1008,7 +1145,8 @@ impl DesktopStore {
         let _ = self.config.save(&self.config_path);
     }
 
-    /// Resets UI typography strategy (`Auto`) and UI font size (`16px`) without modifying code font or theme.
+    /// Resets UI typography to default (`Custom` with auto-resolved platform Latin/CJK) and UI font size (`16px`)
+    /// without modifying code font or theme.
     pub fn reset_ui_typography_defaults(&mut self) {
         self.config.ui_typography = UiTypographySettings::default();
         self.config.font_size_ui = crate::infra::config::UI_FONT_SIZE_DEFAULT;
@@ -1383,10 +1521,10 @@ impl DesktopStore {
         }
     }
 
-    /// Returns dynamically discovered ACP model choices for the currently active backend, if any.
+    /// Returns dynamically discovered ACP model choices for a specific `backend`, if any.
     #[must_use]
-    pub fn dynamic_acp_models_for_active_backend(&self) -> Vec<AcpConfigChoice> {
-        let Some(opts) = self.acp_config_options.get(&self.active_agent_backend) else {
+    pub fn dynamic_acp_models_for_backend(&self, backend: AgentBackend) -> Vec<AcpConfigChoice> {
+        let Some(opts) = self.acp_config_options.get(&backend) else {
             return Vec::new();
         };
         opts.iter()
@@ -1400,4 +1538,123 @@ impl DesktopStore {
             .unwrap_or_default()
     }
 
+    /// Returns dynamically discovered ACP model choices for the currently active backend, if any.
+    #[must_use]
+    pub fn dynamic_acp_models_for_active_backend(&self) -> Vec<AcpConfigChoice> {
+        self.dynamic_acp_models_for_backend(self.active_agent_backend)
+    }
+
+    /// Returns `true` when `raw_model_id` is backed by a ready non-Antigravity provider or OAuth
+    /// subscription in the unified `qioqiod` Gateway pool.
+    #[must_use]
+    pub fn has_gateway_pool_model(&self, raw_model_id: &str) -> bool {
+        let clean = raw_model_id.trim();
+        if clean.is_empty()
+            || crate::infra::env_check::is_forbidden_abuse_provider_id(clean)
+        {
+            return false;
+        }
+        let mut ready_ids = std::collections::HashSet::new();
+        for p in &self.live_providers {
+            if p.enabled
+                && !p.health.eq_ignore_ascii_case("down")
+                && (p.key_stored || p.is_local())
+                && !crate::infra::env_check::is_forbidden_abuse_provider_id(&p.id)
+                && !crate::infra::env_check::is_forbidden_abuse_provider_id(&p.name)
+            {
+                ready_ids.insert(p.id.as_str());
+                if p.discovered_models
+                    .as_ref()
+                    .is_some_and(|ms| ms.iter().any(|m| m == clean))
+                {
+                    return true;
+                }
+            }
+        }
+        for s in &self.live_subscriptions {
+            if s.enabled
+                && s.token_stored
+                && !crate::infra::env_check::is_forbidden_abuse_provider_id(&s.id)
+                && !crate::infra::env_check::is_forbidden_abuse_provider_id(&s.adapter_id)
+            {
+                ready_ids.insert(s.id.as_str());
+                ready_ids.insert(s.adapter_id.as_str());
+                if s.available_models.iter().any(|m| m == clean)
+                    || s.discovered_models
+                        .iter()
+                        .any(|m| m.available && m.id == clean)
+                {
+                    return true;
+                }
+            }
+        }
+        !ready_ids.is_empty()
+            && self.live_model_catalog.iter().any(|m| {
+                m.enabled
+                    && m.id == clean
+                    && (m.providers.is_empty()
+                        || m.providers.iter().any(|pid| ready_ids.contains(pid.as_str())))
+            })
+    }
+
+    /// Finds the non-Antigravity ACP backend that natively owns `raw_model_id` (for example
+    /// ZCode's `account:bigmodel-individual-coding-plan\GLM-5.3-Flash`).
+    /// Hard redline: NEVER returns `AgentBackend::AcpAntigravity`.
+    #[must_use]
+    pub fn find_cross_acp_model_owner(&self, raw_model_id: &str) -> Option<AgentBackend> {
+        let clean = raw_model_id.trim();
+        if clean.is_empty()
+            || crate::infra::env_check::is_forbidden_abuse_provider_id(clean)
+        {
+            return None;
+        }
+        [
+            AgentBackend::AcpZcode,
+            AgentBackend::AcpClaudeCode,
+            AgentBackend::AcpCodex,
+            AgentBackend::AcpPi,
+        ]
+        .into_iter()
+        .find(|&backend| {
+            self.dynamic_acp_models_for_backend(backend)
+                .iter()
+                .any(|c| c.value == clean)
+        })
+    }
+
+    /// Heals legacy persisted threads that stored fabricated `.worktrees/<slug>` relative paths
+    /// without a real directory on disk back to `WorkspaceStrategy::Local`.
+    /// Real worktrees (absolute or existing on disk) are preserved untouched.
+    pub fn reconcile_phantom_legacy_worktrees(&mut self) -> usize {
+        let proj_roots: HashMap<String, PathBuf> = self
+            .projects
+            .iter()
+            .filter_map(|p| resolve_existing_dir(&p.root_path).map(|d| (p.id.clone(), d)))
+            .collect();
+        let mut healed = 0usize;
+        for t in &mut self.threads {
+            let is_phantom = match &t.workspace_strategy {
+                WorkspaceStrategy::Worktree { path, .. } if path.starts_with(".worktrees/") => {
+                    let exists = resolve_existing_dir(path).is_some()
+                        || proj_roots
+                            .get(&t.project_id)
+                            .is_some_and(|root| root.join(path).is_dir());
+                    !exists
+                }
+                _ => false,
+            };
+            if is_phantom {
+                t.workspace_strategy = WorkspaceStrategy::Local;
+                let _ = self.db.upsert_thread(t);
+                healed += 1;
+            }
+        }
+        if healed > 0 {
+            tracing::info!(
+                healed,
+                "reconciled phantom legacy .worktrees/* threads back to Local"
+            );
+        }
+        healed
+    }
 }

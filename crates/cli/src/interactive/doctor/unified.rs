@@ -95,6 +95,14 @@ pub struct DoctorDaemonSection {
     pub hosted_session_count: usize,
     pub hosted_session_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_source_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_daemon_source_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_source_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_build_consistent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -192,6 +200,12 @@ fn gather_daemon_section_at(registry_path: &std::path::Path) -> DoctorDaemonSect
         gateway_control_port: None,
         hosted_session_count: 0,
         hosted_session_ids: Vec::new(),
+        cli_source_fingerprint: Some(env!("QIOQIO_CLI_SOURCE_FP").to_owned()),
+        expected_daemon_source_fingerprint: Some(
+            env!("QIOQIO_EXPECTED_DAEMON_SOURCE_FP").to_owned(),
+        ),
+        daemon_source_fingerprint: None,
+        daemon_build_consistent: None,
         note: None,
     };
 
@@ -229,6 +243,21 @@ fn gather_daemon_section_at(registry_path: &std::path::Path) -> DoctorDaemonSect
 
     if pid_is_alive(snapshot.pid) {
         section.status = DAEMON_STATUS_RUNNING;
+        if let Some(port) = section.gateway_control_port
+            && let Some(daemon_fp) = probe_loopback_daemon_source_fp(port)
+        {
+            let expected = env!("QIOQIO_EXPECTED_DAEMON_SOURCE_FP");
+            let consistent = daemon_fp == expected;
+            section.daemon_build_consistent = Some(consistent);
+            section.daemon_source_fingerprint = Some(daemon_fp.clone());
+            if !consistent {
+                section.note = Some(format!(
+                    "build fingerprint mismatch: running qioqiod ({}) != CLI expected ({}); relaunch qioqiod with the matching build",
+                    &daemon_fp[..daemon_fp.len().min(8)],
+                    &expected[..expected.len().min(8)],
+                ));
+            }
+        }
     } else {
         section.note = Some(format!(
             "stale qioqiod snapshot (pid {} is no longer alive); last known state shown",
@@ -236,6 +265,29 @@ fn gather_daemon_section_at(registry_path: &std::path::Path) -> DoctorDaemonSect
         ));
     }
     section
+}
+
+fn probe_loopback_daemon_source_fp(port: u16) -> Option<String> {
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::new();
+    let _ = stream.take(64 * 1024).read_to_end(&mut resp);
+    let body_start = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)?;
+    let val: serde_json::Value = serde_json::from_slice(&resp[body_start..]).ok()?;
+    val.pointer("/daemon/sourceFingerprint")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 /// Surface 3 — probes the unified-stack ACP adapter binaries and resolves the
@@ -692,6 +744,10 @@ mod tests {
                 gateway_control_port: Some(45999),
                 hosted_session_count: 1,
                 hosted_session_ids: vec!["sess-render-1".to_owned()],
+                cli_source_fingerprint: None,
+                expected_daemon_source_fingerprint: None,
+                daemon_source_fingerprint: None,
+                daemon_build_consistent: None,
                 note: None,
             },
             acp: DoctorAcpSection {

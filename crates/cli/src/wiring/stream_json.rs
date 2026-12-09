@@ -113,14 +113,13 @@ impl StreamJson {
                     write_line(&line)
                 },
                 |env| {
-                    if let EventPayload::ExternalAgentOutput {
-                        executor_id,
-                        stream,
-                        content,
-                        ..
-                    } = env.payload
-                    {
-                        match stream.as_str() {
+                    match env.payload {
+                        EventPayload::ExternalAgentOutput {
+                            executor_id,
+                            stream,
+                            content,
+                            ..
+                        } => match stream.as_str() {
                             "stdout" if !content.is_empty() => {
                                 let delta = redactor.redact_str(&content);
                                 write_line(&json!({
@@ -149,8 +148,67 @@ impl StreamJson {
                                     }))?;
                                 }
                             }
+                            "plan" | "plan_update" => {
+                                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                                    let plan = redactor.redact_value(raw_val);
+                                    write_line(&json!({
+                                        "type": "plan_update",
+                                        "source": "acp",
+                                        "executor_id": executor_id,
+                                        "plan": plan,
+                                    }))?;
+                                }
+                            }
                             _ => {}
+                        },
+                        EventPayload::ToolCall {
+                            call_id,
+                            tool_name,
+                            arguments,
+                        } => {
+                            let redacted_args = redactor.redact_value(arguments);
+                            write_line(&json!({
+                                "type": "tool_call",
+                                "call_id": call_id.as_str(),
+                                "name": tool_name,
+                                "arguments": redacted_args,
+                            }))?;
                         }
+                        EventPayload::ToolResult {
+                            call_id,
+                            tool_name,
+                            output,
+                            duration_ms,
+                        } => {
+                            let redacted_out = redactor.redact_str(&output.content);
+                            let bounded = truncate_stream_tool_output(&redacted_out, 16 * 1024);
+                            write_line(&json!({
+                                "type": "tool_result",
+                                "call_id": call_id.as_str(),
+                                "name": tool_name,
+                                "is_error": output.is_error,
+                                "duration_ms": duration_ms,
+                                "output": bounded,
+                            }))?;
+                            if !output.is_error && tool_name == "update_plan"
+                                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+                            {
+                                write_line(&json!({
+                                    "type": "plan_update",
+                                    "source": "native",
+                                    "plan": raw_val,
+                                }))?;
+                            }
+                            if !output.is_error && tool_name == "schedule"
+                                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+                            {
+                                write_line(&json!({
+                                    "type": "schedule_update",
+                                    "payload": raw_val,
+                                }))?;
+                            }
+                        }
+                        _ => {}
                     }
                     Ok(())
                 },
@@ -158,6 +216,18 @@ impl StreamJson {
             .await?;
         Ok((redactor, safety_redactor))
     }
+}
+
+fn truncate_stream_tool_output(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = raw.len().saturating_sub(end);
+    format!("{}\n… ({omitted} bytes omitted)", &raw[..end])
 }
 
 fn write_line(event: &Value) -> Result<()> {

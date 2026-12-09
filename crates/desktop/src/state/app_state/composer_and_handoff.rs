@@ -2,6 +2,159 @@ use crate::i18n::tr;
 
 use super::*;
 
+/// Parsed arguments for the interactive `/spawn` subagent command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnSlashArgs {
+    pub task: String,
+    pub strategy: &'static str,
+    pub roster_role: Option<String>,
+    pub executor: String,
+    pub max_steps: Option<u32>,
+}
+
+/// Parses `/spawn [--role <role>] [--exec|--readonly] [--executor <target>] [--steps <1..=12>] <task>`.
+pub fn parse_spawn_slash_args(raw: &str) -> Result<SpawnSlashArgs, String> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.is_empty() || matches!(tokens[0], "--help" | "-h") {
+        return Err("missing task".to_owned());
+    }
+
+    let mut strategy = "static_search";
+    let mut roster_role: Option<String> = None;
+    let mut executor = "native".to_owned();
+    let mut max_steps: Option<u32> = None;
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "--" {
+            idx += 1;
+            break;
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+        if matches!(tok, "--exec" | "--write") {
+            strategy = "compile_exec";
+            idx += 1;
+        } else if matches!(tok, "--readonly" | "--read-only") {
+            strategy = "static_search";
+            idx += 1;
+        } else if matches!(tok, "--role" | "-r") {
+            let Some(val) = tokens.get(idx + 1).copied().filter(|s| !s.is_empty()) else {
+                return Err("flag --role requires a value".to_owned());
+            };
+            roster_role = Some(val.to_owned());
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--role=") {
+            if val.trim().is_empty() {
+                return Err("flag --role requires a non-empty value".to_owned());
+            }
+            roster_role = Some(val.trim().to_owned());
+            idx += 1;
+        } else if tok == "--executor" {
+            let Some(val) = tokens.get(idx + 1).copied().filter(|s| !s.is_empty()) else {
+                return Err("flag --executor requires a value".to_owned());
+            };
+            validate_spawn_executor(val)?;
+            executor = val.to_owned();
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--executor=") {
+            validate_spawn_executor(val)?;
+            executor = val.trim().to_owned();
+            idx += 1;
+        } else if matches!(tok, "--steps" | "--max-steps") {
+            let Some(val) = tokens.get(idx + 1).copied() else {
+                return Err("flag --steps requires an integer in 1..=12".to_owned());
+            };
+            max_steps = Some(parse_spawn_steps(val)?);
+            idx += 2;
+        } else if let Some(val) = tok
+            .strip_prefix("--steps=")
+            .or_else(|| tok.strip_prefix("--max-steps="))
+        {
+            max_steps = Some(parse_spawn_steps(val)?);
+            idx += 1;
+        } else {
+            return Err(format!("unknown option '{tok}'"));
+        }
+    }
+
+    let task = tokens[idx..].join(" ").trim().to_owned();
+    if task.is_empty() {
+        return Err("missing task".to_owned());
+    }
+
+    Ok(SpawnSlashArgs {
+        task,
+        strategy,
+        roster_role,
+        executor,
+        max_steps,
+    })
+}
+
+fn validate_spawn_executor(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed == "native"
+        || trimmed
+            .strip_prefix("acp:")
+            .is_some_and(|r| !r.trim().is_empty())
+        || trimmed
+            .strip_prefix("cli:")
+            .is_some_and(|r| !r.trim().is_empty())
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid executor '{raw}' (expected native, acp:<adapter>, or cli:<adapter>)"
+        ))
+    }
+}
+
+fn parse_spawn_steps(raw: &str) -> Result<u32, String> {
+    let parsed = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --steps '{raw}' (expected integer 1..=12)"))?;
+    if !(1..=12).contains(&parsed) {
+        return Err(format!("--steps {parsed} out of range (expected 1..=12)"));
+    }
+    Ok(parsed)
+}
+
+/// Builds the coordinator delegation directive sent to the active turn for `/spawn`.
+#[must_use]
+pub fn build_spawn_subagent_prompt(args: &SpawnSlashArgs) -> String {
+    let mut payload = serde_json::Map::new();
+    payload.insert("task".to_owned(), serde_json::Value::String(args.task.clone()));
+    payload.insert(
+        "strategy".to_owned(),
+        serde_json::Value::String(args.strategy.to_owned()),
+    );
+    payload.insert(
+        "executor".to_owned(),
+        serde_json::Value::String(args.executor.clone()),
+    );
+    if let Some(role) = &args.roster_role {
+        payload.insert(
+            "roster_role".to_owned(),
+            serde_json::Value::String(role.clone()),
+        );
+    }
+    if let Some(steps) = args.max_steps {
+        payload.insert(
+            "max_steps".to_owned(),
+            serde_json::Value::Number(serde_json::Number::from(steps)),
+        );
+    }
+    let json_args =
+        serde_json::to_string(&serde_json::Value::Object(payload)).unwrap_or_default();
+    format!(
+        "User invoked `/spawn`. Delegate this subtask immediately by calling the `spawn_subagent` tool with these exact arguments:\n```json\n{json_args}\n```\nAfter `spawn_subagent` completes, report its findings concisely with `file:line` references."
+    )
+}
+
 impl DesktopStore {
     /// Resolves `(--provider, --model)` and optional `qioqiod` `/v1` proxy env overrides for a
     /// Native (`QioQio`) `qioqio-harness` turn.
@@ -231,6 +384,103 @@ impl DesktopStore {
             model_id,
             extra_env: Vec::new(),
         }
+    }
+
+    /// Resolves `--model` and optional `qioqiod` `/v1` proxy env overrides for an ACP backend turn.
+    ///
+    /// - `AcpAntigravity`: strictly official `agy acp` only — NEVER injects proxy env vars.
+    /// - If `raw_model_id` is natively owned by `backend`'s own live ACP model list: uses direct
+    ///   native ACP with zero proxy overrides.
+    /// - Otherwise, if `raw_model_id` belongs to the unified `qioqiod` Gateway pool and `qioqiod`
+    ///   is connected with a valid loopback token: routes `Claude Code`, `Codex`, `Pi`, or `ZCode`
+    ///   through `qioqiod`'s `/v1` bidirectional proxy so any agent can run any non-Antigravity model.
+    #[must_use]
+    pub fn resolve_acp_harness_route(
+        &self,
+        backend: AgentBackend,
+        raw_model_id: &str,
+    ) -> AcpHarnessRoute {
+        let clean = raw_model_id.trim();
+        let own_dynamic = self.dynamic_acp_models_for_backend(backend);
+        if !clean.is_empty() && own_dynamic.iter().any(|c| c.value == clean) {
+            return AcpHarnessRoute {
+                model_id: Some(clean.to_owned()),
+                extra_env: Vec::new(),
+            };
+        }
+
+        // Hard anti-abuse redline (AGENTS.md): Antigravity MUST NEVER use reverse-proxy routing.
+        if backend == AgentBackend::AcpAntigravity
+            || clean.is_empty()
+            || crate::infra::env_check::is_forbidden_abuse_provider_id(clean)
+        {
+            return AcpHarnessRoute::default();
+        }
+
+        if self.has_gateway_pool_model(clean)
+            && let Some(gw) = self.http_client.gateway_config()
+            && let Some(token) = gw
+                .bearer_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        {
+            let base = gw.base_url.trim().trim_end_matches('/').to_owned();
+            let v1_base = format!("{base}/v1");
+            let tok = token.to_owned();
+            match backend {
+                AgentBackend::AcpClaudeCode => {
+                    return AcpHarnessRoute {
+                        model_id: Some(clean.to_owned()),
+                        extra_env: vec![
+                            ("ANTHROPIC_BASE_URL".to_owned(), base),
+                            ("ANTHROPIC_AUTH_TOKEN".to_owned(), tok.clone()),
+                            ("ANTHROPIC_API_KEY".to_owned(), tok),
+                            ("ANTHROPIC_MODEL".to_owned(), clean.to_owned()),
+                            ("ANTHROPIC_DEFAULT_SONNET_MODEL".to_owned(), clean.to_owned()),
+                            ("ANTHROPIC_DEFAULT_OPUS_MODEL".to_owned(), clean.to_owned()),
+                            ("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_owned(), clean.to_owned()),
+                        ],
+                    };
+                }
+                AgentBackend::AcpCodex => {
+                    return AcpHarnessRoute {
+                        model_id: Some(clean.to_owned()),
+                        extra_env: vec![
+                            ("OPENAI_BASE_URL".to_owned(), v1_base),
+                            ("OPENAI_API_KEY".to_owned(), tok),
+                        ],
+                    };
+                }
+                AgentBackend::AcpPi => {
+                    return AcpHarnessRoute {
+                        model_id: Some(format!("qioqio-gateway/{clean}")),
+                        extra_env: vec![
+                            ("QIOQIO_ACP_GATEWAY_BASE_URL".to_owned(), v1_base),
+                            ("QIOQIO_ACP_GATEWAY_TOKEN".to_owned(), tok),
+                            ("QIOQIO_ACP_GATEWAY_MODEL".to_owned(), clean.to_owned()),
+                        ],
+                    };
+                }
+                AgentBackend::AcpZcode => {
+                    return AcpHarnessRoute {
+                        model_id: Some(clean.to_owned()),
+                        extra_env: vec![
+                            ("OPENAI_BASE_URL".to_owned(), v1_base.clone()),
+                            ("OPENAI_API_KEY".to_owned(), tok.clone()),
+                            ("ANTHROPIC_BASE_URL".to_owned(), base),
+                            ("ANTHROPIC_API_KEY".to_owned(), tok.clone()),
+                            ("QIOQIO_ACP_GATEWAY_BASE_URL".to_owned(), v1_base),
+                            ("QIOQIO_ACP_GATEWAY_TOKEN".to_owned(), tok),
+                            ("QIOQIO_ACP_GATEWAY_MODEL".to_owned(), clean.to_owned()),
+                        ],
+                    };
+                }
+                AgentBackend::Native | AgentBackend::AcpAntigravity => {}
+            }
+        }
+
+        AcpHarnessRoute::default()
     }
 
     /// Resolves `(--provider, --model)` for a Native (`QioQio`) `qioqio-harness` turn.
@@ -837,7 +1087,7 @@ impl DesktopStore {
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
             t.status = SessionStatus::Idle;
-            t.updated_at = Utc::now().format("%H:%M").to_string();
+            t.updated_at = local_hhmm_now();
             t.last_activity_ms = Utc::now().timestamp_millis();
             let _ = self.db.upsert_thread(t);
         }
@@ -912,8 +1162,23 @@ impl DesktopStore {
         }
     }
 
+    /// Closes the inline composer autocomplete popup and resets its query, selection, and token span.
+    pub fn dismiss_composer_popup(&mut self) {
+        self.composer_popup = None;
+        self.composer_popup_query.clear();
+        self.composer_popup_selected = 0;
+        self.composer_popup_token_range = None;
+    }
+
     pub fn add_composer_chip(&mut self, kind: ContextChipKind, label: &str, detail: &str) {
-        if self.composer_chips.iter().any(|c| c.label == label) {
+        let duplicate = self.composer_chips.iter().any(|c| {
+            if !detail.is_empty() {
+                c.detail == detail
+            } else {
+                c.label == label
+            }
+        });
+        if duplicate {
             return;
         }
         self.composer_chips.push(ContextChip {
@@ -924,11 +1189,68 @@ impl DesktopStore {
         });
     }
 
+    /// Attaches one or more local file/image/folder paths (from OS drag-and-drop or file picker)
+    /// into `composer_chips`, classifying images automatically and deduplicating by full path.
+    pub fn add_composer_files(&mut self, paths: &[PathBuf]) -> usize {
+        let before = self.composer_chips.len();
+        for path in paths {
+            let full = path.display().to_string();
+            if full.trim().is_empty() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| full.clone());
+            let kind = if crate::domain::is_image_path(&full) {
+                ContextChipKind::Image
+            } else {
+                ContextChipKind::File
+            };
+            self.add_composer_chip(kind, &name, &full);
+        }
+        self.composer_chips.len().saturating_sub(before)
+    }
+
     pub fn remove_composer_chip(&mut self, chip_id: &str) {
         self.composer_chips.retain(|c| c.id != chip_id);
+        if self
+            .attachment_preview
+            .as_ref()
+            .and_then(|t| t.removable_composer_chip_id.as_deref())
+            == Some(chip_id)
+        {
+            self.attachment_preview = None;
+        }
+    }
+
+    pub fn open_attachment_preview(
+        &mut self,
+        chip: ContextChip,
+        removable_composer_chip_id: Option<String>,
+    ) {
+        self.attachment_preview = Some(AttachmentPreviewTarget {
+            chip,
+            removable_composer_chip_id,
+        });
+    }
+
+    pub fn close_attachment_preview(&mut self) {
+        self.attachment_preview = None;
     }
 
     pub fn stop_thread(&mut self, thread_id: &str) {
+        self.stop_thread_inner(thread_id, true);
+    }
+
+    /// Cancels an active turn cleanly without emitting a `"Generation paused"` toast
+    /// (used when immediately dispatching a queued message via "Send now").
+    pub fn stop_thread_quietly(&mut self, thread_id: &str) {
+        self.stop_thread_inner(thread_id, false);
+    }
+
+    fn stop_thread_inner(&mut self, thread_id: &str, notify_toast: bool) {
         self.sim_generation += 1;
         if let Some(handle) = self.active_live_turn.take() {
             handle.cancel();
@@ -939,15 +1261,27 @@ impl DesktopStore {
         if let Some(items) = self.timelines.get_mut(thread_id) {
             for item in items {
                 if let TimelineItem::AssistantTurn {
+                    id,
                     is_streaming,
                     thinking,
+                    work_log,
+                    work_log_collapsed,
+                    segments,
+                    duration_ms,
                     ..
                 } = item
                 {
-                    *is_streaming = false;
-                    if let Some(tb) = thinking {
-                        tb.is_active = false;
+                    if *is_streaming
+                        && let Some(mut timing) = self.active_turn_timings.remove(id)
+                    {
+                        if *duration_ms == 0 {
+                            *duration_ms = timing.elapsed_ms();
+                        }
+                        let think_ms = timing.finish_thinking_ms();
+                        collapse_active_thinking(thinking, segments, Some(think_ms));
                     }
+                    *is_streaming = false;
+                    finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
                 }
             }
         }
@@ -956,7 +1290,9 @@ impl DesktopStore {
             let _ = self.db.upsert_thread(t);
         }
         self.refresh_db_stats();
-        self.push_toast(ToastLevel::Info, "Generation paused", None);
+        if notify_toast {
+            self.push_toast(ToastLevel::Info, "Generation paused", None);
+        }
     }
 
     pub fn stop_active_stream(&mut self) {
@@ -1052,8 +1388,18 @@ impl DesktopStore {
     /// Submits composer text; returns `Some((thread_id, turn_id, prompt))` when a
     /// live stream should be started.
     pub fn submit_composer_text(&mut self, raw_text: &str) -> Option<(String, String, String)> {
+        self.submit_composer_text_with_prompt_override(raw_text, None)
+    }
+
+    /// Submits composer text while optionally supplying an expanded prompt for the agent runtime
+    /// (preserving `raw_text` as the clean user message in the timeline and queue).
+    pub fn submit_composer_text_with_prompt_override(
+        &mut self,
+        raw_text: &str,
+        agent_prompt_override: Option<&str>,
+    ) -> Option<(String, String, String)> {
         let text = raw_text.trim();
-        if text.is_empty() {
+        if text.is_empty() && self.composer_chips.is_empty() {
             return None;
         }
         self.prompt_history_cursor = None;
@@ -1118,7 +1464,7 @@ impl DesktopStore {
             }
         }
 
-        if self.prompt_history.last().map(String::as_str) != Some(text) {
+        if !text.is_empty() && self.prompt_history.last().map(String::as_str) != Some(text) {
             self.prompt_history.push(text.to_string());
             if self.prompt_history.len() > 50 {
                 self.prompt_history.remove(0);
@@ -1127,7 +1473,17 @@ impl DesktopStore {
 
         let thread_id = match self.active_thread_id.clone() {
             Some(id) => id,
-            None => self.create_thread(None, Some(text.chars().take(48).collect())),
+            None => {
+                let fallback_title: String = if !text.is_empty() {
+                    text.chars().take(48).collect()
+                } else {
+                    self.composer_chips
+                        .first()
+                        .map(|c| c.label.chars().take(48).collect())
+                        .unwrap_or_else(|| "Attachments".to_string())
+                };
+                self.create_thread(None, Some(fallback_title))
+            }
         };
 
         // If already streaming OR compacting, queue the follow-up message so a new turn cannot
@@ -1136,13 +1492,15 @@ impl DesktopStore {
             self.compaction_in_flight.as_deref() == Some(thread_id.as_str());
         if self.active_thread().is_some_and(|t| t.status.is_active_work()) || compacting_this_thread
         {
+            let queued_chips = std::mem::take(&mut self.composer_chips);
             self.queued_messages
                 .entry(thread_id)
                 .or_default()
                 .push(QueuedMessage {
                     id: Uuid::new_v4().to_string(),
                     text: text.to_string(),
-                    created_at: Utc::now().format("%H:%M").to_string(),
+                    created_at: local_hhmm_now(),
+                    chips: queued_chips,
                 });
             let locale = self.active_locale();
             let toast_msg = if compacting_this_thread {
@@ -1169,6 +1527,14 @@ impl DesktopStore {
             let refs: Vec<String> = chips
                 .iter()
                 .map(|c| match c.kind {
+                    ContextChipKind::Image => {
+                        let clean = c.label.trim_start_matches('@');
+                        if c.detail.is_empty() || c.detail == clean {
+                            format!("Image {clean}")
+                        } else {
+                            format!("Image {clean} ({})", c.detail)
+                        }
+                    }
                     ContextChipKind::Skill => {
                         let name = c.label.trim_start_matches('$');
                         if c.detail.is_empty() {
@@ -1192,7 +1558,8 @@ impl DesktopStore {
                 .collect();
             format!("[Attached context: {}]\n\n", refs.join(", "))
         };
-        let prompt_for_agent = format!("{context_header}{text}");
+        let effective_body = agent_prompt_override.unwrap_or(text);
+        let prompt_for_agent = format!("{context_header}{effective_body}");
         let model_id = self.effective_turn_model_id(&thread_id, self.active_agent_backend);
         let backend = self.active_agent_backend;
         self.set_thread_agent_backend(&thread_id, backend);
@@ -1202,21 +1569,17 @@ impl DesktopStore {
             id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
             text: text.to_string(),
             chips,
-            timestamp: Utc::now().format("%H:%M").to_string(),
+            timestamp: local_hhmm_now(),
         });
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),
             model_id,
             agent_backend: Some(backend),
-            thinking: Some(ThinkingBlock {
-                text: String::new(),
-                duration_ms: 0,
-                expanded: true,
-                is_active: true,
-            }),
+            thinking: None,
             work_log: Vec::new(),
             work_log_collapsed: false,
             markdown: String::new(),
+            segments: Vec::new(),
             is_streaming: true,
             duration_ms: 0,
             tokens_in: 0,
@@ -1224,6 +1587,8 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
+        self.active_turn_timings
+            .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         let _ = self.db.replace_thread_timeline(&thread_id, timeline);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -1264,22 +1629,18 @@ impl DesktopStore {
             turn_count: req.turn_count,
             payload: handoff_prompt.to_owned(),
             status: HandoffStatus::Pending,
-            timestamp: Utc::now().format("%H:%M").to_string(),
+            timestamp: local_hhmm_now(),
             expanded: false,
         });
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),
             model_id,
             agent_backend: Some(req.to_backend),
-            thinking: Some(ThinkingBlock {
-                text: String::new(),
-                duration_ms: 0,
-                expanded: false,
-                is_active: true,
-            }),
+            thinking: None,
             work_log: Vec::new(),
             work_log_collapsed: false,
             markdown: String::new(),
+            segments: Vec::new(),
             is_streaming: true,
             duration_ms: 0,
             tokens_in: 0,
@@ -1287,6 +1648,8 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
+        self.active_turn_timings
+            .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         let _ = self.db.replace_thread_timeline(&thread_id, timeline);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -1317,15 +1680,23 @@ impl DesktopStore {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
-                            thinking: Some(tb),
+                            thinking,
+                            segments,
                             duration_ms,
                             ..
                         } = item
                             && *id == turn_id
                         {
+                            let tb = thinking.get_or_insert_with(|| ThinkingBlock {
+                                text: String::new(),
+                                duration_ms: 0,
+                                expanded: true,
+                                is_active: true,
+                            });
                             tb.text.push_str(&chunk);
                             tb.duration_ms += 450;
                             *duration_ms += 450;
+                            upsert_thinking_segment(segments, tb.text.clone(), tb.duration_ms);
                             break;
                         }
                     }
@@ -1349,14 +1720,17 @@ impl DesktopStore {
                 }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
-                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            work_log,
+                            segments,
+                            ..
+                        } = item
                             && *id == turn_id
                         {
-                            if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry.id) {
-                                *existing = entry;
-                            } else {
-                                work_log.push(entry);
-                            }
+                            collapse_active_thinking(thinking, segments, None);
+                            upsert_work_log_and_segment(work_log, segments, entry);
                             break;
                         }
                     }
@@ -1376,17 +1750,20 @@ impl DesktopStore {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
+                            work_log,
+                            work_log_collapsed,
                             markdown,
+                            segments,
                             tokens_out,
                             duration_ms,
                             ..
                         } = item
                             && *id == turn_id
                         {
-                            if let Some(tb) = thinking {
-                                tb.is_active = false;
-                            }
+                            collapse_active_thinking(thinking, segments, None);
+                            collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
                             markdown.push_str(&chunk);
+                            append_markdown_segment(segments, &chunk);
                             *tokens_out += (chunk.len() / 3).max(4) as u64;
                             *duration_ms += 120;
                             break;
@@ -1400,6 +1777,7 @@ impl DesktopStore {
                 }
                 if let Some(term) = self.terminals.get_mut(self.active_terminal_idx) {
                     term.feed_bytes(&bytes);
+                    self.terminal_output_seq = self.terminal_output_seq.wrapping_add(1);
                 }
             }
             MockStreamDelta::TurnComplete {
@@ -1416,14 +1794,16 @@ impl DesktopStore {
                             id,
                             is_streaming,
                             thinking,
+                            work_log,
+                            work_log_collapsed,
+                            segments,
                             ..
                         } = item
                             && *id == turn_id
                         {
                             *is_streaming = false;
-                            if let Some(tb) = thinking {
-                                tb.is_active = false;
-                            }
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                            self.active_turn_timings.remove(&turn_id);
                             break;
                         }
                     }
@@ -1717,16 +2097,23 @@ impl DesktopStore {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
+                            work_log,
+                            work_log_collapsed,
                             markdown,
+                            segments,
                             tokens_out: turn_tokens,
                             ..
                         } = item
                             && *id == turn_id
                         {
-                            if let Some(tb) = thinking {
-                                tb.is_active = false;
-                            }
+                            let think_ms = self
+                                .active_turn_timings
+                                .get_mut(&turn_id)
+                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                            collapse_active_thinking(thinking, segments, think_ms);
+                            collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
                             markdown.push_str(&chunk);
+                            append_markdown_segment(segments, &chunk);
                             *turn_tokens += tokens_out.max((chunk.len() / 4) as u64);
                             break;
                         }
@@ -1747,14 +2134,21 @@ impl DesktopStore {
                 }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
-                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            work_log,
+                            segments,
+                            ..
+                        } = item
                             && *id == turn_id
                         {
-                            if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry.id) {
-                                *existing = entry;
-                            } else {
-                                work_log.push(entry);
-                            }
+                            let think_ms = self
+                                .active_turn_timings
+                                .get_mut(&turn_id)
+                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                            collapse_active_thinking(thinking, segments, think_ms);
+                            upsert_work_log_and_segment(work_log, segments, entry);
                             break;
                         }
                     }
@@ -1831,19 +2225,28 @@ impl DesktopStore {
                             id,
                             is_streaming,
                             thinking,
+                            work_log,
+                            work_log_collapsed,
+                            segments,
                             tokens_in: t_in,
+                            duration_ms,
                             ..
                         } = item
                             && *id == turn_id
                         {
                             matched_turn = true;
                             *is_streaming = false;
+                            if let Some(mut timing) = self.active_turn_timings.remove(&turn_id) {
+                                if *duration_ms == 0 {
+                                    *duration_ms = timing.elapsed_ms();
+                                }
+                                let think_ms = timing.finish_thinking_ms();
+                                collapse_active_thinking(thinking, segments, Some(think_ms));
+                            }
                             if tokens_in > 0 {
                                 *t_in = tokens_in;
                             }
-                            if let Some(tb) = thinking {
-                                tb.is_active = false;
-                            }
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
                             break;
                         }
                     }
@@ -1902,7 +2305,7 @@ impl DesktopStore {
                         after_messages: kept_messages_count + 1,
                         before_estimated_tokens: None,
                         after_estimated_tokens: Some(active_context_tokens_est),
-                        timestamp: Utc::now().format("%H:%M").to_string(),
+                        timestamp: local_hhmm_now(),
                         expanded: false,
                     };
                     Self::upsert_compaction_card_in_slice(&mut sync.staged_compactions, card);
@@ -1938,7 +2341,7 @@ impl DesktopStore {
                     after_messages: kept_messages_count + 1,
                     before_estimated_tokens: before_est,
                     after_estimated_tokens: Some(active_context_tokens_est),
-                    timestamp: Utc::now().format("%H:%M").to_string(),
+                    timestamp: local_hhmm_now(),
                     expanded: false,
                 };
                 let card_for_retry = card.clone();
@@ -2030,6 +2433,14 @@ impl DesktopStore {
                     self.refresh_db_stats();
                 }
             }
+            HarnessUiDelta::PlanUpdated {
+                thread_id,
+                tasks,
+                milestones,
+            } => {
+                self.apply_runtime_plan_update(&thread_id, tasks, milestones);
+            }
+            HarnessUiDelta::ScheduleUpdated { .. } => {}
             HarnessUiDelta::Disconnected { reason } => {
                 // Clear transient transport / partial initial-sync state, but retain
                 // `pending_compaction_request_id` (outcome is unconfirmed) and
@@ -2050,17 +2461,42 @@ impl DesktopStore {
                 turn_id,
                 delta,
             } => {
+                let timing = self
+                    .active_turn_timings
+                    .entry(turn_id.clone())
+                    .or_insert_with(ActiveTurnTiming::start_now);
+                timing.raw_thinking_buf.push_str(&delta);
+                let cleaned = sanitize_thinking_text(&timing.raw_thinking_buf).to_owned();
+                if cleaned.is_empty() || is_partial_thinking_heartbeat(&cleaned) {
+                    return;
+                }
+                timing.mark_thinking_started();
+                let live_think_ms = timing
+                    .thinking_started_at
+                    .map_or(0, |s| s.elapsed().as_millis() as u64);
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
-                            thinking: Some(tb),
+                            thinking,
+                            work_log,
+                            work_log_collapsed,
+                            segments,
                             ..
                         } = item
                             && *id == turn_id
                         {
-                            tb.text.push_str(&delta);
+                            collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
+                            let tb = thinking.get_or_insert_with(|| ThinkingBlock {
+                                text: String::new(),
+                                duration_ms: 0,
+                                expanded: true,
+                                is_active: true,
+                            });
+                            tb.text = cleaned.clone();
+                            tb.duration_ms = live_think_ms;
                             tb.is_active = true;
+                            upsert_thinking_segment(segments, cleaned, live_think_ms);
                             break;
                         }
                     }
@@ -2076,16 +2512,23 @@ impl DesktopStore {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
+                            work_log,
+                            work_log_collapsed,
                             markdown,
+                            segments,
                             tokens_out,
                             ..
                         } = item
                             && *id == turn_id
                         {
-                            if let Some(tb) = thinking {
-                                tb.is_active = false;
-                            }
+                            let think_ms = self
+                                .active_turn_timings
+                                .get_mut(&turn_id)
+                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                            collapse_active_thinking(thinking, segments, think_ms);
+                            collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
                             markdown.push_str(&chunk);
+                            append_markdown_segment(segments, &chunk);
                             *tokens_out += (chunk.len() / 4).max(1) as u64;
                             break;
                         }
@@ -2106,14 +2549,21 @@ impl DesktopStore {
                 }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
-                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            work_log,
+                            segments,
+                            ..
+                        } = item
                             && *id == turn_id
                         {
-                            if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry.id) {
-                                *existing = entry;
-                            } else {
-                                work_log.push(entry);
-                            }
+                            let think_ms = self
+                                .active_turn_timings
+                                .get_mut(&turn_id)
+                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                            collapse_active_thinking(thinking, segments, think_ms);
+                            upsert_work_log_and_segment(work_log, segments, entry);
                             break;
                         }
                     }
@@ -2134,6 +2584,7 @@ impl DesktopStore {
                 tokens_out,
             } => {
                 self.active_live_turn = None;
+                let mut timing = self.active_turn_timings.remove(&turn_id);
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -2141,7 +2592,10 @@ impl DesktopStore {
                             is_streaming,
                             thinking,
                             work_log,
+                            work_log_collapsed,
                             markdown,
+                            segments,
+                            duration_ms,
                             tokens_in: t_in,
                             tokens_out: t_out,
                             ..
@@ -2149,21 +2603,21 @@ impl DesktopStore {
                             && *id == turn_id
                         {
                             *is_streaming = false;
-                            if let Some(tb) = thinking {
-                                tb.is_active = false;
-                                if tb.text.trim().is_empty() {
-                                    tb.expanded = false;
+                            if let Some(ref mut tm) = timing {
+                                if *duration_ms == 0 {
+                                    *duration_ms = tm.elapsed_ms();
                                 }
+                                let think_ms = tm.finish_thinking_ms();
+                                collapse_active_thinking(thinking, segments, Some(think_ms));
                             }
-                            for entry in work_log.iter_mut() {
-                                if entry.status == ToolStatus::Running {
-                                    entry.status = ToolStatus::Success;
-                                }
-                            }
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
                             if markdown.trim().is_empty()
                                 && let Some(txt) = final_text
                             {
-                                *markdown = txt;
+                                *markdown = txt.clone();
+                                if !segments.is_empty() && !txt.trim().is_empty() {
+                                    append_markdown_segment(segments, &txt);
+                                }
                             }
                             if tokens_in > 0 {
                                 *t_in = tokens_in;
@@ -2226,50 +2680,39 @@ impl DesktopStore {
                 message,
             } => {
                 self.active_live_turn = None;
+                let mut timing = self.active_turn_timings.remove(&turn_id);
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             is_streaming,
                             thinking,
+                            work_log,
+                            work_log_collapsed,
+                            segments,
+                            duration_ms,
                             ..
                         } = item
                             && *id == turn_id
                         {
                             *is_streaming = false;
-                            if let Some(tb) = thinking {
-                                tb.is_active = false;
-                                tb.expanded = false;
+                            if let Some(ref mut tm) = timing {
+                                if *duration_ms == 0 {
+                                    *duration_ms = tm.elapsed_ms();
+                                }
+                                let think_ms = tm.finish_thinking_ms();
+                                collapse_active_thinking(thinking, segments, Some(think_ms));
                             }
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
                             break;
                         }
                     }
-                    let lower_msg = message.to_ascii_lowercase();
-                    let is_auth_err = lower_msg.contains("401")
-                        || lower_msg.contains("api key")
-                        || lower_msg.contains("auth");
-                    let cli_provider_hint = lower_msg.contains("'codex-cli'")
-                        || lower_msg.contains("'claude-code'")
-                        || lower_msg.contains("'antigravity'");
-                    let enriched_detail = if is_auth_err && cli_provider_hint {
-                        format!(
-                            "{message}\n\nTip: To run local Codex / Claude Code / Antigravity without an API key, switch the Agent selector (bottom-right) to that ACP agent — or configure an API key under Resources → Providers."
-                        )
-                    } else {
-                        message.clone()
-                    };
+                    let (error_kind, title, enriched_detail) =
+                        classify_live_turn_error(&message);
                     items.push(TimelineItem::ErrorBanner {
                         id: format!("live-err-{}", &Uuid::new_v4().to_string()[..6]),
-                        error_kind: if is_auth_err {
-                            ErrorKind::AuthExpired
-                        } else {
-                            ErrorKind::SandboxTimeout
-                        },
-                        title: if is_auth_err {
-                            "Provider API Key Required".into()
-                        } else {
-                            "Live Harness Execution Failed".into()
-                        },
+                        error_kind,
+                        title: title.into(),
                         detail: enriched_detail,
                         recoverable: true,
                         dismissed: false,
@@ -2290,20 +2733,51 @@ impl DesktopStore {
                 self.push_toast(ToastLevel::Error, "Live Harness Turn Failed", Some(message));
                 self.refresh_db_stats();
             }
+            LiveTurnEvent::PlanUpdated {
+                thread_id,
+                tasks,
+                milestones,
+                ..
+            } => {
+                self.apply_runtime_plan_update(&thread_id, tasks, milestones);
+            }
+            LiveTurnEvent::ScheduleUpdated { .. } => {}
+        }
+    }
+
+    /// Removes `msg_id` from the active thread's queue and returns it so the caller can restore
+    /// its text & attachments back into the composer or dispatch it immediately.
+    pub fn take_queued_message(&mut self, msg_id: &str) -> Option<QueuedMessage> {
+        let tid = self.active_thread_id.clone()?;
+        let list = self.queued_messages.get_mut(&tid)?;
+        let pos = list.iter().position(|m| m.id == msg_id)?;
+        let item = list.remove(pos);
+        if list.is_empty() {
+            self.queued_messages.remove(&tid);
+        }
+        Some(item)
+    }
+
+    /// Restores queued attachment chips back into `composer_chips` without creating duplicates.
+    pub fn restore_queued_chips(&mut self, chips: Vec<ContextChip>) {
+        for chip in chips {
+            let exists = self
+                .composer_chips
+                .iter()
+                .any(|c| c.kind == chip.kind && c.label == chip.label && c.detail == chip.detail);
+            if !exists {
+                self.composer_chips.push(chip);
+            }
         }
     }
 
     pub fn remove_queued_message(&mut self, msg_id: &str) {
-        if let Some(tid) = self.active_thread_id.clone()
-            && let Some(list) = self.queued_messages.get_mut(&tid)
-        {
-            list.retain(|m| m.id != msg_id);
-        }
+        let _ = self.take_queued_message(msg_id);
     }
 
-    /// Pops the next queued follow-up message for `thread_id` once both compaction and active turn
+    /// Pops the next queued follow-up item for `thread_id` once both compaction and active turn
     /// work are idle.
-    pub fn pop_next_queued_message(&mut self, thread_id: &str) -> Option<String> {
+    pub fn pop_next_queued_item(&mut self, thread_id: &str) -> Option<QueuedMessage> {
         if self.compaction_in_flight.as_deref() == Some(thread_id) {
             return None;
         }
@@ -2323,6 +2797,14 @@ impl DesktopStore {
         if list.is_empty() {
             self.queued_messages.remove(thread_id);
         }
+        Some(next)
+    }
+
+    /// Pops the next queued follow-up message for `thread_id` once both compaction and active turn
+    /// work are idle, restoring any captured attachment chips into `composer_chips` for dispatch.
+    pub fn pop_next_queued_message(&mut self, thread_id: &str) -> Option<String> {
+        let next = self.pop_next_queued_item(thread_id)?;
+        self.restore_queued_chips(next.chips);
         Some(next.text)
     }
 
@@ -2559,7 +3041,7 @@ impl DesktopStore {
                     after_messages: out.after_messages,
                     before_estimated_tokens: Some(out.before_estimated_tokens),
                     after_estimated_tokens: Some(out.after_estimated_tokens),
-                    timestamp: Utc::now().format("%H:%M").to_string(),
+                    timestamp: local_hhmm_now(),
                     expanded: false,
                 };
                 let prev_thread = self.threads.iter().find(|t| t.id == tid).cloned();
@@ -2820,6 +3302,12 @@ impl AppState {
             .find(|(k, _)| k == "QIOQIO_HARNESS_BIN")
             .map(|(_, v)| std::path::PathBuf::from(v.trim()))
             .filter(|p| p.is_file())
+            .or_else(|| {
+                self.store
+                    .resolved_harness_bin_override
+                    .clone()
+                    .filter(|p| p.is_file())
+            })
             .or_else(find_qioqio_harness_bin);
         let Some(harness_bin) = harness_bin else {
             self.store.push_toast(
@@ -2883,5 +3371,89 @@ impl AppState {
             });
         })
         .detach();
+    }
+}
+
+/// Classifies a live harness / ACP turn error into a truthful `ErrorKind`, title, and
+/// actionable detail string instead of labeling arbitrary runtime failures as sandbox timeouts.
+pub(crate) fn classify_live_turn_error(message: &str) -> (ErrorKind, &'static str, String) {
+    let lower = message.to_ascii_lowercase();
+    let is_auth_err = lower.contains("401")
+        || lower.contains("api key")
+        || lower.contains("auth")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden");
+    let cli_provider_hint = lower.contains("'codex-cli'")
+        || lower.contains("'claude-code'")
+        || lower.contains("'antigravity'");
+
+    let (kind, title) = if is_auth_err {
+        (ErrorKind::AuthExpired, "Provider API Key Required")
+    } else if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+    {
+        (ErrorKind::RateLimit429, "Rate Limit Reached")
+    } else if lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens")
+        || lower.contains("token limit")
+    {
+        (ErrorKind::ContextOverflow, "Context Limit Exceeded")
+    } else if lower.contains("sandbox")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline exceeded")
+    {
+        (ErrorKind::SandboxTimeout, "Execution Timed Out")
+    } else {
+        (ErrorKind::ExecutionFailed, "Live Harness Execution Failed")
+    };
+
+    let mut detail = if is_auth_err && cli_provider_hint {
+        format!(
+            "{message}\n\nTip: To run local Codex / Claude Code / Antigravity without an API key, switch the Agent selector (bottom-right) to that ACP agent — or configure an API key under Resources → Providers."
+        )
+    } else {
+        message.to_owned()
+    };
+
+    if lower.contains("err_unknown_builtin_module") {
+        detail.push_str(
+            "\n\nTip: A legacy `node` binary on PATH (for example `~/.local/bin/node` < v22) shadowed your newer Node/nvm runtime. Run `which -a node`, remove or upgrade the stale binary, and retry.",
+        );
+    }
+
+    (kind, title, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_live_turn_error_distinguishes_acp_failure_from_sandbox_timeout() {
+        let msg = "error: invalid state: ACP prompt failed: Internal error (stderr: Error [ERR_UNKNOWN_BUILTIN_MODULE]: No such built-in module: node:sqlite | zcode exited code=1)";
+        let (kind, title, detail) = classify_live_turn_error(msg);
+        assert_eq!(kind, ErrorKind::ExecutionFailed);
+        assert_eq!(title, "Live Harness Execution Failed");
+        assert!(detail.contains("which -a node"), "detail={detail}");
+    }
+
+    #[test]
+    fn classify_live_turn_error_maps_timeout_rate_limit_and_auth() {
+        assert_eq!(
+            classify_live_turn_error("sandbox command timed out after 30s").0,
+            ErrorKind::SandboxTimeout
+        );
+        assert_eq!(
+            classify_live_turn_error("HTTP 429 too many requests").0,
+            ErrorKind::RateLimit429
+        );
+        assert_eq!(
+            classify_live_turn_error("HTTP 401 unauthorized api key").0,
+            ErrorKind::AuthExpired
+        );
     }
 }

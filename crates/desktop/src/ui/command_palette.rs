@@ -2,22 +2,796 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    rgba,
 };
 
-use crate::domain::{PresetId, RightDockTab};
-use crate::i18n::{LanguagePreference, UiText, t, tr};
+use crate::domain::{PresetId, RightDockTab, SessionStatus, Thread, TimelineItem};
+use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::infra::config::DesktopConfig;
-use crate::state::AppState;
+use crate::state::{AppState, DesktopStore, PrimaryMode, SettingsTab};
 use crate::theme::{T3Palette, apply_t3_theme};
+use crate::ui::controls::{
+    ControlSize, FLOATING_BUBBLE_ROW_RADIUS, icon_button, style_floating_bubble,
+};
+use crate::ui::motion::{self, SessionDotKind};
 
-/// Mac T3 Code-inspired Command Palette & Project Sources modal (Image 2):
-/// borderless `← Search...`, rich icon + title + subtitle rows (incl. native
-/// `Local folder` directory picker), and bottom `kbd` navigation footer.
+/// Opens the native OS folder picker and attaches the selected directory as a workspace project.
+pub fn prompt_open_local_folder(app_state: &Entity<AppState>, locale: Locale, cx: &mut App) {
+    let prompt_label = tr(locale, "Select project folder", "选择项目文件夹");
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(prompt_label.into()),
+    });
+    let weak = app_state.downgrade();
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = rx.await
+            && let Some(dir) = paths.first()
+        {
+            let dir = dir.clone();
+            let _ = weak.update(cx, |s, cx| {
+                s.store.add_project_from_path(&dir);
+                s.refresh_live_git_diff(cx);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
+#[derive(Clone)]
+enum QuickSearchAction {
+    NewThread,
+    OpenFolder,
+    NewGitProject(String),
+    CloneGitRepo(String),
+    OpenModels,
+    OpenExtensions,
+    OpenSettings,
+    OpenModulesSettings,
+    EnvSelfCheck,
+    ToggleDiff,
+    ToggleSummaryPanel,
+    FoldSummaryToPill,
+    ManageSchedules,
+    ToggleTerminal,
+    ToggleEventTree,
+    ToggleTheme,
+    SwitchLang(LanguagePreference),
+    OpenWelcome,
+    ToggleDevPanel,
+    SelectThread(String),
+    SelectProject(String),
+    ApplyPreset(PresetId),
+}
+
+#[derive(Clone, Copy)]
+enum QuickSearchSection {
+    Actions,
+    Chats,
+    Projects,
+}
+
+#[derive(Clone)]
+enum RowLeading {
+    Icon(LucideIcon),
+    ThreadStatus {
+        status: SessionStatus,
+        unread: bool,
+    },
+}
+
+#[derive(Clone)]
+struct QuickSearchEntry {
+    id: String,
+    section: QuickSearchSection,
+    leading: RowLeading,
+    title: SharedString,
+    trailing: Option<SharedString>,
+    trailing_is_shortcut: bool,
+    action: QuickSearchAction,
+}
+
+fn looks_like_git_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("git@")
+        || (trimmed.contains('/') && !trimmed.contains(' ') && trimmed.len() >= 3)
+}
+
+fn thread_matches_query(
+    store: &DesktopStore,
+    thread: &Thread,
+    project_name: &str,
+    query: &str,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if thread.title.to_ascii_lowercase().contains(query)
+        || project_name.to_ascii_lowercase().contains(query)
+        || store
+            .thread_agent_backend(&thread.id)
+            .display_name()
+            .to_ascii_lowercase()
+            .contains(query)
+        || thread
+            .workspace_strategy
+            .short_badge()
+            .to_ascii_lowercase()
+            .contains(query)
+    {
+        return true;
+    }
+    store.timelines.get(&thread.id).is_some_and(|items| {
+        items.iter().rev().take(16).any(|item| match item {
+            TimelineItem::UserMessage { text, .. } => text.to_ascii_lowercase().contains(query),
+            TimelineItem::AssistantTurn { markdown, .. } => {
+                markdown.to_ascii_lowercase().contains(query)
+            }
+            _ => false,
+        })
+    })
+}
+
+fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
+    let locale = store.active_locale();
+    let raw_query = store.command_palette_query.trim();
+    let query = raw_query.to_ascii_lowercase();
+    let mod_key = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+
+    let mut entries: Vec<QuickSearchEntry> = Vec::new();
+
+    // 1. Quick Actions — concise default (2 primary items matching ChatGPT/Codex), expanded dynamically on search
+    if !query.is_empty() && looks_like_git_target(raw_query) {
+        entries.push(QuickSearchEntry {
+            id: "src-git-url".to_owned(),
+            section: QuickSearchSection::Actions,
+            leading: RowLeading::Icon(LucideIcon::Link),
+            title: format!(
+                "{}: {raw_query}",
+                tr(locale, "Clone Git repo", "克隆 Git 仓库")
+            )
+            .into(),
+            trailing: None,
+            trailing_is_shortcut: false,
+            action: QuickSearchAction::CloneGitRepo(raw_query.to_owned()),
+        });
+    }
+
+    let mut action_candidates: Vec<(QuickSearchEntry, &'static str, bool)> = vec![
+        (
+            QuickSearchEntry {
+                id: "act-new-thread".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::SquarePen),
+                title: tr(locale, "New thread", "新对话").into(),
+                trailing: Some(format!("{mod_key}N").into()),
+                trailing_is_shortcut: true,
+                action: QuickSearchAction::NewThread,
+            },
+            "new thread chat conversation 新对话 新聊天",
+            true,
+        ),
+        (
+            QuickSearchEntry {
+                id: "src-local".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::FolderOpen),
+                title: tr(locale, "Open folder", "打开文件夹").into(),
+                trailing: Some(format!("{mod_key}O").into()),
+                trailing_is_shortcut: true,
+                action: QuickSearchAction::OpenFolder,
+            },
+            "open folder project add local directory 打开文件夹 添加项目 本地目录",
+            true,
+        ),
+        (
+            QuickSearchEntry {
+                id: "src-new".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::FolderPlus),
+                title: tr(locale, "New Git project", "新建 Git 项目").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::NewGitProject(raw_query.to_owned()),
+            },
+            "new git project init repo 新建项目 初始化仓库",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "src-git-url".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Link),
+                title: tr(locale, "Clone Git URL / GitHub repo", "克隆 Git 仓库").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::CloneGitRepo(raw_query.to_owned()),
+            },
+            "clone git url github repo 克隆仓库",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-models".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Layers),
+                title: t(locale, UiText::SidebarNavProviders).into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenModels,
+            },
+            "models providers api key 模型 供应商",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-extensions".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Blocks),
+                title: t(locale, UiText::SidebarNavAgents).into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenExtensions,
+            },
+            "extensions agents skills mcp acp 扩展 技能",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-settings".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Settings),
+                title: t(locale, UiText::ModeSettings).into(),
+                trailing: Some(format!("{mod_key},").into()),
+                trailing_is_shortcut: true,
+                action: QuickSearchAction::OpenSettings,
+            },
+            "settings preferences config 设置 偏好",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-modules-settings".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Blocks),
+                title: tr(locale, "Hot-Plug Modules (M01–M13)", "热插拔模块配置 (M01–M13)").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenModulesSettings,
+            },
+            "modules plugins hot-plug m01 m13 模块 插件 热插拔 开关",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-diff".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Diff),
+                title: tr(locale, "Toggle diff panel", "切换代码差异面板").into(),
+                trailing: Some(format!("{mod_key}D").into()),
+                trailing_is_shortcut: true,
+                action: QuickSearchAction::ToggleDiff,
+            },
+            "diff git changes review 差异 变更",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-summary-toggle".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::ListTodo),
+                title: tr(locale, "Toggle summary panel", "显示 / 隐藏摘要面板").into(),
+                trailing: Some(format!("{mod_key}⇧S").into()),
+                trailing_is_shortcut: true,
+                action: QuickSearchAction::ToggleSummaryPanel,
+            },
+            "summary panel diff task milestone 摘要 面板 任务 里程碑",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-summary-pill".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::ChevronsDownUp),
+                title: tr(locale, "Collapse summary to pill", "折叠摘要面板为胶囊").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::FoldSummaryToPill,
+            },
+            "summary pill collapse capsule 摘要 胶囊 折叠",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-schedules".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::CalendarClock),
+                title: tr(locale, "Manage schedules", "管理定时计划 (Schedule)").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::ManageSchedules,
+            },
+            "schedule cron timer interval automation 定时 计划 任务 排程",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-term".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Terminal),
+                title: tr(locale, "Toggle terminal", "切换终端").into(),
+                trailing: Some(format!("{mod_key}J").into()),
+                trailing_is_shortcut: true,
+                action: QuickSearchAction::ToggleTerminal,
+            },
+            "terminal shell pty 终端",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-tree".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::GitBranch),
+                title: tr(locale, "Toggle event tree", "切换事件树").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::ToggleEventTree,
+            },
+            "event tree blackboard rewind 事件树 黑板",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-env-check".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Activity),
+                title: tr(locale, "Environment self-check", "环境自检与修复").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::EnvSelfCheck,
+            },
+            "environment doctor check repair 环境 自检 修复",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-theme".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Sun),
+                title: tr(locale, "Switch light / dark theme", "切换浅色 / 深色主题").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::ToggleTheme,
+            },
+            "theme light dark cream midnight 主题 浅色 深色",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-lang-zh".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Globe),
+                title: t(locale, UiText::PaletteSwitchLangZh).into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::SwitchLang(LanguagePreference::ZhCn),
+            },
+            "chinese zh 中文 语言",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-lang-en".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Globe),
+                title: t(locale, UiText::PaletteSwitchLangEn).into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::SwitchLang(LanguagePreference::EnUs),
+            },
+            "english en 英文 语言",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-welcome".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Sparkles),
+                title: tr(locale, "Welcome & setup", "欢迎页与初始配置").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenWelcome,
+            },
+            "welcome onboarding setup 欢迎 引导",
+            false,
+        ),
+    ];
+
+    if DesktopConfig::dev_mock_enabled() || store.is_dev_mode() {
+        action_candidates.push((
+            QuickSearchEntry {
+                id: "act-dev".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Bug),
+                title: tr(locale, "Toggle developer panel", "切换开发者面板").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::ToggleDevPanel,
+            },
+            "dev developer debug panel mock 开发者 调试",
+            false,
+        ));
+    }
+
+    for (entry, keywords, show_by_default) in action_candidates {
+        if query.is_empty() {
+            if show_by_default {
+                entries.push(entry);
+            }
+        } else {
+            let duplicate_clone =
+                entry.id == "src-git-url" && entries.iter().any(|e| e.id == "src-git-url");
+            if !duplicate_clone
+                && (entry.title.to_ascii_lowercase().contains(&query)
+                    || keywords.to_ascii_lowercase().contains(&query))
+            {
+                entries.push(entry);
+            }
+        }
+    }
+
+    // 2. Chats / Threads — sorted by recent activity, showing project name on the right (Figure 1).
+    // Empty query lists active (non-archived) chats; typing a query also surfaces archived chats.
+    let mut matching_threads: Vec<(&Thread, String)> = store
+        .threads
+        .iter()
+        .filter(|thread| !thread.archived || !query.is_empty())
+        .filter_map(|thread| {
+            let proj_name = store
+                .projects
+                .iter()
+                .find(|p| p.id == thread.project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            thread_matches_query(store, thread, &proj_name, &query).then_some((thread, proj_name))
+        })
+        .collect();
+    matching_threads.sort_by(|(a, _), (b, _)| {
+        a.archived
+            .cmp(&b.archived)
+            .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+    });
+
+    for (thread, proj_name) in matching_threads.into_iter().take(30) {
+        let trailing = if thread.archived {
+            let tag = tr(locale, "Archived", "已归档");
+            if proj_name.is_empty() {
+                Some(tag.into())
+            } else {
+                Some(format!("{tag} · {proj_name}").into())
+            }
+        } else {
+            (!proj_name.is_empty()).then(|| proj_name.into())
+        };
+        entries.push(QuickSearchEntry {
+            id: format!("cp-th-{}", thread.id),
+            section: QuickSearchSection::Chats,
+            leading: RowLeading::ThreadStatus {
+                status: thread.status,
+                unread: thread.unread,
+            },
+            title: thread.title.clone().into(),
+            trailing,
+            trailing_is_shortcut: false,
+            action: QuickSearchAction::SelectThread(thread.id.clone()),
+        });
+    }
+
+    // 3. Matching Projects (shown when typing a query)
+    if !query.is_empty() {
+        for proj in &store.projects {
+            if proj.name.to_ascii_lowercase().contains(&query)
+                || proj.root_path.to_ascii_lowercase().contains(&query)
+            {
+                let count = store
+                    .threads
+                    .iter()
+                    .filter(|t| t.project_id == proj.id)
+                    .count();
+                entries.push(QuickSearchEntry {
+                    id: format!("cp-proj-{}", proj.id),
+                    section: QuickSearchSection::Projects,
+                    leading: RowLeading::Icon(LucideIcon::Folder),
+                    title: proj.name.clone().into(),
+                    trailing: Some(
+                        match locale {
+                            Locale::EnUs => format!("{count} chats"),
+                            Locale::ZhCn => format!("{count} 条对话"),
+                        }
+                        .into(),
+                    ),
+                    trailing_is_shortcut: false,
+                    action: QuickSearchAction::SelectProject(proj.id.clone()),
+                });
+            }
+        }
+
+        if DesktopConfig::dev_mock_enabled() {
+            for preset in PresetId::ALL {
+                if preset.title().to_ascii_lowercase().contains(&query)
+                    || preset
+                        .title_for(locale)
+                        .to_ascii_lowercase()
+                        .contains(&query)
+                {
+                    entries.push(QuickSearchEntry {
+                        id: format!("cp-pre-{preset:?}"),
+                        section: QuickSearchSection::Actions,
+                        leading: RowLeading::Icon(LucideIcon::SlidersHorizontal),
+                        title: preset.title_for(locale).into(),
+                        trailing: Some(tr(locale, "Preset", "预设").into()),
+                        trailing_is_shortcut: false,
+                        action: QuickSearchAction::ApplyPreset(preset),
+                    });
+                }
+            }
+        }
+    }
+
+    entries
+}
+
+fn execute_quick_search_action(
+    app_state: &Entity<AppState>,
+    action: QuickSearchAction,
+    cx: &mut App,
+) {
+    match action {
+        QuickSearchAction::NewThread => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                let scope_proj = s.store.sidebar_project_filter.clone();
+                s.store.create_thread(scope_proj, None);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenFolder => {
+            let locale = app_state.read(cx).store.active_locale();
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                cx.notify();
+            });
+            prompt_open_local_folder(app_state, locale, cx);
+        }
+        QuickSearchAction::NewGitProject(name) => {
+            app_state.update(cx, |s, cx| {
+                s.store.create_new_git_project(&name);
+                s.store.close_quick_search();
+                s.refresh_live_git_diff(cx);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::CloneGitRepo(raw) => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.clone_git_repo_live(raw, cx);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenModels => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.navigate_to_mode(PrimaryMode::Resources, 0.0, false);
+                s.scan_local_credentials(cx);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenExtensions => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store
+                    .navigate_to_mode(PrimaryMode::Integrations, 0.0, false);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenSettings => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.navigate_to_mode(PrimaryMode::Settings, 0.0, false);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenModulesSettings => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.settings_tab = SettingsTab::Modules;
+                s.store.navigate_to_mode(PrimaryMode::Settings, 0.0, false);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::EnvSelfCheck => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Settings;
+                s.store.settings_tab = SettingsTab::Environment;
+                s.refresh_env_self_check(cx);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleDiff => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.toggle_right_dock(RightDockTab::Diff);
+                if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::Diff {
+                    s.refresh_live_git_diff(cx);
+                }
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleSummaryPanel => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.toggle_summary_panel_visibility();
+                cx.notify();
+            });
+        }
+        QuickSearchAction::FoldSummaryToPill => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.toggle_summary_pill();
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ManageSchedules => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.open_schedule_modal(None);
+                s.refresh_schedules_from_daemon(cx);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleTerminal => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.terminal_open = !s.store.terminal_open;
+                if s.store.terminal_open {
+                    s.ensure_active_terminal_pty(cx);
+                }
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleEventTree => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.toggle_right_dock(RightDockTab::SessionTree);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleTheme => {
+            let next = app_state.update(cx, |s, cx| {
+                s.store.toggle_theme();
+                s.store.close_quick_search();
+                let m = s.store.config.theme_mode;
+                cx.notify();
+                m
+            });
+            apply_t3_theme(next, cx);
+        }
+        QuickSearchAction::SwitchLang(pref) => {
+            app_state.update(cx, |s, cx| {
+                s.store.set_language(pref);
+                s.store.close_quick_search();
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenWelcome => {
+            app_state.update(cx, |s, cx| {
+                s.store.onboarding_open = true;
+                s.store.close_quick_search();
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleDevPanel => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.toggle_right_dock(RightDockTab::DevPanel);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::SelectThread(tid) => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                if let Some((proj_id, is_archived)) = s
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map(|t| (t.project_id.clone(), t.archived))
+                {
+                    if let Some(ref active_filter) = s.store.sidebar_project_filter
+                        && active_filter != &proj_id
+                    {
+                        s.store.sidebar_project_filter = None;
+                    }
+                    if is_archived {
+                        s.store.archived_group_open = true;
+                    } else if let Some(p) = s.store.projects.iter_mut().find(|p| p.id == proj_id) {
+                        p.collapsed = false;
+                    }
+                }
+                s.store.select_thread(&tid);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::SelectProject(pid) => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.sidebar_project_filter = Some(pid);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ApplyPreset(preset) => {
+            app_state.update(cx, |s, cx| {
+                s.store.apply_preset(preset);
+                s.store.close_quick_search();
+                cx.notify();
+            });
+        }
+    }
+}
+
+/// Moves the keyboard selection inside the open Quick Search modal by `delta` (`-1` or `+1`).
+pub fn move_quick_search_selection(app_state: &Entity<AppState>, delta: isize, cx: &mut App) {
+    let count = build_quick_search_entries(&app_state.read(cx).store).len();
+    if count == 0 {
+        return;
+    }
+    app_state.update(cx, |s, cx| {
+        let cur = s.store.command_palette_selected.min(count - 1) as isize;
+        let next = (cur + delta).rem_euclid(count as isize) as usize;
+        s.store.command_palette_selected = next;
+        cx.notify();
+    });
+}
+
+/// Activates the currently keyboard-highlighted Quick Search row (`Enter`).
+pub fn activate_selected_quick_search_item(app_state: &Entity<AppState>, cx: &mut App) -> bool {
+    let entries = build_quick_search_entries(&app_state.read(cx).store);
+    if entries.is_empty() {
+        return false;
+    }
+    let idx = app_state
+        .read(cx)
+        .store
+        .command_palette_selected
+        .min(entries.len() - 1);
+    let action = entries[idx].action.clone();
+    execute_quick_search_action(app_state, action, cx);
+    true
+}
+
+/// ChatGPT / Codex-style centered Quick Search & Command Palette (`Ctrl+K` / `⌘K` / Sidebar `🔍`).
 pub fn render_command_palette(
     app_state: &Entity<AppState>,
     palette_input: &Entity<InputState>,
@@ -26,547 +800,284 @@ pub fn render_command_palette(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
-    let query = store.command_palette_query.trim().to_ascii_lowercase();
-    let threads = store.threads.clone();
+    let locale = store.active_locale();
+    let entries = build_quick_search_entries(store);
+    let selected_idx = if entries.is_empty() {
+        0
+    } else {
+        store.command_palette_selected.min(entries.len() - 1)
+    };
 
     let st_close_bg = app_state.clone();
-    let st_back = app_state.clone();
-    let st_new_proj = app_state.clone();
-    let st_local_dir = app_state.clone();
-    let st_git_url = app_state.clone();
-    let st_welcome = app_state.clone();
-    let st_env = app_state.clone();
-    let st_diff = app_state.clone();
-    let st_tree = app_state.clone();
-    let st_compare = app_state.clone();
-    let st_term = app_state.clone();
-    let st_dev = app_state.clone();
-    let st_lang_zh = app_state.clone();
-    let st_lang_en = app_state.clone();
-    let locale = store.active_locale();
-    let st_theme = app_state.clone();
+    let st_close_btn = app_state.clone();
+
+    let mut action_rows: Vec<AnyElement> = Vec::new();
+    let mut chat_rows: Vec<AnyElement> = Vec::new();
+    let mut project_rows: Vec<AnyElement> = Vec::new();
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let is_selected = idx == selected_idx;
+        let section = entry.section;
+        let row = render_quick_search_row(app_state, entry, idx, is_selected, palette);
+        match section {
+            QuickSearchSection::Actions => action_rows.push(row),
+            QuickSearchSection::Chats => chat_rows.push(row),
+            QuickSearchSection::Projects => project_rows.push(row),
+        }
+    }
+
+    let is_empty = action_rows.is_empty() && chat_rows.is_empty() && project_rows.is_empty();
 
     div()
         .id("cmd-palette-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000072))
+        .bg(if palette.is_dark {
+            rgba(0x0000_0070)
+        } else {
+            rgba(0x0000_0038)
+        })
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(88.0))
+        .pt(px(92.0))
         .on_click(move |_, _, cx| {
             st_close_bg.update(cx, |s, cx| {
-                s.store.command_palette_open = false;
+                s.store.close_quick_search();
                 cx.notify();
             });
         })
-        .child(crate::ui::motion::animate_modal_card(
-            v_flex()
-                .id("cmd-palette-card")
-                .w(px(560.0))
-                .max_h(px(560.0))
-                .rounded_2xl()
-                .bg(palette.bg_surface_elevated)
-                .border_1()
-                .border_color(palette.border)
-                .overflow_hidden()
-                .on_click(|_, _, _| {})
-                // Borderless `← Search...` header (Image 2)
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(palette.border_subtle)
-                        .child(
-                            div()
-                                .id("cmd-pal-back")
-                                .cursor_pointer()
+        .child(motion::animate_modal_card(
+            style_floating_bubble(
+                v_flex()
+                    .id("cmd-palette-card")
+                    .w(px(560.0))
+                    .max_h(px(500.0))
+                    .overflow_hidden()
+                    .on_click(|_, _, _| {})
+                    // Top borderless search input bar (ChatGPT / Codex style)
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        crate::ui::context_menu::with_input_edit_context_menu(
+                                            Input::new(palette_input)
+                                                .appearance(false)
+                                                .bordered(false),
+                                            palette_input,
+                                            app_state,
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                icon_button(
+                                    "cmd-pal-back",
+                                    LucideIcon::X,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .tooltip(tr(locale, "Close (Esc)", "关闭 (Esc)"))
                                 .on_click(move |_, _, cx| {
-                                    st_back.update(cx, |s, cx| {
-                                        s.store.command_palette_open = false;
+                                    st_close_btn.update(cx, |s, cx| {
+                                        s.store.close_quick_search();
                                         cx.notify();
                                     });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::ArrowLeft)
-                                        .size(palette.icon(14.0))
-                                        .text_color(palette.text_muted),
-                                )
-                                .test_support(),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(palette_input).small().appearance(false)),
-                        ),
-                )
-                // Scrollable Body
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .p_2p5()
-                        .gap_3()
-                        .overflow_y_scrollbar()
-                        .id("cmd-pal-scroll")
-                        // Project Sources (Image 2)
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .px_2p5()
-                                        .py_1()
-                                        .text_size(palette.fs(11.0))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_muted)
-                                        .child(tr(locale, "Sources", "项目来源")),
-                                )
-                                .child(rich_row(
-                                    "src-new",
-                                    LucideIcon::FolderPlus,
-                                    tr(locale, "New Git project", "新建 Git 项目"),
-                                    tr(
-                                        locale,
-                                        "Type a project name above and click to run `git init` in ~/qioqio-projects/",
-                                        "在上方输入项目名称并点击，于 ~/qioqio-projects/ 初始化 Git 仓库",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_new_proj.update(cx, |s, cx| {
-                                            let name = s.store.command_palette_query.clone();
-                                            s.store.create_new_git_project(&name);
-                                            s.store.command_palette_open = false;
-                                            s.refresh_live_git_diff(cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "src-local",
-                                    LucideIcon::Folder,
-                                    tr(locale, "Local folder", "本地文件夹"),
-                                    tr(locale, "Browse a folder on disk", "浏览磁盘上的文件夹"),
-                                    palette,
-                                    move |cx| {
-                                        let prompt_label =
-                                            tr(locale, "Select project folder", "选择项目文件夹");
-                                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                                            files: false,
-                                            directories: true,
-                                            multiple: false,
-                                            prompt: Some(prompt_label.into()),
-                                        });
-                                        let weak = st_local_dir.downgrade();
-                                        st_local_dir.update(cx, |s, cx| {
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                        cx.spawn(async move |cx| {
-                                            if let Ok(Ok(Some(paths))) = rx.await
-                                                && let Some(dir) = paths.first()
-                                            {
-                                                let dir = dir.clone();
-                                                let _ = weak.update(cx, |s, cx| {
-                                                    s.store.add_project_from_path(&dir);
-                                                    s.refresh_live_git_diff(cx);
-                                                    cx.notify();
-                                                });
-                                            }
-                                        })
-                                        .detach();
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "src-git-url",
-                                    LucideIcon::Link,
-                                    tr(locale, "Clone Git URL / GitHub Repo", "克隆 Git URL / GitHub 仓库"),
-                                    tr(
-                                        locale,
-                                        "Type https://..., git@..., or owner/repo above and click to clone",
-                                        "在上方输入 https://...、git@... 或 owner/repo 后点击克隆",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_git_url.update(cx, |s, cx| {
-                                            let raw = s.store.command_palette_query.clone();
-                                            s.store.command_palette_open = false;
-                                            s.clone_git_repo_live(raw, cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                )),
-                        )
-                        // Quick Actions
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .px_2p5()
-                                        .py_1()
-                                        .text_size(palette.fs(11.0))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_muted)
-                                        .child(tr(locale, "Actions", "快捷操作")),
-                                )
-                                .child(rich_row(
-                                    "act-env-check",
-                                    LucideIcon::Activity,
-                                    tr(locale, "Environment Self-Check & Repair", "环境自检与修复"),
-                                    tr(
-                                        locale,
-                                        "Audit runtime binaries, API keys, ACP agents & CLI tools with one-click fix",
-                                        "检查运行时依赖、API 密钥、ACP Agent 与 CLI 工具并一键修复",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_env.update(cx, |s, cx| {
-                                            s.store.primary_mode = crate::state::PrimaryMode::Settings;
-                                            s.store.settings_tab = crate::state::SettingsTab::Environment;
-                                            s.store.command_palette_open = false;
-                                            s.refresh_env_self_check(cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-welcome",
-                                    LucideIcon::Sparkles,
-                                    tr(locale, "Open Welcome & Agent Setup", "打开欢迎页与 Agent 配置"),
-                                    tr(
-                                        locale,
-                                        "Configure Claude, Codex, ACP Registry & project import",
-                                        "配置 Claude、Codex、ACP Registry 与项目导入",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_welcome.update(cx, |s, cx| {
-                                            s.store.onboarding_open = true;
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-diff",
-                                    LucideIcon::Diff,
-                                    tr(locale, "Toggle Diff Review Panel", "切换 Diff 变更审查面板"),
-                                    tr(
-                                        locale,
-                                        "Inspect Tree-sitter highlighted unified/split hunks",
-                                        "查看带 Tree-sitter 高亮的统一或分栏代码差异",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_diff.update(cx, |s, cx| {
-                                            s.store.toggle_right_dock(RightDockTab::Diff);
-                                            if s.store.right_dock_open
-                                                && s.store.right_dock_tab == RightDockTab::Diff
-                                            {
-                                                s.refresh_live_git_diff(cx);
-                                            }
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-tree",
-                                    LucideIcon::GitBranch,
-                                    tr(locale, "Toggle Event Tree & Blackboard", "切换事件树与共享黑板"),
-                                    tr(
-                                        locale,
-                                        "Inspect thread events.jsonl with Rewind and shared BlackboardStore entries",
-                                        "查看线程 events.jsonl（支持回退）以及 BlackboardStore 共享条目",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_tree.update(cx, |s, cx| {
-                                            s.store.toggle_right_dock(RightDockTab::SessionTree);
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-compare",
-                                    LucideIcon::GitPullRequest,
-                                    tr(locale, "Compare 2 Agents in Parallel Worktrees", "双 Agent 并行 Worktree 对比"),
-                                    tr(
-                                        locale,
-                                        "Type a task prompt above and click to dispatch 2 isolated worktree threads",
-                                        "在上方输入任务提示词并点击，派发 2 个隔离 Worktree 线程并行执行",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_compare.update(cx, |s, cx| {
-                                            let prompt = s.store.command_palette_query.clone();
-                                            s.store.command_palette_open = false;
-                                            s.spawn_parallel_worktree_compare(prompt, cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-term",
-                                    LucideIcon::Terminal,
-                                    tr(locale, "Toggle Terminal Drawer", "切换终端抽屉"),
-                                    tr(
-                                        locale,
-                                        "Open integrated Alacritty VT100 terminal",
-                                        "打开内置 Alacritty VT100 终端",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_term.update(cx, |s, cx| {
-                                            s.store.terminal_open = !s.store.terminal_open;
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-dev",
-                                    LucideIcon::Bug,
-                                    tr(locale, "Toggle Developer Panel", "切换开发者面板"),
-                                    tr(
-                                        locale,
-                                        "Inspect SQLite/TOML/Tracing, Gateway endpoints & live qioqiod",
-                                        "检查 SQLite/TOML/Tracing、网关端点与实时 qioqiod 状态",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        st_dev.update(cx, |s, cx| {
-                                            s.store.toggle_right_dock(RightDockTab::DevPanel);
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-lang-zh",
-                                    LucideIcon::Globe,
-                                    t(locale, UiText::PaletteSwitchLangZh),
-                                    "实时切换界面至简体中文（自动写入 desktop.toml）",
-                                    palette,
-                                    move |cx| {
-                                        st_lang_zh.update(cx, |s, cx| {
-                                            s.store.set_language(LanguagePreference::ZhCn);
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-lang-en",
-                                    LucideIcon::Globe,
-                                    t(locale, UiText::PaletteSwitchLangEn),
-                                    "Switch interface immediately to English (saved to desktop.toml)",
-                                    palette,
-                                    move |cx| {
-                                        st_lang_en.update(cx, |s, cx| {
-                                            s.store.set_language(LanguagePreference::EnUs);
-                                            s.store.command_palette_open = false;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(rich_row(
-                                    "act-theme",
-                                    LucideIcon::Sun,
-                                    tr(locale, "Switch Light / Dark Theme", "切换浅色 / 深色主题"),
-                                    tr(
-                                        locale,
-                                        "Toggle between Cream / Light and Midnight / Night themes",
-                                        "在 Cream / 浅色 与 Midnight / 深色 主题间切换",
-                                    ),
-                                    palette,
-                                    move |cx| {
-                                        let next = st_theme.update(cx, |s, cx| {
-                                            s.store.toggle_theme();
-                                            s.store.command_palette_open = false;
-                                            let m = s.store.config.theme_mode;
-                                            cx.notify();
-                                            m
-                                        });
-                                        apply_t3_theme(next, cx);
-                                    },
-                                )),
-                        )
-                        // Matching Threads & Presets
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .px_2p5()
-                                        .py_1()
-                                        .text_size(palette.fs(11.0))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_muted)
-                                        .child(if DesktopConfig::dev_mock_enabled() {
-                                            tr(locale, "Threads & Dev Presets", "对话与开发预设")
-                                        } else {
-                                            tr(locale, "Threads", "对话列表")
-                                        }),
-                                )
-                                .children(
-                                    threads
-                                        .into_iter()
-                                        .filter(|t| {
-                                            query.is_empty()
-                                                || t.title.to_ascii_lowercase().contains(&query)
-                                        })
-                                        .take(4)
-                                        .map(|t| {
-                                            let tid = t.id.clone();
-                                            let st = app_state.clone();
-                                            rich_row(
-                                                &format!("cp-th-{}", t.id),
-                                                LucideIcon::MessageSquare,
-                                                &t.title,
-                                                &format!(
-                                                    "{} · {}",
-                                                    t.status.label_for(locale),
-                                                    t.workspace_strategy.short_badge_for(locale)
-                                                ),
-                                                palette,
-                                                move |cx| {
-                                                    let id = tid.clone();
-                                                    st.update(cx, |s, cx| {
-                                                        s.store.select_thread(&id);
-                                                        s.store.command_palette_open = false;
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            )
-                                        }),
-                                )
-                                .when(DesktopConfig::dev_mock_enabled(), |col| {
-                                    col.children(
-                                        PresetId::ALL
-                                            .into_iter()
-                                            .filter(|p| {
-                                                query.is_empty()
-                                                    || p.title().to_ascii_lowercase().contains(&query)
-                                                    || p.title_for(locale)
-                                                        .to_ascii_lowercase()
-                                                        .contains(&query)
-                                            })
-                                            .take(5)
-                                            .map(|preset| {
-                                                let st = app_state.clone();
-                                                rich_row(
-                                                    &format!("cp-pre-{preset:?}"),
-                                                    LucideIcon::SlidersHorizontal,
-                                                    preset.title_for(locale),
-                                                    preset.description_for(locale),
-                                                    palette,
-                                                    move |cx| {
-                                                        st.update(cx, |s, cx| {
-                                                            s.store.apply_preset(preset);
-                                                            s.store.command_palette_open = false;
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                )
-                                            }),
-                                    )
                                 }),
-                        ),
-                )
-                // Signature T3 Code bottom keyboard hints footer (Image 2)
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_2p5()
-                        .gap_3()
-                        .items_center()
-                        .border_t_1()
-                        .border_color(palette.border_subtle)
-                        .bg(palette.bg_surface)
-                        .child(kbd_hint("↑↓", tr(locale, "Navigate", "移动"), palette))
-                        .child(kbd_hint("Enter", tr(locale, "Select", "选择"), palette))
-                        .child(kbd_hint("Esc", tr(locale, "Close", "关闭"), palette)),
-                )
-                .test_support(),
+                            ),
+                    )
+                    // Scrollable unified results list
+                    .child(
+                        v_flex()
+                            .id("cmd-pal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .p_2()
+                            .gap_2()
+                            .overflow_y_scrollbar()
+                            .when(is_empty, |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .py_10()
+                                        .text_center()
+                                        .text_size(palette.fonts.sm)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "No matching chats or actions",
+                                            "未找到匹配的对话或操作",
+                                        )),
+                                )
+                            })
+                            .when(!action_rows.is_empty(), |col| {
+                                col.child(render_section(
+                                    tr(locale, "Quick actions", "快捷操作"),
+                                    action_rows,
+                                    palette,
+                                ))
+                            })
+                            .when(!chat_rows.is_empty(), |col| {
+                                col.child(render_section(
+                                    tr(locale, "Chats", "对话"),
+                                    chat_rows,
+                                    palette,
+                                ))
+                            })
+                            .when(!project_rows.is_empty(), |col| {
+                                col.child(render_section(
+                                    tr(locale, "Projects", "项目"),
+                                    project_rows,
+                                    palette,
+                                ))
+                            }),
+                    )
+                    .test_support(),
+                palette,
+            )
+            .rounded(px(14.0)),
             "anim-cmd-palette-card",
         ))
 }
 
-fn rich_row<F: Fn(&mut App) + 'static>(
-    id: &str,
-    icon: LucideIcon,
+fn render_section(
     title: &str,
-    subtitle: &str,
+    rows: Vec<AnyElement>,
     palette: &T3Palette,
-    on_select: F,
-) -> impl IntoElement + use<F> {
-    h_flex()
-        .id(ElementId::Name(id.to_string().into()))
-        .cursor_pointer()
-        .px_2p5()
-        .py_2()
-        .rounded_lg()
-        .items_center()
-        .gap_3()
-        .hover(|s| s.bg(palette.bg_row_hover))
-        .on_click(move |_, _, cx| on_select(cx))
+) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .gap(px(2.0))
         .child(
             div()
-                .flex_shrink_0()
-                .child(Icon::new(icon).size(palette.icon(16.0)).text_color(palette.text_muted)),
+                .px_2p5()
+                .py_1()
+                .text_size(palette.fonts.micro)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.text_muted)
+                .child(title.to_owned()),
         )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(palette.fs(13.0))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .truncate()
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(palette.fs(11.5))
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(subtitle.to_string()),
-                ),
-        )
+        .children(rows)
 }
 
-fn kbd_hint(key: &str, label: &str, palette: &T3Palette) -> gpui_kit::Div {
+fn render_quick_search_row(
+    app_state: &Entity<AppState>,
+    entry: QuickSearchEntry,
+    idx: usize,
+    selected: bool,
+    palette: &T3Palette,
+) -> AnyElement {
+    let st_click = app_state.clone();
+    let st_hover = app_state.clone();
+    let action = entry.action;
+
+    let leading_el: AnyElement = match entry.leading {
+        RowLeading::Icon(icon) => Icon::new(icon)
+            .size(palette.icon(15.0))
+            .text_color(if selected {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            })
+            .into_any_element(),
+        RowLeading::ThreadStatus { status, unread } => {
+            if let (Some(kind), Some(color)) = (
+                SessionDotKind::from_status(status),
+                palette.session_dot_color(status),
+            ) {
+                motion::render_session_status_dot(kind, color).into_any_element()
+            } else if unread {
+                div()
+                    .size(px(7.0))
+                    .rounded_full()
+                    .bg(palette.accent)
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(11.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.text_muted.opacity(0.6))
+                    .into_any_element()
+            }
+        }
+    };
+
     h_flex()
+        .id(ElementId::Name(entry.id.into()))
+        .cursor_pointer()
+        .w_full()
+        .min_w_0()
+        .h(px(36.0))
+        .px_2p5()
+        .gap_2p5()
         .items_center()
-        .gap_1()
+        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+        .bg(if selected {
+            palette.bg_row_hover
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(|s| s.bg(palette.bg_row_hover))
+        .on_hover(move |hovered, _, cx| {
+            if *hovered && st_hover.read(cx).store.command_palette_selected != idx {
+                st_hover.update(cx, |s, cx| {
+                    s.store.command_palette_selected = idx;
+                    cx.notify();
+                });
+            }
+        })
+        .on_click(move |_, _, cx| {
+            execute_quick_search_action(&st_click, action.clone(), cx);
+        })
         .child(
             div()
-                .px_1p5()
-                .py(px(1.0))
-                .rounded_sm()
-                .bg(palette.bg_surface_elevated)
-                .border_1()
-                .border_color(palette.border)
-                .text_size(palette.fs(10.0))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(palette.text_secondary)
-                .child(key.to_string()),
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(leading_el),
         )
         .child(
             div()
-                .text_size(palette.fs(11.0))
-                .text_color(palette.text_muted)
-                .child(label.to_string()),
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(palette.fonts.sm)
+                .font_weight(if selected {
+                    gpui_kit::FontWeight::MEDIUM
+                } else {
+                    gpui_kit::FontWeight::NORMAL
+                })
+                .text_color(palette.text_primary)
+                .child(entry.title),
         )
+        .when_some(entry.trailing, |row, meta| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(150.0))
+                    .truncate()
+                    .text_size(if entry.trailing_is_shortcut {
+                        palette.fonts.micro
+                    } else {
+                        palette.fonts.xs
+                    })
+                    .text_color(palette.text_muted)
+                    .child(meta),
+            )
+        })
+        .test_support()
+        .into_any_element()
 }

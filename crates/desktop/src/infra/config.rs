@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5,7 +6,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    DiffViewMode, PresetId, ReasoningEffort, ThemePreference, UiDensity, WorkMode,
+    DiffViewMode, PresetId, ReasoningEffort, SidebarOrganizeMode, SidebarSortOrder,
+    SummaryPanelMode, SummarySectionVisibility, ThemePreference, UiDensity, WorkMode,
 };
 use crate::i18n::LanguagePreference;
 use crate::infra::http_client::GatewayEndpointConfig;
@@ -30,7 +32,7 @@ pub const CODE_FONT_SIZE_PRESETS: &[(&str, f32)] = &[
     ("15", 15.0),
     ("16", 16.0),
 ];
-pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 5;
+pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 8;
 
 /// Controls what happens when the user closes the main Desktop window.
 /// Closing the UI window NEVER terminates `qioqiod`.
@@ -74,6 +76,10 @@ pub struct DesktopConfig {
     pub code_theme: CodeThemePreference,
     pub accent_hex: String,
     pub density: UiDensity,
+    #[serde(default)]
+    pub sidebar_organize_mode: SidebarOrganizeMode,
+    #[serde(default)]
+    pub sidebar_sort_order: SidebarSortOrder,
     pub font_size_ui: f32,
     #[serde(default)]
     pub ui_typography: UiTypographySettings,
@@ -90,10 +96,17 @@ pub struct DesktopConfig {
     pub default_reasoning_effort: ReasoningEffort,
     pub default_work_mode: WorkMode,
     pub worktree_prefix: String,
+    /// Optional custom root directory where QioQio creates Git worktrees
+    /// (defaults to `$QIOQIO_WORKTREES_DIR` or `$QIOQIO_HOME/worktrees`, i.e. `~/.qioqio/worktrees`).
+    #[serde(default)]
+    pub worktree_root_dir: Option<String>,
     pub auto_checkpoint: bool,
     /// Enable M6 complexity-aware adaptive plugin routing (`QIOQIO_ADAPTIVE_PLUGINS=1`).
     #[serde(default)]
     pub adaptive_plugin_routing: bool,
+    /// Global hot-pluggable Harness module overrides (`module_id -> enabled`).
+    #[serde(default)]
+    pub module_overrides: BTreeMap<String, bool>,
     pub mock_stream_delay_ms: u64,
     pub mock_network_latency_ms: u64,
     pub default_preset: PresetId,
@@ -115,6 +128,12 @@ pub struct DesktopConfig {
     /// Saved remote `qioqio-daemon --ws` / SSH-tunneled targets (never stores plaintext tokens).
     #[serde(default)]
     pub remote_daemons: Vec<RemoteDaemonProfile>,
+    /// Display mode of the floating Thread Summary Panel (`expanded` | `pill` | `hidden`).
+    #[serde(default)]
+    pub summary_panel_mode: SummaryPanelMode,
+    /// Per-section visibility toggles inside the Thread Summary Panel.
+    #[serde(default)]
+    pub summary_sections: SummarySectionVisibility,
 }
 
 impl Default for DesktopConfig {
@@ -126,6 +145,8 @@ impl Default for DesktopConfig {
             code_theme: CodeThemePreference::Auto,
             accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,
+            sidebar_organize_mode: SidebarOrganizeMode::ByProject,
+            sidebar_sort_order: SidebarSortOrder::RecentlyUpdated,
             font_size_ui: UI_FONT_SIZE_DEFAULT,
             ui_typography: UiTypographySettings::default(),
             font_size_code: CODE_FONT_SIZE_DEFAULT,
@@ -138,9 +159,11 @@ impl Default for DesktopConfig {
             default_model_id: "claude-sonnet-4-5".to_string(),
             default_reasoning_effort: ReasoningEffort::High,
             default_work_mode: WorkMode::Act,
-            worktree_prefix: "t3code/".to_string(),
+            worktree_prefix: "qioqio/".to_string(),
+            worktree_root_dir: None,
             auto_checkpoint: true,
             adaptive_plugin_routing: false,
+            module_overrides: BTreeMap::new(),
             mock_stream_delay_ms: 45,
             mock_network_latency_ms: 120,
             default_preset: PresetId::IdleWorkspace,
@@ -154,11 +177,56 @@ impl Default for DesktopConfig {
             harness_ipc_target: None,
             session_registry_path: None,
             remote_daemons: Vec::new(),
+            summary_panel_mode: SummaryPanelMode::Expanded,
+            summary_sections: SummarySectionVisibility::default(),
         }
     }
 }
 
 impl DesktopConfig {
+    /// Resolves the shared QioQio home directory (`$QIOQIO_HOME`, else `$HOME/.qioqio`).
+    #[must_use]
+    pub fn qioqio_home_dir() -> PathBuf {
+        if let Ok(home) = std::env::var("QIOQIO_HOME")
+            && !home.trim().is_empty()
+        {
+            return expand_tilde_path(home.trim());
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".qioqio");
+        }
+        std::env::temp_dir().join("qioqio")
+    }
+
+    /// Default canonical root directory for isolated Git worktrees:
+    /// `$QIOQIO_WORKTREES_DIR` if set, otherwise `$QIOQIO_HOME/worktrees` (`~/.qioqio/worktrees`).
+    #[must_use]
+    pub fn default_worktree_root_dir() -> PathBuf {
+        if let Ok(raw) = std::env::var("QIOQIO_WORKTREES_DIR")
+            && !raw.trim().is_empty()
+        {
+            return expand_tilde_path(raw.trim());
+        }
+        Self::qioqio_home_dir().join("worktrees")
+    }
+
+    /// Effective root directory for isolated Git worktrees, honoring `desktop.toml`'s
+    /// `worktree_root_dir` override (with `~` expansion) before falling back to the canonical default.
+    #[must_use]
+    pub fn resolve_worktree_root_dir(&self) -> PathBuf {
+        if let Some(raw) = self
+            .worktree_root_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return expand_tilde_path(raw);
+        }
+        Self::default_worktree_root_dir()
+    }
+
     pub fn desktop_home_dir() -> PathBuf {
         if let Ok(home) = std::env::var("QIOQIO_HOME")
             && !home.trim().is_empty()
@@ -290,6 +358,9 @@ impl DesktopConfig {
             if cfg.config_schema_version < 5 {
                 cfg.dev_panel_open_on_start = false;
             }
+            if cfg.config_schema_version < 6 && cfg.worktree_prefix == "t3code/" {
+                cfg.worktree_prefix = "qioqio/".to_string();
+            }
             cfg.config_schema_version = CURRENT_DESKTOP_CONFIG_VERSION;
             let _ = cfg.save(path);
         }
@@ -315,6 +386,22 @@ impl DesktopConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self> {
         toml::from_str(raw).context("failed parsing DesktopConfig TOML")
     }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if raw == "~"
+        && let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(raw)
 }
 
 #[cfg(test)]
@@ -447,9 +534,9 @@ mod tests {
     fn ui_typography_roundtrip_and_legacy_config_compat() {
         use crate::theme::UiFontMode;
 
-        // Legacy TOML missing `ui_typography` defaults to Auto + None + None
+        // Legacy TOML missing `ui_typography` defaults to Custom + None + None
         let legacy = DesktopConfig::from_toml_str("theme_mode = \"light\"\n").expect("legacy");
-        assert_eq!(legacy.ui_typography.mode, UiFontMode::Auto);
+        assert_eq!(legacy.ui_typography.mode, UiFontMode::Custom);
         assert_eq!(legacy.ui_typography.latin_font_family, None);
         assert_eq!(legacy.ui_typography.cjk_font_family, None);
 
@@ -480,5 +567,55 @@ mod tests {
             loaded_unified.ui_typography.cjk_font_family.as_deref(),
             Some("Noto Sans CJK SC")
         );
+    }
+
+    #[test]
+    fn v5_config_migrates_legacy_worktree_prefix_while_preserving_custom() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy_path = dir.path().join("v5_legacy.toml");
+        fs::write(
+            &legacy_path,
+            "config_schema_version = 5\nworktree_prefix = \"t3code/\"\n",
+        )
+        .expect("write v5 legacy");
+
+        let migrated = DesktopConfig::load_or_default(&legacy_path).expect("migrate v5 legacy");
+        assert_eq!(migrated.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
+        assert_eq!(migrated.worktree_prefix, "qioqio/");
+
+        let custom_path = dir.path().join("v5_custom.toml");
+        fs::write(
+            &custom_path,
+            "config_schema_version = 5\nworktree_prefix = \"dev/\"\n",
+        )
+        .expect("write v5 custom");
+
+        let custom = DesktopConfig::load_or_default(&custom_path).expect("migrate v5 custom");
+        assert_eq!(custom.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
+        assert_eq!(custom.worktree_prefix, "dev/");
+    }
+
+    #[test]
+    fn worktree_root_dir_roundtrip_and_resolution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wt_root.toml");
+        let custom_wt_root = dir.path().join("custom-worktrees");
+
+        let cfg = DesktopConfig {
+            worktree_root_dir: Some(custom_wt_root.to_string_lossy().into_owned()),
+            ..DesktopConfig::default()
+        };
+        cfg.save(&path).expect("save config");
+        let loaded = DesktopConfig::load_or_default(&path).expect("load config");
+        assert_eq!(loaded.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
+        assert_eq!(loaded.resolve_worktree_root_dir(), custom_wt_root);
+
+        // Legacy v7 TOML without worktree_root_dir migrates cleanly to v8 with default None
+        let v7_path = dir.path().join("v7.toml");
+        fs::write(&v7_path, "config_schema_version = 7\n").expect("write v7");
+        let migrated = DesktopConfig::load_or_default(&v7_path).expect("migrate v7");
+        assert_eq!(migrated.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
+        assert_eq!(migrated.worktree_root_dir, None);
+        assert!(migrated.resolve_worktree_root_dir().ends_with("worktrees"));
     }
 }

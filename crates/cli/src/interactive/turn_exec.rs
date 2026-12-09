@@ -162,6 +162,7 @@ pub(crate) fn build_role_executors_with_guards(
     hitl: &Arc<dyn HitlApprover>,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
     role_llms: &mut BTreeMap<String, RoleLlmWithGuard>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
 ) -> Result<BTreeMap<String, Arc<dyn AgentExecutor>>> {
     let engine_config = EngineConfig {
         compaction_token_threshold: profile.model.compaction_token_threshold,
@@ -187,8 +188,13 @@ pub(crate) fn build_role_executors_with_guards(
                     else {
                         continue;
                     };
-                    role_llms.insert(role_name.clone(), (Arc::clone(&built), guard));
-                    built
+                    let traced = crate::policy::TracingLlmProvider::wrap_optional(
+                        built,
+                        role_name.clone(),
+                        llm_trace,
+                    );
+                    role_llms.insert(role_name.clone(), (Arc::clone(&traced), guard));
+                    traced
                 };
                 let cfg = NativeExecutorConfig::new(format!("native-{role_name}"))
                     .with_supported_roles(vec![role_name.clone()])
@@ -279,6 +285,7 @@ pub(crate) struct TurnRuntime {
     pub untrusted_repo: bool,
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub active_roster: Option<TeamRosterPreset>,
+    pub llm_trace: Arc<crate::policy::LlmTraceSink>,
 }
 
 fn build_turn_task(
@@ -320,7 +327,8 @@ fn build_native_role_executor(rt: &TurnRuntime, role: &str) -> Result<Arc<dyn Ag
         let llm = if let Some((cached, _)) = rt.role_llms.get(role) {
             Arc::clone(cached)
         } else {
-            build_llm_for_role(&rt.profile, role, rt.mock_script.as_ref())?
+            let raw = build_llm_for_role(&rt.profile, role, rt.mock_script.as_ref())?;
+            crate::policy::TracingLlmProvider::wrap(raw, role.to_owned(), Arc::clone(&rt.llm_trace))
         };
         if let (Some(plugins), Some(tool_registry)) =
             (&rt.base_ctx.plugin_manager, &rt.base_ctx.tool_registry)
@@ -520,6 +528,7 @@ pub(crate) async fn execute_turn_once(
                     &rt.base_ctx,
                     rt.merge_queue.as_ref(),
                     rt.mock_script.as_ref(),
+                    Some(&rt.llm_trace),
                 )
                 .await
             } else if has_pw_mock {
@@ -594,6 +603,7 @@ pub(crate) async fn execute_turn_once(
                     &rt.base_ctx,
                     rt.merge_queue.as_ref(),
                     rt.mock_script.as_ref(),
+                    Some(&rt.llm_trace),
                 )
                 .await
             } else if has_pw_mock
@@ -611,6 +621,7 @@ pub(crate) async fn execute_turn_once(
                     &silent_progress,
                     &rt.base_ctx,
                     rt.mock_script.as_ref(),
+                    Some(&rt.llm_trace),
                 )
                 .await
             } else {

@@ -1,17 +1,19 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
+use crate::ui::context_menu::{
+    ContextMenuBuilder, ContextMenuTone, open_context_menu, with_input_edit_context_menu,
+};
+use crate::ui::popover::FloatingPopover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClipboardItem, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, rgb,
+    AnyElement, App, ClipboardItem, ElementId, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    rgb,
 };
 
 use crate::domain::{ContextChipKind, ThemeFamily, ThemePreference, ToastLevel, UiDensity};
@@ -23,7 +25,6 @@ use crate::infra::config::{
 use crate::infra::env_check::{EnvCheckCategory, EnvCheckSeverity};
 use crate::infra::http_client::GatewayProviderSummary;
 use crate::infra::service::AgentBackend;
-use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{
     AppState, DeleteConfirmTarget, IntegrationsTab, PrimaryMode, ProviderModalTab, ResourcesTab,
     SettingsTab,
@@ -37,7 +38,7 @@ use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, code_theme_mini_swatch,
     icon_button, numeric_stepper_with_reset, segmented_control, select_menu_row, select_trigger,
 };
-use crate::ui::messages_timeline::render_treesitter_code_card;
+use crate::ui::code_view::render_treesitter_code_card;
 use crate::ui::provider_modal::{ANTI_ABUSE_TOOLTIP, BLOCKED_ABUSE_CHANNELS, PROVIDER_TEMPLATES};
 
 const SETTINGS_CODE_PREVIEW_SNIPPET: &str = r#"/// Independent TextMate syntax preview
@@ -49,11 +50,27 @@ pub fn route_turn(agent: &str, effort: Option<&str>) -> bool {
     is_supported
 }"#;
 
+const SETTINGS_JSON_PREVIEW_SNIPPET: &str = r#"{
+  "model": "claude-sonnet-4-20250514",
+  "stream": true,
+  "max_tokens": 8192,
+  "error": null,
+  "prompt": "Inspect trace\n\"escapes\" highlighted",
+  "usage": { "input_tokens": 1842, "cache_hit": true }
+}"#;
+
+const SETTINGS_TOML_PREVIEW_SNIPPET: &str = r#"# Project module override (.qioqio/profile.toml)
+[plugins]
+enabled = ["m01_exact_search", "m10_safety_guard"]
+strict_mode = true
+max_output_bytes = 65536"#;
+
 /// Interactive GPUI `InputState` handles owned by `DesktopShell` and passed into M4.2 views.
 pub struct WorkspaceViewInputs<'a> {
     pub provider_name: &'a Entity<InputState>,
     pub provider_url: &'a Entity<InputState>,
     pub add_provider_key: &'a Entity<InputState>,
+    pub provider_test_model: &'a Entity<InputState>,
     pub provider_key: &'a Entity<InputState>,
     pub provider_search: &'a Entity<InputState>,
     pub oauth_code: &'a Entity<InputState>,
@@ -63,6 +80,7 @@ pub struct WorkspaceViewInputs<'a> {
     pub font_stepper_focus: Option<&'a FocusHandle>,
     pub code_font_stepper_focus: Option<&'a FocusHandle>,
     pub ui_font_search: Option<&'a Entity<InputState>>,
+    pub modules_search: Option<&'a Entity<InputState>>,
     pub resolved_ui_typography: Option<&'a ResolvedUiTypography>,
 }
 
@@ -97,10 +115,10 @@ fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &T3Palette) -
         .w(px(36.0))
         .h(px(36.0))
         .flex_shrink_0()
-        .rounded_lg()
-        .bg(palette.bg_surface)
+        .rounded_xl()
+        .bg(palette.bg_sidebar)
         .border_1()
-        .border_color(palette.border)
+        .border_color(palette.border_subtle)
         .flex()
         .items_center()
         .justify_center()
@@ -117,7 +135,10 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
 ) -> impl IntoElement {
     h_flex()
         .w_full()
-        .gap_6()
+        .min_w_0()
+        .flex_wrap()
+        .gap_x_5()
+        .gap_y_2()
         .border_b_1()
         .border_color(palette.border_subtle)
         .children(items.iter().map(|&(item, label)| {
@@ -126,6 +147,8 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
             div()
                 .id(ElementId::Name(format!("subnav-{title}-{label}").into()))
                 .cursor_pointer()
+                .whitespace_nowrap()
+                .flex_shrink_0()
                 .pb_2p5()
                 .border_b_2()
                 .border_color(if selected {
@@ -195,6 +218,7 @@ use resources_providers::render_providers_tab;
 pub use integrations::render_integrations_view;
 pub use resources::render_resources_view;
 pub use settings::render_settings_view;
+pub(crate) use settings::modules_row::render_module_row;
 
 fn detail_kv(label: &str, value: &str, palette: &T3Palette) -> impl IntoElement {
     v_flex()

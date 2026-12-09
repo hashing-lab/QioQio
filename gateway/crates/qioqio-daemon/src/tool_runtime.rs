@@ -370,6 +370,13 @@ impl ToolRuntime {
                 Arc::clone(&deps.capabilities),
                 Arc::clone(&rt.blocked_control_port),
             );
+            handlers.insert(
+                "qioqio.schedule.manage".into(),
+                Arc::new(crate::schedules::ScheduleManageToolHandler::new(
+                    Arc::new(crate::schedules::ScheduleStore::in_memory()),
+                    Arc::clone(&deps.bus),
+                )),
+            );
         }
 
         rt.capabilities

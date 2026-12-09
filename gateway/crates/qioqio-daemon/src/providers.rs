@@ -262,6 +262,7 @@ pub struct ProviderPatchInput {
     pub health: Option<ProviderHealth>,
     pub price: Option<(f64, f64)>,
     pub auth_type: Option<String>,
+    pub discovered_models: Option<Vec<String>>,
 }
 
 /// Provider 删除错误。
@@ -367,6 +368,18 @@ pub fn patch_provider(
         }
         if let Some(ref auth_type) = patch.auth_type {
             meta.auth_type = Some(auth_type.clone());
+        }
+        if let Some(ref incoming_models) = patch.discovered_models {
+            let mut merged = meta.discovered_models.clone().unwrap_or_default();
+            for m in incoming_models {
+                let clean = m.trim();
+                if !clean.is_empty() && !merged.iter().any(|x| x == clean) {
+                    merged.push(clean.to_string());
+                }
+            }
+            if !merged.is_empty() {
+                meta.discovered_models = Some(merged);
+            }
         }
         meta.updated_at = Some(now_ms);
     }) else {
@@ -526,7 +539,16 @@ pub async fn probe_provider(
         }
         m.last_error.clone_from(&err_msg);
         if let Some(ref mods) = discovered {
-            m.discovered_models = Some(mods.clone());
+            let mut merged = m.discovered_models.clone().unwrap_or_default();
+            for item in mods {
+                let clean = item.trim();
+                if !clean.is_empty() && !merged.iter().any(|x| x == clean) {
+                    merged.push(clean.to_string());
+                }
+            }
+            if !merged.is_empty() {
+                m.discovered_models = Some(merged);
+            }
         }
         m.updated_at = Some(now_ms);
     });
@@ -539,7 +561,390 @@ pub async fn probe_provider(
         error: err_msg,
         checked_at,
         discovered_models: discovered,
+        status_code: None,
+        tested_model: None,
+        reply_preview: None,
+        input_tokens: None,
+        output_tokens: None,
     })
+}
+
+/// 可选覆盖参数：供 `POST /api/providers/{id}/test` 执行真实消耗额度的 ping/pong 推理连通性测试。
+#[derive(Debug, Clone, Default)]
+pub struct ProviderPingOptions {
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub protocol: Option<ProviderProtocol>,
+}
+
+const PING_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// 使用本机密钥库中存储的 API Key 发送真实极简 `ping`/`pong` 推理请求，测量端到端延迟与回复。
+pub async fn ping_provider(
+    provider_id: &str,
+    opts: ProviderPingOptions,
+    plane: &PolicyPlane,
+    key_store: &KeychainKeyStore,
+    providers_path: &Path,
+) -> Result<ProviderTestResult, String> {
+    let mut reg = plane
+        .providers()
+        .map(|p| (*p).clone())
+        .unwrap_or_else(ProviderRegistry::empty);
+    let Some(meta) = reg.get(provider_id).cloned() else {
+        return Err(format!("provider '{provider_id}' not found"));
+    };
+
+    let reader = key_store.scoped_reader(provider_id);
+    let secret = reader.read_key(provider_id)?;
+    let secret_str = secret
+        .as_ref()
+        .map(|s| s.expose_secret().to_string())
+        .unwrap_or_default();
+
+    let mut effective_meta = meta.clone();
+    if let Some(ref u) = opts.base_url
+        && !u.trim().is_empty()
+    {
+        effective_meta.base_url = u.trim().to_string();
+    }
+    if let Some(proto) = opts.protocol {
+        effective_meta.protocol = proto;
+    }
+
+    let mut chosen_model = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            effective_meta
+                .discovered_models
+                .as_ref()
+                .and_then(|v| v.iter().find(|m| !m.trim().is_empty()).cloned())
+        });
+
+    if chosen_model.is_none() {
+        let (models_url, models_headers) = build_models_probe_request(&effective_meta, &secret_str);
+        if let Ok((st, bytes)) = http_request_bytes(
+            Method::GET,
+            &models_url,
+            &models_headers,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+            && (200..300).contains(&st)
+            && let Some(first) = extract_model_ids(&bytes).and_then(|v| v.into_iter().next())
+        {
+            chosen_model = Some(first);
+        }
+    }
+
+    let model = match chosen_model {
+        Some(m) => m,
+        None => {
+            let now_secs = now_unix_secs_f64();
+            return Ok(ProviderTestResult {
+                ok: false,
+                latency_ms: None,
+                error: Some("please specify a test model ID for ping/pong test".into()),
+                checked_at: format_unix_rfc3339(now_secs as u64),
+                discovered_models: None,
+                status_code: None,
+                tested_model: None,
+                reply_preview: None,
+                input_tokens: None,
+                output_tokens: None,
+            });
+        }
+    };
+
+    let (ping_url, headers, body_bytes) =
+        build_ping_inference_request(&effective_meta, &secret_str, &model);
+    let started = Instant::now();
+    let ping_res = http_request_bytes(
+        Method::POST,
+        &ping_url,
+        &headers,
+        Some(body_bytes),
+        PING_TIMEOUT,
+    )
+    .await;
+    let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let now_secs = now_unix_secs_f64();
+    let now_ms = now_secs * 1000.0;
+    let checked_at = format_unix_rfc3339(now_secs as u64);
+
+    let (ok, new_health, status_code, reply_preview, actual_model, in_tok, out_tok, err_msg) =
+        match ping_res {
+            Ok((status, bytes)) => {
+                if (200..300).contains(&status) {
+                    let (reply, resp_model, inp, outp) =
+                        parse_ping_inference_reply(effective_meta.protocol, &bytes);
+                    (
+                        true,
+                        ProviderHealth::Ok,
+                        Some(status),
+                        reply,
+                        resp_model.unwrap_or_else(|| model.clone()),
+                        inp,
+                        outp,
+                        None,
+                    )
+                } else {
+                    let snippet = extract_upstream_error_snippet(&bytes, &[secret_str.as_str()]);
+                    let msg = if snippet.is_empty() {
+                        format!("provider responded HTTP {status}")
+                    } else {
+                        format!("HTTP {status}: {snippet}")
+                    };
+                    (
+                        false,
+                        ProviderHealth::Degraded,
+                        Some(status),
+                        None,
+                        model.clone(),
+                        None,
+                        None,
+                        Some(msg),
+                    )
+                }
+            }
+            Err(raw_err) => {
+                let clean = scrub_secrets(&raw_err, &[secret_str.as_str()]);
+                (
+                    false,
+                    ProviderHealth::Down,
+                    None,
+                    None,
+                    model.clone(),
+                    None,
+                    None,
+                    Some(clean),
+                )
+            }
+        };
+
+    reg.patch_in_place(provider_id, |m| {
+        m.health = new_health;
+        m.last_check_at = Some(now_ms);
+        if ok {
+            m.p50 = Some(latency_ms);
+        }
+        m.last_error.clone_from(&err_msg);
+        m.updated_at = Some(now_ms);
+    });
+    persist_providers_strict(providers_path, &reg)?;
+    plane.update_providers(reg);
+
+    Ok(ProviderTestResult {
+        ok,
+        latency_ms: Some(latency_ms),
+        error: err_msg,
+        checked_at,
+        discovered_models: None,
+        status_code,
+        tested_model: Some(actual_model),
+        reply_preview,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+    })
+}
+
+fn build_ping_inference_request(
+    meta: &ProviderMeta,
+    secret: &str,
+    model: &str,
+) -> (String, Vec<(String, String)>, Vec<u8>) {
+    let base = meta.base_url.trim_end_matches('/');
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+    match meta.protocol {
+        ProviderProtocol::Anthropic => {
+            let url = if base.ends_with("/messages") {
+                base.to_string()
+            } else if has_versioned_api_path_tail(base) {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            };
+            if !secret.is_empty() {
+                headers.push(("x-api-key".to_string(), secret.to_string()));
+            }
+            headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+            let payload = serde_json::json!({
+                "model": model,
+                "max_tokens": 16,
+                "system": "Reply with exactly: pong",
+                "messages": [{ "role": "user", "content": "ping" }]
+            });
+            (url, headers, serde_json::to_vec(&payload).unwrap_or_default())
+        }
+        ProviderProtocol::Gemini if !base.ends_with("/openai") => {
+            let url = if base.ends_with(":generateContent") {
+                base.to_string()
+            } else if base.ends_with("/models") {
+                format!("{base}/{model}:generateContent")
+            } else if has_versioned_api_path_tail(base) {
+                format!("{base}/models/{model}:generateContent")
+            } else {
+                format!("{base}/v1beta/models/{model}:generateContent")
+            };
+            if !secret.is_empty() {
+                headers.push(("x-goog-api-key".to_string(), secret.to_string()));
+            }
+            let payload = serde_json::json!({
+                "contents": [{ "role": "user", "parts": [{ "text": "Reply with exactly: pong" }] }],
+                "generationConfig": { "maxOutputTokens": 16, "temperature": 0 }
+            });
+            (url, headers, serde_json::to_vec(&payload).unwrap_or_default())
+        }
+        _ => {
+            let url = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else if has_versioned_api_path_tail(base) || base.ends_with("/openai") {
+                format!("{base}/chat/completions")
+            } else {
+                format!("{base}/v1/chat/completions")
+            };
+            if !secret.is_empty() {
+                headers.push(("authorization".to_string(), format!("Bearer {secret}")));
+            }
+            let payload = serde_json::json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": "Reply with exactly: pong" },
+                    { "role": "user", "content": "ping" }
+                ],
+                "max_tokens": 16,
+                "temperature": 0,
+                "stream": false
+            });
+            (url, headers, serde_json::to_vec(&payload).unwrap_or_default())
+        }
+    }
+}
+
+fn parse_ping_inference_reply(
+    protocol: ProviderProtocol,
+    bytes: &[u8],
+) -> (Option<String>, Option<String>, Option<u64>, Option<u64>) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return (None, None, None, None);
+    };
+    let resp_model = val
+        .get("model")
+        .or_else(|| val.get("modelVersion"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reply = match protocol {
+        ProviderProtocol::Anthropic => val
+            .get("content")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
+        ProviderProtocol::Gemini => val
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|cand| cand.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .or_else(|| {
+                val.get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+            }),
+        _ => val
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| {
+                m.get("content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| m.get("reasoning_content").and_then(|v| v.as_str()))
+            })
+            .map(str::to_string),
+    }
+    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+    .filter(|s| !s.is_empty())
+    .map(|s| {
+        if s.chars().count() > 48 {
+            format!("{}…", s.chars().take(48).collect::<String>())
+        } else {
+            s
+        }
+    });
+    let (in_tok, out_tok) = if let Some(u) = val.get("usage") {
+        (
+            u.get("input_tokens")
+                .or_else(|| u.get("prompt_tokens"))
+                .and_then(serde_json::Value::as_u64),
+            u.get("output_tokens")
+                .or_else(|| u.get("completion_tokens"))
+                .and_then(serde_json::Value::as_u64),
+        )
+    } else if let Some(u) = val.get("usageMetadata") {
+        (
+            u.get("promptTokenCount").and_then(serde_json::Value::as_u64),
+            u.get("candidatesTokenCount")
+                .and_then(serde_json::Value::as_u64),
+        )
+    } else {
+        (None, None)
+    };
+    (reply, resp_model, in_tok, out_tok)
+}
+
+fn extract_upstream_error_snippet(bytes: &[u8], secrets: &[&str]) -> String {
+    let raw = if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        val.get("error")
+            .and_then(|e| {
+                e.get("message")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| e.as_str())
+            })
+            .or_else(|| val.get("message").and_then(|m| m.as_str()))
+            .or_else(|| val.get("msg").and_then(|m| m.as_str()))
+            .map(str::to_string)
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let clean = scrub_secrets(&raw, secrets)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.chars().count() > 160 {
+        format!("{}…", clean.chars().take(160).collect::<String>())
+    } else {
+        clean
+    }
+}
+
+fn has_versioned_api_path_tail(base: &str) -> bool {
+    let seg = base.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let mut chars = seg.chars();
+    matches!(chars.next(), Some('v' | 'V')) && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
 
 fn build_models_probe_request(
@@ -551,7 +956,7 @@ fn build_models_probe_request(
         ProviderProtocol::Gemini => {
             if base.ends_with("/models") {
                 base.to_string()
-            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+            } else if has_versioned_api_path_tail(base) {
                 format!("{base}/models")
             } else {
                 format!("{base}/v1beta/models")
@@ -560,7 +965,7 @@ fn build_models_probe_request(
         _ => {
             if base.ends_with("/models") {
                 base.to_string()
-            } else if base.ends_with("/v1") {
+            } else if has_versioned_api_path_tail(base) {
                 format!("{base}/models")
             } else {
                 format!("{base}/v1/models")
@@ -900,5 +1305,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_models_probe_request_handles_v3_and_v4_versioned_paths() {
+        let bigmodel = ProviderMeta {
+            id: "bigmodel-glm".into(),
+            name: "BigModel".into(),
+            base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            ..ProviderMeta::default()
+        };
+        let (url_v4, _) = build_models_probe_request(&bigmodel, "sk-test");
+        assert_eq!(url_v4, "https://open.bigmodel.cn/api/coding/paas/v4/models");
+
+        let ark = ProviderMeta {
+            id: "volcengine".into(),
+            name: "Volcengine".into(),
+            base_url: "https://ark.cn-beijing.volces.com/api/v3/".into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            ..ProviderMeta::default()
+        };
+        let (url_v3, _) = build_models_probe_request(&ark, "sk-test");
+        assert_eq!(url_v3, "https://ark.cn-beijing.volces.com/api/v3/models");
+
+        let bare = ProviderMeta {
+            id: "custom".into(),
+            name: "Custom".into(),
+            base_url: "https://api.example.com".into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            ..ProviderMeta::default()
+        };
+        let (url_bare, _) = build_models_probe_request(&bare, "sk-test");
+        assert_eq!(url_bare, "https://api.example.com/v1/models");
+    }
+
+    #[test]
+    fn build_and_parse_ping_inference_covers_bigmodel_anthropic_and_gemini() {
+        let bigmodel = ProviderMeta {
+            id: "bigmodel-glm".into(),
+            name: "BigModel".into(),
+            base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            ..ProviderMeta::default()
+        };
+        let (glm_url, glm_headers, glm_body) =
+            build_ping_inference_request(&bigmodel, "sk-glm-secret", "glm-4.7");
+        assert_eq!(
+            glm_url,
+            "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
+        );
+        assert!(glm_headers.contains(&(
+            "authorization".to_string(),
+            "Bearer sk-glm-secret".to_string()
+        )));
+        let glm_val: serde_json::Value = serde_json::from_slice(&glm_body).unwrap();
+        assert_eq!(glm_val["model"], "glm-4.7");
+        let (reply, model, inp, outp) = parse_ping_inference_reply(
+            ProviderProtocol::OpenaiCompat,
+            br#"{"model":"glm-4.7","choices":[{"message":{"content":"pong"}}],"usage":{"prompt_tokens":12,"completion_tokens":2}}"#,
+        );
+        assert_eq!(reply.as_deref(), Some("pong"));
+        assert_eq!(model.as_deref(), Some("glm-4.7"));
+        assert_eq!((inp, outp), (Some(12), Some(2)));
+
+        let anthropic = ProviderMeta {
+            id: "anthropic".into(),
+            name: "Anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            protocol: ProviderProtocol::Anthropic,
+            ..ProviderMeta::default()
+        };
+        let (ant_url, ant_headers, _) =
+            build_ping_inference_request(&anthropic, "sk-ant-secret", "claude-haiku-4-5");
+        assert_eq!(ant_url, "https://api.anthropic.com/v1/messages");
+        assert!(ant_headers.contains(&("x-api-key".to_string(), "sk-ant-secret".to_string())));
+
+        let gemini = ProviderMeta {
+            id: "gemini".into(),
+            name: "Gemini".into(),
+            base_url: "https://generativelanguage.googleapis.com".into(),
+            protocol: ProviderProtocol::Gemini,
+            ..ProviderMeta::default()
+        };
+        let (gem_url, gem_headers, _) =
+            build_ping_inference_request(&gemini, "AIza-test", "gemini-2.5-flash");
+        assert_eq!(
+            gem_url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        assert!(gem_headers.contains(&("x-goog-api-key".to_string(), "AIza-test".to_string())));
     }
 }

@@ -354,6 +354,64 @@ fn resolve_native_harness_route_proxies_via_qioqiod_for_keychain_providers_and_o
     assert_eq!(direct_route.provider.as_deref(), Some("openrouter"));
     assert_eq!(direct_route.model_id.as_deref(), Some("openrouter/free"));
     assert!(direct_route.extra_env.is_empty());
+
+    // 5. Cross-agent ACP routing through loopback qioqiod /v1 proxy (strictly excluding Antigravity)
+    store.live_turn_env_overrides.clear();
+    store.live_providers.push(GatewayProviderSummary {
+        id: "zcode-deepseek".to_owned(),
+        name: "DeepSeek (ZCode)".to_owned(),
+        base_url: "https://api.deepseek.com/v1".to_owned(),
+        protocol: "openai-compat".to_owned(),
+        key_stored: true,
+        local: Some(false),
+        enabled: true,
+        health: "healthy".to_owned(),
+        p50: None,
+        err_rate: None,
+        last_error: None,
+        discovered_models: Some(vec!["deepseek-reasoner".to_owned()]),
+        auth_type: Some("api_key".to_owned()),
+    });
+
+    let claude_using_codex = store.resolve_acp_harness_route(AgentBackend::AcpClaudeCode, "gpt-5.3-codex");
+    assert_eq!(claude_using_codex.model_id.as_deref(), Some("gpt-5.3-codex"));
+    assert!(claude_using_codex.extra_env.contains(&(
+        "ANTHROPIC_BASE_URL".to_owned(),
+        "http://127.0.0.1:18082".to_owned()
+    )));
+    assert!(claude_using_codex.extra_env.contains(&(
+        "ANTHROPIC_MODEL".to_owned(),
+        "gpt-5.3-codex".to_owned()
+    )));
+
+    let codex_using_zcode = store.resolve_acp_harness_route(AgentBackend::AcpCodex, "deepseek-reasoner");
+    assert_eq!(codex_using_zcode.model_id.as_deref(), Some("deepseek-reasoner"));
+    assert!(codex_using_zcode.extra_env.contains(&(
+        "OPENAI_BASE_URL".to_owned(),
+        "http://127.0.0.1:18082/v1".to_owned()
+    )));
+
+    let pi_using_zcode = store.resolve_acp_harness_route(AgentBackend::AcpPi, "deepseek-reasoner");
+    assert_eq!(
+        pi_using_zcode.model_id.as_deref(),
+        Some("qioqio-gateway/deepseek-reasoner")
+    );
+    assert!(pi_using_zcode
+        .extra_env
+        .iter()
+        .any(|(k, _)| k == "QIOQIO_ACP_GATEWAY_BASE_URL"));
+
+    let zcode_using_codex = store.resolve_acp_harness_route(AgentBackend::AcpZcode, "gpt-5.3-codex");
+    assert_eq!(zcode_using_codex.model_id.as_deref(), Some("gpt-5.3-codex"));
+    assert!(zcode_using_codex
+        .extra_env
+        .iter()
+        .any(|(k, _)| k == "QIOQIO_ACP_GATEWAY_MODEL"));
+
+    // Hard redline: Antigravity NEVER receives reverse-proxy env overrides.
+    let agy_route = store.resolve_acp_harness_route(AgentBackend::AcpAntigravity, "gpt-5.3-codex");
+    assert!(agy_route.model_id.is_none());
+    assert!(agy_route.extra_env.is_empty());
 }
 
 #[test]
@@ -1464,4 +1522,456 @@ fn cold_start_initial_daemon_sync_is_atomic_under_sqlite_fault_and_preserves_new
         .unwrap();
     assert_eq!(plain_db.active_context_tokens_est, Some(333));
     assert_eq!(plain_db.last_input_tokens, Some(222));
+}
+
+#[test]
+fn sanitize_thinking_text_strips_acp_heartbeats_and_preserves_real_reasoning() {
+    assert_eq!(sanitize_thinking_text("正在思考..."), "");
+    assert_eq!(sanitize_thinking_text("  正在思考…  "), "");
+    assert_eq!(sanitize_thinking_text("Thinking..."), "");
+    assert_eq!(
+        sanitize_thinking_text("正在思考...The user asks \"what's the time\"."),
+        "The user asks \"what's the time\"."
+    );
+    assert_eq!(
+        sanitize_thinking_text("正在思考...\nThinking...\nCheck Cargo.toml first."),
+        "Check Cargo.toml first."
+    );
+    assert_eq!(
+        sanitize_thinking_text("正在检查工作区状态"),
+        "正在检查工作区状态"
+    );
+}
+
+#[test]
+fn live_turn_tracks_timings_filters_heartbeat_thinking_and_auto_collapses() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Timing & Thinking".into()));
+
+    // Turn 1: pure heartbeat ("正在" + "思考...") + answer -> no empty thinking block persisted
+    let (_, turn1, _) = store.submit_composer_text("hi").expect("submit turn 1");
+    assert!(
+        store.active_turn_timings.contains_key(&turn1),
+        "active turn timer must be registered on submit"
+    );
+    let initial_has_thinking = store.timelines[&tid].iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::AssistantTurn { id, thinking: Some(_), .. } if id == &turn1
+        )
+    });
+    assert!(
+        !initial_has_thinking,
+        "new turn must start with thinking: None before any real reasoning arrives"
+    );
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn1.clone(),
+        delta: "正在".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn1.clone(),
+        delta: "思考...".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn1.clone(),
+        chunk: "Hi! How can I help you today?".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::TurnComplete {
+        thread_id: tid.clone(),
+        turn_id: turn1.clone(),
+        final_text: None,
+        tokens_in: 120,
+        tokens_out: 18,
+    });
+    assert!(!store.active_turn_timings.contains_key(&turn1));
+    let turn1_item = store.timelines[&tid]
+        .iter()
+        .find(|i| i.id() == turn1)
+        .expect("turn 1 in timeline");
+    match turn1_item {
+        TimelineItem::AssistantTurn {
+            thinking,
+            is_streaming,
+            markdown,
+            ..
+        } => {
+            assert!(!is_streaming);
+            assert!(
+                thinking.is_none(),
+                "heartbeat-only reasoning must never leave a persisted ThinkingBlock"
+            );
+            assert_eq!(markdown, "Hi! How can I help you today?");
+        }
+        other => panic!("expected AssistantTurn, got {other:?}"),
+    }
+
+    // Turn 2: heartbeat prefix + real reasoning -> sanitized, expanded while thinking, auto-collapsed on answer
+    let (_, turn2, _) = store
+        .submit_composer_text("what's the time")
+        .expect("submit turn 2");
+    if let Some(timing) = store.active_turn_timings.get_mut(&turn2) {
+        timing.started_at = std::time::Instant::now() - std::time::Duration::from_millis(420);
+    }
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn2.clone(),
+        delta: "正在思考...Run date command.".to_owned(),
+    });
+    if let Some(timing) = store.active_turn_timings.get_mut(&turn2) {
+        timing.thinking_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(250));
+    }
+    // While thinking is active, block starts expanded with cleaned text
+    let active_tb = store.timelines[&tid]
+        .iter()
+        .find_map(|i| match i {
+            TimelineItem::AssistantTurn {
+                id,
+                thinking: Some(tb),
+                ..
+            } if id == &turn2 => Some(tb.clone()),
+            _ => None,
+        })
+        .expect("real reasoning creates ThinkingBlock");
+    assert_eq!(active_tb.text, "Run date command.");
+    assert!(active_tb.expanded);
+    assert!(active_tb.is_active);
+
+    // First markdown chunk auto-collapses thinking and stamps real thinking duration
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn2.clone(),
+        chunk: "It's 18:31 CST.".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::TurnComplete {
+        thread_id: tid.clone(),
+        turn_id: turn2.clone(),
+        final_text: None,
+        tokens_in: 240,
+        tokens_out: 14,
+    });
+    let turn2_item = store.timelines[&tid]
+        .iter()
+        .find(|i| i.id() == turn2)
+        .expect("turn 2 in timeline");
+    match turn2_item {
+        TimelineItem::AssistantTurn {
+            thinking: Some(tb),
+            duration_ms,
+            ..
+        } => {
+            assert_eq!(tb.text, "Run date command.");
+            assert!(!tb.is_active);
+            assert!(!tb.expanded, "completed thinking must default to collapsed");
+            assert!(tb.duration_ms >= 200, "expected real thinking duration_ms, got {}", tb.duration_ms);
+            assert!(*duration_ms >= 350, "expected real turn duration_ms, got {duration_ms}");
+        }
+        other => panic!("expected AssistantTurn with sanitized ThinkingBlock, got {other:?}"),
+    }
+}
+
+#[test]
+fn live_turn_merges_tool_call_and_result_and_interleaves_chronological_segments() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Tool Disclosure".into()));
+    let (_, turn_id, _) = store
+        .submit_composer_text("check tests")
+        .expect("submit turn");
+
+    // 1. Prose -> ToolGroup 1 (read + bash) -> Prose -> ToolGroup 2 (bash) -> Final Prose
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "先检查文件并运行单元测试。".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "c-read".to_owned(),
+            kind: ToolKind::Read,
+            title: "read".to_owned(),
+            target: "crates/desktop/src/ui/messages_timeline/turns.rs".to_owned(),
+            status: ToolStatus::Running,
+            duration_ms: 0,
+            summary: String::new(),
+            detail_output: String::new(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    // Tool result arrives without repeating `target` -> merge MUST preserve `target` & `kind`
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "c-read".to_owned(),
+            kind: ToolKind::Mcp,
+            title: "read".to_owned(),
+            target: String::new(),
+            status: ToolStatus::Success,
+            duration_ms: 42,
+            summary: String::new(),
+            detail_output: "pub(super) fn render_assistant_turn(...)".to_owned(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "接下来跑集成测试。".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "c-cmd".to_owned(),
+            kind: ToolKind::Bash,
+            title: "Run QA tests".to_owned(),
+            target: "cargo test -p qioqio-desktop".to_owned(),
+            status: ToolStatus::Running,
+            duration_ms: 0,
+            summary: String::new(),
+            detail_output: String::new(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "c-cmd".to_owned(),
+            kind: ToolKind::Bash,
+            title: "bash".to_owned(),
+            target: String::new(),
+            status: ToolStatus::Success,
+            duration_ms: 1_850,
+            summary: String::new(),
+            detail_output: "cargo test: 38 passed".to_owned(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    store.apply_live_turn_event(LiveTurnEvent::TurnComplete {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        final_text: None,
+        tokens_in: 400,
+        tokens_out: 90,
+    });
+
+    let turn = store.timelines[&tid]
+        .iter()
+        .find(|i| i.id() == turn_id)
+        .expect("turn present");
+    match turn {
+        TimelineItem::AssistantTurn {
+            work_log,
+            work_log_collapsed,
+            segments,
+            ..
+        } => {
+            assert!(*work_log_collapsed, "completed work log must auto-collapse");
+            assert_eq!(work_log.len(), 2);
+            assert_eq!(work_log[0].kind, ToolKind::Read);
+            assert_eq!(
+                work_log[0].target,
+                "crates/desktop/src/ui/messages_timeline/turns.rs"
+            );
+            assert_eq!(work_log[0].duration_ms, 42);
+            assert_eq!(work_log[1].title, "Run QA tests");
+            assert_eq!(work_log[1].target, "cargo test -p qioqio-desktop");
+            assert_eq!(work_log[1].detail_output, "cargo test: 38 passed");
+            assert_eq!(segments.len(), 4);
+            assert!(matches!(&segments[0], TurnSegment::Markdown { text, .. } if text.contains("单元测试")));
+            assert!(matches!(&segments[1], TurnSegment::ToolGroup { entry_ids, collapsed: true, .. } if entry_ids == &vec!["c-read".to_owned()]));
+            assert!(matches!(&segments[2], TurnSegment::Markdown { text, .. } if text.contains("集成测试")));
+            assert!(matches!(&segments[3], TurnSegment::ToolGroup { entry_ids, collapsed: true, .. } if entry_ids == &vec!["c-cmd".to_owned()]));
+        }
+        other => panic!("expected AssistantTurn, got {other:?}"),
+    }
+}
+
+#[test]
+fn queued_messages_preserve_chips_restore_on_take_and_stop_quietly_without_toast() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Queue Lifecycle".into()));
+    let job = store.submit_composer_text("First running turn");
+    assert!(job.is_some());
+
+    // Attach a file chip and submit while streaming -> queued with chip captured
+    store.composer_chips.push(ContextChip {
+        id: "chip-q1".to_owned(),
+        kind: ContextChipKind::File,
+        label: "@Cargo.toml".to_owned(),
+        detail: "Cargo.toml".to_owned(),
+    });
+    assert!(store.submit_composer_text("Second queued turn").is_none());
+    assert!(store.composer_chips.is_empty(), "chip must move into queued item");
+    assert!(store.submit_composer_text("Third queued turn").is_none());
+    assert_eq!(store.active_queued().len(), 2);
+    assert_eq!(store.active_queued()[0].chips.len(), 1);
+
+    // Taking the first queued item removes it and returns both text & chips
+    let first_id = store.active_queued()[0].id.clone();
+    let taken = store.take_queued_message(&first_id).expect("taken item");
+    assert_eq!(taken.text, "Second queued turn");
+    assert_eq!(taken.chips.len(), 1);
+    store.restore_queued_chips(taken.chips);
+    assert_eq!(store.composer_chips.len(), 1);
+    assert_eq!(store.active_queued().len(), 1);
+    assert_eq!(store.active_queued()[0].text, "Third queued turn");
+
+    // Quiet stop clears active work without adding a "Generation paused" toast
+    store.clear_toasts();
+    store.stop_thread_quietly(&tid);
+    assert!(
+        store.toasts.is_empty(),
+        "quiet stop for immediate send must not emit Generation paused toast"
+    );
+    assert_eq!(
+        store.pop_next_queued_message(&tid).as_deref(),
+        Some("Third queued turn")
+    );
+    assert!(store.active_queued().is_empty());
+}
+
+#[test]
+fn archive_thread_stops_running_work_unpins_selects_fallback_and_restores_cleanly() {
+    let mut store = test_store();
+    store.apply_preset(PresetId::IdleWorkspace);
+    store.clear_toasts();
+
+    // Pin and focus running thread `th-daemon-ws`, then archive it.
+    store.toggle_pin_thread("th-daemon-ws");
+    store.select_thread("th-daemon-ws");
+    assert!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == "th-daemon-ws")
+            .is_some_and(|t| t.pinned && t.status.is_active_work())
+    );
+
+    store.archive_thread("th-daemon-ws");
+
+    let archived = store
+        .threads
+        .iter()
+        .find(|t| t.id == "th-daemon-ws")
+        .expect("archived thread retained");
+    assert!(archived.archived);
+    assert!(archived.archived_at_ms > 0);
+    assert!(!archived.pinned, "archiving must unpin thread");
+    assert!(
+        !archived.status.is_active_work(),
+        "archiving a running thread must stop active work cleanly"
+    );
+    assert_ne!(
+        store.active_thread_id.as_deref(),
+        Some("th-daemon-ws"),
+        "archiving active thread must switch selection to an unarchived fallback"
+    );
+    assert!(
+        store
+            .active_thread()
+            .is_some_and(|t| !t.archived),
+        "fallback active thread must be unarchived"
+    );
+
+    // Collapse its project, then unarchive -> restores thread, expands project, selects it.
+    store.toggle_project_collapsed("proj-qioqio");
+    assert!(
+        store
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-qioqio")
+            .is_some_and(|p| p.collapsed)
+    );
+
+    store.unarchive_thread("th-daemon-ws");
+
+    let restored = store
+        .threads
+        .iter()
+        .find(|t| t.id == "th-daemon-ws")
+        .expect("restored thread");
+    assert!(!restored.archived);
+    assert_eq!(restored.archived_at_ms, 0);
+    assert_eq!(
+        store.active_thread_id.as_deref(),
+        Some("th-daemon-ws")
+    );
+    assert!(
+        store
+            .projects
+            .iter()
+            .find(|p| p.id == "proj-qioqio")
+            .is_some_and(|p| !p.collapsed),
+        "unarchiving must expand the thread's parent project"
+    );
+}
+
+#[test]
+fn spawn_slash_parser_prompt_builder_and_timeline_override() {
+    let basic = parse_spawn_slash_args("检查 auth 模块的 token 过期逻辑").expect("basic task");
+    assert_eq!(basic.task, "检查 auth 模块的 token 过期逻辑");
+    assert_eq!(basic.strategy, "static_search");
+    assert_eq!(basic.executor, "native");
+    assert_eq!(basic.roster_role, None);
+    assert_eq!(basic.max_steps, None);
+
+    let full = parse_spawn_slash_args(
+        "--role hunter --exec --executor acp:claude_code --steps 6 fix token refresh",
+    )
+    .expect("full flags");
+    assert_eq!(full.task, "fix token refresh");
+    assert_eq!(full.strategy, "compile_exec");
+    assert_eq!(full.roster_role.as_deref(), Some("hunter"));
+    assert_eq!(full.executor, "acp:claude_code");
+    assert_eq!(full.max_steps, Some(6));
+
+    assert!(parse_spawn_slash_args("").is_err());
+    assert!(parse_spawn_slash_args("--help").is_err());
+    assert!(parse_spawn_slash_args("--steps 99 check").is_err());
+    assert!(parse_spawn_slash_args("--executor bad check").is_err());
+    assert!(parse_spawn_slash_args("--unknown check").is_err());
+
+    let prompt = build_spawn_subagent_prompt(&full);
+    assert!(prompt.contains("spawn_subagent"));
+    assert!(prompt.contains("\"roster_role\":\"hunter\""));
+    assert!(prompt.contains("\"strategy\":\"compile_exec\""));
+    assert!(prompt.contains("\"executor\":\"acp:claude_code\""));
+    assert!(prompt.contains("\"max_steps\":6"));
+
+    let mut store = test_store();
+    store.apply_preset(PresetId::IdleWorkspace);
+    let tid = store.create_thread(None, Some("Spawn test".into()));
+    store.select_thread(&tid);
+
+    let (job_tid, _turn_id, agent_prompt) = store
+        .submit_composer_text_with_prompt_override("/spawn inspect auth.rs", Some(&prompt))
+        .expect("turn dispatched");
+    assert_eq!(job_tid, tid);
+    assert!(agent_prompt.contains("spawn_subagent"));
+    let user_msg = store
+        .timelines
+        .get(&tid)
+        .and_then(|items| {
+            items.iter().find_map(|item| match item {
+                TimelineItem::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+        })
+        .expect("user message recorded");
+    assert_eq!(user_msg, "/spawn inspect auth.rs");
 }

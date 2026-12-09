@@ -55,13 +55,51 @@ pub fn animate_modal_card(
     )
 }
 
-/// Crisp popover float entrance (`150ms` quintic ease-out).
+/// Crisp popover float entrance (`150ms` quintic ease-out), sliding downward out of the trigger.
+///
+/// Uses `relative().top(...)` rather than margin so `Positioner` layout bounds stay invariant.
 pub fn animate_popover(el: impl IntoElement, anim_id: impl Into<ElementId>) -> impl IntoElement {
+    animate_popover_for(el, anim_id, gpui_kit::base::Placement::Bottom)
+}
+
+/// Directional popover float entrance (`150ms` quintic ease-out).
+///
+/// Slides smoothly away from the trigger edge (`-5px -> 0` when opening below, `+5px -> 0` when
+/// opening above) without mutating layout size inside `Positioner`.
+pub fn animate_popover_for(
+    el: impl IntoElement,
+    anim_id: impl Into<ElementId>,
+    placement: gpui_kit::base::Placement,
+) -> impl IntoElement {
+    let travel_px = match placement {
+        gpui_kit::base::Placement::Bottom => -3.5,
+        gpui_kit::base::Placement::Top => 3.5,
+        gpui_kit::base::Placement::Left | gpui_kit::base::Placement::Right => 0.0,
+    };
     let inner: AnyElement = el.into_any_element();
-    div().child(inner).with_animation(
+    div().relative().child(inner).with_animation(
         anim_id,
         Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-        |this, delta| this.opacity(0.25 + 0.75 * delta).mt(px(6.0 * (1.0 - delta))),
+        move |this, delta| {
+            this.opacity(0.25 + 0.75 * delta)
+                .top(px(travel_px * (1.0 - delta)))
+        },
+    )
+}
+
+/// Snappy right-click context menu entrance (`120ms` quintic ease-out, subtle `4px` settle).
+pub fn animate_context_menu(
+    el: impl IntoElement,
+    anim_id: impl Into<ElementId>,
+) -> impl IntoElement {
+    let inner: AnyElement = el.into_any_element();
+    div().relative().child(inner).with_animation(
+        anim_id,
+        Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+        |this, delta| {
+            this.opacity(0.35 + 0.65 * delta)
+                .top(px(-4.0 * (1.0 - delta)))
+        },
     )
 }
 
@@ -123,7 +161,7 @@ pub fn animate_message_enter(
         )
 }
 
-/// Bottom-right toast entrance slide-in (`220ms` quintic ease-out).
+/// Toast entrance slide-in (`220ms` quintic ease-out, vertical-only so centered stacks never drift sideways).
 pub fn animate_toast_enter(
     el: impl IntoElement,
     anim_id: impl Into<ElementId>,
@@ -133,14 +171,13 @@ pub fn animate_toast_enter(
         anim_id,
         Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
         |this, delta| {
-            this.opacity(0.18 + 0.82 * delta)
-                .mt(px(10.0 * (1.0 - delta)))
-                .ml(px(12.0 * (1.0 - delta)))
+            this.opacity(0.2 + 0.8 * delta)
+                .mt(px(6.0 * (1.0 - delta)))
         },
     )
 }
 
-/// Smooth bottom hairline countdown bar for auto-dismissing toasts (capped at 30 FPS).
+/// Smooth inset rounded countdown bar for auto-dismissing toasts (capped at 30 FPS).
 pub fn animate_toast_progress(
     color: gpui_kit::Hsla,
     duration_ms: u64,
@@ -148,17 +185,28 @@ pub fn animate_toast_progress(
 ) -> impl IntoElement {
     div()
         .w_full()
-        .h(px(2.0))
-        .bg(color.opacity(0.16))
-        .overflow_hidden()
+        .px_3p5()
+        .pb_2()
         .child(
             div()
-                .h_full()
-                .bg(color.opacity(0.75))
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(duration_ms.max(400))).with_max_fps(30.0),
-                    |this, delta| this.w(gpui_kit::relative((1.0 - delta).clamp(0.001, 1.0))),
+                .w_full()
+                .h(px(2.0))
+                .rounded_full()
+                .bg(color.opacity(0.12))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(color.opacity(0.48))
+                        .with_animation(
+                            anim_id,
+                            Animation::new(Duration::from_millis(duration_ms.max(400)))
+                                .with_max_fps(30.0),
+                            |this, delta| {
+                                this.w(gpui_kit::relative((1.0 - delta).clamp(0.001, 1.0)))
+                            },
+                        ),
                 ),
         )
 }
@@ -178,6 +226,62 @@ pub fn animate_expand_reveal(
             Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
             |this, delta| this.opacity(0.3 + 0.7 * delta).mt(px(-4.0 * (1.0 - delta))),
         )
+}
+
+/// Top-right floating Summary Card entrance (`200ms` quintic ease-out, gentle settle from top-right).
+/// Starts above `0.22` opacity with invariant box dimensions so headless UI tests read true bounds.
+pub fn animate_summary_card_enter(
+    el: impl IntoElement,
+    anim_id: impl Into<ElementId>,
+) -> impl IntoElement {
+    let inner: AnyElement = el.into_any_element();
+    div().relative().child(inner).with_animation(
+        anim_id,
+        Animation::new(Duration::from_millis(DURATION_NORMAL_MS)).with_easing(ease_out_quint()),
+        |this, delta| {
+            this.opacity(0.22 + 0.78 * delta)
+                .top(px(-6.0 * (1.0 - delta)))
+                .right(px(-8.0 * (1.0 - delta)))
+        },
+    )
+}
+
+/// Top-right compact Summary Pill morph entrance (`170ms` quintic ease-out).
+pub fn animate_summary_pill_enter(
+    el: impl IntoElement,
+    anim_id: impl Into<ElementId>,
+) -> impl IntoElement {
+    let inner: AnyElement = el.into_any_element();
+    div().relative().child(inner).with_animation(
+        anim_id,
+        Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
+        |this, delta| {
+            this.opacity(0.25 + 0.75 * delta)
+                .top(px(-4.0 * (1.0 - delta)))
+                .right(px(-4.0 * (1.0 - delta)))
+        },
+    )
+}
+
+/// Smoothly interpolates the timeline scroll container's right gutter (`24px <-> 328px`)
+/// when the Summary Panel expands, folds to pill, or hides, keeping right-aligned user bubbles clear.
+pub fn animate_summary_gutter<E>(
+    el: E,
+    from_pr: f32,
+    to_pr: f32,
+    anim_id: impl Into<ElementId>,
+) -> impl IntoElement
+where
+    E: IntoElement + gpui_kit::Styled + 'static,
+{
+    el.with_animation(
+        anim_id,
+        Animation::new(Duration::from_millis(DURATION_NORMAL_MS)).with_easing(ease_out_quint()),
+        move |this, delta| {
+            let cur = from_pr + (to_pr - from_pr) * delta;
+            this.pr(px(cur))
+        },
+    )
 }
 
 /// Calm breathing pulse for active status indicators & streaming cursors (capped at 30 FPS).

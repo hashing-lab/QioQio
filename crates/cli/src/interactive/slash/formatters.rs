@@ -232,6 +232,7 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Undo
         | SlashCommand::Focus(_)
         | SlashCommand::Kill(_)
+        | SlashCommand::Spawn(_)
         | SlashCommand::Team(_)
         | SlashCommand::Retest(_)
         | SlashCommand::Graph

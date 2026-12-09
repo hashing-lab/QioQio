@@ -1,466 +1,584 @@
+use std::ops::Range;
+
+use gpui_kit::{
+    AnyElement, FontWeight, HighlightStyle, Hsla, Pixels, ScrollHandle, StyledText,
+};
+
 use super::*;
+use crate::ui::composer::popup_items::{
+    ComposerPopupItem, build_popup_items, commit_composer_popup_item,
+};
+use crate::ui::controls::{FLOATING_BUBBLE_ROW_RADIUS, style_floating_bubble};
+
+/// Strict height cap for the entire autocomplete popover (header + scrollable list + footer).
+pub(crate) const COMPOSER_POPUP_MAX_HEIGHT: f32 = 292.0;
+/// Strict height cap for the scrollable candidate list (~6 rows visible at 34px + 2px gap).
+const COMPOSER_POPUP_LIST_MAX_HEIGHT: f32 = 216.0;
+
+#[allow(clippy::too_many_arguments)]
+fn render_highlighted_span(
+    text: &str,
+    ranges: &[Range<usize>],
+    base_color: Hsla,
+    palette: &T3Palette,
+    font_size: Pixels,
+    weight: FontWeight,
+    is_mono: bool,
+    truncate: bool,
+) -> AnyElement {
+    let mut el = div()
+        .min_w_0()
+        .text_size(font_size)
+        .font_weight(weight)
+        .text_color(base_color)
+        .when(is_mono, |d| d.font_family(palette.mono_font_family))
+        .when(truncate, gpui_kit::Styled::truncate);
+
+    if ranges.is_empty() {
+        el = el.child(text.to_owned());
+    } else {
+        let hl_style = HighlightStyle {
+            color: Some(palette.accent),
+            background_color: Some(palette.accent_soft),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        let highlights: Vec<(Range<usize>, HighlightStyle)> = ranges
+            .iter()
+            .filter(|r| r.start < r.end && r.end <= text.len())
+            .map(|r| (r.clone(), hl_style))
+            .collect();
+        el = el.child(StyledText::new(text.to_owned()).with_highlights(highlights));
+    }
+
+    el.into_any_element()
+}
+
+fn render_keycap_hint(key: &'static str, label: &'static str, palette: &T3Palette) -> AnyElement {
+    h_flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(palette.bg_surface_elevated)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .font_family(palette.mono_font_family)
+                .text_size(palette.fonts.micro)
+                .text_color(palette.text_secondary)
+                .child(key),
+        )
+        .child(
+            div()
+                .text_size(palette.fonts.micro)
+                .text_color(palette.text_muted)
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn popup_header_meta(
+    kind: ComposerPopupKind,
+    has_real_files: bool,
+    has_commits: bool,
+    locale: Locale,
+) -> (LucideIcon, &'static str, &'static str) {
+    match kind {
+        ComposerPopupKind::MentionFile => (
+            LucideIcon::FileCode,
+            if has_real_files {
+                tr(locale, "Workspace Files", "工作区文件")
+            } else {
+                tr(locale, "Files", "文件")
+            },
+            "@",
+        ),
+        ComposerPopupKind::SlashCommand => (
+            LucideIcon::Terminal,
+            tr(locale, "Slash Commands", "斜杠命令"),
+            "/",
+        ),
+        ComposerPopupKind::Skill => (
+            LucideIcon::Sparkles,
+            tr(locale, "Local Skills", "本地技能"),
+            "$",
+        ),
+        ComposerPopupKind::PullRequest => (
+            LucideIcon::GitBranch,
+            if has_commits {
+                tr(locale, "Recent Commits", "近期提交")
+            } else {
+                tr(locale, "Git Refs & PRs", "Git 引用 / PR")
+            },
+            "#",
+        ),
+    }
+}
+
+fn popup_empty_copy(kind: ComposerPopupKind, query: &str, locale: Locale) -> String {
+    if !query.is_empty() {
+        return match locale {
+            Locale::EnUs => format!("No matches for \"{query}\""),
+            Locale::ZhCn => format!("未找到与 “{query}” 匹配的候选项"),
+        };
+    }
+    match kind {
+        ComposerPopupKind::MentionFile => {
+            tr(locale, "No matching workspace files", "未找到匹配的工作区文件").to_owned()
+        }
+        ComposerPopupKind::SlashCommand => {
+            tr(locale, "No matching commands", "未找到匹配的斜杠命令").to_owned()
+        }
+        ComposerPopupKind::Skill => tr(
+            locale,
+            "No local SKILL.md files found under workspace or $QIOQIO_HOME/skills",
+            "工作区或 $QIOQIO_HOME/skills 下未发现本地 SKILL.md 技能文件",
+        )
+        .to_owned(),
+        ComposerPopupKind::PullRequest => tr(
+            locale,
+            "No recent Git commits in active workspace",
+            "当前工作区暂无近期 Git 提交记录",
+        )
+        .to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_popup_row(
+    idx: usize,
+    is_selected: bool,
+    kind: ComposerPopupKind,
+    item: ComposerPopupItem,
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    palette: &T3Palette,
+) -> AnyElement {
+    let st_hover = app_state.clone();
+    let st_click = app_state.clone();
+    let inp_click = composer_input.clone();
+    let item_for_click = item.clone();
+
+    let primary_is_mono = kind != ComposerPopupKind::MentionFile;
+    let primary_weight = if is_selected {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::MEDIUM
+    };
+    let row_bg = if is_selected {
+        palette.bg_row_active
+    } else {
+        gpui_kit::transparent_black()
+    };
+    let row_hover_bg = if is_selected {
+        palette.bg_row_active
+    } else {
+        palette.bg_row_hover
+    };
+
+    h_flex()
+        .id(ElementId::Name(item.id.into()))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .w_full()
+        .min_w_0()
+        .min_h(px(34.0))
+        .px_2()
+        .py_1p5()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+        .bg(row_bg)
+        .hover(move |s| s.bg(row_hover_bg))
+        .on_hover(move |hovered, _, cx| {
+            if *hovered && st_hover.read(cx).store.composer_popup_selected != idx {
+                st_hover.update(cx, |s, cx| {
+                    s.store.composer_popup_selected = idx;
+                    cx.notify();
+                });
+            }
+        })
+        .on_click(move |_, window, cx| {
+            commit_composer_popup_item(
+                &st_click,
+                &inp_click,
+                &item_for_click,
+                false,
+                window,
+                cx,
+            );
+        })
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                // Left 2.5px accent bar indicating active keyboard selection
+                .child(
+                    div()
+                        .w(px(2.5))
+                        .h(px(16.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if is_selected {
+                            palette.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        }),
+                )
+                // Semantic icon badge
+                .child(
+                    div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .bg(if is_selected {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_surface
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(item.icon)
+                                .size(palette.icon(12.0))
+                                .text_color(if is_selected {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                }),
+                        ),
+                )
+                // Primary + optional inline `<arg>` / parent directory slot
+                .child({
+                    let primary_el = div().flex_shrink_0().child(render_highlighted_span(
+                        &item.primary,
+                        &item.primary_highlights,
+                        palette.text_primary,
+                        palette,
+                        palette.fonts.xs,
+                        primary_weight,
+                        primary_is_mono,
+                        false,
+                    ));
+                    if kind == ComposerPopupKind::SlashCommand {
+                        h_flex()
+                            .flex_shrink_0()
+                            .min_w(px(168.0))
+                            .items_center()
+                            .gap_1p5()
+                            .child(primary_el)
+                            .when_some(item.secondary, |slot, sec| {
+                                slot.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(palette.bg_surface)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .font_family(palette.mono_font_family)
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(sec),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .when(item.description.is_empty(), gpui_kit::Styled::flex_1)
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(primary_el)
+                            .when_some(item.secondary, |slot, sec| {
+                                slot.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(render_highlighted_span(
+                                            &sec,
+                                            &item.secondary_highlights,
+                                            palette.text_muted,
+                                            palette,
+                                            palette.fonts.micro,
+                                            FontWeight::NORMAL,
+                                            false,
+                                            true,
+                                        )),
+                                )
+                            })
+                            .into_any_element()
+                    }
+                })
+                // Single-line truncated description
+                .when(!item.description.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(render_highlighted_span(
+                                &item.description,
+                                &item.description_highlights,
+                                if is_selected {
+                                    palette.text_secondary
+                                } else {
+                                    palette.text_muted
+                                },
+                                palette,
+                                palette.fs(11.5),
+                                FontWeight::NORMAL,
+                                false,
+                                true,
+                            )),
+                    )
+                }),
+        )
+        // Optional trailing shortcut or skill-source micro pill
+        .when_some(item.badge, |row, badge| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .font_family(palette.mono_font_family)
+                    .text_size(palette.fonts.micro)
+                    .text_color(palette.text_muted)
+                    .child(badge),
+            )
+        })
+        .test_support()
+        .into_any_element()
+}
 
 pub(super) fn render_composer_popup(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
+    popup_scroll: &ScrollHandle,
     kind: ComposerPopupKind,
     palette: &T3Palette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let query = store.composer_popup_query.trim().to_ascii_lowercase();
-    let real_files = store.workspace_files.clone();
-    let local_skills = store.local_skills.clone();
-    let recent_commits = store.recent_git_commits.clone();
-    let header = match kind {
-        ComposerPopupKind::MentionFile => {
-            if real_files.is_empty() {
-                tr(locale, "Files (@)", "文件 (@)")
-            } else {
-                tr(locale, "Workspace Files (@)", "工作区文件 (@)")
-            }
-        }
-        ComposerPopupKind::Skill => tr(locale, "Local Skills ($)", "本地技能 ($)"),
-        ComposerPopupKind::SlashCommand => tr(locale, "Commands (/)", "斜杠命令 (/)"),
-        ComposerPopupKind::PullRequest => {
-            if !recent_commits.is_empty() {
-                tr(locale, "Recent Commits (#)", "近期提交 (#)")
-            } else {
-                tr(locale, "Git Refs / PRs (#)", "Git 引用 / PR (#)")
-            }
-        }
+    let query = store.composer_popup_query.trim().to_owned();
+    let has_real_files = !store.workspace_files.is_empty();
+    let has_commits = !store.recent_git_commits.is_empty();
+
+    let catalog = build_popup_items(store, kind, &query, locale);
+    let item_count = catalog.items.len();
+    let selected = if item_count == 0 {
+        0
+    } else {
+        store.composer_popup_selected.min(item_count - 1)
     };
 
-    let mut container = v_flex()
+    let (header_icon, header_title, trigger_sym) =
+        popup_header_meta(kind, has_real_files, has_commits, locale);
+
+    let counter_text = if item_count == 0 {
+        format!("0 / {}", catalog.total_available)
+    } else if catalog.total_available > item_count && !query.is_empty() {
+        format!("{} / {} ({})", selected + 1, item_count, catalog.total_available)
+    } else {
+        format!("{} / {}", selected + 1, item_count)
+    };
+
+    let header = h_flex()
+        .flex_shrink_0()
         .w_full()
-        .p_1p5()
-        .gap_0p5()
-        .rounded_xl()
-        .bg(palette.bg_surface_elevated)
-        .border_1()
-        .border_color(palette.border_focus)
+        .px_3()
+        .py_1p5()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .bg(palette.bg_surface)
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Icon::new(header_icon)
+                        .size(palette.icon(12.5))
+                        .text_color(palette.accent),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(header_title),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py(px(0.5))
+                        .rounded(px(4.0))
+                        .bg(palette.accent_soft)
+                        .font_family(palette.mono_font_family)
+                        .text_size(palette.fonts.micro)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.accent)
+                        .child(trigger_sym),
+                )
+                .when(!query.is_empty(), |left| {
+                    left.child(
+                        div()
+                            .max_w(px(220.0))
+                            .truncate()
+                            .px_1p5()
+                            .py(px(0.5))
+                            .rounded(px(4.0))
+                            .bg(palette.bg_row_hover)
+                            .font_family(palette.mono_font_family)
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_secondary)
+                            .child(format!("\"{query}\"")),
+                    )
+                }),
+        )
         .child(
             div()
-                .px_2p5()
-                .py_1()
-                .text_size(palette.fs(10.5))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .flex_shrink_0()
+                .font_family(palette.mono_font_family)
+                .text_size(palette.fonts.micro)
                 .text_color(palette.text_muted)
-                .child(header),
+                .child(counter_text),
         );
 
-    match kind {
-        ComposerPopupKind::MentionFile => {
-            let candidates: Vec<(String, String)> = if !real_files.is_empty() {
-                let ws_file_desc = tr(locale, "Workspace file", "工作区文件").to_owned();
-                real_files
-                    .into_iter()
-                    .filter(|p| query.is_empty() || p.to_ascii_lowercase().contains(&query))
-                    .take(10)
-                    .map(|p| (p, ws_file_desc.clone()))
-                    .collect()
-            } else {
-                mention_files_for(locale)
-                    .into_iter()
-                    .filter(|(p, d)| {
-                        query.is_empty()
-                            || p.to_ascii_lowercase().contains(&query)
-                            || d.to_ascii_lowercase().contains(&query)
-                    })
-                    .map(|(p, d)| (p.to_string(), d.to_string()))
-                    .collect()
-            };
+    let body: AnyElement = if catalog.items.is_empty() {
+        h_flex()
+            .w_full()
+            .px_3()
+            .py_5()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                Icon::new(LucideIcon::Search)
+                    .size(palette.icon(13.0))
+                    .text_color(palette.text_muted),
+            )
+            .child(
+                div()
+                    .text_size(palette.fonts.xs)
+                    .text_color(palette.text_muted)
+                    .child(popup_empty_copy(kind, &query, locale)),
+            )
+            .into_any_element()
+    } else {
+        let rows: Vec<AnyElement> = catalog
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                render_popup_row(
+                    idx,
+                    idx == selected,
+                    kind,
+                    item,
+                    app_state,
+                    composer_input,
+                    palette,
+                )
+            })
+            .collect();
 
-            if candidates.is_empty() {
-                container = container.child(
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.text_muted)
-                        .child(tr(locale, "No matching files", "未找到匹配的文件")),
-                );
-            }
-            for (path, desc) in candidates {
-                let st = app_state.clone();
-                let inp = composer_input.clone();
-                let p_chip = path.clone();
-                let d_chip = desc.clone();
-                container = container.child(
-                    h_flex()
-                        .id(ElementId::Name(format!("mf-{path}").into()))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_lg()
-                        .justify_between()
-                        .gap_2()
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, window, cx| {
-                            inp.update(cx, |i, cx| {
-                                let cur = i.value().to_string();
-                                let trimmed = cur
-                                    .rsplit_once('@')
-                                    .map(|(prefix, _)| prefix.to_string())
-                                    .unwrap_or(cur);
-                                i.set_value(trimmed, window, cx);
-                            });
-                            let p = p_chip.clone();
-                            let d = d_chip.clone();
-                            st.update(cx, |s, cx| {
-                                s.store.add_composer_chip(
-                                    ContextChipKind::File,
-                                    &format!("@{p}"),
-                                    &d,
-                                );
-                                s.store.composer_popup = None;
-                                s.store.composer_popup_query.clear();
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(format!("@{path}")),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(palette.fs(11.0))
-                                .text_color(palette.text_muted)
-                                .child(desc),
-                        ),
-                );
-            }
-        }
-        ComposerPopupKind::Skill => {
-            let candidates: Vec<_> = local_skills
-                .into_iter()
-                .filter(|sk| {
-                    query.is_empty()
-                        || sk.name.to_ascii_lowercase().contains(&query)
-                        || sk.description.to_ascii_lowercase().contains(&query)
-                })
-                .take(10)
-                .collect();
+        div()
+            .relative()
+            .w_full()
+            .max_h(px(COMPOSER_POPUP_LIST_MAX_HEIGHT))
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .id("composer-popup-scroll")
+                    .w_full()
+                    .max_h(px(COMPOSER_POPUP_LIST_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(popup_scroll)
+                    .p_1p5()
+                    .pr_2p5()
+                    .gap(px(2.0))
+                    .children(rows),
+            )
+            .vertical_scrollbar(popup_scroll)
+            .into_any_element()
+    };
 
-            if candidates.is_empty() {
-                container = container.child(
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.text_muted)
-                        .child(tr(
-                            locale,
-                            "No local SKILL.md files found under workspace or $QIOQIO_HOME/skills",
-                            "工作区或 $QIOQIO_HOME/skills 下未发现本地 SKILL.md 技能文件",
-                        )),
-                );
-            }
-            for sk in candidates {
-                let st = app_state.clone();
-                let inp = composer_input.clone();
-                let sk_name = sk.name.clone();
-                let sk_path = sk.path.display().to_string();
-                let sk_desc = if sk.description.is_empty() {
-                    sk.source_label.clone()
-                } else {
-                    sk.description.clone()
-                };
-                container = container.child(
-                    h_flex()
-                        .id(ElementId::Name(format!("sk-{}", sk.name).into()))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_lg()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, window, cx| {
-                            inp.update(cx, |i, cx| {
-                                let cur = i.value().to_string();
-                                let trimmed = cur
-                                    .rsplit_once('$')
-                                    .map(|(prefix, _)| prefix.to_string())
-                                    .unwrap_or(cur);
-                                i.set_value(trimmed, window, cx);
-                            });
-                            let name = sk_name.clone();
-                            let path = sk_path.clone();
-                            st.update(cx, |s, cx| {
-                                s.store.add_composer_chip(
-                                    ContextChipKind::Skill,
-                                    &format!("${name}"),
-                                    &path,
-                                );
-                                s.store.composer_popup = None;
-                                s.store.composer_popup_query.clear();
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    Icon::new(LucideIcon::Sparkles)
-                                        .size(palette.icon(12.0))
-                                        .text_color(palette.accent),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .child(format!("${}", sk.name)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_right()
-                                .text_size(palette.fs(11.0))
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(sk_desc),
-                        ),
-                );
-            }
-        }
-        ComposerPopupKind::SlashCommand => {
-            let mut cmds: Vec<(&'static str, &'static str, Option<&'static str>)> =
-                slash_commands_for(locale)
-                    .into_iter()
-                    .map(|sc| (sc.command, sc.description, sc.shortcut))
-                    .collect();
-            cmds.push((
-                "/compare",
-                tr(
-                    locale,
-                    "Run prompt in parallel across 2 isolated Git worktree agents (`/compare <prompt>`)",
-                    "在 2 个隔离 Git Worktree 智能体中并行对比执行 (`/compare <prompt>`)",
-                ),
-                None,
-            ));
-            cmds.push((
-                "/distill",
-                tr(
-                    locale,
-                    "Save active thread as a reusable local `$skill` (`/distill <name>`)",
-                    "将当前对话提炼保存为可复用 `$skill` (`/distill <name>`)",
-                ),
-                None,
-            ));
-            cmds.push((
-                "/tree",
-                tr(
-                    locale,
-                    "Toggle Event Tree & Blackboard inspector in right dock",
-                    "打开或关闭右侧事件树与共享黑板面板",
-                ),
-                None,
-            ));
-            cmds.push((
-                "/agent",
-                tr(
-                    locale,
-                    "Switch backend (`/agent native|claude|codex|antigravity|zcode|pi`)",
-                    "切换执行智能体 (`/agent native|claude|codex|antigravity|zcode|pi`)",
-                ),
-                None,
-            ));
-            cmds.push((
-                "/commit",
-                tr(
-                    locale,
-                    "Open Git modal or commit staged changes (`/commit <msg>`)",
-                    "打开 Git 操作弹窗或直接提交已暂存更改 (`/commit <msg>`)",
-                ),
-                None,
-            ));
-            cmds.push((
-                "/doctor",
-                tr(
-                    locale,
-                    "Open Environment & Self-Check to audit missing tools/keys and one-click repair",
-                    "打开环境自检页面，检测缺失工具或凭据并一键修复",
-                ),
-                None,
-            ));
-            cmds.push((
-                "/daemon",
-                tr(
-                    locale,
-                    "Start or connect local unified `qioqiod` daemon",
-                    "启动或连接本地统一网关服务 `qioqiod`",
-                ),
-                None,
-            ));
-            cmds.push((
-                "/status",
-                tr(
-                    locale,
-                    "Refresh Git diff, Gateway health, and hosted sessions",
-                    "刷新 Git 变更、网关健康状态与托管会话",
-                ),
-                None,
-            ));
+    let footer = h_flex()
+        .flex_shrink_0()
+        .w_full()
+        .px_3()
+        .py_1p5()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .bg(palette.bg_surface)
+        .border_t_1()
+        .border_color(palette.border_subtle)
+        .child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(render_keycap_hint(
+                    "↑↓",
+                    tr(locale, "Navigate", "选择"),
+                    palette,
+                ))
+                .child(render_keycap_hint(
+                    "Tab",
+                    tr(locale, "Complete", "补全"),
+                    palette,
+                ))
+                .child(render_keycap_hint(
+                    "↵",
+                    tr(locale, "Confirm", "确认"),
+                    palette,
+                ))
+                .child(render_keycap_hint(
+                    "Esc",
+                    tr(locale, "Close", "关闭"),
+                    palette,
+                )),
+        )
+        .when(item_count > 6, |ftr| {
+            ftr.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(palette.fonts.micro)
+                    .text_color(palette.text_muted)
+                    .child(tr(locale, "Scrollable · PgUp/PgDn", "可滚动 · PgUp/PgDn")),
+            )
+        });
 
-            for (command, description, shortcut) in cmds.into_iter().filter(|(c, d, _)| {
-                query.is_empty()
-                    || c.to_ascii_lowercase().contains(&query)
-                    || d.to_ascii_lowercase().contains(&query)
-            }) {
-                let st = app_state.clone();
-                let inp = composer_input.clone();
-                container = container.child(
-                    h_flex()
-                        .id(ElementId::Name(format!("sc-{command}").into()))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_lg()
-                        .justify_between()
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, window, cx| {
-                            inp.update(cx, |i, cx| {
-                                i.set_value("", window, cx);
-                            });
-                            st.update(cx, |s, cx| {
-                                s.store.composer_popup = None;
-                                s.store.composer_popup_query.clear();
-                                s.submit_prompt_and_stream(command.to_string(), cx);
-                            });
-                        })
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.accent)
-                                        .child(command),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_secondary)
-                                        .child(description),
-                                ),
-                        )
-                        .when_some(shortcut, |row, key| {
-                            row.child(
-                                div()
-                                    .text_size(palette.fs(10.5))
-                                    .text_color(palette.text_muted)
-                                    .child(key),
-                            )
-                        }),
-                );
-            }
-        }
-        ComposerPopupKind::PullRequest => {
-            let candidates: Vec<(String, String)> = if !recent_commits.is_empty() {
-                recent_commits
-                    .into_iter()
-                    .filter(|(sha, subj)| {
-                        query.is_empty()
-                            || sha.to_ascii_lowercase().contains(&query)
-                            || subj.to_ascii_lowercase().contains(&query)
-                    })
-                    .take(8)
-                    .map(|(sha, subj)| (format!("#{sha}"), subj))
-                    .collect()
-            } else if DesktopConfig::dev_mock_enabled() {
-                sample_prs()
-                    .into_iter()
-                    .map(|(pr, title)| (pr.to_owned(), title.to_owned()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+    let container = style_floating_bubble(
+        v_flex()
+            .id("composer-autocomplete-popup")
+            .w_full()
+            .max_h(px(COMPOSER_POPUP_MAX_HEIGHT))
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .child(footer),
+        palette,
+    )
+    .test_support();
 
-            if candidates.is_empty() {
-                container = container.child(
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.text_muted)
-                        .child(tr(
-                            locale,
-                            "No recent Git commits in active workspace",
-                            "当前工作区暂无近期 Git 提交记录",
-                        )),
-                );
-            }
-            for (ref_label, title) in candidates {
-                let st = app_state.clone();
-                let inp = composer_input.clone();
-                let rl = ref_label.clone();
-                let tl = title.clone();
-                container = container.child(
-                    h_flex()
-                        .id(ElementId::Name(format!("pr-{ref_label}").into()))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_lg()
-                        .justify_between()
-                        .gap_2()
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, window, cx| {
-                            inp.update(cx, |i, cx| {
-                                let cur = i.value().to_string();
-                                let trimmed = cur
-                                    .rsplit_once('#')
-                                    .map(|(prefix, _)| prefix.to_string())
-                                    .unwrap_or(cur);
-                                i.set_value(trimmed, window, cx);
-                            });
-                            let r = rl.clone();
-                            let t = tl.clone();
-                            st.update(cx, |s, cx| {
-                                s.store.add_composer_chip(
-                                    ContextChipKind::PullRequest,
-                                    &r,
-                                    &t,
-                                );
-                                s.store.composer_popup = None;
-                                s.store.composer_popup_query.clear();
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(ref_label),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_right()
-                                .text_size(palette.fs(11.0))
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(title),
-                        ),
-                );
-            }
-        }
-    }
-
-    motion::animate_popover(container, "anim-pop-composer-autocomplete")
+    motion::animate_popover_for(container, "anim-pop-composer-autocomplete", Placement::Top)
 }

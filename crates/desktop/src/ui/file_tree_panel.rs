@@ -325,7 +325,11 @@ pub fn render_file_tree_panel(
                 .py_1p5()
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .child(Input::new(search_input).small())
+                .child(crate::ui::context_menu::with_input_edit_context_menu(
+                    Input::new(search_input).small(),
+                    search_input,
+                    app_state,
+                ))
                 .test_support(),
         )
         // Tree / Search Result List

@@ -312,10 +312,28 @@ impl UnifiedDaemonRuntime {
         }
     }
 
+    /// Waits until an internal shutdown request (such as `POST /api/shutdown`) fires on the
+    /// Gateway runtime. In `HarnessOnly` mode (no Gateway), pends until external signal.
+    pub async fn wait_for_shutdown_request(&self) {
+        let Some(gw) = &self.gateway else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let mut rx = gw.runtime.subscribe_shutdown();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.changed().await;
+    }
+
     /// Gracefully shuts down all active subsystems and returns the gateway exit code (`0` if not active).
     pub async fn shutdown(mut self) -> Result<i32, UnifiedDaemonError> {
         if let Some(harness) = self.harness.take() {
-            harness.shutdown_all().await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                harness.shutdown_all(),
+            )
+            .await;
         }
         let listeners: Vec<HostedListener> = {
             let mut guard = self.hosted_listeners.write().await;
@@ -336,11 +354,17 @@ impl UnifiedDaemonRuntime {
         }
         if let Some(gw) = self.gateway.take() {
             gw.runtime.request_shutdown();
-            let code = gw
-                .join
-                .await
-                .map_err(|e| UnifiedDaemonError::GatewayTaskJoin(e.to_string()))??;
-            return Ok(code);
+            match tokio::time::timeout(std::time::Duration::from_secs(10), gw.join).await {
+                Ok(joined) => {
+                    let code = joined
+                        .map_err(|e| UnifiedDaemonError::GatewayTaskJoin(e.to_string()))??;
+                    return Ok(code);
+                }
+                Err(_) => {
+                    tracing::warn!("gateway shutdown exceeded 10s deadline; exiting qioqiod");
+                    return Ok(0);
+                }
+            }
         }
         Ok(0)
     }

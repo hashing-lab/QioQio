@@ -212,28 +212,45 @@ fn handle_activation_command(raw: &str, cx: &mut App) {
 
 pub fn run_desktop_app() {
     let logs = init_desktop_tracing();
+    // Capture instant file-metadata stamp (~0.01ms) before any later rebuild can unlink/replace
+    // the executable on disk.
+    let _ = crate::infra::version_consistency::capture_running_desktop_binary_identity();
+    // Pre-warm Tier-2 TextMate syntax definitions off the UI thread.
+    std::thread::spawn(crate::infra::syntax::warmup_syntax_engine);
     let launch_command = extract_launch_command(std::env::args());
 
     // Enforce foreground single-instance lock (skip only when explicitly allowed for parallel tests).
     let allow_multi = std::env::var("QIOQIO_DESKTOP_ALLOW_MULTI")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         .unwrap_or(false);
+    let is_relaunching = std::env::var("QIOQIO_DESKTOP_RELAUNCHING")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+        .unwrap_or(false);
     let mut instance_lock = if allow_multi {
         None
     } else {
-        match AppInstanceLock::acquire_with_command(&service::qioqio_home_dir(), &launch_command) {
-            Ok(AcquireOutcome::Primary(lock)) => Some(lock),
-            Ok(AcquireOutcome::AlreadyRunning { pid, activated }) => {
-                tracing::info!(
-                    pid,
-                    activated,
-                    "qioqio-desktop already running; forwarded activation and exiting duplicate launch"
-                );
-                return;
-            }
-            Err(err) => {
-                tracing::warn!(%err, "failed acquiring single-instance lock; continuing");
-                None
+        let home = service::qioqio_home_dir();
+        let mut attempts = if is_relaunching { 30 } else { 1 };
+        loop {
+            match AppInstanceLock::acquire_with_command(&home, &launch_command) {
+                Ok(AcquireOutcome::Primary(lock)) => break Some(lock),
+                Ok(AcquireOutcome::AlreadyRunning { pid, activated }) => {
+                    attempts -= 1;
+                    if attempts > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    tracing::info!(
+                        pid,
+                        activated,
+                        "qioqio-desktop already running; forwarded activation and exiting duplicate launch"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed acquiring single-instance lock; continuing");
+                    break None;
+                }
             }
         }
     };
@@ -279,6 +296,7 @@ pub fn run_desktop_app() {
         store.http_client.configure_gateway(Some(discovered));
     }
     let initial_theme = store.config.theme_mode;
+    let initial_locale = store.active_locale();
 
     let app = gpui_kit::application().with_assets(crate::ui::brand_icons::QioQioAssets);
     app.on_reopen(|cx| {
@@ -293,6 +311,7 @@ pub fn run_desktop_app() {
 
     app.run(move |cx| {
         gpui_kit::init(cx);
+        initial_locale.sync_gpui_kit();
         if crate::ui::motion::detect_system_reduce_motion() {
             cx.set_reduce_motion(true);
         }
@@ -313,16 +332,24 @@ pub fn run_desktop_app() {
                 .unwrap_or(false);
         if app_state.read(cx).store.http_client.gateway_config().is_some() {
             app_state.update(cx, |s, cx| {
+                s.check_runtime_consistency(cx);
                 s.refresh_gateway_providers(cx);
                 s.refresh_gateway_control(cx);
                 s.refresh_gateway_integrations(cx);
                 s.scan_local_credentials(cx);
+                s.probe_installed_cross_agent_acp_models(cx);
                 s.store.refresh_discovered_sessions();
             });
         } else if auto_daemon_allowed {
             app_state.update(cx, |s, cx| {
+                s.check_runtime_consistency(cx);
                 s.start_or_connect_qioqiod_silent(cx);
                 s.scan_local_credentials(cx);
+                s.probe_installed_cross_agent_acp_models(cx);
+            });
+        } else {
+            app_state.update(cx, |s, cx| {
+                s.check_runtime_consistency(cx);
             });
         }
 

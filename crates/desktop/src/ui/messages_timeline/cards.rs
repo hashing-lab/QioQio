@@ -45,11 +45,21 @@ pub(super) fn render_checkpoint_marker(
                 )
                 .child(
                     div()
-                        .text_size(palette.fs(11.0))
+                        .text_size(palette.fonts.micro)
                         .text_color(palette.text_muted)
-                        .child(match locale {
-                            Locale::EnUs => format!("{files_changed} files · {summary}"),
-                            Locale::ZhCn => format!("{files_changed} 个文件 · {summary}"),
+                        .child({
+                            let clean_sum = summary.trim();
+                            let files_lbl = match locale {
+                                Locale::EnUs => format!("{files_changed} files"),
+                                Locale::ZhCn => format!("{files_changed} 个文件"),
+                            };
+                            if clean_sum.is_empty()
+                                || clean_sum.starts_with("Auto-checkpoint before turn")
+                            {
+                                files_lbl
+                            } else {
+                                format!("{files_lbl} · {clean_sum}")
+                            }
                         }),
                 )
                 .child(
@@ -827,7 +837,7 @@ pub(super) fn render_context_compaction_card(
     let short_ckpt: String = checkpoint_event_id.chars().take(12).collect();
     let token_delta = match (before_estimated_tokens, after_estimated_tokens) {
         (Some(b), Some(a)) => format!(
-            " · est. {:.1}k → {:.1}k tok",
+            " · {:.1}k → {:.1}k",
             b as f64 / 1000.0,
             a as f64 / 1000.0
         ),
@@ -836,22 +846,26 @@ pub(super) fn render_context_compaction_card(
     let meta = match locale {
         Locale::ZhCn => {
             if before_messages > 0 || after_messages > 0 {
-                format!(
-                    "活动上下文 {before_messages} → {after_messages} 条消息{token_delta} · 检查点 {short_ckpt}"
-                )
+                format!("{before_messages} → {after_messages} 条{token_delta}")
+            } else if !token_delta.is_empty() {
+                token_delta.trim_start_matches(" · ").to_owned()
             } else {
-                format!("活动上下文已压缩{token_delta} · 检查点 {short_ckpt}")
+                String::new()
             }
         }
         Locale::EnUs => {
             if before_messages > 0 || after_messages > 0 {
-                format!(
-                    "Active context {before_messages} → {after_messages} msgs{token_delta} · checkpoint {short_ckpt}"
-                )
+                format!("{before_messages} → {after_messages} msgs{token_delta}")
+            } else if !token_delta.is_empty() {
+                token_delta.trim_start_matches(" · ").to_owned()
             } else {
-                format!("Active context compacted{token_delta} · checkpoint {short_ckpt}")
+                String::new()
             }
         }
+    };
+    let ckpt_tooltip = match locale {
+        Locale::ZhCn => format!("检查点 {short_ckpt}"),
+        Locale::EnUs => format!("Checkpoint {short_ckpt}"),
     };
 
     h_flex()
@@ -877,6 +891,9 @@ pub(super) fn render_context_compaction_card(
                         .justify_between()
                         .gap_3()
                         .hover(|s| s.bg(palette.bg_row_hover.opacity(0.65)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(ckpt_tooltip.clone()).build(window, cx)
+                        })
                         .on_click(move |_, _, cx| {
                             let cid = toggle_id.clone();
                             st_toggle.update(cx, |s, cx| {
@@ -902,13 +919,15 @@ pub(super) fn render_context_compaction_card(
                                         .text_color(palette.text_primary)
                                         .child(tr(locale, "Context Compaction", "上下文压缩")),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(palette.text_muted)
-                                        .truncate()
-                                        .child(meta),
-                                ),
+                                .when(!meta.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(meta),
+                                    )
+                                }),
                         )
                         .child(
                             h_flex()

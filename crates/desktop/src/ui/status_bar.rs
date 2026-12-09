@@ -1,12 +1,11 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
@@ -15,11 +14,13 @@ use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::{T3Palette, apply_t3_theme_resolved};
 use crate::ui::motion;
+use crate::ui::popover::FloatingPopover;
 
-/// Restrained 29px global bottom status bar (aligned with visual reference):
+/// Restrained 29px global bottom status bar:
 /// - Left: Local service online dot (`sb-status-gw`), 4-palette Theme menu (`sb-status-theme`),
 ///   silent Language toggle (`sb-status-lang`)
-/// - Right: branch & agent strategy, context %, and Dev drawer toggle (`sb-status-dev`)
+/// - Right: conditional Dev drawer toggle (`sb-status-dev`) — avoids duplicating the Agent
+///   switcher and Context ring already displayed directly above in the Composer toolbar.
 pub fn render_status_bar(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
@@ -33,38 +34,12 @@ pub fn render_status_bar(
     );
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let primary_mode = store.primary_mode;
     let gw_live = store.http_client.gateway_config().is_some();
+    let silent_upgrading = store.runtime_consistency_silent_upgrading;
     let dev_open = store.right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
     let show_dev_entry = store.is_dev_mode() || dev_open;
     let theme_mode = store.config.theme_mode;
     let resolved_theme = theme_mode.resolve(system_is_dark);
-
-    let (ctx_label, branch_label) = store
-        .active_thread()
-        .map(|th| {
-            let usage = th.context_usage_view();
-            let label = match (
-                usage.percent,
-                usage.active_context_est_tokens.or(usage.last_input_tokens),
-            ) {
-                (Some(pct), _) => format!("{pct}% {}", t(locale, UiText::StatusContextLabel)),
-                (None, Some(tok)) => format!(
-                    "~{:.1}k {}",
-                    tok as f64 / 1000.0,
-                    t(locale, UiText::StatusContextLabel)
-                ),
-                (None, None) => format!("— {}", t(locale, UiText::StatusContextLabel)),
-            };
-            (label, th.workspace_strategy.short_badge_for(locale))
-        })
-        .unwrap_or_else(|| {
-            (
-                format!("— {}", t(locale, UiText::StatusContextLabel)),
-                tr(locale, "local", "本地").to_owned(),
-            )
-        });
-    let active_agent = store.active_agent_backend.short_label();
 
     let st_gw = app_state.clone();
     let st_lang = app_state.clone();
@@ -76,9 +51,9 @@ pub fn render_status_bar(
     h_flex()
         .id("global-status-bar")
         .w_full()
-        .h(px(29.0))
+        .h(px(30.0))
         .flex_shrink_0()
-        .px_4()
+        .px_3()
         .items_center()
         .justify_between()
         .bg(palette.bg_sidebar)
@@ -91,16 +66,16 @@ pub fn render_status_bar(
         .child(
             h_flex()
                 .items_center()
-                .gap_3()
+                .gap_1p5()
                 .child(
                     h_flex()
                         .id("sb-status-gw")
                         .cursor_pointer()
                         .h(px(22.0))
-                        .px_1()
+                        .px_2()
                         .gap_1p5()
                         .items_center()
-                        .rounded_sm()
+                        .rounded_md()
                         .hover(|s| s.bg(palette.bg_row_hover))
                         .on_click(move |_, _, cx| {
                             st_gw.update(cx, |s, cx| {
@@ -132,7 +107,7 @@ pub fn render_status_bar(
                         .child(
                             div()
                                 .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
+                                .text_color(palette.text_secondary)
                                 .child(if gw_live {
                                     t(locale, UiText::StatusServiceOnline)
                                 } else {
@@ -141,16 +116,28 @@ pub fn render_status_bar(
                         )
                         .test_support(),
                 )
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(11.0))
+                        .bg(palette.border_subtle),
+                )
                 .child(theme_popover)
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(11.0))
+                        .bg(palette.border_subtle),
+                )
                 .child(
                     h_flex()
                         .id("sb-status-lang")
                         .cursor_pointer()
                         .h(px(22.0))
-                        .px_1p5()
+                        .px_2()
                         .gap_1()
                         .items_center()
-                        .rounded_sm()
+                        .rounded_md()
                         .hover(|s| s.bg(palette.bg_row_hover))
                         .tooltip(move |window, cx| {
                             Tooltip::new(match locale {
@@ -179,47 +166,40 @@ pub fn render_status_bar(
                                 }),
                         )
                         .test_support(),
-                ),
+                )
+                .when(silent_upgrading, |row| {
+                    row.child(
+                        h_flex()
+                            .id("sb-status-syncing")
+                            .h(px(22.0))
+                            .px_1p5()
+                            .gap_1()
+                            .items_center()
+                            .rounded_sm()
+                            .child(
+                                Icon::new(LucideIcon::RefreshCw)
+                                    .size(palette.icon(11.0))
+                                    .text_color(palette.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(tr(
+                                        locale,
+                                        "Updating components…",
+                                        "正在自动更新组件…",
+                                    )),
+                            )
+                            .test_support(),
+                    )
+                }),
         )
-        // Right: branch · agent · context % · Dev toggle
+        // Right: conditional Dev drawer toggle
         .child(
             h_flex()
                 .items_center()
                 .gap_3()
-                .when(primary_mode == PrimaryMode::Workspace, |row| {
-                    row.child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Icon::new(LucideIcon::GitBranch)
-                                    .size(palette.icon(12.0))
-                                    .text_color(palette.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(format!("{branch_label} · {active_agent}")),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Icon::new(LucideIcon::CircleDot)
-                                    .size(palette.icon(11.5))
-                                    .text_color(palette.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(ctx_label),
-                            ),
-                    )
-                })
                 .when(show_dev_entry, |row| {
                     row.child(
                         h_flex()
@@ -292,7 +272,7 @@ fn build_status_theme_popover(
     system_is_dark: bool,
     palette: T3Palette,
     locale: Locale,
-) -> Popover {
+) -> FloatingPopover {
     let st_open = app_state.clone();
     let trigger = Button::new("sb-status-theme")
         .ghost()
@@ -349,68 +329,80 @@ fn build_status_theme_popover(
         ),
     ];
 
-    Popover::new("sb-theme-popover")
-        .anchor(Anchor::BottomLeft)
-        .offset(px(6.0))
-        .p_1p5()
+    FloatingPopover::new("sb-theme-popover")
+        .placement(Placement::Top)
+        .align(Align::Start)
+        .offset(px(8.0))
         .trigger(trigger)
         .content(move |_, _, cx| {
             let pop = cx.entity();
-            v_flex()
-                .id("theme-menu")
-                .w(px(210.0))
-                .gap_0p5()
-                .children(items.iter().map(|(slug, pref, label)| {
-                    let selected = current_pref == *pref;
-                    let st = st_open.clone();
-                    let pop_close = pop.clone();
-                    let target_pref = *pref;
-                    h_flex()
-                        .id(ElementId::Name(format!("theme-menu-{slug}").into()))
-                        .cursor_pointer()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .items_center()
-                        .justify_between()
-                        .bg(if selected {
-                            palette.bg_row_active
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, window, cx| {
-                            st.update(cx, |s, cx| {
-                                s.store.set_theme_mode(target_pref);
-                                cx.notify();
-                            });
-                            apply_t3_theme_resolved(target_pref.resolve(system_is_dark), cx);
-                            pop_close.update(cx, |p, cx| p.dismiss(window, cx));
-                        })
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(if selected {
-                                    gpui_kit::FontWeight::MEDIUM
+            crate::ui::motion::animate_popover_for(
+                crate::ui::controls::style_floating_bubble(
+                    v_flex()
+                        .id("theme-menu")
+                        .w(px(214.0))
+                        .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                        .gap(px(2.0))
+                        .children(items.iter().map(|(slug, pref, label)| {
+                            let selected = current_pref == *pref;
+                            let st = st_open.clone();
+                            let pop_close = pop.clone();
+                            let target_pref = *pref;
+                            h_flex()
+                                .id(ElementId::Name(format!("theme-menu-{slug}").into()))
+                                .cursor_pointer()
+                                .min_h(palette.controls.compact_h)
+                                .px(px(9.0))
+                                .py(px(4.5))
+                                .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+                                .items_center()
+                                .justify_between()
+                                .bg(if selected {
+                                    palette.bg_row_active
                                 } else {
-                                    gpui_kit::FontWeight::NORMAL
+                                    gpui_kit::transparent_black()
                                 })
-                                .text_color(if selected {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_secondary
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .on_click(move |_, window, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.set_theme_mode(target_pref);
+                                        cx.notify();
+                                    });
+                                    apply_t3_theme_resolved(
+                                        target_pref.resolve(system_is_dark),
+                                        cx,
+                                    );
+                                    pop_close.update(cx, |p, cx| p.dismiss(window, cx));
                                 })
-                                .child(label.clone()),
-                        )
-                        .when(selected, |row| {
-                            row.child(
-                                Icon::new(LucideIcon::Check)
-                                    .size(palette.icon(13.0))
-                                    .text_color(palette.accent),
-                            )
-                        })
-                        .test_support()
-                }))
-                .test_support()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .font_weight(if selected {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(if selected {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .child(label.clone()),
+                                )
+                                .when(selected, |row| {
+                                    row.child(
+                                        Icon::new(LucideIcon::Check)
+                                            .size(palette.icon(13.0))
+                                            .text_color(palette.accent),
+                                    )
+                                })
+                                .test_support()
+                        }))
+                        .test_support(),
+                    &palette,
+                ),
+                "anim-sb-theme-popover",
+                Placement::Top,
+            )
         })
 }

@@ -205,6 +205,7 @@ pub fn collect_local_model_candidates(
                 | CredSourceKind::Codex
                 | CredSourceKind::Claude
                 | CredSourceKind::Gemini
+                | CredSourceKind::ZCode
                 | CredSourceKind::Aider
         ) {
             let mut mlist = c.models.clone();

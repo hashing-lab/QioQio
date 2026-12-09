@@ -635,3 +635,104 @@ fn pi_models_store_and_zai_coding_cn_backfill_and_v4_base_url() {
     assert!(zai_models.iter().all(|m| m.has_credential));
     assert!(zai_models.iter().any(|m| m.model_id == "glm-5.4"));
 }
+
+#[test]
+fn scans_zcode_v2_providers_models_and_strictly_blocks_antigravity() {
+    use super::model_discovery::{ModelSource, collect_local_model_candidates};
+
+    let tmp = TempDirGuard::new("zcode");
+    let home = tmp.path();
+    let v2 = home.join(".zcode/v2");
+    std::fs::create_dir_all(&v2).unwrap();
+    std::fs::write(
+        v2.join("provider_config.json"),
+        r#"{
+            "schemaVersion": 1,
+            "config": {
+                "providerConfigRules": {
+                    "providerRules": [
+                        {
+                            "providerId": "bigmodel-coding",
+                            "templateId": "bigmodel-coding-plan",
+                            "providerName": "BigModel Coding",
+                            "enabled": true,
+                            "config": {
+                                "access": { "apiKey": "sk-glm-coding-998877" },
+                                "personalModelIds": ["glm-5.3-flash", "glm-5.4"]
+                            }
+                        },
+                        {
+                            "providerId": "antigravity-proxy",
+                            "templateId": "antigravity",
+                            "enabled": true,
+                            "config": {
+                                "access": { "apiKey": "must-never-be-imported" },
+                                "personalModelIds": ["agy-secret"]
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        v2.join("config.json"),
+        r#"{
+            "provider": {
+                "deepseek": {
+                    "name": "DeepSeek",
+                    "options": { "apiKey": "sk-ds-zcode-12345" },
+                    "models": { "deepseek-reasoner": {}, "deepseek-chat": {} }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let env = ScannerEnv::with_home(home);
+    let report = scan_host_credentials(&env);
+    let zcode_creds: Vec<_> = report
+        .credentials
+        .iter()
+        .filter(|c| c.source == CredSourceKind::ZCode)
+        .collect();
+    assert_eq!(zcode_creds.len(), 2, "expected 2 compliant ZCode providers");
+    assert!(
+        !zcode_creds
+            .iter()
+            .any(|c| c.provider.contains("antigravity")),
+        "Antigravity entries must never be scanned"
+    );
+    let glm = zcode_creds
+        .iter()
+        .find(|c| c.provider == "bigmodel-coding")
+        .expect("bigmodel-coding");
+    assert_eq!(
+        glm.base_url.as_deref(),
+        Some("https://open.bigmodel.cn/api/coding/paas/v4")
+    );
+    assert!(glm.models.contains(&"glm-5.3-flash".to_owned()));
+    assert!(glm.models.contains(&"glm-5.4".to_owned()));
+
+    let qhome = home.join(".qioqio");
+    std::fs::create_dir_all(&qhome).unwrap();
+    let profile = qioqio_profiles::ProfileConfig::default();
+    let merged = collect_local_model_candidates(
+        &profile,
+        &qioqio_profiles::UserAuxConfig::default(),
+        &qhome,
+        &env,
+        &[],
+    );
+    assert!(merged.iter().any(|m| {
+        m.model_id == "glm-5.3-flash"
+            && m.source == ModelSource::ExternalAgent(CredSourceKind::ZCode)
+            && m.has_credential
+    }));
+    assert!(merged.iter().any(|m| {
+        m.model_id == "deepseek-reasoner"
+            && m.source == ModelSource::ExternalAgent(CredSourceKind::ZCode)
+            && m.has_credential
+    }));
+}

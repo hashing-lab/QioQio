@@ -1,25 +1,21 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::input::Position;
+use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp, Textarea, TextareaState};
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
+    App, ElementId, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Window, div, px, rgb,
 };
 
-use crate::domain::{
-    ContextChipKind, ReasoningEffort, ToastLevel, WorkMode, catalog_models, mention_files_for,
-    sample_prs, slash_commands_for,
-};
+use crate::domain::{ReasoningEffort, ToastLevel, WorkMode, catalog_models};
 use crate::i18n::{Locale, UiText, t, tr};
-use crate::infra::config::DesktopConfig;
 use crate::infra::service::{AcpBackendStatus, AgentBackend};
 use crate::state::{
     AppState, ComposerPopupKind, IntegrationsTab, PrimaryMode, ReasoningEffortSupport,
@@ -30,34 +26,51 @@ use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_
 use crate::ui::controls::{
     ControlSize, ControlTone, action_button, icon_button, toolbar_select_trigger,
 };
+use crate::ui::messages_timeline::{CHAT_MAX_WIDTH, compute_chat_column_gutters};
 use crate::ui::motion;
+use crate::ui::popover::FloatingPopover;
 
+pub(crate) mod attachments;
 mod context_ring;
 mod model_catalog;
 mod model_picker;
 mod pickers;
+mod popup_fuzzy;
+pub(crate) mod popup_items;
 mod popups;
+mod queue_tray;
+mod workspace_shelf;
+use attachments::render_composer_attachments;
 use context_ring::*;
-pub use model_catalog::{PickerModelRow, assemble_model_picker_catalog, filtered_model_picker_rows};
+pub use model_catalog::{
+    PickerModelOrigin, PickerModelRow, acp_rail_key, assemble_model_picker_catalog,
+    clean_model_display_label, filtered_model_picker_rows, parse_acp_rail_key,
+};
 use model_catalog::*;
 use model_picker::*;
 use pickers::*;
 use popups::*;
+use queue_tray::render_queue_tray;
+use workspace_shelf::render_workspace_top_shelf;
 
-const CHAT_MAX_WIDTH: f32 = 760.0;
 pub const FAVORITES_PROVIDER_KEY: &str = "__favorites__";
 
 /// Unified ChatComposer:
-/// - `rounded-2xl` raised card (`max-w-[760px]`) with gentle border & soft elevation
+/// - Recessed outer tray (`rounded-[19px]`) pairing the Antigravity × Codex Top Context Shelf
+///   (`This Computer / Worktree`, `Project`, unified `Branch & Worktree Switcher`, `···` Git modal)
+///   seamlessly above the `rounded-2xl` elevated `cmp-card` (`max-w-[800px]`, aligned with timeline)
 /// - Inside bottom-left: `+` file attach, inline Agent Runtime switcher, `|` hairline divider,
-///   Permission Mode switcher, conditional prompt history recall
+///   Permission Mode switcher
 /// - Inside bottom-right: 2-column Model Switch, conditional independent Thinking Effort switcher,
 ///   circular `ProgressCircle` context ring, single circular Send / Stop action button
-/// - Below card: clean external env strip (`Current checkout / Isolated worktree` on left, `⎇ branch` on right)
+#[allow(clippy::too_many_arguments)]
 pub fn render_composer(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     model_search_input: &Entity<InputState>,
+    branch_search_input: &Entity<InputState>,
+    new_branch_input: &Entity<InputState>,
+    popup_scroll: &ScrollHandle,
     timeline_scroll_y: f32,
     palette: &T3Palette,
     window: &mut Window,
@@ -65,15 +78,23 @@ pub fn render_composer(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let chips = store.composer_chips.clone();
+    let has_chips = !chips.is_empty();
+    let project_root = store.active_project().map(|p| p.root_path.clone());
     let queued = store.active_queued().to_vec();
+    let compacting_active_thread = store.active_thread_id.is_some()
+        && store.compaction_in_flight == store.active_thread_id;
     let popup = store.composer_popup;
     let ctx_popover_open = store.context_popover_open;
-    let has_prompt_history = store.has_prompt_history();
     let active_backend = store.active_agent_backend;
     let acp_backends = store.local_acp_backends.clone();
     let dynamic_acp_models = store.dynamic_acp_models_for_active_backend();
     let live_catalog = store.live_model_catalog.clone();
 
+    let default_branch = store
+        .active_project()
+        .map(|p| p.default_branch.clone())
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or_else(|| "main".to_string());
     let (
         is_working,
         model_id,
@@ -86,7 +107,7 @@ pub fn render_composer(
         .active_thread()
         .map(|t| {
             let branch = match &t.workspace_strategy {
-                crate::domain::WorkspaceStrategy::Local => "main".to_string(),
+                crate::domain::WorkspaceStrategy::Local => default_branch.clone(),
                 crate::domain::WorkspaceStrategy::Worktree { branch, .. } => branch.clone(),
             };
             (
@@ -106,7 +127,7 @@ pub fn render_composer(
                 store.config.default_reasoning_effort,
                 store.config.default_work_mode,
                 false,
-                "main".to_string(),
+                default_branch.clone(),
                 crate::domain::ContextUsageView {
                     source: crate::domain::ContextUsageSource::Unknown,
                     last_input_tokens: None,
@@ -154,28 +175,48 @@ pub fn render_composer(
         dynamic_acp_models
             .iter()
             .find(|c| c.value == model_id)
-            .map(|c| c.label.clone())
+            .map(|c| clean_model_display_label(&c.label, &c.value))
+            .or_else(|| {
+                if active_backend != AgentBackend::AcpAntigravity
+                    && !model_id.trim().is_empty()
+                    && store.has_gateway_pool_model(&model_id)
+                {
+                    live_catalog
+                        .iter()
+                        .find(|m| m.id == model_id)
+                        .map(|m| clean_model_display_label(&m.label, &m.id))
+                        .or_else(|| Some(clean_model_display_label("", &model_id)))
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| {
                 if store.acp_probe_in_flight.contains(&active_backend) {
                     format!("{}…", active_backend.short_label())
                 } else if !dynamic_acp_models.is_empty() {
-                    dynamic_acp_models[0].label.clone()
+                    clean_model_display_label(
+                        &dynamic_acp_models[0].label,
+                        &dynamic_acp_models[0].value,
+                    )
                 } else if model_id.trim().is_empty() {
                     tr(store.active_locale(), "Agent default", "Agent 默认模型").to_owned()
                 } else {
-                    model_id.clone()
+                    clean_model_display_label("", &model_id)
                 }
             })
     } else {
         live_catalog
             .iter()
             .find(|m| m.id == model_id)
-            .map(|m| {
-                if m.label.trim().is_empty() {
-                    m.id.clone()
-                } else {
-                    m.label.clone()
-                }
+            .map(|m| clean_model_display_label(&m.label, &m.id))
+            .or_else(|| {
+                store.find_cross_acp_model_owner(&model_id).and_then(|owner| {
+                    store
+                        .dynamic_acp_models_for_backend(owner)
+                        .into_iter()
+                        .find(|c| c.value == model_id)
+                        .map(|c| clean_model_display_label(&c.label, &c.value))
+                })
             })
             .or_else(|| {
                 catalog_models()
@@ -183,7 +224,7 @@ pub fn render_composer(
                     .find(|m| m.id == model_id)
                     .map(|m| m.short_badge)
             })
-            .unwrap_or_else(|| model_id.clone())
+            .unwrap_or_else(|| clean_model_display_label("", &model_id))
     };
 
     let locale = store.active_locale();
@@ -193,15 +234,15 @@ pub fn render_composer(
         WorkMode::Auto => t(locale, UiText::ComposerModeAuto),
     };
 
-    let st_ws = app_state.clone();
     let st_attach = app_state.clone();
-    let st_hist_prev = app_state.clone();
+    let st_drop = app_state.clone();
+    let drop_accent = palette.accent;
+    let drop_accent_soft = palette.accent_soft;
     let st_up = app_state.clone();
     let st_down = app_state.clone();
     let st_stop = app_state.clone();
     let st_send = app_state.clone();
     let input_for_send = composer_input.clone();
-    let input_for_hist = composer_input.clone();
     let inp_up = composer_input.clone();
     let inp_down = composer_input.clone();
 
@@ -215,13 +256,13 @@ pub fn render_composer(
     };
     let model_picker_open = store.model_picker_open;
     let viewport_w = f32::from(window.viewport_size().width);
-    let compact_toolbar = viewport_w < 1120.0 || palette.ui_scale >= 1.25;
+    let compact_toolbar = viewport_w < 1020.0;
     let model_trigger_max_w = if compact_toolbar {
-        px(148.0)
+        px(164.0)
     } else {
-        px(210.0)
+        px((224.0 * palette.ui_scale).round().min(280.0))
     };
-    let picker_trigger_max_w = compact_toolbar.then(|| px(116.0));
+    let picker_trigger_max_w = compact_toolbar.then(|| px(124.0));
 
     let model_popover = build_model_popover(
         app_state,
@@ -261,7 +302,7 @@ pub fn render_composer(
         active_backend,
         work_mode,
         mode_text,
-        picker_trigger_max_w,
+        None,
         *palette,
         locale,
         cx,
@@ -276,12 +317,29 @@ pub fn render_composer(
         *palette,
     );
 
-    v_flex()
+    let gutters = compute_chat_column_gutters(store, window);
+    let show_workspace_shelf = !store.is_active_thread_workspace_locked();
+    let workspace_top_shelf = show_workspace_shelf.then(|| {
+        render_workspace_top_shelf(
+            app_state,
+            branch_search_input,
+            new_branch_input,
+            is_worktree,
+            &branch_label,
+            locale,
+            viewport_w,
+            palette,
+            cx,
+        )
+    });
+
+    let composer_wrap = v_flex()
         .w_full()
         .flex_shrink_0()
-        .px_6()
-        .pb_3()
-        .pt_3()
+        .pl(px(gutters.composer_pl))
+        .pr(px(gutters.target_pr))
+        .pb_2p5()
+        .pt_0()
         .bg(palette.bg_canvas)
         .child(
             v_flex()
@@ -291,58 +349,16 @@ pub fn render_composer(
                 .mx_auto()
                 // Queued follow-up messages dock right above composer
                 .when(!queued.is_empty(), |this| {
-                    this.child(
-                        v_flex()
-                            .mx_3()
-                            .px_3()
-                            .py_2()
-                            .gap_1()
-                            .rounded_t_xl()
-                            .bg(palette.bg_surface)
-                            .border_x_1()
-                            .border_t_1()
-                            .border_color(palette.border)
-                            .child(
-                                div()
-                                    .text_size(palette.fs(10.0))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.text_muted)
-                                    .child(match locale {
-                                        Locale::EnUs => format!("Queued ({})", queued.len()),
-                                        Locale::ZhCn => format!("排队中 ({})", queued.len()),
-                                    }),
-                            )
-                            .children(queued.into_iter().map(|qm| {
-                                let qid = qm.id.clone();
-                                let st_rm = app_state.clone();
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.xs)
-                                            .text_color(palette.text_secondary)
-                                            .truncate()
-                                            .child(qm.text),
-                                    )
-                                    .child(
-                                        icon_button(
-                                            ElementId::Name(format!("q-rm-{}", qm.id).into()),
-                                            LucideIcon::X,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            let id = qid.clone();
-                                            st_rm.update(cx, |s, cx| {
-                                                s.store.remove_queued_message(&id);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                            })),
-                    )
+                    this.child(render_queue_tray(
+                        app_state,
+                        composer_input,
+                        queued,
+                        compacting_active_thread,
+                        palette,
+                        locale,
+                        window,
+                        cx,
+                    ))
                 })
                 // Inline typing autocomplete popover (`@`, `/`, `#`) right above the textarea
                 .when_some(popup, |this, kind| {
@@ -356,16 +372,25 @@ pub fn render_composer(
                             .child(render_composer_popup(
                                 app_state,
                                 composer_input,
+                                popup_scroll,
                                 kind,
                                 palette,
                                 cx,
                             )),
                     )
                 })
-                // Main Composer Card (`rounded-2xl` with subtle resting border & shadow in light themes)
+                // Clean vertical stack: the horizontally inset Codex-style Top Context Shelf is
+                // mounted ONLY on new/empty threads before a conversation starts; once started,
+                // workspace/branch/worktree context is locked and surfaced in the Summary Panel.
                 .child(
                     v_flex()
-                        .id("cmp-card")
+                        .id("cmp-unified-tray")
+                        .w_full()
+                        .test_support()
+                        .when_some(workspace_top_shelf, gpui_kit::ParentElement::child)
+                        .child(
+                            v_flex()
+                                .id("cmp-card")
                         .w_full()
                         .rounded_2xl()
                         .bg(palette.bg_surface)
@@ -377,66 +402,47 @@ pub fn render_composer(
                         })
                         .when(!palette.is_dark, gpui_kit::Styled::shadow_xs)
                         .hover(|s| s.border_color(palette.border))
+                        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                            style
+                                .border_2()
+                                .border_color(drop_accent)
+                                .bg(drop_accent_soft)
+                        })
+                        .on_drop(move |paths: &ExternalPaths, _, cx| {
+                            let dropped = paths.paths().to_vec();
+                            if dropped.is_empty() {
+                                return;
+                            }
+                            st_drop.update(cx, |s, cx| {
+                                let added = s.store.add_composer_files(&dropped);
+                                if added > 0 {
+                                    let loc = s.store.active_locale();
+                                    s.store.push_toast(
+                                        ToastLevel::Success,
+                                        match loc {
+                                            Locale::EnUs => format!("Attached {added} item(s)"),
+                                            Locale::ZhCn => format!("已添加 {added} 个附件"),
+                                        },
+                                        None,
+                                    );
+                                }
+                                cx.notify();
+                            });
+                        })
                         .px_4()
                         .pt_3()
                         .pb_2p5()
                         .gap_2()
                         .test_support()
-                        // Quiet context chips
+                        // Inline attachment thumbnails & file/context chips (click to preview)
                         .when(!chips.is_empty(), |this| {
-                            this.child(h_flex().flex_wrap().gap_1p5().children(chips.into_iter().map(
-                                |chip| {
-                                    let cid = chip.id.clone();
-                                    let st_rm = app_state.clone();
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_md()
-                                        .bg(palette.bg_surface_elevated)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .child(
-                                            Icon::new(match chip.kind {
-                                                ContextChipKind::Skill => LucideIcon::Sparkles,
-                                                ContextChipKind::PullRequest => {
-                                                    LucideIcon::GitPullRequest
-                                                }
-                                                ContextChipKind::File
-                                                | ContextChipKind::Paste
-                                                | ContextChipKind::Agent => LucideIcon::FileText,
-                                            })
-                                            .size(palette.icon(11.0))
-                                            .text_color(palette.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(palette.fs(11.0))
-                                                .text_color(palette.accent)
-                                                .child(chip.label),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("chip-rm-{}", chip.id).into(),
-                                                ))
-                                                .cursor_pointer()
-                                                .on_click(move |_, _, cx| {
-                                                    let id = cid.clone();
-                                                    st_rm.update(cx, |s, cx| {
-                                                        s.store.remove_composer_chip(&id);
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .child(
-                                                    Icon::new(LucideIcon::X)
-                                                        .size(palette.icon(10.0))
-                                                        .text_color(palette.text_muted),
-                                                ),
-                                        )
-                                },
-                            )))
+                            this.child(render_composer_attachments(
+                                app_state,
+                                chips,
+                                project_root,
+                                palette,
+                                locale,
+                            ))
                         })
                         // Borderless Multiline Textarea (with Up/Down prompt history navigation)
                         .child(
@@ -445,6 +451,7 @@ pub fn render_composer(
                                 .w_full()
                                 .capture_action(move |_: &MoveUp, window, cx| {
                                     if st_up.read(cx).store.composer_popup.is_some() {
+                                        cx.stop_propagation();
                                         return;
                                     }
                                     let (cur_val, cur_line) = {
@@ -471,9 +478,11 @@ pub fn render_composer(
                                 .capture_action(move |_: &MoveDown, window, cx| {
                                     {
                                         let s = &st_down.read(cx).store;
-                                        if s.composer_popup.is_some()
-                                            || s.prompt_history_cursor.is_none()
-                                        {
+                                        if s.composer_popup.is_some() {
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                        if s.prompt_history_cursor.is_none() {
                                             return;
                                         }
                                     }
@@ -500,9 +509,13 @@ pub fn render_composer(
                                     }
                                 })
                                 .child(
-                                    Textarea::new(composer_input)
-                                        .appearance(false)
-                                        .bordered(false),
+                                    crate::ui::context_menu::with_textarea_edit_context_menu(
+                                        Textarea::new(composer_input)
+                                            .appearance(false)
+                                            .bordered(false),
+                                        composer_input,
+                                        app_state,
+                                    ),
                                 ),
                         )
                         // Internal footer: Left = `+` attach + Codex-style Permission Switcher + History,
@@ -530,8 +543,8 @@ pub fn render_composer(
                                             )
                                             .tooltip(tr(
                                                 locale,
-                                                "Attach files from file browser",
-                                                "从文件浏览器附加文件",
+                                                "Attach files or images (or drag & drop here)",
+                                                "附加文件或图片（也支持直接拖入输入框）",
                                             ))
                                             .on_click(move |_, _, cx| {
                                                     let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -551,31 +564,16 @@ pub fn render_composer(
                                                     cx.spawn(async move |cx| match rx.await {
                                                         Ok(Ok(Some(paths))) => {
                                                             let _ = weak.update(cx, |s, cx| {
-                                                                let count = paths.len();
-                                                                for path in paths {
-                                                                    let name = path
-                                                                        .file_name()
-                                                                        .and_then(|n| n.to_str())
-                                                                        .map(str::to_string)
-                                                                        .unwrap_or_else(|| {
-                                                                            path.display()
-                                                                                .to_string()
-                                                                        });
-                                                                    s.store.add_composer_chip(
-                                                                        ContextChipKind::File,
-                                                                        &name,
-                                                                        &path.display().to_string(),
-                                                                    );
-                                                                }
-                                                                if count > 0 {
+                                                                let added = s.store.add_composer_files(&paths);
+                                                                if added > 0 {
                                                                     s.store.push_toast(
                                                                         ToastLevel::Success,
                                                                         match locale {
                                                                             Locale::EnUs => format!(
-                                                                                "Attached {count} file(s)"
+                                                                                "Attached {added} item(s)"
                                                                             ),
                                                                             Locale::ZhCn => format!(
-                                                                                "已附加 {count} 个文件"
+                                                                                "已添加 {added} 个附件"
                                                                             ),
                                                                         },
                                                                         None,
@@ -605,42 +603,7 @@ pub fn render_composer(
                                         )
                                         .child(backend_popover)
                                         .child(div().w(px(1.0)).h(px(16.0)).bg(palette.border_subtle))
-                                        .child(mode_popover)
-                                        .when(has_prompt_history, |row| {
-                                            row.child(
-                                                icon_button(
-                                                    "cmp-history-prev",
-                                                    LucideIcon::RotateCcw,
-                                                    ControlSize::Compact,
-                                                    palette,
-                                                )
-                                                .tooltip(tr(
-                                                    locale,
-                                                    "Recall previous prompt (↑ / ↓)",
-                                                    "回溯上一条发送记录 (↑ / ↓)",
-                                                ))
-                                                .on_click(move |_, window, cx| {
-                                                    let cur_val =
-                                                        input_for_hist.read(cx).value().to_string();
-                                                    let prev = st_hist_prev.update(cx, |s, cx| {
-                                                        let res = s
-                                                            .store
-                                                            .prompt_history_prev_with_draft(&cur_val);
-                                                        if res.is_some() {
-                                                            cx.notify();
-                                                        }
-                                                        res
-                                                    });
-                                                    if let Some(txt) = prev {
-                                                        input_for_hist.update(cx, |i, cx| {
-                                                            set_textarea_history_start(
-                                                                i, txt, window, cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                            )
-                                        }),
+                                        .child(mode_popover),
                                 )
                                 .child(
                                     h_flex()
@@ -688,14 +651,14 @@ pub fn render_composer(
                                                 .on_click(move |_, window, cx| {
                                                     let raw =
                                                         input_for_send.read(cx).value().to_string();
-                                                    if raw.trim().is_empty() {
+                                                    if raw.trim().is_empty() && !has_chips {
                                                         return;
                                                     }
                                                     input_for_send.update(cx, |inp, cx| {
                                                         inp.set_value("", window, cx);
                                                     });
                                                     st_send.update(cx, |s, cx| {
-                                                        s.store.composer_popup = None;
+                                                        s.store.dismiss_composer_popup();
                                                         s.submit_prompt_and_stream(raw, cx);
                                                     });
                                                 })
@@ -709,63 +672,22 @@ pub fn render_composer(
                                         }),
                                 ),
                         ),
-                )
-                // Compact Orca-style single-line metadata strip below composer
-                .child(
-                    h_flex()
-                        .px_1p5()
-                        .pt_1()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .id("strip-ws-toggle")
-                                .cursor_pointer()
-                                .px_1p5()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .items_center()
-                                .gap_1()
-                                .hover(|s| s.bg(palette.bg_row_hover))
-                                .on_click(move |_, _, cx| {
-                                    st_ws.update(cx, |s, cx| {
-                                        s.toggle_workspace_strategy_live(cx);
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Folder)
-                                        .size(palette.icon(12.0))
-                                        .text_color(palette.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(palette.text_muted)
-                                        .child(if is_worktree {
-                                            tr(locale, "Isolated worktree", "隔离 Worktree")
-                                        } else {
-                                            tr(locale, "Current checkout", "当前工作目录")
-                                        }),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Icon::new(LucideIcon::GitBranch)
-                                        .size(palette.icon(12.0))
-                                        .text_color(palette.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(palette.text_muted)
-                                        .child(branch_label),
-                                ),
                         ),
                 ),
+        );
+    if (gutters.target_pr - gutters.prev_pr).abs() > 0.5 {
+        motion::animate_summary_gutter(
+            composer_wrap,
+            gutters.prev_pr,
+            gutters.target_pr,
+            ElementId::Name(
+                format!("anim-cmp-summary-gutter-{}", gutters.summary_anim_gen).into(),
+            ),
         )
+        .into_any_element()
+    } else {
+        composer_wrap.into_any_element()
+    }
 }
 
 fn set_textarea_history_start(

@@ -754,6 +754,7 @@ impl ActorState {
             SlashCommand::Undo => self.execute_turn05_undo(has_active_turn).await,
             SlashCommand::Focus(target) => self.execute_focus_slash(target.as_deref()).await,
             SlashCommand::Kill(agent_id) => self.execute_kill_slash(&agent_id).await,
+            SlashCommand::Spawn(raw) => self.execute_spawn_slash(&raw, has_active_turn).await,
             SlashCommand::Team(raw) => self.execute_team_slash(raw.as_deref(), has_active_turn).await,
             SlashCommand::Retest(target) => self.execute_retest_slash(target.as_deref()).await,
             SlashCommand::Graph => self.execute_graph_slash().await,

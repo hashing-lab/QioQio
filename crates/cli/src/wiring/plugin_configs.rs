@@ -467,6 +467,7 @@ pub(crate) fn build_m11_runtime_options(
     rate_limit_tracker: Arc<RateLimitTracker>,
     shared_reg: Arc<std::sync::RwLock<ToolRegistry>>,
     mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
 ) -> OrchestratorRuntimeOptions {
     let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
     let mut opts = OrchestratorRuntimeOptions::default()
@@ -486,7 +487,12 @@ pub(crate) fn build_m11_runtime_options(
         mock_script,
         Some(rate_limit_tracker),
     ) {
-        opts = opts.with_native_runtime(NativeSubagentRuntime::new(worker_llm, shared_reg));
+        let traced_worker = crate::policy::TracingLlmProvider::wrap_optional(
+            worker_llm,
+            "subagent-worker",
+            llm_trace,
+        );
+        opts = opts.with_native_runtime(NativeSubagentRuntime::new(traced_worker, shared_reg));
     }
     opts
 }

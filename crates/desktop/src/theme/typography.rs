@@ -90,10 +90,10 @@ impl HostFontPlatform {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiFontMode {
-    #[default]
     Auto,
     System,
     Unified,
+    #[default]
     Custom,
 }
 
@@ -133,7 +133,7 @@ pub struct UiTypographySettings {
 impl UiTypographySettings {
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.mode == UiFontMode::Auto
+        self.mode == UiFontMode::Custom
             && self.latin_font_family.is_none()
             && self.cjk_font_family.is_none()
     }

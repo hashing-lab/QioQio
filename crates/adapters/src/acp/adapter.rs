@@ -57,7 +57,7 @@ pub(super) struct RunResultSlot {
 }
 
 impl RunResultSlot {
-    const MAX_STDERR_LINES: usize = 12;
+    const MAX_STDERR_LINES: usize = 32;
 
     pub(super) fn push_stderr_line(&mut self, line: &str) {
         let trimmed = line.trim();
@@ -302,17 +302,40 @@ impl PiIsolatedAgentDir {
         specs: &[AcpMcpServerSpec],
         merged_env: &BTreeMap<String, String>,
     ) -> CoreResult<()> {
+        let gw_base = merged_env
+            .get("QIOQIO_ACP_GATEWAY_BASE_URL")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_GATEWAY_BASE_URL").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let gw_token = merged_env
+            .get("QIOQIO_ACP_GATEWAY_TOKEN")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_GATEWAY_TOKEN").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let gw_model = merged_env
+            .get("QIOQIO_ACP_GATEWAY_MODEL")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_GATEWAY_MODEL").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let inject_gateway_models = gw_base.is_some() && gw_token.is_some() && gw_model.is_some();
+
+        let host_dir = Self::resolve_host_pi_agent_dir(merged_env);
         // Safely mirror non-MCP host files (auth/settings/models/bin) without mutating
         // the host directory or reading/logging any credential contents.
-        if let Some(host_dir) = Self::resolve_host_pi_agent_dir(merged_env)
+        if let Some(ref host_dir) = host_dir
             && host_dir.is_dir()
-            && std::fs::canonicalize(&host_dir).ok() != std::fs::canonicalize(&self.path).ok()
-            && let Ok(entries) = std::fs::read_dir(&host_dir)
+            && std::fs::canonicalize(host_dir).ok() != std::fs::canonicalize(&self.path).ok()
+            && let Ok(entries) = std::fs::read_dir(host_dir)
         {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_lossy = name.to_string_lossy();
-                if matches!(name_lossy.as_ref(), "mcp.json" | "sessions" | "tmp" | ".DS_Store") {
+                if matches!(name_lossy.as_ref(), "mcp.json" | "sessions" | "tmp" | ".DS_Store")
+                    || (inject_gateway_models && name_lossy.as_ref() == "models.json")
+                {
                     continue;
                 }
                 let src = entry.path();
@@ -327,6 +350,44 @@ impl PiIsolatedAgentDir {
                         let _ = std::fs::copy(&src, &dst);
                     }
                 }
+            }
+        }
+
+        if let (Some(base_url), Some(token), Some(model_id)) = (gw_base, gw_token, gw_model) {
+            let mut models_doc = host_dir
+                .as_ref()
+                .map(|d| d.join("models.json"))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({ "providers": {} }));
+            if !models_doc.get("providers").is_some_and(Value::is_object)
+                && let Some(obj) = models_doc.as_object_mut()
+            {
+                obj.insert("providers".to_owned(), json!({}));
+            }
+            if let Some(providers) = models_doc.get_mut("providers").and_then(Value::as_object_mut)
+            {
+                providers.insert(
+                    "qioqio-gateway".to_owned(),
+                    json!({
+                        "baseUrl": base_url,
+                        "apiKey": token,
+                        "api": "openai-completions",
+                        "models": [{ "id": model_id, "name": model_id }]
+                    }),
+                );
+            }
+            let models_path = self.path.join("models.json");
+            let serialized = serde_json::to_string_pretty(&models_doc).map_err(|err| {
+                CoreError::InvalidState(format!("failed to serialize isolated models.json: {err}"))
+            })?;
+            std::fs::write(&models_path, serialized)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&models_path, std::fs::Permissions::from_mode(0o600));
             }
         }
 
@@ -368,6 +429,161 @@ impl PiIsolatedAgentDir {
 }
 
 impl Drop for PiIsolatedAgentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+static ZCODE_ISOLATED_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct ZcodeIsolatedHomeDir {
+    path: PathBuf,
+}
+
+impl ZcodeIsolatedHomeDir {
+    pub(super) fn create(merged_env: &BTreeMap<String, String>) -> CoreResult<Self> {
+        let seq = ZCODE_ISOLATED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio_zcode_home_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("v2"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(dir.join("v2"), std::fs::Permissions::from_mode(0o700));
+        }
+
+        let guard = Self { path: dir };
+        guard.populate(merged_env)?;
+        Ok(guard)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn resolve_host_zcode_home(merged_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+        if let Some(dir) = merged_env
+            .get("ZCODE_HOME")
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(PathBuf::from(dir));
+        }
+        if let Some(dir) = std::env::var_os("ZCODE_HOME").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        let home = merged_env
+            .get("HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })?;
+        Some(home.join(".zcode"))
+    }
+
+    fn populate(&self, merged_env: &BTreeMap<String, String>) -> CoreResult<()> {
+        let gw_base = merged_env
+            .get("QIOQIO_ACP_GATEWAY_BASE_URL")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_GATEWAY_BASE_URL").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let gw_token = merged_env
+            .get("QIOQIO_ACP_GATEWAY_TOKEN")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_GATEWAY_TOKEN").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let gw_model = merged_env
+            .get("QIOQIO_ACP_GATEWAY_MODEL")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_GATEWAY_MODEL").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let host_home = Self::resolve_host_zcode_home(merged_env);
+        if let Some(ref host_home) = host_home
+            && host_home.is_dir()
+            && std::fs::canonicalize(host_home).ok() != std::fs::canonicalize(&self.path).ok()
+        {
+            if let Ok(entries) = std::fs::read_dir(host_home) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy() == "v2" {
+                        continue;
+                    }
+                    let dst = self.path.join(&name);
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(entry.path(), &dst);
+                }
+            }
+            let host_v2 = host_home.join("v2");
+            if host_v2.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&host_v2)
+            {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy() == "config.json" {
+                        continue;
+                    }
+                    let dst = self.path.join("v2").join(&name);
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(entry.path(), &dst);
+                }
+            }
+        }
+
+        if let (Some(base_url), Some(token), Some(model_id)) = (gw_base, gw_token, gw_model) {
+            let mut cfg_doc = host_home
+                .as_ref()
+                .map(|d| d.join("v2").join("config.json"))
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            if !cfg_doc.get("provider").is_some_and(Value::is_object)
+                && let Some(obj) = cfg_doc.as_object_mut()
+            {
+                obj.insert("provider".to_owned(), json!({}));
+            }
+            if let Some(providers) = cfg_doc.get_mut("provider").and_then(Value::as_object_mut) {
+                providers.insert(
+                    "qioqio-gateway".to_owned(),
+                    json!({
+                        "name": "QioQio Gateway",
+                        "kind": "openai-compatible",
+                        "options": {
+                            "baseURL": base_url,
+                            "apiKey": token,
+                        },
+                        "models": {
+                            model_id.clone(): { "name": model_id }
+                        }
+                    }),
+                );
+            }
+            let cfg_path = self.path.join("v2").join("config.json");
+            let serialized = serde_json::to_string_pretty(&cfg_doc).map_err(|err| {
+                CoreError::InvalidState(format!("failed to serialize isolated zcode config: {err}"))
+            })?;
+            std::fs::write(&cfg_path, serialized)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ZcodeIsolatedHomeDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }

@@ -10,7 +10,7 @@ pub(super) fn build_effort_popover(
     trigger_max_w: Option<gpui_kit::Pixels>,
     locale: Locale,
     palette: T3Palette,
-) -> Popover {
+) -> FloatingPopover {
     let app = app_state.clone();
     let header_title = format!("{} · {model_label}", t(locale, UiText::ThinkingEffortLabel));
 
@@ -25,17 +25,19 @@ pub(super) fn build_effort_popover(
         &palette,
     );
 
-    Popover::new("cmp-effort-popover")
-        .anchor(Anchor::BottomRight)
+    FloatingPopover::new("cmp-effort-popover")
+        .placement(Placement::Top)
+        .align(Align::End)
         .offset(px(6.0))
-        .p_1()
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
-            motion::animate_popover(
-                v_flex()
-                    .w(px(210.0))
-                    .gap_0p5()
+            motion::animate_popover_for(
+                crate::ui::controls::style_floating_bubble(
+                    v_flex()
+                        .w(px(214.0))
+                        .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                        .gap(px(2.0))
                     .child(
                         div()
                             .px_2p5()
@@ -54,9 +56,9 @@ pub(super) fn build_effort_popover(
                         h_flex()
                             .id(ElementId::Name(format!("pop-eff-{eff:?}").into()))
                             .cursor_pointer()
-                            .px_2p5()
+                            .px(px(9.0))
                             .py_1p5()
-                            .rounded_lg()
+                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
                             .items_center()
                             .justify_between()
                             .bg(if selected {
@@ -99,7 +101,10 @@ pub(super) fn build_effort_popover(
                             })
                             .test_support()
                     })),
+                    &palette,
+                ),
                 "anim-pop-effort",
+                Placement::Top,
             )
         })
 }
@@ -114,7 +119,7 @@ pub(super) fn build_backend_popover(
     timeline_scroll_y: f32,
     trigger_max_w: Option<gpui_kit::Pixels>,
     palette: T3Palette,
-) -> Popover {
+) -> FloatingPopover {
     let app = app_state.clone();
 
     let trigger_btn = toolbar_select_trigger(
@@ -128,10 +133,10 @@ pub(super) fn build_backend_popover(
         &palette,
     );
 
-    Popover::new("cmp-backend-popover")
-        .anchor(Anchor::BottomLeft)
+    FloatingPopover::new("cmp-backend-popover")
+        .placement(Placement::Top)
+        .align(Align::Start)
         .offset(px(6.0))
-        .p_1p5()
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
@@ -152,15 +157,17 @@ pub(super) fn build_backend_popover(
             } else {
                 statuses.clone()
             };
-            motion::animate_popover(
-                v_flex()
-                    .w(px(276.0))
-                    .gap_0p5()
+            motion::animate_popover_for(
+                crate::ui::controls::style_floating_bubble(
+                    v_flex()
+                        .w(px(240.0))
+                        .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                        .gap(px(2.0))
                     .child(
                         div()
                             .px_2p5()
                             .py_1()
-                            .text_size(palette.fs(11.0))
+                            .text_size(palette.fonts.micro)
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(palette.text_muted)
                             .child(t(locale, UiText::AgentSwitchTitle)),
@@ -177,29 +184,40 @@ pub(super) fn build_backend_popover(
                         } else {
                             palette.text_muted
                         };
-                        let runtime_desc = if b == AgentBackend::Native {
-                            tr(
-                                locale,
-                                "Native Agent · Adaptive Harness",
-                                "原生 Agent · Adaptive Harness",
-                            )
-                        } else if st_item.installed {
-                            tr(locale, "ACP Runtime · Ready", "ACP Runtime · 已就绪")
-                        } else if st_item.via_npx_fallback {
-                            tr(
-                                locale,
-                                "ACP Runtime · Launch via npx",
-                                "ACP Runtime · 通过 npx 启动",
-                            )
-                        } else {
-                            tr(locale, "ACP Runtime · Not detected", "ACP Runtime · 未检测到")
+                        let runtime_tip = {
+                            let status = if b == AgentBackend::Native {
+                                tr(
+                                    locale,
+                                    "Native Agent · Adaptive Harness",
+                                    "原生 Agent · Adaptive Harness",
+                                )
+                            } else if st_item.installed {
+                                tr(locale, "ACP Runtime · Ready", "ACP Runtime · 已就绪")
+                            } else if st_item.via_npx_fallback {
+                                tr(
+                                    locale,
+                                    "ACP Runtime · Launch via npx",
+                                    "ACP Runtime · 通过 npx 启动",
+                                )
+                            } else {
+                                tr(locale, "ACP Runtime · Not detected", "ACP Runtime · 未检测到")
+                            };
+                            match st_item
+                                .binary_path
+                                .as_deref()
+                                .map(|p| p.display().to_string())
+                                .filter(|p| !p.trim().is_empty())
+                            {
+                                Some(path) => format!("{}\n{status}\n{path}", b.display_name()),
+                                None => format!("{}\n{status}", b.display_name()),
+                            }
                         };
                         h_flex()
                             .id(ElementId::Name(format!("pop-backend-{b:?}").into()))
                             .cursor_pointer()
-                            .px_2p5()
+                            .px(px(9.0))
                             .py_1p5()
-                            .rounded_lg()
+                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -209,6 +227,9 @@ pub(super) fn build_backend_popover(
                                 gpui_kit::transparent_black()
                             })
                             .hover(|s| s.bg(palette.bg_row_hover))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(runtime_tip.clone()).build(window, cx)
+                            })
                             .on_click(move |_, window, cx| {
                                 st.update(cx, |s, cx| {
                                     if s.store.request_agent_backend_switch(b) {
@@ -226,29 +247,20 @@ pub(super) fn build_backend_popover(
                                     .min_w_0()
                                     .child(render_agent_runtime_icon(
                                         b,
-                                        palette.icon(15.5),
+                                        palette.icon(15.0),
                                         &palette,
                                     ))
                                     .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(1.0))
-                                            .child(
-                                                div()
-                                                    .text_size(palette.fonts.sm)
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(palette.text_primary)
-                                                    .truncate()
-                                                    .child(b.display_name()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(palette.fs(10.5))
-                                                    .text_color(palette.text_muted)
-                                                    .truncate()
-                                                    .child(runtime_desc),
-                                            ),
+                                        div()
+                                            .text_size(palette.fonts.sm)
+                                            .font_weight(if selected {
+                                                gpui_kit::FontWeight::MEDIUM
+                                            } else {
+                                                gpui_kit::FontWeight::NORMAL
+                                            })
+                                            .text_color(palette.text_primary)
+                                            .truncate()
+                                            .child(b.display_name()),
                                     ),
                             )
                             .child(
@@ -284,12 +296,12 @@ pub(super) fn build_backend_popover(
                                 )
                                 .child(
                                     div()
-                                        .text_size(palette.fs(10.5))
+                                        .text_size(palette.fonts.micro)
                                         .text_color(palette.text_muted)
                                         .child(tr(
                                             locale,
-                                            "Switching starts a new compacted session",
-                                            "切换将压缩当前上下文并开启新会话",
+                                            "Switching starts a new session",
+                                            "切换将开启新会话",
                                         )),
                                 ),
                         )
@@ -340,7 +352,10 @@ pub(super) fn build_backend_popover(
                                     .test_support(),
                             ),
                     ),
+                    &palette,
+                ),
                 "anim-pop-backend",
+                Placement::Top,
             )
         })
 }
@@ -357,7 +372,7 @@ pub(super) fn build_mode_popover(
     palette: T3Palette,
     locale: Locale,
     cx: &App,
-) -> Popover {
+) -> FloatingPopover {
     let app = app_state.clone();
     let cur_adaptive = app_state.read(cx).store.config.adaptive_plugin_routing;
     let is_native = active_backend == AgentBackend::Native;
@@ -415,19 +430,21 @@ pub(super) fn build_mode_popover(
         &palette,
     );
 
-    Popover::new("cmp-mode-popover")
-        .anchor(Anchor::BottomLeft)
+    FloatingPopover::new("cmp-mode-popover")
+        .placement(Placement::Top)
+        .align(Align::Start)
         .offset(px(6.0))
-        .p_1p5()
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let st_std = app.clone();
             let st_adapt = app.clone();
-            motion::animate_popover(
-                v_flex()
-                    .w(px(336.0))
-                    .gap_1()
+            motion::animate_popover_for(
+                crate::ui::controls::style_floating_bubble(
+                    v_flex()
+                        .w(px(340.0))
+                        .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING + 1.0))
+                        .gap_1()
                     .child(
                         h_flex()
                             .px_2p5()
@@ -639,7 +656,10 @@ pub(super) fn build_mode_popover(
                                 ),
                         )
                     }),
+                    &palette,
+                ),
                 "anim-pop-mode",
+                Placement::Top,
             )
         })
 }

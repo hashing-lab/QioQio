@@ -8,6 +8,21 @@ impl AppState {
     /// Confirms switching agents from an active session: creates a brand-new thread bound to the
     /// target agent in the same workspace, preserves the original thread intact, and automatically
     /// sends the compressed conversation handoff prompt into the new session.
+    /// Silently probes installed non-Antigravity ACP backends (currently ZCode) at startup
+    /// so ZCode's account-backed ACP models (e.g. `account:bigmodel-individual-coding-plan\...`)
+    /// are surfaced in QioQio's unified model picker without decrypting private credentials.
+    /// Hard redline: NEVER probes `AgentBackend::AcpAntigravity` for cross-agent pooling.
+    pub fn probe_installed_cross_agent_acp_models(&mut self, cx: &mut Context<Self>) {
+        if self.store.disable_auto_acp_probe || self.store.config.use_in_memory_db {
+            return;
+        }
+        if crate::infra::service::find_tool_binary(AgentBackend::AcpZcode.primary_binary())
+            .is_some()
+        {
+            self.probe_acp_models_for_backend(AgentBackend::AcpZcode, false, cx);
+        }
+    }
+
     /// Probes live ACP `session/new` `configOptions` (including available models & default)
     /// for `backend` in the background so the model picker reflects ONLY real models offered by
     /// the installed ACP adapter (never static fallbacks).
@@ -139,12 +154,108 @@ impl AppState {
     }
 
     pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
+        self.store.close_workspace_shelf_popovers();
         let trimmed = raw_text.trim();
         if let Some(cmd) = trimmed.split_whitespace().next() {
             match cmd {
                 "/compare" => {
                     let arg = trimmed.strip_prefix("/compare").unwrap_or("").trim().to_owned();
                     self.spawn_parallel_worktree_compare(arg, cx);
+                    return;
+                }
+                "/spawn" => {
+                    let arg = trimmed.strip_prefix("/spawn").unwrap_or("").trim();
+                    let locale = self.store.active_locale();
+                    let parsed = match super::parse_spawn_slash_args(arg) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            let usage = crate::i18n::tr(
+                                locale,
+                                "Usage: /spawn [--role <role>] [--exec] [--executor <native|acp:...|cli:...>] [--steps <1..=12>] <task>",
+                                "用法：/spawn [--role <角色>] [--exec] [--executor <native|acp:...|cli:...>] [--steps <1..=12>] <子任务>",
+                            );
+                            let detail = if reason == "missing task" {
+                                usage.to_owned()
+                            } else {
+                                format!("{reason} · {usage}")
+                            };
+                            self.store.push_toast(
+                                ToastLevel::Warning,
+                                crate::i18n::tr(
+                                    locale,
+                                    "Spawn Subagent",
+                                    "创建子代理 (/spawn)",
+                                ),
+                                Some(detail),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let active_tid = self.store.active_thread_id.clone();
+                    let m11_enabled = self
+                        .store
+                        .resolve_modules_for_context(
+                            crate::domain::ModuleScope::Session,
+                            None,
+                            active_tid.as_deref(),
+                        )
+                        .into_iter()
+                        .find(|m| m.spec.id == "m11_multi_agent_orchestrator")
+                        .is_none_or(|m| m.effective);
+                    if !m11_enabled {
+                        self.store.push_toast(
+                            ToastLevel::Warning,
+                            crate::i18n::tr(
+                                locale,
+                                "Subagent module (M11) is disabled",
+                                "子代理模块（M11）已在当前会话中关闭",
+                            ),
+                            Some(
+                                crate::i18n::tr(
+                                    locale,
+                                    "Re-enable M11 Multi-Agent Orchestrator in Settings → Modules or right-click this thread → Modules.",
+                                    "请在「设置 → 模块」或右键当前会话 →「模块」中重新开启 M11 多智能体协同编排。",
+                                )
+                                .to_owned(),
+                            ),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    let active_work_mode = self
+                        .store
+                        .active_thread()
+                        .map(|t| t.work_mode)
+                        .unwrap_or(self.store.config.default_work_mode);
+                    if active_work_mode == WorkMode::Plan && parsed.strategy == "compile_exec" {
+                        self.store.push_toast(
+                            ToastLevel::Warning,
+                            crate::i18n::tr(
+                                locale,
+                                "Plan mode is read-only",
+                                "规划模式为只读模式",
+                            ),
+                            Some(
+                                crate::i18n::tr(
+                                    locale,
+                                    "Omit --exec for a read-only subagent, or switch to Act/Auto mode first.",
+                                    "请去掉 --exec 以只读方式创建子代理，或先切换至 Act / Auto 模式。",
+                                )
+                                .to_owned(),
+                            ),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    let agent_prompt = super::build_spawn_subagent_prompt(&parsed);
+                    let maybe_job = self
+                        .store
+                        .submit_composer_text_with_prompt_override(trimmed, Some(&agent_prompt));
+                    cx.notify();
+                    if let Some(job) = maybe_job {
+                        self.dispatch_turn_job(job, cx);
+                    }
                     return;
                 }
                 "/distill" => {
@@ -268,7 +379,57 @@ impl AppState {
                     }
                     return;
                 }
+                "/schedule" => {
+                    let arg = trimmed.strip_prefix("/schedule").unwrap_or("").trim().to_owned();
+                    self.handle_schedule_slash(&arg, cx);
+                    return;
+                }
+                "/task" => {
+                    let arg = trimmed.strip_prefix("/task").unwrap_or("").trim().to_owned();
+                    self.handle_task_slash(&arg, cx);
+                    return;
+                }
+                "/milestone" => {
+                    let arg = trimmed.strip_prefix("/milestone").unwrap_or("").trim().to_owned();
+                    self.handle_milestone_slash(&arg, cx);
+                    return;
+                }
                 _ => {}
+            }
+        }
+
+        if !trimmed.starts_with('/') && self.store.active_agent_backend == AgentBackend::Native {
+            let active_model_id = self
+                .store
+                .active_thread()
+                .map(|t| t.model_id.clone())
+                .unwrap_or_else(|| self.store.config.default_model_id.clone());
+            if !self.store.has_gateway_pool_model(&active_model_id)
+                && let Some(owner_acp) = self.store.find_cross_acp_model_owner(&active_model_id)
+            {
+                let locale = self.store.active_locale();
+                let agent_name = owner_acp.short_label();
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("该模型仅支持在 {agent_name} Agent 中使用")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("This model requires the {agent_name} agent")
+                        }
+                    },
+                    Some(match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("请先切换到 {agent_name} Agent，或在模型列表中选择 QioQio 可用的模型。")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("Switch to the {agent_name} agent first, or select a model available in QioQio.")
+                        }
+                    }),
+                );
+                cx.notify();
+                return;
             }
         }
 
@@ -293,6 +454,48 @@ impl AppState {
         }
     }
 
+    /// Immediately sends a specific queued message: refuses during in-flight context compaction,
+    /// quietly cancels any active streaming/tool turn, restores the queued item's attachments,
+    /// and dispatches it right away while preserving the remaining queue order.
+    pub fn send_queued_message_now(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if self.store.compaction_in_flight.as_deref() == Some(tid.as_str()) {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(
+                    locale,
+                    "Waiting for context compaction to finish",
+                    "请等待上下文压缩完成后再发送",
+                ),
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        let Some(qm) = self.store.take_queued_message(&msg_id) else {
+            return;
+        };
+        if self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .is_some_and(|t| t.status.is_active_work())
+        {
+            self.store.stop_thread_quietly(&tid);
+        }
+        let existing_chips = std::mem::take(&mut self.store.composer_chips);
+        self.store.composer_chips = qm.chips;
+        self.submit_prompt_and_stream(qm.text, cx);
+        if !existing_chips.is_empty() {
+            self.store.restore_queued_chips(existing_chips);
+            cx.notify();
+        }
+    }
+
     fn dispatch_turn_job(&mut self, job: (String, String, String), cx: &mut Context<Self>) {
         let (thread_id, turn_id, prompt) = job;
         {
@@ -314,7 +517,13 @@ impl AppState {
             let use_mock_only = self.store.config.use_in_memory_db
                 && std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_err();
             if !use_mock_only {
-                if let Some(harness_bin) = find_qioqio_harness_bin() {
+                let harness_bin = self
+                    .store
+                    .resolved_harness_bin_override
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .or_else(find_qioqio_harness_bin);
+                if let Some(harness_bin) = harness_bin {
                     let workdir = self.store.active_workdir().unwrap_or_else(|| {
                         let scratch = DesktopConfig::desktop_home_dir().join("scratch");
                         let _ = std::fs::create_dir_all(&scratch);
@@ -339,7 +548,34 @@ impl AppState {
                     // - ACP: only forward `--model` when it belongs to the active ACP adapter's live
                     //   model list, and omit `--provider` / Native `--effort`.
                     let active_backend = self.store.active_agent_backend;
-                    let (provider, model_id, effort, mut extra_env) =
+                    if active_backend == AgentBackend::Native
+                        && !self.store.has_gateway_pool_model(&raw_model_id)
+                        && let Some(owner_acp) =
+                            self.store.find_cross_acp_model_owner(&raw_model_id)
+                    {
+                        let locale = self.store.active_locale();
+                        let agent_name = owner_acp.short_label();
+                        let msg = match locale {
+                            crate::i18n::Locale::ZhCn => {
+                                format!(
+                                    "当前模型仅支持在 {agent_name} Agent 中使用，请先切换到 {agent_name} 或更换 QioQio 可用模型。"
+                                )
+                            }
+                            crate::i18n::Locale::EnUs => {
+                                format!(
+                                    "This model requires the {agent_name} agent. Switch to {agent_name} or pick a QioQio-compatible model."
+                                )
+                            }
+                        };
+                        self.store.apply_live_turn_event(LiveTurnEvent::TurnError {
+                            thread_id,
+                            turn_id,
+                            message: msg,
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    let (effective_backend, provider, model_id, effort, mut extra_env) =
                         if active_backend == AgentBackend::Native {
                             let route = self.store.resolve_native_harness_route(&raw_model_id);
                             let eff = supported_reasoning_efforts(
@@ -355,24 +591,57 @@ impl AppState {
                                 };
                                 chosen.as_cli_arg().to_owned()
                             });
-                            (route.provider, route.model_id, eff, route.extra_env)
+                            (
+                                active_backend,
+                                route.provider,
+                                route.model_id,
+                                eff,
+                                route.extra_env,
+                            )
                         } else {
-                            let dynamic = self.store.dynamic_acp_models_for_active_backend();
-                            let acp_model = dynamic
-                                .iter()
-                                .any(|c| c.value == raw_model_id)
-                                .then_some(raw_model_id);
-                            (None, acp_model, None, Vec::new())
+                            let route = self
+                                .store
+                                .resolve_acp_harness_route(active_backend, &raw_model_id);
+                            (active_backend, None, route.model_id, None, route.extra_env)
                         };
                     extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
+                    let session_dir = self.store.thread_session_dir(&thread_id);
+                    if let Some(proj) = self.store.active_project() {
+                        extra_env.push((
+                            "QIOQIO_SCHEDULE_PROJECT_ID".to_owned(),
+                            proj.id.clone(),
+                        ));
+                    }
+                    extra_env.push((
+                        "QIOQIO_SCHEDULE_THREAD_ID".to_owned(),
+                        thread_id.clone(),
+                    ));
+                    extra_env.push((
+                        "QIOQIO_SCHEDULE_SESSION_DIR".to_owned(),
+                        session_dir.display().to_string(),
+                    ));
+                    extra_env.push((
+                        "QIOQIO_SCHEDULE_WORK_MODE".to_owned(),
+                        match work_mode {
+                            WorkMode::Plan => "plan",
+                            WorkMode::Act => "act",
+                            WorkMode::Auto => "auto",
+                        }
+                        .to_owned(),
+                    ));
+                    if let Some(gw) = self.store.http_client.gateway_config() {
+                        extra_env.push(("QIOQIO_GATEWAY_BASE_URL".to_owned(), gw.base_url));
+                        if let Some(tok) = gw.bearer_token {
+                            extra_env.push(("QIOQIO_GATEWAY_TOKEN".to_owned(), tok));
+                        }
+                    }
                     let effective_prompt = match work_mode {
                         WorkMode::Plan => format!(
                             "[Mode: Plan — inspect and propose a concrete plan before modifying files]\n\n{prompt}"
                         ),
                         WorkMode::Act | WorkMode::Auto => prompt,
                     };
-                    let executor = active_backend.executor_flag().map(str::to_string);
-                    let session_dir = self.store.thread_session_dir(&thread_id);
+                    let executor = effective_backend.executor_flag().map(str::to_string);
                     if self.store.config.auto_checkpoint
                         && detect_git_branch(&workdir).is_some()
                         && let Ok(cp) = git_create_checkpoint(&workdir)
@@ -395,10 +664,7 @@ impl AppState {
                             files_changed: cp.files_changed,
                             added: cp.added,
                             removed: cp.removed,
-                            summary: format!(
-                                "Auto-checkpoint before turn ({} file(s) changed)",
-                                cp.files_changed
-                            ),
+                            summary: String::new(),
                         };
                         if let Some(items) = self.store.timelines.get_mut(&thread_id) {
                             let insert_pos = items.len().saturating_sub(2);
@@ -406,6 +672,12 @@ impl AppState {
                         }
                     }
                     let adaptive_plugins = self.store.config.adaptive_plugin_routing;
+                    let profile_overlays: Vec<PathBuf> = self
+                        .store
+                        .materialize_thread_module_overlay(&thread_id)
+                        .into_iter()
+                        .collect();
+                    let completed_tid = thread_id.clone();
                     let (handle, mut rx) = spawn_live_harness_turn(
                         &rt,
                         LiveTurnRequest {
@@ -419,6 +691,7 @@ impl AppState {
                             effort,
                             executor,
                             session_dir: Some(session_dir),
+                            profile_overlays,
                             mock_script: None,
                             adaptive_plugins,
                             extra_env,
@@ -429,10 +702,23 @@ impl AppState {
                     cx.spawn(async move |_, cx| {
                         while let Some(ev) = rx.recv().await {
                             let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
+                            let schedule_updated =
+                                matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
                             let ok = weak.update(cx, |this, cx| {
                                 this.store.apply_live_turn_event(ev);
+                                if schedule_updated {
+                                    this.refresh_schedules_from_daemon(cx);
+                                }
                                 if is_complete {
                                     this.refresh_live_git_diff(cx);
+                                    if this.store.active_thread_id.as_deref()
+                                        == Some(completed_tid.as_str())
+                                        && let Some(next_prompt) =
+                                            this.store.pop_next_queued_message(&completed_tid)
+                                    {
+                                        this.submit_prompt_and_stream(next_prompt, cx);
+                                        return;
+                                    }
                                 }
                                 cx.notify();
                             });
@@ -460,6 +746,7 @@ impl AppState {
                 self.store.sim_generation,
                 self.store.config.mock_stream_delay_ms,
             );
+            let mock_tid = thread_id.clone();
             let mut rx = spawn_mock_turn_stream(
                 &rt,
                 generation,
@@ -471,8 +758,16 @@ impl AppState {
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 while let Some(delta) = rx.recv().await {
+                    let is_complete = matches!(delta, crate::state::MockStreamDelta::TurnComplete { .. });
                     let ok = weak.update(cx, |this, cx| {
                         this.store.apply_stream_delta(delta);
+                        if is_complete
+                            && this.store.active_thread_id.as_deref() == Some(mock_tid.as_str())
+                            && let Some(next_prompt) = this.store.pop_next_queued_message(&mock_tid)
+                        {
+                            this.submit_prompt_and_stream(next_prompt, cx);
+                            return;
+                        }
                         cx.notify();
                     });
                     if ok.is_err() {
@@ -485,7 +780,7 @@ impl AppState {
     }
 
     /// Inspects the active project's real local Git repository on a background thread and updates
-    /// `DiffPanel` hunks, file counts, branch name, local branches, and `@file` workspace index.
+    /// `DiffPanel` hunks, file counts, branch name, local branches, worktrees, and `@file` index.
     pub fn refresh_live_git_diff(&self, cx: &mut Context<Self>) {
         let Some(tid) = self.store.active_thread_id.clone() else {
             return;
@@ -493,21 +788,42 @@ impl AppState {
         let Some(dir) = self.store.active_workdir() else {
             return;
         };
+        let repo_root_hint = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path));
         let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
             let snap = inspect_workspace_git(&dir);
             let files = list_workspace_files(&dir, 500);
             let branches = git_list_branches(&dir);
-            let _ = tx.send((snap, files, branches));
+            let wt_probe_dir = repo_root_hint.as_deref().unwrap_or(&dir);
+            let worktrees = git_list_worktrees(wt_probe_dir);
+            let _ = tx.send((snap, files, branches, worktrees));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok((snap, files, branches)) = rx.await {
+            if let Ok((snap, files, branches, worktrees)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     this.store.apply_git_snapshot(&tid, snap);
+                    if let Some(main_branch) = worktrees
+                        .iter()
+                        .find(|wt| wt.is_main)
+                        .and_then(|wt| wt.branch.clone())
+                        && let Some(pid) = this
+                            .store
+                            .threads
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.project_id.clone())
+                        && let Some(proj) = this.store.projects.iter_mut().find(|p| p.id == pid)
+                    {
+                        proj.default_branch = main_branch;
+                    }
                     this.store.workspace_files = files;
                     this.store.git_branches = branches;
+                    this.store.git_worktrees = worktrees;
                     cx.notify();
                 });
             }
@@ -636,24 +952,15 @@ impl AppState {
             });
 
         let pair = [first, second];
-        let proj_slug: String = proj_name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
+        let _ = &proj_name;
         let stamp = Uuid::new_v4().to_string()[..6].to_owned();
         let prefix = self.store.config.worktree_prefix.clone();
+        let wt_root = self.store.config.resolve_worktree_root_dir();
 
         for (slot, backend) in pair.into_iter().enumerate() {
             let tid = format!("cmp-{stamp}-{}", slot + 1);
             let branch = format!("{prefix}cmp-{stamp}-{}", backend.short_label().to_ascii_lowercase());
-            let safe_branch: String = branch
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
-                .collect();
-            let wt_path = DesktopConfig::desktop_home_dir()
-                .join("worktrees")
-                .join(&proj_slug)
-                .join(&safe_branch);
+            let wt_path = compute_canonical_worktree_path(&wt_root, &repo_dir, &branch);
 
             let wt_res = git_worktree_add(&repo_dir, &branch, &wt_path);
             let Ok(created_wt) = wt_res else {
@@ -672,7 +979,7 @@ impl AppState {
                 backend.short_label(),
                 prompt.chars().take(36).collect::<String>()
             );
-            let now = Utc::now().format("%H:%M").to_string();
+            let now = local_hhmm_now();
             let compare_model_id = self.store.effective_turn_model_id(&tid, backend);
             let compare_limit = self.store.known_model_context_limit(&compare_model_id);
             let thread = Thread {
@@ -699,8 +1006,12 @@ impl AppState {
                 active_context_tokens_est: None,
                 pending_compaction_request_id: None,
                 updated_at: now.clone(),
+                created_at_ms: Utc::now().timestamp_millis(),
                 last_activity_ms: Utc::now().timestamp_millis(),
                 pinned_at_ms: 0,
+                archived: false,
+                archived_at_ms: 0,
+                module_overrides: Default::default(),
             };
             let turn_model_id = thread.model_id.clone();
             let _ = self.store.db.upsert_thread(&thread);
@@ -718,15 +1029,11 @@ impl AppState {
                     id: turn_id.clone(),
                     model_id: turn_model_id,
                     agent_backend: Some(backend),
-                    thinking: Some(ThinkingBlock {
-                        duration_ms: 0,
-                        text: String::new(),
-                        expanded: false,
-                        is_active: true,
-                    }),
+                    thinking: None,
                     work_log: Vec::new(),
                     work_log_collapsed: false,
                     markdown: String::new(),
+                    segments: Vec::new(),
                     is_streaming: true,
                     tokens_in: 0,
                     tokens_out: 0,
@@ -735,6 +1042,9 @@ impl AppState {
                     duration_ms: 0,
                 },
             ];
+            self.store
+                .active_turn_timings
+                .insert(turn_id.clone(), ActiveTurnTiming::start_now());
             self.store.timelines.insert(tid.clone(), items);
             if slot == 0 {
                 self.store.select_thread(&tid);
@@ -759,6 +1069,11 @@ impl AppState {
                     (None, None, None, Vec::new())
                 };
             race_env.extend(self.store.live_turn_env_overrides.iter().cloned());
+            let profile_overlays: Vec<PathBuf> = self
+                .store
+                .materialize_thread_module_overlay(&tid)
+                .into_iter()
+                .collect();
             let (_handle, mut rx) = spawn_live_harness_turn(
                 &self.store.runtime,
                 LiveTurnRequest {
@@ -772,6 +1087,7 @@ impl AppState {
                     effort: race_effort,
                     executor: backend.executor_flag().map(str::to_owned),
                     session_dir: Some(session_dir),
+                    profile_overlays,
                     mock_script: None,
                     adaptive_plugins,
                     extra_env: race_env,
@@ -781,8 +1097,12 @@ impl AppState {
             cx.spawn(async move |_, cx| {
                 while let Some(ev) = rx.recv().await {
                     let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
+                    let schedule_updated = matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
                     let ok = weak.update(cx, |this, cx| {
                         this.store.apply_live_turn_event(ev);
+                        if schedule_updated {
+                            this.refresh_schedules_from_daemon(cx);
+                        }
                         if is_complete {
                             this.refresh_live_git_diff(cx);
                         }
@@ -810,48 +1130,115 @@ impl AppState {
 
     /// Toggles the active thread between `Current checkout` and a real isolated Git Worktree.
     pub fn toggle_workspace_strategy_live(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
-            return;
-        };
         let is_currently_worktree = self
             .store
             .active_thread()
             .is_some_and(|t| t.workspace_strategy.is_worktree());
         if is_currently_worktree {
+            self.switch_to_main_checkout_live(cx);
+            return;
+        }
+        let has_real_git = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .is_some_and(|d| detect_git_branch(&d).is_some());
+        if !has_real_git {
             self.store.toggle_workspace_strategy();
-            self.store.sync_terminal_cwd_to_active_project();
-            self.refresh_live_git_diff(cx);
             cx.notify();
             return;
         }
-        let Some((repo_dir, proj_name)) = self.store.active_project().and_then(|p| {
-            let d = resolve_existing_dir(&p.root_path)?;
-            detect_git_branch(&d)?;
-            Some((d, p.name.clone()))
-        }) else {
-            self.store.toggle_workspace_strategy();
+        self.create_new_worktree_live(None, cx);
+    }
+
+    /// Creates a brand-new isolated Git worktree under the canonical root
+    /// (`$QIOQIO_WORKTREES_DIR` / `~/.qioqio/worktrees/<repo>/<branch>`) and attaches the active
+    /// thread without modifying the main repository checkout.
+    pub fn create_new_worktree_live(
+        &mut self,
+        custom_branch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.is_active_thread_workspace_locked() {
+            self.store.close_workspace_shelf_popovers();
+            cx.notify();
+            return;
+        }
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        let Some(repo_dir) = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .and_then(|d| {
+                detect_git_branch(&d)?;
+                Some(git_main_worktree_root(&d).unwrap_or(d))
+            })
+        else {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr(locale, "No local Git repository", "当前项目不是本地 Git 仓库"),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Open a local Git repository before creating an isolated worktree.",
+                        "请先打开本地 Git 仓库后再创建隔离 Worktree。",
+                    )
+                    .to_owned(),
+                ),
+            );
             cx.notify();
             return;
         };
 
-        let slug: String = tid
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .take(10)
-            .collect();
-        let proj_slug: String = proj_name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let branch = format!("{}{}", self.store.config.worktree_prefix, slug);
-        let safe_branch: String = branch
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
-            .collect();
-        let wt_path = DesktopConfig::desktop_home_dir()
-            .join("worktrees")
-            .join(proj_slug)
-            .join(safe_branch);
+        let branch = match custom_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => match validate_git_branch_name(raw) {
+                Ok(valid) => valid,
+                Err(err) => {
+                    self.store.push_toast(ToastLevel::Warning, "Invalid branch name", Some(err));
+                    cx.notify();
+                    return;
+                }
+            },
+            None => {
+                let prefix = self.store.config.worktree_prefix.clone();
+                let mut candidate = format!("{prefix}wt-{}", &Uuid::new_v4().simple().to_string()[..6]);
+                while self.store.git_branches.iter().any(|b| b == &candidate)
+                    || self
+                        .store
+                        .git_worktrees
+                        .iter()
+                        .any(|wt| wt.branch.as_deref() == Some(candidate.as_str()))
+                {
+                    candidate = format!("{prefix}wt-{}", &Uuid::new_v4().simple().to_string()[..6]);
+                }
+                candidate
+            }
+        };
+
+        let wt_root = self.store.config.resolve_worktree_root_dir();
+        let mut wt_path = compute_canonical_worktree_path(&wt_root, &repo_dir, &branch);
+        if wt_path.exists() && !wt_path.join(".git").exists() {
+            let suffix = &Uuid::new_v4().simple().to_string()[..4];
+            let next_name = format!(
+                "{}-{suffix}",
+                wt_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("worktree")
+            );
+            wt_path.set_file_name(next_name);
+        }
+
+        self.store.worktree_op_in_flight = true;
+        cx.notify();
+
         let rt = self.store.runtime.clone();
         let branch_clone = branch.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -863,28 +1250,309 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    this.store.worktree_op_in_flight = false;
+                    let locale = this.store.active_locale();
                     match result {
                         Ok(created_path) => {
                             let path_str = created_path.display().to_string();
+                            let short_path = shorten_display_path(&created_path);
                             if let Some(t) = this.store.threads.iter_mut().find(|t| t.id == tid) {
                                 t.workspace_strategy = WorkspaceStrategy::Worktree {
                                     branch: branch.clone(),
-                                    path: path_str.clone(),
+                                    path: path_str,
                                 };
                                 let _ = this.store.db.upsert_thread(t);
                             }
+                            this.store.branch_switcher_open = false;
+                            this.store.env_switcher_open = false;
+                            this.store.branch_create_mode = false;
+                            this.store.branch_switcher_query.clear();
                             this.store.sync_terminal_cwd_to_active_project();
                             this.refresh_live_git_diff(cx);
                             this.store.push_toast(
                                 ToastLevel::Success,
-                                format!("Worktree ready ({branch})"),
-                                Some(path_str),
+                                match locale {
+                                    Locale::EnUs => format!("Worktree ready ({branch})"),
+                                    Locale::ZhCn => format!("已创建 Worktree（{branch}）"),
+                                },
+                                Some(short_path),
                             );
                         }
                         Err(err) => {
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "Git Worktree Failed",
+                                crate::i18n::tr(locale, "Git Worktree Failed", "创建 Worktree 失败"),
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Attaches the active thread to an existing Git worktree discovered via `git worktree list`.
+    pub fn attach_existing_worktree_live(&mut self, wt: GitWorktreeInfo, cx: &mut Context<Self>) {
+        if self.store.is_active_thread_workspace_locked() {
+            self.store.close_workspace_shelf_popovers();
+            cx.notify();
+            return;
+        }
+        if wt.is_main {
+            self.switch_to_main_checkout_live(cx);
+            return;
+        }
+        let locale = self.store.active_locale();
+        if !wt.path.is_dir() {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr(locale, "Worktree folder missing", "Worktree 目录不存在"),
+                Some(shorten_display_path(&wt.path)),
+            );
+            self.refresh_live_git_diff(cx);
+            cx.notify();
+            return;
+        }
+        let branch_label = wt
+            .branch
+            .clone()
+            .or_else(|| detect_git_branch(&wt.path))
+            .unwrap_or_else(|| {
+                let short_sha: String = wt.head_sha.chars().take(7).collect();
+                if short_sha.is_empty() {
+                    "detached".to_string()
+                } else {
+                    short_sha
+                }
+            });
+        let path_str = wt.path.display().to_string();
+        let short_path = shorten_display_path(&wt.path);
+        if let Some(tid) = self.store.active_thread_id.clone()
+            && let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid)
+        {
+            t.workspace_strategy = WorkspaceStrategy::Worktree {
+                branch: branch_label.clone(),
+                path: path_str,
+            };
+            let _ = self.store.db.upsert_thread(t);
+        }
+        self.store.branch_switcher_open = false;
+        self.store.env_switcher_open = false;
+        self.store.branch_create_mode = false;
+        self.store.branch_switcher_query.clear();
+        self.store.sync_terminal_cwd_to_active_project();
+        self.refresh_live_git_diff(cx);
+        self.store.push_toast(
+            ToastLevel::Success,
+            match locale {
+                Locale::EnUs => format!("Switched to worktree ({branch_label})"),
+                Locale::ZhCn => format!("已切换至 Worktree（{branch_label}）"),
+            },
+            Some(short_path),
+        );
+        cx.notify();
+    }
+
+    /// Switches the active thread back to the main repository checkout (`WorkspaceStrategy::Local`)
+    /// without deleting any linked worktrees on disk.
+    pub fn switch_to_main_checkout_live(&mut self, cx: &mut Context<Self>) {
+        if self.store.is_active_thread_workspace_locked() {
+            self.store.close_workspace_shelf_popovers();
+            cx.notify();
+            return;
+        }
+        let locale = self.store.active_locale();
+        if let Some(tid) = self.store.active_thread_id.clone()
+            && let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid)
+        {
+            t.workspace_strategy = WorkspaceStrategy::Local;
+            let _ = self.store.db.upsert_thread(t);
+        }
+        self.store.branch_switcher_open = false;
+        self.store.env_switcher_open = false;
+        self.store.branch_create_mode = false;
+        self.store.branch_switcher_query.clear();
+        self.store.sync_terminal_cwd_to_active_project();
+        self.refresh_live_git_diff(cx);
+        self.store.push_toast(
+            ToastLevel::Info,
+            crate::i18n::tr(
+                locale,
+                "Switched to main checkout",
+                "已切回主工作目录",
+            ),
+            None,
+        );
+        cx.notify();
+    }
+
+    /// Creates a new local Git branch from current HEAD and checks it out (`git checkout -b`).
+    pub fn create_and_checkout_branch_live(
+        &mut self,
+        raw_branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.is_active_thread_workspace_locked() {
+            self.store.close_workspace_shelf_popovers();
+            cx.notify();
+            return;
+        }
+        let locale = self.store.active_locale();
+        let clean = match validate_git_branch_name(&raw_branch) {
+            Ok(b) => b,
+            Err(err) => {
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    crate::i18n::tr(locale, "Invalid branch name", "分支名不合法"),
+                    Some(err),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let Some(dir) = self
+            .store
+            .active_workdir()
+            .filter(|d| detect_git_branch(d).is_some())
+        else {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr(locale, "No local Git repository", "当前项目不是本地 Git 仓库"),
+                None,
+            );
+            cx.notify();
+            return;
+        };
+        let active_tid = self.store.active_thread_id.clone();
+        self.store.worktree_op_in_flight = true;
+        cx.notify();
+
+        let rt = self.store.runtime.clone();
+        let branch_clone = clean.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_create_and_checkout_branch(&dir, &branch_clone);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.worktree_op_in_flight = false;
+                    let locale = this.store.active_locale();
+                    match result {
+                        Ok(created) => {
+                            if let Some(tid) = active_tid
+                                && let Some(t) = this.store.threads.iter_mut().find(|t| t.id == tid)
+                                && let WorkspaceStrategy::Worktree { ref mut branch, .. } =
+                                    t.workspace_strategy
+                            {
+                                *branch = created.clone();
+                                let _ = this.store.db.upsert_thread(t);
+                            }
+                            this.store.branch_switcher_open = false;
+                            this.store.branch_create_mode = false;
+                            this.store.branch_switcher_query.clear();
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                match locale {
+                                    Locale::EnUs => format!("Created & checked out {created}"),
+                                    Locale::ZhCn => format!("已创建并检出分支 {created}"),
+                                },
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                match locale {
+                                    Locale::EnUs => format!("Failed creating branch {clean}"),
+                                    Locale::ZhCn => format!("创建分支 {clean} 失败"),
+                                },
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Removes any linked Git worktree by disk path and resets any threads bound to it back to `Local`.
+    pub fn remove_worktree_by_path_live(
+        &mut self,
+        wt_path: PathBuf,
+        branch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo_dir) = self
+            .store
+            .active_project()
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .map(|d| git_main_worktree_root(&d).unwrap_or(d))
+        else {
+            return;
+        };
+        self.store.worktree_op_in_flight = true;
+        cx.notify();
+
+        let rt = self.store.runtime.clone();
+        let wt_path_clone = wt_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_worktree_remove(&repo_dir, &wt_path_clone);
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.worktree_op_in_flight = false;
+                    let locale = this.store.active_locale();
+                    match result {
+                        Ok(()) => {
+                            let target_str = wt_path.display().to_string();
+                            for t in &mut this.store.threads {
+                                let matches = match &t.workspace_strategy {
+                                    WorkspaceStrategy::Worktree { path, .. } => {
+                                        path == &target_str
+                                            || paths_refer_to_same_dir(
+                                                std::path::Path::new(path),
+                                                &wt_path,
+                                            )
+                                    }
+                                    WorkspaceStrategy::Local => false,
+                                };
+                                if matches {
+                                    t.workspace_strategy = WorkspaceStrategy::Local;
+                                    let _ = this.store.db.upsert_thread(t);
+                                }
+                            }
+                            this.store.sync_terminal_cwd_to_active_project();
+                            this.refresh_live_git_diff(cx);
+                            let label = branch.unwrap_or_else(|| shorten_display_path(&wt_path));
+                            this.store.push_toast(
+                                ToastLevel::Info,
+                                match locale {
+                                    Locale::EnUs => format!("Removed worktree ({label})"),
+                                    Locale::ZhCn => format!("已移除 Worktree（{label}）"),
+                                },
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                crate::i18n::tr(
+                                    locale,
+                                    "Remove Worktree Failed",
+                                    "移除 Worktree 失败",
+                                ),
                                 Some(err),
                             );
                         }
@@ -938,9 +1606,6 @@ impl AppState {
 
     /// Removes the active thread's isolated Git Worktree from disk and switches the thread back to Local.
     pub fn remove_active_worktree_live(&mut self, cx: &mut Context<Self>) {
-        let Some(tid) = self.store.active_thread_id.clone() else {
-            return;
-        };
         let Some(repo_dir) = self
             .store
             .active_project()
@@ -954,43 +1619,7 @@ impl AppState {
             return;
         };
         let wt_path = resolve_existing_dir(&path).unwrap_or_else(|| repo_dir.join(&path));
-        let rt = self.store.runtime.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        rt.spawn_blocking(move || {
-            let res = git_worktree_remove(&repo_dir, &wt_path);
-            let _ = tx.send(res);
-        });
-        let weak = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            if let Ok(result) = rx.await {
-                let _ = weak.update(cx, |this, cx| {
-                    match result {
-                        Ok(()) => {
-                            if let Some(t) = this.store.threads.iter_mut().find(|t| t.id == tid) {
-                                t.workspace_strategy = WorkspaceStrategy::Local;
-                                let _ = this.store.db.upsert_thread(t);
-                            }
-                            this.store.sync_terminal_cwd_to_active_project();
-                            this.refresh_live_git_diff(cx);
-                            this.store.push_toast(
-                                ToastLevel::Info,
-                                format!("Removed worktree ({branch})"),
-                                None,
-                            );
-                        }
-                        Err(err) => {
-                            this.store.push_toast(
-                                ToastLevel::Error,
-                                "Remove Worktree Failed",
-                                Some(err),
-                            );
-                        }
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.remove_worktree_by_path_live(wt_path, Some(branch), cx);
     }
 
     /// Pushes the active project's current branch and creates a PR via non-blocking `gh`
@@ -1097,7 +1726,14 @@ impl AppState {
     }
 
     /// Switches the active real Git repository to `branch` and refreshes diffs/branches.
+    /// If `branch` is already checked out in another linked worktree (or the main checkout),
+    /// attaches smoothly to that worktree instead of failing with a Git worktree conflict.
     pub fn checkout_branch_live(&mut self, branch: String, cx: &mut Context<Self>) {
+        if self.store.is_active_thread_workspace_locked() {
+            self.store.close_workspace_shelf_popovers();
+            cx.notify();
+            return;
+        }
         let Some(dir) = self
             .store
             .active_workdir()
@@ -1105,6 +1741,22 @@ impl AppState {
         else {
             return;
         };
+        if let Some(occupied) = self
+            .store
+            .git_worktrees
+            .iter()
+            .find(|wt| {
+                wt.branch.as_deref() == Some(branch.as_str())
+                    && !paths_refer_to_same_dir(&wt.path, &dir)
+            })
+            .cloned()
+        {
+            self.attach_existing_worktree_live(occupied, cx);
+            return;
+        }
+        let active_tid = self.store.active_thread_id.clone();
+        self.store.worktree_op_in_flight = true;
+        cx.notify();
         let rt = self.store.runtime.clone();
         let branch_clone = branch.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1116,19 +1768,40 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    this.store.worktree_op_in_flight = false;
+                    let locale = this.store.active_locale();
                     match result {
                         Ok(()) => {
+                            if let Some(tid) = active_tid
+                                && let Some(t) = this.store.threads.iter_mut().find(|t| t.id == tid)
+                                && let WorkspaceStrategy::Worktree {
+                                    branch: ref mut wt_branch,
+                                    ..
+                                } = t.workspace_strategy
+                            {
+                                *wt_branch = branch.clone();
+                                let _ = this.store.db.upsert_thread(t);
+                            }
+                            this.store.branch_switcher_open = false;
+                            this.store.branch_create_mode = false;
+                            this.store.branch_switcher_query.clear();
                             this.refresh_live_git_diff(cx);
                             this.store.push_toast(
                                 ToastLevel::Success,
-                                format!("Switched branch to {branch}"),
+                                match locale {
+                                    Locale::EnUs => format!("Switched branch to {branch}"),
+                                    Locale::ZhCn => format!("已切换至分支 {branch}"),
+                                },
                                 None,
                             );
                         }
                         Err(err) => {
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Failed switching to {branch}"),
+                                match locale {
+                                    Locale::EnUs => format!("Failed switching to {branch}"),
+                                    Locale::ZhCn => format!("切换至分支 {branch} 失败"),
+                                },
                                 Some(err),
                             );
                         }
@@ -1255,9 +1928,10 @@ impl AppState {
         .detach();
     }
 
-    /// Ensures the active terminal tab has a live persistent interactive PTY shell (`$SHELL`)
-    /// when its `cwd` exists on disk, draining raw PTY output bytes into `alacritty_terminal`.
+    /// Ensures the active terminal tab has a live persistent interactive PTY shell (`$SHELL`),
+    /// resolving a real existing directory on disk and draining raw PTY bytes into `alacritty_terminal`.
     pub fn ensure_active_terminal_pty(&mut self, cx: &mut Context<Self>) {
+        self.store.sync_terminal_cwd_to_active_project();
         let idx = self.store.active_terminal_idx;
         let rt = self.store.runtime.clone();
         let started = self.store.terminals.get_mut(idx).and_then(|term| {
@@ -1277,6 +1951,8 @@ impl AppState {
                             .find(|t| t.id == term_id)
                         {
                             term.feed_bytes(&chunk);
+                            this.store.terminal_output_seq =
+                                this.store.terminal_output_seq.wrapping_add(1);
                         }
                         cx.notify();
                     });
@@ -1295,7 +1971,21 @@ impl AppState {
 
     pub fn add_terminal_tab_live(&mut self, cx: &mut Context<Self>) {
         self.store.add_terminal_tab();
+        self.store.terminal_selection = None;
+        self.store.terminal_auto_scroll = true;
+        self.store.terminal_output_seq = self.store.terminal_output_seq.wrapping_add(1);
         self.ensure_active_terminal_pty(cx);
+        cx.notify();
+    }
+
+    pub fn close_terminal_tab_live(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.store.close_terminal_tab(idx);
+        self.store.terminal_selection = None;
+        self.store.terminal_auto_scroll = true;
+        self.store.terminal_output_seq = self.store.terminal_output_seq.wrapping_add(1);
+        if self.store.terminal_open {
+            self.ensure_active_terminal_pty(cx);
+        }
         cx.notify();
     }
 
@@ -1305,16 +1995,62 @@ impl AppState {
             term.stop_pty();
             term.clear();
         }
+        self.store.terminal_selection = None;
+        self.store.terminal_auto_scroll = true;
+        self.store.terminal_output_seq = self.store.terminal_output_seq.wrapping_add(1);
         self.ensure_active_terminal_pty(cx);
         cx.notify();
     }
 
-    pub fn send_terminal_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.ensure_active_terminal_pty(cx);
+    pub fn resize_active_terminal(&mut self, cols: usize, rows: usize, cx: &mut Context<Self>) {
         let idx = self.store.active_terminal_idx;
+        if let Some(term) = self.store.terminals.get_mut(idx)
+            && (term.cols() != cols || term.rows() != rows)
+        {
+            term.resize(cols, rows);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_active_terminal(&mut self, cx: &mut Context<Self>) {
+        let idx = self.store.active_terminal_idx;
+        let is_live = self
+            .store
+            .terminals
+            .get(idx)
+            .is_some_and(EmbeddedTerminal::has_live_pty);
+        if let Some(term) = self.store.terminals.get_mut(idx) {
+            term.clear();
+            if is_live {
+                let _ = term.write_pty_bytes(b"\x0c");
+            }
+        }
+        self.store.terminal_selection = None;
+        self.store.terminal_auto_scroll = true;
+        self.store.terminal_output_seq = self.store.terminal_output_seq.wrapping_add(1);
+        if !is_live {
+            self.ensure_active_terminal_pty(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn send_terminal_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let idx = self.store.active_terminal_idx;
+        let needs_start = self
+            .store
+            .terminals
+            .get(idx)
+            .is_some_and(|t| matches!(t.pty_status(), PtyStatus::Idle));
+        if needs_start {
+            self.ensure_active_terminal_pty(cx);
+        }
+        self.store.terminal_selection = None;
+        self.store.terminal_auto_scroll = true;
+        self.store.terminal_output_seq = self.store.terminal_output_seq.wrapping_add(1);
         if let Some(term) = self.store.terminals.get(idx) {
             let _ = term.write_pty_bytes(bytes);
         }
+        cx.notify();
     }
 
     pub fn send_terminal_ctrl_c(&mut self, cx: &mut Context<Self>) {
@@ -1326,33 +2062,20 @@ impl AppState {
         }
     }
 
-    /// Executes a command in the active embedded terminal: uses the persistent interactive PTY
-    /// shell (`rightkit-pty` + `$SHELL`) when `cwd` exists on disk, falling back to mock shell
-    /// commands only for virtual demo paths.
+    /// Executes a command line directly in the active persistent interactive PTY shell.
     pub fn run_terminal_command_live(&mut self, raw_cmd: String, cx: &mut Context<Self>) {
-        let idx = self.store.active_terminal_idx;
-        let is_real_dir = self
-            .store
-            .terminals
-            .get(idx)
-            .and_then(|t| resolve_existing_dir(&t.cwd))
-            .is_some();
-
-        if !is_real_dir {
-            self.store.run_terminal_command(&raw_cmd);
-            cx.notify();
+        let trimmed = raw_cmd.trim();
+        if trimmed == "clear" || trimmed == "cls" {
+            self.clear_active_terminal(cx);
             return;
         }
-
         self.ensure_active_terminal_pty(cx);
-        let trimmed = raw_cmd.trim();
-        if let Some(term) = self.store.terminals.get_mut(idx) {
-            if trimmed == "clear" || trimmed == "cls" {
-                term.clear();
-                let _ = term.send_pty_line("clear");
-            } else {
-                let _ = term.send_pty_line(&raw_cmd);
-            }
+        self.store.terminal_selection = None;
+        self.store.terminal_auto_scroll = true;
+        self.store.terminal_output_seq = self.store.terminal_output_seq.wrapping_add(1);
+        let idx = self.store.active_terminal_idx;
+        if let Some(term) = self.store.terminals.get(idx) {
+            let _ = term.send_pty_line(&raw_cmd);
         }
         cx.notify();
 

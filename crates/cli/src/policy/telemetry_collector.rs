@@ -470,12 +470,7 @@ impl HarnessTelemetryCollector {
                         self.profile
                             .read()
                             .ok()
-                            .and_then(|p| {
-                                p.roles
-                                    .get(active_role)
-                                    .and_then(|r| r.visible_tools.as_ref())
-                                    .map(|v| v.iter().cloned().collect())
-                            })
+                            .and_then(|p| super::guards::effective_role_visible_tools(&p, active_role))
                     });
                 (specs, mask)
             };

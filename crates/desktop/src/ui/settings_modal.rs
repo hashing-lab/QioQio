@@ -576,6 +576,7 @@ fn render_settings_tab_body(
                                                         .to_owned(),
                                                     protocol: "openai-compat".to_owned(),
                                                     local: true,
+                                                    discovered_models: None,
                                                 };
                                                 st_add_local.update(cx, |s, cx| {
                                                     s.create_gateway_provider(req, cx);
@@ -1146,6 +1147,36 @@ fn render_settings_tab_body(
                 )
                 .into_any_element()
         }
+        SettingsTab::Modules => {
+            let st_open = app_state.clone();
+            v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(tr(locale, "Hot-Plug Modules", "热插拔模块")),
+                )
+                .child(
+                    action_button(
+                        "set-modal-open-modules",
+                        tr(locale, "Open Modules Settings", "打开模块设置页"),
+                        ControlTone::Primary,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_open.update(cx, |s, cx| {
+                            s.store.settings_open = false;
+                            s.store.primary_mode = crate::state::PrimaryMode::Settings;
+                            s.store.settings_tab = SettingsTab::Modules;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .into_any_element()
+        }
         SettingsTab::GitWorktrees => {
             let st_cp = app_state.clone();
             v_flex()
@@ -1166,8 +1197,8 @@ fn render_settings_tab_body(
                         .checked(cfg.auto_checkpoint)
                         .label(tr(
                             locale,
-                            "Automatically snapshot `refs/t3/checkpoints/turn-N` after each turn",
-                            "每轮结束后自动创建 `refs/t3/checkpoints/turn-N` 检查点快照",
+                            "Automatically snapshot `refs/qioqio/checkpoints/turn-N` after each turn",
+                            "每轮结束后自动创建 `refs/qioqio/checkpoints/turn-N` 检查点快照",
                         ))
                         .on_change(move |v, _, cx| {
                             let val = *v;
@@ -1256,5 +1287,36 @@ fn render_settings_tab_body(
                 )
                 .into_any_element()
         }
+        SettingsTab::About => v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(palette.fonts.sm)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.text_primary)
+                    .child(tr(locale, "QioQio Desktop", "QioQio Desktop")),
+            )
+            .child(
+                div()
+                    .text_size(palette.fonts.xs)
+                    .text_color(palette.text_muted)
+                    .child(format!(
+                        "{}: v{}",
+                        tr(locale, "Version", "版本"),
+                        env!("CARGO_PKG_VERSION")
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(palette.fonts.xs)
+                    .text_color(palette.text_muted)
+                    .child(format!(
+                        "{}: {} ({})",
+                        tr(locale, "Platform", "平台"),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    )),
+            )
+            .into_any_element(),
     }
 }

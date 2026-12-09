@@ -19,7 +19,10 @@ impl DesktopStore {
             }
             if !self.config.use_in_memory_db {
                 self.reconcile_thread_projection_from_runtime(thread_id);
+                self.sync_cli_todos_if_empty(thread_id);
             }
+            self.summary_expand.quick_add_target = None;
+            self.close_workspace_shelf_popovers();
             self.active_agent_backend = self.thread_agent_backend(thread_id);
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
@@ -59,7 +62,11 @@ impl DesktopStore {
         }
         self.model_picker_open = false;
         self.context_popover_open = false;
-        self.composer_popup = None;
+        self.branch_switcher_open = false;
+        self.branch_create_mode = false;
+        self.project_switcher_open = false;
+        self.env_switcher_open = false;
+        self.dismiss_composer_popup();
         self.primary_mode = mode;
     }
 
@@ -116,6 +123,7 @@ impl DesktopStore {
     pub(super) fn sync_terminal_cwd_to_active_project(&mut self) {
         if let Some(dir) = self.active_workdir()
             && let Some(term) = self.terminals.get_mut(self.active_terminal_idx)
+            && !term.has_live_pty()
         {
             let dir_str = dir.display().to_string();
             if term.cwd != dir_str {
@@ -128,17 +136,20 @@ impl DesktopStore {
         if !snap.is_git_repo {
             return;
         }
-        let proj_id = self
+        let thread_info = self
             .threads
             .iter()
             .find(|t| t.id == thread_id)
-            .map(|t| t.project_id.clone());
-        if let Some(pid) = proj_id
+            .map(|t| (t.project_id.clone(), t.workspace_strategy.is_worktree()));
+        if let Some((pid, false)) = thread_info
             && let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
         {
             p.default_branch = snap.branch.clone();
         }
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if let WorkspaceStrategy::Worktree { ref mut branch, .. } = t.workspace_strategy {
+                *branch = snap.branch.clone();
+            }
             t.diff_added = snap.total_added;
             t.diff_removed = snap.total_removed;
             let _ = self.db.upsert_thread(t);
@@ -211,17 +222,23 @@ impl DesktopStore {
         {
             existing.default_branch = detected_branch.clone();
             existing.collapsed = false;
+            if existing.module_overrides.is_empty() {
+                existing.module_overrides = read_project_profile_module_overrides(&canonical);
+            }
             existing.id.clone()
         } else {
             let id = format!("proj-{}", &Uuid::new_v4().to_string()[..8]);
-            self.projects.push(Project {
+            let proj = Project {
                 id: id.clone(),
                 name: name.clone(),
                 root_path: root_str.clone(),
                 default_branch: detected_branch.clone(),
                 git_remote: format!("origin/{detected_branch}"),
                 collapsed: false,
-            });
+                module_overrides: read_project_profile_module_overrides(&canonical),
+            };
+            let _ = self.db.upsert_project(&proj);
+            self.projects.push(proj);
             id
         };
 
@@ -235,13 +252,15 @@ impl DesktopStore {
         if let Some(slot) = self.terminals.get_mut(self.active_terminal_idx) {
             *slot = EmbeddedTerminal::new(
                 slot.id.clone(),
-                format!("sh · {name}"),
+                format!("{} · {name}", default_shell_name()),
                 root_str.clone(),
             );
         }
 
         let snap = inspect_workspace_git(&canonical);
         self.apply_git_snapshot(&tid, snap);
+        self.git_branches = git_list_branches(&canonical);
+        self.git_worktrees = git_list_worktrees(&canonical);
         self.refresh_local_skills();
 
         let _ = self.db.seed_snapshot(&self.current_snapshot());
@@ -273,6 +292,7 @@ impl DesktopStore {
         Self::is_default_draft_title(&thread.title)
             && thread.status == SessionStatus::Idle
             && !thread.pinned
+            && !thread.archived
             && self.timelines.get(&thread.id).is_none_or(Vec::is_empty)
             && thread.diff_added == 0
             && thread.diff_removed == 0
@@ -358,7 +378,6 @@ impl DesktopStore {
             .unwrap_or_else(|| "proj-qioqio".to_string());
 
         let id = format!("th-{}", &Uuid::new_v4().to_string()[..8]);
-        let slug = &id[3..];
         let initial_model_id = if self.active_agent_backend == AgentBackend::Native {
             self.config.default_model_id.clone()
         } else {
@@ -372,10 +391,7 @@ impl DesktopStore {
             pinned: false,
             status: SessionStatus::Idle,
             work_mode: self.config.default_work_mode,
-            workspace_strategy: WorkspaceStrategy::Worktree {
-                branch: format!("{}{slug}", self.config.worktree_prefix),
-                path: format!(".worktrees/{slug}"),
-            },
+            workspace_strategy: WorkspaceStrategy::Local,
             model_id: initial_model_id,
             agent_backend: self.active_agent_backend,
             reasoning_effort: self.config.default_reasoning_effort,
@@ -388,9 +404,13 @@ impl DesktopStore {
             diff_added: 0,
             diff_removed: 0,
             updated_at: "just now".to_string(),
+            created_at_ms: Utc::now().timestamp_millis(),
             last_activity_ms: Utc::now().timestamp_millis(),
             pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
             unread: false,
+            module_overrides: Default::default(),
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {
@@ -416,6 +436,96 @@ impl DesktopStore {
             };
             let _ = self.db.upsert_thread(t);
             self.refresh_db_stats();
+        }
+    }
+
+    /// Archives a thread non-destructively (removing it from active sidebar groups while keeping
+    /// full history restorable). Active streams are stopped safely before archiving.
+    pub fn archive_thread(&mut self, thread_id: &str) {
+        let Some((was_working, project_id, title)) = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| (t.status.is_active_work(), t.project_id.clone(), t.title.clone()))
+        else {
+            return;
+        };
+        if was_working {
+            self.stop_thread_quietly(thread_id);
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.archived = true;
+            t.archived_at_ms = now_ms;
+            t.pinned = false;
+            t.pinned_at_ms = 0;
+            t.unread = false;
+            let _ = self.db.upsert_thread(t);
+        }
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            let next_id = self
+                .threads
+                .iter()
+                .filter(|t| !t.archived && t.project_id == project_id)
+                .max_by_key(|t| t.last_activity_ms)
+                .or_else(|| {
+                    self.threads
+                        .iter()
+                        .filter(|t| !t.archived)
+                        .max_by_key(|t| t.last_activity_ms)
+                })
+                .map(|t| t.id.clone());
+            self.active_thread_id = next_id;
+            if let Some(ref nid) = self.active_thread_id {
+                self.active_agent_backend = self.thread_agent_backend(nid);
+            }
+        }
+        self.refresh_db_stats();
+        let locale = self.active_locale();
+        let toast_title = if was_working {
+            match locale {
+                crate::i18n::Locale::EnUs => "Stopped & archived chat",
+                crate::i18n::Locale::ZhCn => "已停止并归档对话",
+            }
+        } else {
+            match locale {
+                crate::i18n::Locale::EnUs => "Archived chat",
+                crate::i18n::Locale::ZhCn => "已归档对话",
+            }
+        };
+        self.push_toast(ToastLevel::Info, toast_title, Some(title));
+    }
+
+    /// Restores an archived thread back into its project group and focuses it.
+    pub fn unarchive_thread(&mut self, thread_id: &str) {
+        let mut restored_project: Option<ProjectId> = None;
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.archived = false;
+            t.archived_at_ms = 0;
+            restored_project = Some(t.project_id.clone());
+            let _ = self.db.upsert_thread(t);
+        }
+        if let Some(pid) = restored_project {
+            if let Some(proj) = self.projects.iter_mut().find(|p| p.id == pid) {
+                proj.collapsed = false;
+                let _ = self.db.upsert_project(proj);
+            }
+            self.select_thread(thread_id);
+        }
+        self.refresh_db_stats();
+    }
+
+    /// Toggles archived status for `thread_id`.
+    pub fn toggle_archive_thread(&mut self, thread_id: &str) {
+        let is_archived = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| t.archived);
+        if is_archived {
+            self.unarchive_thread(thread_id);
+        } else {
+            self.archive_thread(thread_id);
         }
     }
 
@@ -460,7 +570,12 @@ impl DesktopStore {
         }
         let _ = self.db.delete_thread(thread_id);
         if self.active_thread_id.as_deref() == Some(thread_id) {
-            self.active_thread_id = self.threads.first().map(|t| t.id.clone());
+            self.active_thread_id = self
+                .threads
+                .iter()
+                .find(|t| !t.archived)
+                .or_else(|| self.threads.first())
+                .map(|t| t.id.clone());
             if let Some(ref next_id) = self.active_thread_id {
                 self.active_agent_backend = self.thread_agent_backend(next_id);
             }
@@ -516,6 +631,7 @@ impl DesktopStore {
             default_branch: "main".into(),
             git_remote: "origin/main".into(),
             collapsed: false,
+            module_overrides: Default::default(),
         });
         let _ = self.db.seed_snapshot(&self.current_snapshot());
         self.refresh_db_stats();
@@ -617,6 +733,56 @@ impl DesktopStore {
         let _ = self.config.save(&self.config_path);
     }
 
+    pub fn set_worktree_root_dir(&mut self, dir: Option<String>) {
+        self.config.worktree_root_dir = dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let _ = self.config.save(&self.config_path);
+    }
+
+    /// Returns `true` once the active conversation has started (has at least one timeline item),
+    /// locking its environment, project, branch, and worktree binding against mid-session switches.
+    #[must_use]
+    pub fn is_active_thread_workspace_locked(&self) -> bool {
+        !self.active_timeline().is_empty()
+    }
+
+    /// Closes all transient Top Context Shelf popovers (`env`, `project`, `branch` / `worktree`).
+    pub fn close_workspace_shelf_popovers(&mut self) {
+        self.branch_switcher_open = false;
+        self.branch_switcher_query.clear();
+        self.branch_create_mode = false;
+        self.project_switcher_open = false;
+        self.env_switcher_open = false;
+    }
+
+    /// Switches the workspace context to `project_id` from the Composer Top Context Shelf.
+    /// Only permitted before a conversation starts (empty draft thread); once started, the session's
+    /// workspace binding is locked and this call cleanly dismisses any shelf popover as a no-op.
+    pub fn switch_active_thread_project(&mut self, project_id: &str) {
+        self.close_workspace_shelf_popovers();
+        if self.is_active_thread_workspace_locked() {
+            return;
+        }
+        if !self.projects.iter().any(|p| p.id == project_id) {
+            return;
+        }
+        if let Some(proj) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            proj.collapsed = false;
+            let _ = self.db.upsert_project(proj);
+        }
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+        {
+            t.project_id = project_id.to_string();
+            t.workspace_strategy = WorkspaceStrategy::Local;
+            let _ = self.db.upsert_thread(t);
+        }
+        self.sync_terminal_cwd_to_active_project();
+        self.refresh_local_skills();
+        self.refresh_db_stats();
+    }
+
     pub fn set_show_developer_tools(&mut self, enabled: bool) {
         self.config.show_developer_tools = enabled;
         if !enabled && self.right_dock_tab == RightDockTab::DevPanel {
@@ -650,12 +816,46 @@ impl DesktopStore {
             for item in items {
                 if let TimelineItem::AssistantTurn {
                     id,
-                    thinking: Some(tb),
+                    thinking,
+                    segments,
                     ..
                 } = item
                     && id == item_id
                 {
-                    tb.expanded = !tb.expanded;
+                    if let Some(tb) = thinking.as_mut() {
+                        tb.expanded = !tb.expanded;
+                    }
+                    for seg in segments.iter_mut() {
+                        if let TurnSegment::Thinking(tb) = seg {
+                            tb.expanded = !tb.expanded;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_thinking_segment_expanded(&mut self, turn_id: &str, seg_idx: usize) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn {
+                    id,
+                    thinking,
+                    segments,
+                    ..
+                } = item
+                    && id == turn_id
+                {
+                    if let Some(TurnSegment::Thinking(tb)) = segments.get_mut(seg_idx) {
+                        tb.expanded = !tb.expanded;
+                        if let Some(top) = thinking.as_mut() {
+                            top.expanded = tb.expanded;
+                        }
+                    } else if let Some(tb) = thinking.as_mut() {
+                        tb.expanded = !tb.expanded;
+                    }
                 }
             }
         }
@@ -699,11 +899,51 @@ impl DesktopStore {
                 if let TimelineItem::AssistantTurn {
                     id,
                     work_log_collapsed,
+                    segments,
                     ..
                 } = item
                     && id == turn_id
                 {
                     *work_log_collapsed = !*work_log_collapsed;
+                    for seg in segments.iter_mut() {
+                        if let TurnSegment::ToolGroup { collapsed, .. } = seg {
+                            *collapsed = *work_log_collapsed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_tool_group_collapsed(&mut self, turn_id: &str, group_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let TimelineItem::AssistantTurn {
+                    id,
+                    work_log_collapsed,
+                    segments,
+                    ..
+                } = item
+                    && id == turn_id
+                {
+                    let mut toggled = false;
+                    for seg in segments.iter_mut() {
+                        if let TurnSegment::ToolGroup {
+                            id: gid,
+                            collapsed,
+                            ..
+                        } = seg
+                            && gid == group_id
+                        {
+                            *collapsed = !*collapsed;
+                            toggled = true;
+                        }
+                    }
+                    if !toggled {
+                        *work_log_collapsed = !*work_log_collapsed;
+                    }
                 }
             }
         }
@@ -860,9 +1100,13 @@ impl DesktopStore {
         forked.status = SessionStatus::Idle;
         forked.pinned = false;
         forked.pinned_at_ms = 0;
+        forked.archived = false;
+        forked.archived_at_ms = 0;
         forked.unread = false;
-        forked.updated_at = Utc::now().format("%H:%M").to_string();
-        forked.last_activity_ms = Utc::now().timestamp_millis();
+        forked.updated_at = local_hhmm_now();
+        let now_ms = Utc::now().timestamp_millis();
+        forked.created_at_ms = now_ms;
+        forked.last_activity_ms = now_ms;
 
         let parent_backend = self.thread_agent_backend(&src_tid);
         forked.agent_backend = parent_backend;

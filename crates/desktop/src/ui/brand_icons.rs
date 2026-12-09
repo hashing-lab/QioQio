@@ -4,14 +4,16 @@
 //! and Linux binaries render crisp vector logos offline with zero external path dependencies.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    AnyElement, AssetSource, Hsla, IntoElement as _, Pixels, Result, SharedString, Styled as _,
-    rgb, svg,
+    AnyElement, AssetSource, Easing, Hsla, IntoElement as _, ParentElement as _, Pixels, Result,
+    SharedString, Styled as _, TimedTransformation, Transformation, div, point, px, rgb, svg,
 };
 
+use crate::domain::SessionStatus;
 use crate::infra::service::AgentBackend;
 use crate::theme::T3Palette;
 
@@ -20,6 +22,10 @@ use crate::theme::T3Palette;
 pub struct QioQioAssets;
 
 const BRAND_ASSETS: &[(&str, &[u8])] = &[
+    (
+        "brands/qioqio-wordmark.svg",
+        include_bytes!("../../assets/icons/qioqio-wordmark.svg"),
+    ),
     (
         "brands/qioqio-cat-q.svg",
         include_bytes!("../../assets/icons/qioqio-agent-icon.svg"),
@@ -76,6 +82,10 @@ const BRAND_ASSETS: &[(&str, &[u8])] = &[
         "brands/antigravity.svg",
         include_bytes!("../../assets/icons/lobehub/antigravity.svg"),
     ),
+    (
+        "brands/zcode.svg",
+        include_bytes!("../../assets/icons/lobehub/zcode.svg"),
+    ),
 ];
 
 impl AssetSource for QioQioAssets {
@@ -113,6 +123,7 @@ pub enum BrandIcon {
     Ollama,
     LmStudio,
     Antigravity,
+    Zcode,
     Pi,
 }
 
@@ -124,7 +135,7 @@ impl BrandIcon {
             AgentBackend::AcpClaudeCode => Self::Claude,
             AgentBackend::AcpCodex => Self::OpenAi,
             AgentBackend::AcpAntigravity => Self::Antigravity,
-            AgentBackend::AcpZcode => Self::Zhipu,
+            AgentBackend::AcpZcode => Self::Zcode,
             AgentBackend::AcpPi => Self::Pi,
         }
     }
@@ -159,7 +170,7 @@ impl BrandIcon {
         } else if s.contains("lmstudio") || s.contains("lm-studio") || s.contains("lm studio") {
             Self::LmStudio
         } else if s.contains("zcode") {
-            Self::Zhipu
+            Self::Zcode
         } else if s.contains("pi") {
             Self::Pi
         } else {
@@ -184,6 +195,7 @@ impl BrandIcon {
             Self::Ollama => Some("brands/ollama.svg"),
             Self::LmStudio => Some("brands/lmstudio.svg"),
             Self::Antigravity => Some("brands/antigravity.svg"),
+            Self::Zcode => Some("brands/zcode.svg"),
             Self::Pi => None,
         }
     }
@@ -203,13 +215,26 @@ impl BrandIcon {
             | Self::Kimi
             | Self::Moonshot
             | Self::OpenRouter
-            | Self::Ollama => palette.text_primary,
+            | Self::Ollama
+            | Self::Zcode => palette.text_primary,
             Self::Pi => palette.accent,
         }
     }
 }
 
-/// Renders an authentic LobeHub SVG brand icon (or the monochrome QioQio Cat-Q SVG) at `size_px`.
+/// Renders the horizontal `QioQio` vector wordmark SVG tinted with `palette.text_primary`
+/// (crisp ink on Cream/Light, crisp ivory/white on Midnight/Night).
+pub fn render_brand_wordmark(height_px: Pixels, palette: &T3Palette) -> AnyElement {
+    svg()
+        .path("brands/qioqio-wordmark.svg")
+        .w(height_px * 4.0)
+        .h(height_px)
+        .flex_shrink_0()
+        .text_color(palette.text_primary)
+        .into_any_element()
+}
+
+/// Renders an authentic LobeHub SVG brand icon (or inline monochrome agent SVG) at `size_px`.
 pub fn render_brand_icon(brand: BrandIcon, size_px: Pixels, palette: &T3Palette) -> AnyElement {
     if let Some(path) = brand.svg_path() {
         return svg()
@@ -235,6 +260,127 @@ pub fn render_agent_runtime_icon(
     palette: &T3Palette,
 ) -> AnyElement {
     render_brand_icon(BrandIcon::for_agent_backend(backend), size_px, palette)
+}
+
+/// Wide 5:1 horizontal feathered fade veil SVG (`120×24`) for actively running sessions.
+/// Outer 20% wings stay at `stop-opacity="0"` so translating across `[-2w, +2w]` guarantees
+/// 100% overlap with the clipped icon box at frame 0 (never culled, strictly ordered above the
+/// base icon, and 100% crisp under `App::reduce_motion()`) while sweeping a smooth left-to-right
+/// fade-out and left-to-right fade-in across the Agent icon.
+const AGENT_SWEEP_FADE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 24"><defs><linearGradient id="f" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="black" stop-opacity="0"/><stop offset="20%" stop-color="black" stop-opacity="0"/><stop offset="42%" stop-color="black" stop-opacity="0.86"/><stop offset="50%" stop-color="black" stop-opacity="0.90"/><stop offset="58%" stop-color="black" stop-opacity="0.86"/><stop offset="80%" stop-color="black" stop-opacity="0"/><stop offset="100%" stop-color="black" stop-opacity="0"/></linearGradient></defs><rect x="0" y="0" width="120" height="24" fill="url(#f)"/></svg>"#;
+
+/// Calm 24x24 ring SVG for sessions waiting on user approval or input.
+const AGENT_WAITING_HALO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10.2" stroke="currentColor" stroke-width="1.6"/></svg>"#;
+
+/// Fallback `>_` terminal vector SVG for `AgentBackend::AcpPi` so it participates in
+/// `Svg::with_timed_transformation` identically to every other brand SVG.
+const PI_TERMINAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>"#;
+
+fn brand_svg_element(brand: BrandIcon, size_px: Pixels, palette: &T3Palette) -> gpui_kit::Svg {
+    let base = if let Some(path) = brand.svg_path() {
+        svg().path(path)
+    } else {
+        svg().data(PI_TERMINAL_SVG)
+    };
+    base.size(size_px)
+        .flex_shrink_0()
+        .text_color(brand.tint(palette))
+}
+
+/// Renders an Agent Runtime icon with zero-re-render, GPU-composited activity motion:
+/// - **Running** (`Thinking | Streaming | RunningTools`): smooth directional left-to-right
+///   fade-out → fade-in sweep across the upright brand icon (`1700ms`, 30 FPS cap), tinted with
+///   `surface_bg` so the fade dissolves cleanly into the row background in every theme.
+/// - **Waiting** (`PendingApproval | WaitingUserInput | PlanReview`): calm amber breathing ring
+///   around the static brand icon (distinct from active execution).
+/// - **Idle / Completed / Error**: clean static brand icon at zero animation cost.
+pub fn render_agent_runtime_icon_with_activity(
+    backend: AgentBackend,
+    status: SessionStatus,
+    size_px: Pixels,
+    surface_bg: Hsla,
+    palette: &T3Palette,
+) -> AnyElement {
+    let brand = BrandIcon::for_agent_backend(backend);
+    match status {
+        SessionStatus::Thinking | SessionStatus::Streaming | SessionStatus::RunningTools => {
+            let box_w = f32::from(size_px) + 2.0;
+            let travel = box_w * 2.0;
+            let sweep_anim = TimedTransformation::new(Duration::from_millis(1700))
+                .from(Transformation::translate(point(px(-travel), px(0.0))))
+                .to(Transformation::translate(point(px(travel), px(0.0))))
+                .with_translation_easing(Easing::Linear)
+                .with_max_fps(30.0);
+
+            div()
+                .size(px(box_w))
+                .relative()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(brand_svg_element(brand, size_px, palette))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .data(AGENT_SWEEP_FADE_SVG)
+                                .w(px(box_w * 5.0))
+                                .h(px(box_w))
+                                .flex_shrink_0()
+                                .text_color(surface_bg)
+                                .with_timed_transformation(sweep_anim),
+                        ),
+                )
+                .into_any_element()
+        }
+        SessionStatus::PendingApproval
+        | SessionStatus::WaitingUserInput
+        | SessionStatus::PlanReview => {
+            let halo_anim = TimedTransformation::new(Duration::from_millis(2200))
+                .from(Transformation::alpha(0.24))
+                .to(Transformation::alpha(0.68))
+                .with_easing(Easing::EaseInOut)
+                .alternate()
+                .with_max_fps(30.0);
+            let inner_sz = px((f32::from(size_px) - 2.0).max(11.5));
+            let ring_sz = px((f32::from(size_px) + 5.5).max(20.0));
+
+            div()
+                .size(ring_sz)
+                .relative()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .data(AGENT_WAITING_HALO_SVG)
+                                .size(ring_sz)
+                                .text_color(palette.warning)
+                                .with_timed_transformation(halo_anim),
+                        ),
+                )
+                .child(brand_svg_element(brand, inner_sz, palette))
+                .into_any_element()
+        }
+        SessionStatus::Idle | SessionStatus::Completed | SessionStatus::Error => {
+            render_brand_icon(brand, size_px, palette)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +409,12 @@ mod tests {
             BrandIcon::Antigravity
         );
         assert_eq!(
+            BrandIcon::for_agent_backend(AgentBackend::AcpZcode),
+            BrandIcon::Zcode
+        );
+        assert_ne!(BrandIcon::Zcode, BrandIcon::Zhipu);
+        assert_eq!(BrandIcon::Zcode.svg_path(), Some("brands/zcode.svg"));
+        assert_eq!(
             BrandIcon::for_agent_backend(AgentBackend::Native),
             BrandIcon::QioQio
         );
@@ -271,5 +423,18 @@ mod tests {
         let midnight = T3Palette::qioqio_midnight();
         assert_eq!(BrandIcon::QioQio.tint(&cream), cream.text_primary);
         assert_eq!(BrandIcon::QioQio.tint(&midnight), midnight.text_primary);
+        let wordmark = QioQioAssets
+            .load("brands/qioqio-wordmark.svg")
+            .expect("load wordmark")
+            .expect("wordmark present");
+        let wordmark_str = std::str::from_utf8(&wordmark).expect("utf8 wordmark");
+        assert!(wordmark_str.contains("viewBox=\"0 0 300 75\""));
+        assert!(wordmark_str.contains("currentColor"));
+        assert!(AGENT_SWEEP_FADE_SVG.starts_with(b"<svg"));
+        assert!(
+            std::str::from_utf8(AGENT_SWEEP_FADE_SVG)
+                .expect("utf8 sweep svg")
+                .contains("linearGradient")
+        );
     }
 }

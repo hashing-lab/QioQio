@@ -22,15 +22,18 @@ pub fn render_git_modal(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let is_real_repo = store.active_workdir().is_some();
+    let workspace_locked = store.is_active_thread_workspace_locked();
     let active_worktree = store.active_thread().and_then(|t| match &t.workspace_strategy {
         crate::domain::WorkspaceStrategy::Worktree { branch, path } => {
             Some((branch.clone(), path.clone()))
         }
         crate::domain::WorkspaceStrategy::Local => None,
     });
-    let branch = store
-        .active_project()
-        .map(|p| p.default_branch.clone())
+    let branch = active_worktree
+        .as_ref()
+        .map(|(b, _)| b.clone())
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| store.active_project().map(|p| p.default_branch.clone()))
         .or_else(|| {
             store
                 .active_thread()
@@ -188,7 +191,7 @@ pub fn render_git_modal(
                             ),
                     )
                 })
-                .when(is_real_repo && !branches.is_empty(), |card| {
+                .when(!workspace_locked && is_real_repo && !branches.is_empty(), |card| {
                     let cur_branch = branch.clone();
                     card.child(
                         v_flex()
@@ -311,7 +314,11 @@ pub fn render_git_modal(
                                 .text_color(palette.text_secondary)
                                 .child(tr(locale, "Commit / PR Title", "提交信息 / PR 标题")),
                         )
-                        .child(Input::new(commit_input).small()),
+                        .child(crate::ui::context_menu::with_input_edit_context_menu(
+                            Input::new(commit_input).small(),
+                            commit_input,
+                            app_state,
+                        )),
                 )
                 .child(
                     h_flex()

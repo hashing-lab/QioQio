@@ -462,6 +462,7 @@ pub(super) struct ActorState {
     /// target that guarantees none of the streak's poisoned inputs are re-sent.
     pub(super) policy_streak_target: Option<EventId>,
     pub(super) secret_redactor: SecretRedactor,
+    pub(super) llm_trace: Arc<crate::policy::LlmTraceSink>,
     pub(super) persist_user_config: bool,
     pub(super) user_aux: UserAuxConfig,
     pub(super) active_scope: SettingScope,
@@ -606,6 +607,7 @@ impl ActorState {
             untrusted_repo: self.untrusted_repo,
             orchestrator: self.orchestrator.clone(),
             active_roster: self.backend_hook.active_roster(),
+            llm_trace: Arc::clone(&self.llm_trace),
         };
         let history_handle = self.history_plugin.history_handle();
         tokio::spawn(async move {

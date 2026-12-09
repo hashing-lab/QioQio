@@ -20,6 +20,7 @@
 pub mod adapters;
 pub mod agents;
 pub mod api_proxy;
+mod api_proxy_translate;
 pub mod approvals;
 pub mod attribution;
 pub mod ca;
@@ -49,6 +50,7 @@ pub mod providers;
 pub mod proxy;
 pub mod requests;
 pub mod routing;
+pub mod schedules;
 pub mod settings;
 pub mod skill_runtime;
 pub mod sse;
@@ -66,7 +68,7 @@ pub use requests::{RequestStore, flow_to_request_log};
 pub use settings::SettingsDocument;
 pub use supervisor::{
     DaemonRuntime, PolicySources, ResolvedPorts, RestartBudget, RestartDecision, ServeOptions,
-    StartedRuntime, SupervisionConfig, start_runtime,
+    StartedRuntime, SupervisionConfig, sha256_file_hex, start_runtime,
 };
 
 /// daemon 版本（供 CLI/日志展示）。

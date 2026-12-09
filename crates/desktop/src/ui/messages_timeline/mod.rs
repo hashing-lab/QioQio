@@ -1,26 +1,18 @@
-use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock};
-
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::base::text::{
-    CodeBlock as BaseCodeBlock, TableData, TextView as BaseTextView,
-    TextViewStyle as BaseTextViewStyle,
-};
-use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::base::text::{TableData, TextView as BaseTextView};
+use gpui_kit::component::input::{InputState, TextareaState};
+use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AlignItems, AnyElement, App, Bounds, ClipboardItem, DefiniteLength, Display, Element,
-    ElementId, Entity, FlexDirection, GlobalElementId, HighlightStyle, Hsla, InspectorElementId,
-    InteractiveElement as _, IntoElement, LayoutId, Length, Overflow, ParentElement as _, Pixels,
-    ScrollHandle, ShapedLine, SharedString, Size, StatefulInteractiveElement as _, Style,
-    StyleRefinement, Styled as _, TextAlign, Window, div, point, px, relative,
+    AnyElement, App, ClipboardItem, ElementId, Entity, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, ObjectFit, Overflow, ParentElement as _, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
+    Window, div, img, linear_color_stop, linear_gradient, px,
 };
 
 use crate::domain::*;
@@ -28,23 +20,134 @@ use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::config::DesktopConfig;
 use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
 use crate::infra::service::AgentBackend;
-use crate::infra::syntax::{SyntaxHighlighter, wrap_in_markdown_fence};
+use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
-use crate::theme::{CodeThemeId, CodeThemePalette, T3Palette};
+use crate::theme::T3Palette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
+pub use crate::ui::code_view::{render_selectable_code_body, render_treesitter_code_card};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 use crate::ui::motion;
+use crate::ui::summary_panel::{
+    SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX, SummaryLayoutDecision,
+    compute_summary_layout, render_thread_summary_overlay,
+};
 
 mod cards;
-mod code_block;
+pub(crate) mod code_block;
 mod turns;
+mod work_log;
 use cards::*;
-pub use code_block::{render_selectable_code_body, render_treesitter_code_card};
 use code_block::*;
 use turns::*;
+use work_log::*;
 
-/// Official T3 Code `--chat-content-max-width: 46rem` (736px).
-const CHAT_MAX_WIDTH: f32 = 736.0;
+/// Unified desktop chat & composer content max width (`800px`), giving generous editorial
+/// side margins on wide displays while remaining fluid on narrower or docked layouts.
+pub(crate) const CHAT_MAX_WIDTH: f32 = 800.0;
+
+/// Shared horizontal gutter geometry consumed by both `render_messages_timeline` and
+/// `render_composer` so message content and the input card remain pixel-aligned vertically
+/// across empty threads, multi-turn dot rails, and Summary Panel expand/fold animations.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChatColumnGutters {
+    pub timeline_scroll_pl: f32,
+    pub composer_pl: f32,
+    pub target_pr: f32,
+    pub prev_pr: f32,
+    pub summary_anim_gen: u64,
+    pub summary_layout: SummaryLayoutDecision,
+}
+
+fn count_timeline_dots(items: &[TimelineItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                TimelineItem::UserMessage { .. }
+                    | TimelineItem::SessionHandoff { .. }
+                    | TimelineItem::CheckpointMarker { .. }
+                    | TimelineItem::ApprovalCard { .. }
+                    | TimelineItem::ProposedPlanCard { .. }
+                    | TimelineItem::ContextCompaction { .. }
+                    | TimelineItem::ErrorBanner {
+                        dismissed: false,
+                        ..
+                    }
+            )
+        })
+        .count()
+}
+
+/// Computes the exact horizontal gutters shared by the messages scroll column and the composer.
+pub(crate) fn compute_chat_column_gutters(
+    store: &crate::state::DesktopStore,
+    window: &Window,
+) -> ChatColumnGutters {
+    let items = store.active_timeline();
+    let is_empty = items.is_empty();
+    let win_insets = window_paddings(window);
+    let viewport_w = f32::from(window.viewport_size().width)
+        - f32::from(win_insets.left)
+        - f32::from(win_insets.right);
+    let left_chrome_w = if store.sidebar_open { 264.0 } else { 0.0 };
+    let right_chrome_w = if store.approvals_drawer_open {
+        380.0
+    } else if store.right_dock_open {
+        410.0
+    } else {
+        0.0
+    };
+    let available_chat_w = (viewport_w - left_chrome_w - right_chrome_w).max(320.0);
+    let dock_or_drawer_open = store.right_dock_open || store.approvals_drawer_open;
+    let summary_layout = compute_summary_layout(
+        store.config.summary_panel_mode,
+        available_chat_w,
+        dock_or_drawer_open,
+        store.summary_expand.narrow_overlay_expanded,
+    );
+    let prev_summary_layout = compute_summary_layout(
+        store.summary_prev_mode,
+        available_chat_w,
+        dock_or_drawer_open,
+        false,
+    );
+    if is_empty {
+        return ChatColumnGutters {
+            timeline_scroll_pl: 20.0,
+            composer_pl: 20.0,
+            target_pr: 20.0,
+            prev_pr: 20.0,
+            summary_anim_gen: 0,
+            summary_layout,
+        };
+    }
+
+    let has_dot_rail = count_timeline_dots(items) >= 2;
+    let timeline_scroll_pl = if has_dot_rail { 8.0 } else { 20.0 };
+    // Matches `timeline-dot-rail` (24px) + `scroll_col.pl` (8px) = 32px exactly.
+    let composer_pl = if has_dot_rail { 32.0 } else { 20.0 };
+    let target_pr = if summary_layout.reserve_right_gutter {
+        SUMMARY_GUTTER_EXPANDED_PX
+    } else {
+        SUMMARY_GUTTER_COMPACT_PX
+    };
+    let prev_pr = if store.summary_anim_generation == 0 {
+        target_pr
+    } else if prev_summary_layout.reserve_right_gutter {
+        SUMMARY_GUTTER_EXPANDED_PX
+    } else {
+        SUMMARY_GUTTER_COMPACT_PX
+    };
+    ChatColumnGutters {
+        timeline_scroll_pl,
+        composer_pl,
+        target_pr,
+        prev_pr,
+        summary_anim_gen: store.summary_anim_generation,
+        summary_layout,
+    }
+}
 
 /// Maximum circular dots rendered simultaneously on the left timeline rail.
 /// Longer conversations switch to a focus-centered sliding window with tapered edge dots.
@@ -126,16 +229,41 @@ fn compute_visible_dot_window(
 pub fn render_messages_timeline(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
+    summary_quick_add_input: &Entity<InputState>,
     scroll_handle: &ScrollHandle,
     palette: &T3Palette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
+    let project_root = store.active_project().map(|p| p.root_path.clone());
     let items: Vec<TimelineItem> = store.active_timeline().to_vec();
     let highlighter = store.highlighter.clone();
     let focused_id = store.focused_timeline_item_id.clone();
+
+    // Shared horizontal gutter geometry (keeps timeline & composer strictly vertically aligned)
+    let gutters = compute_chat_column_gutters(store, window);
+    let summary_layout = gutters.summary_layout;
+    let target_pr = gutters.target_pr;
+    let prev_pr = gutters.prev_pr;
+    let summary_anim_gen = gutters.summary_anim_gen;
+    let timeline_top_pad = if summary_layout.effective_mode == SummaryPanelMode::Pill
+        || (summary_layout.effective_mode == SummaryPanelMode::Expanded
+            && !summary_layout.reserve_right_gutter)
+    {
+        px(52.0)
+    } else {
+        px(24.0)
+    };
+    let summary_overlay = render_thread_summary_overlay(
+        app_state,
+        summary_quick_add_input,
+        summary_layout,
+        palette,
+        window,
+        cx,
+    );
 
     let mut prompt_num = 0usize;
     let dots: Vec<TimelineDot> = items
@@ -387,8 +515,8 @@ pub fn render_messages_timeline(
                 .h_full()
                 .min_h_0()
                 .overflow_hidden()
-                .child(
-                    v_flex()
+                .child({
+                    let scroll_col = v_flex()
                         .id("messages-timeline-scroll")
                         .flex_1()
                         .min_h_0()
@@ -410,9 +538,9 @@ pub fn render_messages_timeline(
                                 }
                             });
                         })
-                        .pl(if total_dots >= 2 { px(12.0) } else { px(24.0) })
-                        .pr_8()
-                        .pt_6()
+                        .pl(px(gutters.timeline_scroll_pl))
+                        .pr(px(target_pr))
+                        .pt(timeline_top_pad)
                         .pb_12()
                         .gap_5()
                         .children(items.into_iter().map(|item| {
@@ -425,20 +553,45 @@ pub fn render_messages_timeline(
                                     app_state,
                                     composer_input,
                                     item,
+                                    project_root.as_deref(),
                                     &highlighter,
                                     palette,
                                     locale,
                                 ))
-                        })),
-                )
-                .vertical_scrollbar(scroll_handle)
-                // Soft bottom transition edge above composer
+                        }));
+                    if (target_pr - prev_pr).abs() > 0.5 {
+                        motion::animate_summary_gutter(
+                            scroll_col,
+                            prev_pr,
+                            target_pr,
+                            ElementId::Name(
+                                format!("anim-tl-summary-gutter-{summary_anim_gen}").into(),
+                            ),
+                        )
+                        .into_any_element()
+                    } else {
+                        scroll_col.into_any_element()
+                    }
+                })
+                // Codex-inspired top-right floating Summary Card / Compact Pill
+                .when_some(summary_overlay, |wrap, overlay| {
+                    wrap.child(div().absolute().top_3().right_5().child(overlay))
+                })
+                // Soft bottom fade scrim dissolving scrolled content cleanly into the composer area
                 .child(
                     div()
-                        .w_full()
-                        .h(px(1.0))
-                        .bg(palette.border_subtle.opacity(0.65)),
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(36.0))
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(palette.bg_canvas.opacity(0.0), 0.0),
+                            linear_color_stop(palette.bg_canvas, 1.0),
+                        )),
                 )
+                .vertical_scrollbar(scroll_handle)
                 // Floating compact Scroll-to-Bottom button docked right so it never obscures centered text
                 .when(show_scroll_bottom, |wrap| {
                     wrap.child(
@@ -501,10 +654,11 @@ pub fn render_empty_hero_header(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let has_project = store.active_project().is_some();
-    let project_name = store
+    let project_subtitle = store
         .active_project()
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| "qioqio-harness".to_string());
+        .map(|p| crate::infra::git::shorten_display_path(std::path::Path::new(&p.root_path)))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| tr(locale, "Open a local folder to start", "打开本地文件夹开始").to_string());
     let st_proj = app_state.clone();
     let logo_path = crate::ui::rail::brand_logo_path();
 
@@ -512,11 +666,11 @@ pub fn render_empty_hero_header(
         v_flex()
             .w_full()
             .items_center()
-            .pb_6()
-            .gap_3()
+            .pb_5()
+            .gap_2p5()
             .child(
                 gpui_kit::img(logo_path)
-                    .size(px(52.0))
+                    .size(px(50.0))
                     .rounded_xl(),
             )
             .child(
@@ -530,9 +684,9 @@ pub fn render_empty_hero_header(
                 h_flex()
                     .id("hero-start-without-project")
                     .cursor_pointer()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
+                    .px_2p5()
+                    .py_0p5()
+                    .gap_1()
                     .items_center()
                     .rounded_md()
                     .hover(|s| s.bg(palette.bg_row_hover))
@@ -547,20 +701,12 @@ pub fn render_empty_hero_header(
                         });
                     })
                     .child(
-                        Icon::new(LucideIcon::Folder)
-                            .size(palette.icon(14.5))
-                            .text_color(palette.text_muted),
-                    )
-                    .child(
                         div()
-                            .text_size(palette.fonts.sm)
+                            .max_w(px(420.0))
+                            .truncate()
+                            .text_size(palette.fonts.xs)
                             .text_color(palette.text_muted)
-                            .child(project_name),
-                    )
-                    .child(
-                        Icon::new(LucideIcon::ChevronDown)
-                            .size(palette.icon(12.5))
-                            .text_color(palette.text_muted),
+                            .child(project_subtitle),
                     )
                     .test_support(),
             ),
@@ -647,7 +793,7 @@ pub fn render_empty_quick_actions(
 
     v_flex()
         .w_full()
-        .max_w(px(760.0))
+        .max_w(px(CHAT_MAX_WIDTH))
         .mx_auto()
         .items_center()
         .pt_4()
@@ -766,6 +912,7 @@ fn render_timeline_item(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     item: TimelineItem,
+    project_root: Option<&str>,
     highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
     locale: Locale,
@@ -793,6 +940,7 @@ fn render_timeline_item(
             &id,
             &text,
             &chips,
+            project_root,
             &timestamp,
             palette,
             locale,
@@ -834,6 +982,7 @@ fn render_timeline_item(
             work_log,
             work_log_collapsed,
             markdown,
+            segments,
             is_streaming,
             duration_ms,
             tokens_in,
@@ -849,6 +998,8 @@ fn render_timeline_item(
             work_log,
             work_log_collapsed,
             &markdown,
+            segments,
+            project_root,
             is_streaming,
             duration_ms,
             tokens_in,

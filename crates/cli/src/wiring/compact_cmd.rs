@@ -274,6 +274,7 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
         false,
         true,
         None,
+        None,
     )?;
 
     let mut engine_config = engine_config_for_profile(&profile);

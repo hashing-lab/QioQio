@@ -296,7 +296,13 @@ pub(super) fn render_session_tree_panel(
                     h_flex()
                         .gap_1p5()
                         .items_center()
-                        .child(div().flex_1().min_w_0().child(Input::new(&bb_in).small()))
+                        .child(div().flex_1().min_w_0().child(
+                            crate::ui::context_menu::with_input_edit_context_menu(
+                                Input::new(&bb_in).small(),
+                                &bb_in,
+                                app_state,
+                            ),
+                        ))
                         .child(
                             action_button(
                                 "dock-bb-add",

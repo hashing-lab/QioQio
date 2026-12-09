@@ -33,7 +33,8 @@ done
 die() { echo "ERROR: $*" >&2; exit 1; }
 command -v cargo >/dev/null 2>&1 || die "cargo not found"
 
-VERSION="$(grep -m1 '^version' "$WORKSPACE_ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
+VERSION="$(python3 "$WORKSPACE_ROOT/scripts/version.py" current)"
+SHORT_VERSION="${VERSION%%-*}"
 PROFILE_DIR=release
 BUILD_FLAGS=(--release)
 if [[ "$DEBUG" -eq 1 ]]; then
@@ -93,7 +94,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>${VERSION}</string>
+  <string>${SHORT_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>CFBundleIconFile</key>

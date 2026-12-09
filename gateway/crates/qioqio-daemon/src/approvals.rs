@@ -699,6 +699,7 @@ pub fn side_effects_hint_for_tool(origin: &str, read_only: bool, name: &str) -> 
         "qioqio.clipboard.read" => "将读取本机剪贴板当前内容（可能包含敏感文本）".into(),
         "qioqio.clipboard.write" => "将覆盖本机剪贴板当前内容".into(),
         "qioqio.http.local_request" => "将向本机回环开发端口（127.0.0.1 / localhost）发送 HTTP 请求".into(),
+        "qioqio.schedule.manage" => "将查询或修改 qioqiod 持久化的定时/周期调度任务（到期将自动触发对话执行）".into(),
         _ if name.starts_with("qioqio.fs.") => "只读访问工作区白名单目录内的目录或文件".into(),
         _ if name.starts_with("qioqio.git.") => "只读查询工作区白名单仓库内的 Git 状态、Diff 或提交记录".into(),
         _ if read_only => "Read-only local QioQio runtime inspection (metadata only)".into(),

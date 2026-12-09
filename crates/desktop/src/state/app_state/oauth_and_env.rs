@@ -1,45 +1,76 @@
 use super::*;
 
 impl AppState {
-    /// Probes a provider or local OpenAI-compatible server directly from inside the Provider modal.
+    /// Executes a real quota-consuming `ping`/`pong` connectivity & latency test from inside
+    /// the Add / Edit Provider modal.
+    ///
+    /// - Add mode, local servers, or Edit mode with a newly pasted API key: sends the real
+    ///   `ping`/`pong` inference request directly against the form's `base_url` + `protocol` +
+    ///   `api_key` + `test_model`, measuring exact latency and returning reply/usage/error details.
+    /// - Edit mode with a blank API key field: delegates to `qioqiod` (`POST /api/providers/{id}/test`
+    ///   with `mode: "ping"`) so the saved OS Keychain secret never leaves the daemon.
+    #[allow(clippy::too_many_arguments)]
     pub fn probe_provider_modal_connection(
         &mut self,
         editing_id: Option<String>,
         base_url: String,
+        protocol: String,
+        api_key: Option<String>,
+        test_model: String,
+        local: bool,
         cx: &mut Context<Self>,
     ) {
         self.store.provider_modal_testing = true;
         self.store.provider_modal_test_result = None;
         cx.notify();
 
+        let locale = self.store.active_locale();
         let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let clean_key = api_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let clean_url = base_url.trim().to_owned();
+        let clean_proto = protocol.trim().to_owned();
+        let clean_model = test_model.trim().to_owned();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
-            let res: Result<String, String> = if let Some(pid) = editing_id {
-                match client.test_provider(&pid, None).await {
-                    Ok(tr) => {
-                        let lat = tr
-                            .latency_ms
-                            .map(|ms| format!(" ({:.0} ms)", ms))
-                            .unwrap_or_default();
-                        let models = tr
-                            .discovered_models
-                            .as_ref()
-                            .map_or(0, std::vec::Vec::len);
-                        if tr.ok {
-                            Ok(format!("Connected{lat} · {models} model(s)"))
-                        } else {
-                            Err(tr.error.unwrap_or_else(|| "Connection probe failed".to_owned()))
+            let res: Result<String, String> =
+                if let Some(pid) = editing_id.filter(|_| clean_key.is_none() && !local) {
+                    if let Err(err) = Self::ensure_gateway_ready(&client, false).await {
+                        Err(err)
+                    } else {
+                        let model_opt = (!clean_model.is_empty()).then_some(clean_model.as_str());
+                        let url_opt = (!clean_url.is_empty()).then_some(clean_url.as_str());
+                        let proto_opt = (!clean_proto.is_empty()).then_some(clean_proto.as_str());
+                        let mut ping_res = client
+                            .ping_provider_via_gateway(&pid, url_opt, proto_opt, model_opt)
+                            .await;
+                        if let Err(ref first_err) = ping_res {
+                            let chain = format!("{first_err:#}");
+                            if !chain.contains("returned HTTP 400")
+                                && !chain.contains("returned HTTP 404")
+                                && Self::ensure_gateway_ready(&client, true).await.is_ok()
+                            {
+                                ping_res = client
+                                    .ping_provider_via_gateway(&pid, url_opt, proto_opt, model_opt)
+                                    .await;
+                            }
+                        }
+                        match ping_res {
+                            Ok(pr) => pr.format_feedback(locale),
+                            Err(e) => Err(format!("{e:#}")),
                         }
                     }
-                    Err(e) => Err(e.to_string()),
-                }
-            } else {
-                match AgentHttpClient::probe_local_models_url(&base_url).await {
-                    Ok(models) => Ok(format!("Reachable · {} model(s) detected", models.len())),
-                    Err(e) => Err(e.to_string()),
-                }
-            };
+                } else {
+                    let ping_res = AgentHttpClient::ping_provider_direct(
+                        &clean_url,
+                        &clean_proto,
+                        clean_key.as_deref(),
+                        &clean_model,
+                    )
+                    .await;
+                    ping_res.format_feedback(locale)
+                };
             let _ = tx.send(res);
         });
 
@@ -76,6 +107,211 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     this.store.scanning_local_credentials = false;
                     this.store.detected_local_credentials = found;
+                    this.maybe_auto_sync_detected_credentials(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Option A: Silently syncs newly discovered compliant local credentials (ZCode, Claude Code,
+    /// Codex, env vars, local Ollama/LM Studio — strictly excluding Antigravity) into `qioqiod`
+    /// once both gateway provider state and local scan results are available.
+    /// Never overwrites existing/disabled user providers; backfills missing `discovered_models`.
+    pub fn maybe_auto_sync_detected_credentials(&mut self, cx: &mut Context<Self>) {
+        if self.store.config.use_in_memory_db
+            || self.store.auto_sync_in_flight
+            || !self.store.live_providers_loaded
+            || self.store.http_client.gateway_config().is_none()
+            || self.store.detected_local_credentials.is_empty()
+        {
+            return;
+        }
+
+        let existing_prov_map: std::collections::HashMap<String, &GatewayProviderSummary> = self
+            .store
+            .live_providers
+            .iter()
+            .map(|p| (p.id.clone(), p))
+            .collect();
+        let existing_sub_ids: std::collections::HashSet<String> = self
+            .store
+            .live_subscriptions
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+
+        let mut to_create: Vec<DetectedLocalCredential> = Vec::new();
+        let mut to_backfill_models: Vec<(String, Vec<String>)> = Vec::new();
+
+        for cred in &self.store.detected_local_credentials {
+            if crate::infra::env_check::is_forbidden_abuse_provider_id(&cred.provider_id) {
+                continue;
+            }
+            if self
+                .store
+                .auto_synced_credential_ids
+                .contains(&cred.provider_id)
+            {
+                continue;
+            }
+            match cred.kind {
+                DetectedCredentialKind::OAuthSubscription => {
+                    if !existing_sub_ids.contains(&cred.provider_id)
+                        && cred
+                            .api_key
+                            .as_deref()
+                            .is_some_and(|k| !k.trim().is_empty())
+                    {
+                        to_create.push(cred.clone());
+                    }
+                }
+                DetectedCredentialKind::ApiKey | DetectedCredentialKind::LocalServer => {
+                    if let Some(existing) = existing_prov_map.get(&cred.provider_id) {
+                        // Never re-enable a user-disabled provider; only backfill missing models on enabled ones.
+                        if existing.enabled && !cred.models.is_empty() {
+                            let existing_mods = existing.discovered_models.as_deref().unwrap_or(&[]);
+                            let has_missing = cred
+                                .models
+                                .iter()
+                                .any(|m| !existing_mods.iter().any(|e| e == m));
+                            if has_missing {
+                                to_backfill_models
+                                    .push((cred.provider_id.clone(), cred.models.clone()));
+                            }
+                        }
+                    } else {
+                        to_create.push(cred.clone());
+                    }
+                }
+            }
+        }
+
+        if to_create.is_empty() && to_backfill_models.is_empty() {
+            return;
+        }
+
+        for cred in &to_create {
+            self.store
+                .auto_synced_credential_ids
+                .insert(cred.provider_id.clone());
+        }
+        for (pid, _) in &to_backfill_models {
+            self.store.auto_synced_credential_ids.insert(pid.clone());
+        }
+        self.store.auto_sync_in_flight = true;
+
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let mut changed = false;
+            for (pid, models) in to_backfill_models {
+                if client
+                    .patch_provider_discovered_models(&pid, &models)
+                    .await
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            }
+            for cred in to_create {
+                if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                    let Some(access_token) = cred
+                        .api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let adapter_id = cred
+                        .adapter_id
+                        .clone()
+                        .unwrap_or_else(|| "openai_chatgpt".to_owned());
+                    let provider_family = if adapter_id == "claude_oauth" {
+                        "anthropic"
+                    } else {
+                        "openai"
+                    };
+                    let create_payload = serde_json::json!({
+                        "id": cred.provider_id,
+                        "providerId": provider_family,
+                        "adapterId": adapter_id,
+                        "label": cred.display_name,
+                        "enabled": true,
+                        "authMethod": "oauth_pkce",
+                        "availableModels": cred.models,
+                    });
+                    if let Err(err) = client.create_subscription(create_payload).await {
+                        let msg = err.to_string();
+                        if !(msg.to_ascii_lowercase().contains("already exists")
+                            || msg.contains("409"))
+                        {
+                            continue;
+                        }
+                    }
+                    let import_payload = serde_json::json!({
+                        "directAccessToken": access_token,
+                        "directRefreshToken": cred.refresh_token,
+                        "accountIdentity": cred.account_identity,
+                        "planType": cred.plan_type,
+                    });
+                    if client
+                        .import_subscription_tokens(&cred.provider_id, import_payload)
+                        .await
+                        .is_ok()
+                    {
+                        changed = true;
+                    }
+                } else {
+                    let req = CreateGatewayProviderRequest {
+                        id: cred.provider_id.clone(),
+                        name: cred.display_name.clone(),
+                        base_url: cred.base_url.clone(),
+                        protocol: cred.protocol.clone(),
+                        local: cred.local,
+                        discovered_models: (!cred.models.is_empty()).then_some(cred.models.clone()),
+                    };
+                    if let Err(err) = client.create_provider(&req).await {
+                        let msg = err.to_string();
+                        if !(msg.to_ascii_lowercase().contains("already exists")
+                            || msg.contains("409"))
+                        {
+                            continue;
+                        }
+                        if !cred.models.is_empty() {
+                            let _ = client
+                                .patch_provider_discovered_models(&cred.provider_id, &cred.models)
+                                .await;
+                        }
+                    }
+                    if let Some(key) = cred
+                        .api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && client.put_provider_key(&cred.provider_id, key).await.is_err()
+                    {
+                        continue;
+                    }
+                    if cred.models.is_empty() {
+                        let _ = client.test_provider(&cred.provider_id, None).await;
+                    }
+                    changed = true;
+                }
+            }
+            let _ = tx.send(changed);
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(changed) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.auto_sync_in_flight = false;
+                    if changed {
+                        this.refresh_gateway_providers(cx);
+                    }
                     cx.notify();
                 });
             }
@@ -213,6 +449,7 @@ impl AppState {
             base_url: cred.base_url,
             protocol: cred.protocol,
             local: cred.local,
+            discovered_models: (!cred.models.is_empty()).then_some(cred.models),
         };
         self.create_gateway_provider_with_key(req, cred.api_key, false, cx);
     }
@@ -336,6 +573,7 @@ impl AppState {
                         base_url: cred.base_url.clone(),
                         protocol: cred.protocol.clone(),
                         local: cred.local,
+                        discovered_models: (!cred.models.is_empty()).then_some(cred.models.clone()),
                     };
                     if let Err(err) = client.create_provider(&req).await {
                         let msg = err.to_string();
@@ -344,6 +582,11 @@ impl AppState {
                         {
                             failures.push(format!("{}: {msg}", cred.display_name));
                             continue;
+                        }
+                        if !cred.models.is_empty() {
+                            let _ = client
+                                .patch_provider_discovered_models(&cred.provider_id, &cred.models)
+                                .await;
                         }
                     }
                     if let Some(key) = cred
@@ -355,6 +598,9 @@ impl AppState {
                     {
                         failures.push(format!("{}: {err}", cred.display_name));
                         continue;
+                    }
+                    if cred.models.is_empty() {
+                        let _ = client.test_provider(&cred.provider_id, None).await;
                     }
                     succeeded += 1;
                 }
@@ -818,6 +1064,7 @@ impl AppState {
             };
             while let Some(delta) = delta_rx.recv().await {
                 let disconnected = matches!(delta, HarnessUiDelta::Disconnected { .. });
+                let schedule_updated = matches!(delta, HarnessUiDelta::ScheduleUpdated { .. });
                 let compact_settled = match &delta {
                     HarnessUiDelta::CompactionRecorded { .. } => true,
                     HarnessUiDelta::Notice { kind, .. } => {
@@ -825,11 +1072,21 @@ impl AppState {
                     }
                     _ => false,
                 };
+                let live_turn_done = matches!(
+                    &delta,
+                    HarnessUiDelta::TurnComplete {
+                        is_historical: false,
+                        ..
+                    }
+                );
                 let ok = weak.update(cx, |this, cx| {
                     this.store.apply_harness_delta(delta);
+                    if schedule_updated {
+                        this.refresh_schedules_from_daemon(cx);
+                    }
                     if disconnected {
                         this.store.active_harness_bridge = None;
-                    } else if compact_settled
+                    } else if (compact_settled || live_turn_done)
                         && let Some(tid) = this.store.active_thread_id.clone()
                         && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
                     {
@@ -978,6 +1235,9 @@ impl AppState {
     /// Runs a live, honest environment self-check off the UI thread (Core Runtime, Credentials,
     /// ACP Agents, and Workspace CLI Tools) and updates `DesktopStore::env_check_report`.
     pub fn refresh_env_self_check(&mut self, cx: &mut Context<Self>) {
+        if !self.store.config.use_in_memory_db {
+            self.check_runtime_consistency(cx);
+        }
         self.store.env_check_running = true;
         cx.notify();
         let rt = self.store.runtime.clone();

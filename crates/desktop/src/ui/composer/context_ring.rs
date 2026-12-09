@@ -24,7 +24,7 @@ pub(super) fn build_context_ring_popover(
     compaction: SessionCompactionCapability,
     locale: Locale,
     palette: T3Palette,
-) -> Popover {
+) -> FloatingPopover {
     let pct_val = usage.percent.unwrap_or(0);
     let ring_color = if usage.percent.is_none() {
         palette.text_muted
@@ -103,10 +103,10 @@ pub(super) fn build_context_ring_popover(
     };
     let tooltip_text = format!("{pct_label}\n{active_est_label}\n{limit_label}");
 
-    Popover::new("cmp-ctx-ring-popover")
-        .anchor(Anchor::BottomRight)
+    FloatingPopover::new("cmp-ctx-ring-popover")
+        .placement(Placement::Top)
+        .align(Align::End)
         .offset(px(6.0))
-        .p_3()
         .open(is_open)
         .on_open_change(move |open, window, cx| {
             app_toggle.update(cx, |s, cx| {
@@ -145,11 +145,13 @@ pub(super) fn build_context_ring_popover(
             let pop = cx.entity();
             let st_compact = app_action.clone();
             let comp = compaction.clone();
-            motion::animate_popover(
-                v_flex()
-                    .id("cmp-ctx-popover-body")
-                    .w(px(276.0))
-                    .gap_2p5()
+            motion::animate_popover_for(
+                crate::ui::controls::style_floating_bubble(
+                    v_flex()
+                        .id("cmp-ctx-popover-body")
+                        .w(px(292.0))
+                        .p_3()
+                        .gap_2p5()
                     .child(
                         h_flex()
                             .items_center()
@@ -311,7 +313,10 @@ pub(super) fn build_context_ring_popover(
                             .into_any_element(),
                     })
                     .test_support(),
+                    &palette,
+                ),
                 "anim-pop-ctx-ring",
+                Placement::Top,
             )
         })
 }

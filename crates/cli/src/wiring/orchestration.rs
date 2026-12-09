@@ -15,7 +15,7 @@ use qioqio_profiles::ProfileConfig;
 use serde_json::{Value, json};
 
 use crate::mock_script::ScriptedMockLlm;
-use crate::policy::{EventEnrichingSession, RubricNormalizingLlm};
+use crate::policy::{EventEnrichingSession, LlmTraceSink, RubricNormalizingLlm, TracingLlmProvider};
 use crate::progress::ProgressReporter;
 use super::exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
 use super::external_exec::{
@@ -36,6 +36,7 @@ pub(crate) async fn run_hybrid_orchestration(
     base_ctx: &ExecutionContext,
     merge_queue: Option<&Arc<dyn WorktreeMergeQueue>>,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
+    llm_trace: Option<&Arc<LlmTraceSink>>,
 ) -> Result<AgentRunOutcome> {
     let mut total_usage = TokenUsage::default();
     let mut total_steps = 0usize;
@@ -399,7 +400,9 @@ pub(crate) async fn run_hybrid_orchestration(
                     .get("reviewer")
                     .and_then(|r| r.model.clone())
                     .unwrap_or_else(|| profile.model.default_model.clone()),
-                provider: Arc::new(RubricNormalizingLlm::new(reviewer_llm)),
+                provider: Arc::new(RubricNormalizingLlm::new(
+                    TracingLlmProvider::wrap_optional(reviewer_llm, "reviewer", llm_trace),
+                )),
                 reasoning_effort: profile
                     .roles
                     .get("reviewer")

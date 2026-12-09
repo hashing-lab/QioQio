@@ -436,6 +436,7 @@ impl ActorState {
                 false,
                 self.run_stop_without_writes,
                 Some(Arc::clone(&self.persistent_sandbox) as Arc<dyn HarnessPlugin>),
+                Some(&self.llm_trace),
             )?;
             let plugins = assembled.plugins;
             let tool_registry = assembled.tool_registry;
@@ -544,6 +545,7 @@ impl ActorState {
                 &self.hitl,
                 self.mock_script.as_ref(),
                 &mut self.role_llms,
+                Some(&self.llm_trace),
             )?;
         } else if rebuild_executors
             && let (Some(plugins), Some(tool_registry)) =
@@ -574,6 +576,7 @@ impl ActorState {
                 &self.hitl,
                 self.mock_script.as_ref(),
                 &mut self.role_llms,
+                Some(&self.llm_trace),
             )?;
         }
 

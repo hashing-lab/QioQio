@@ -65,6 +65,16 @@ pub enum Commands {
     Auth(AuthArgs),
     /// Generate shell completion scripts for bash, zsh, or fish
     Completion(CompletionArgs),
+    /// Print deterministic build identity (source fingerprint, profile, binary hash) for version-consistency checks
+    #[command(name = "build-info")]
+    BuildInfo(BuildInfoArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BuildInfoArgs {
+    /// Emit machine-readable JSON build identity
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

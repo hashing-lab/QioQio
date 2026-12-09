@@ -1,32 +1,37 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
+use gpui_kit::base::{Align, Placement, TestSupportExt as _};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, img, px,
+    Window, div, px,
 };
 
-use crate::domain::{Project, Thread, ToastLevel, UiDensity};
+use crate::domain::{Project, Thread, UiDensity};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::service::AgentBackend;
 use crate::state::{AppState, PrimaryMode, SettingsTab};
 use crate::theme::T3Palette;
-use crate::ui::brand_icons::render_agent_runtime_icon;
+use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
-    ControlSize, ControlTone, action_button, icon_button, select_menu_row, toolbar_select_trigger,
+    ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
+    bubble_divider, icon_button, select_menu_row, style_floating_bubble, toolbar_select_trigger,
 };
 use crate::ui::motion::{self, SessionDotKind};
-use crate::ui::rail::brand_logo_path;
+use crate::ui::brand_icons::render_brand_wordmark;
+use crate::ui::popover::FloatingPopover;
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
 
+mod project_groups;
+mod settings_sidebar;
+mod thread_context_menu;
 mod thread_row;
+use project_groups::{render_project_grouped_threads, render_project_section_bar};
+use settings_sidebar::render_settings_sidebar;
 use thread_row::*;
 
 /// Clean folder icon for project headers and breadcrumbs.
@@ -47,22 +52,29 @@ pub fn project_folder_icon(open: bool, palette: &T3Palette) -> Icon {
 /// - Pinned + Recent groups sorted cleanly without status-based group jumping
 pub fn render_sidebar(
     app_state: &Entity<AppState>,
-    search_input: &Entity<InputState>,
+    _search_input: &Entity<InputState>,
+    settings_search_input: &Entity<InputState>,
     timeline_scroll_y: f32,
     palette: &T3Palette,
     window: &mut Window,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
+    if app_state.read(cx).store.primary_mode == PrimaryMode::Settings {
+        return render_settings_sidebar(app_state, settings_search_input, palette, window, cx);
+    }
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let active_mode = store.primary_mode;
     let radii = window_corner_radii(window, cx);
     let query = store.sidebar_search.trim().to_ascii_lowercase();
-    let search_open = store.sidebar_search_open || !query.is_empty();
     let active_project_filter = store.sidebar_project_filter.clone();
+    let organize_mode = store.config.sidebar_organize_mode;
+    let sort_order = store.config.sidebar_sort_order;
+    let expanded_project_lists = store.expanded_project_lists.clone();
     let pinned_open = store.pinned_group_open;
-    let recent_open = store.recent_group_open;
+    let archived_open = store.archived_group_open;
     let active_thread_id = store.active_thread_id.clone();
+    let quick_search_open = store.command_palette_open;
     let can_back = store.can_navigate_back() || !store.page_nav_stack.is_empty();
     let can_fwd = store.can_navigate_forward();
     let discovered_sessions = store.discovered_sessions.clone();
@@ -106,7 +118,7 @@ pub fn render_sidebar(
 
     let mut pinned_threads: Vec<Thread> = matching_threads
         .iter()
-        .filter(|th| th.pinned)
+        .filter(|th| !th.archived && th.pinned)
         .cloned()
         .collect();
     pinned_threads.sort_by(|a, b| {
@@ -115,19 +127,22 @@ pub fn render_sidebar(
             .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
     });
 
-    let mut recent_threads: Vec<Thread> = matching_threads
+    let recent_threads: Vec<Thread> = matching_threads
         .iter()
-        .filter(|th| !th.pinned)
+        .filter(|th| !th.archived && !th.pinned)
         .cloned()
         .collect();
-    recent_threads.sort_by_key(|a| std::cmp::Reverse(a.last_activity_ms));
 
-    let show_project_subtitle = active_project_filter.is_none();
-    let active_project_label = active_project_filter
-        .as_deref()
-        .and_then(|pid| find_project(&projects, pid))
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| t(locale, UiText::SidebarAllProjects).to_owned());
+    let mut archived_threads: Vec<Thread> = matching_threads
+        .iter()
+        .filter(|th| th.archived)
+        .cloned()
+        .collect();
+    archived_threads.sort_by(|a, b| {
+        b.archived_at_ms
+            .cmp(&a.archived_at_ms)
+            .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+    });
 
     let st_ws = app_state.clone();
     let st_collapse = app_state.clone();
@@ -137,20 +152,25 @@ pub fn render_sidebar(
     let st_res = app_state.clone();
     let st_int = app_state.clone();
     let st_set = app_state.clone();
-    let st_search_toggle = app_state.clone();
+    let st_search_top = app_state.clone();
+    let st_search_unified = app_state.clone();
     let st_pinned_toggle = app_state.clone();
-    let st_recent_toggle = app_state.clone();
-    let st_proj_menu = app_state.clone();
+    let st_archived_toggle = app_state.clone();
     let thread_counts_by_proj: std::collections::HashMap<String, usize> = {
         let mut counts = std::collections::HashMap::new();
-        for th in &store.threads {
+        for th in store.threads.iter().filter(|t| !t.archived) {
             *counts.entry(th.project_id.clone()).or_insert(0) += 1;
         }
         counts
     };
-    let total_thread_count = store.threads.len();
+    let total_thread_count = store.threads.iter().filter(|t| !t.archived).count();
 
     let unified_top = use_unified_top_titlebar();
+    let search_tooltip = if cfg!(target_os = "macos") {
+        tr(locale, "Search QioQio (⌘K)", "搜索 QioQio (⌘K)")
+    } else {
+        tr(locale, "Search QioQio (Ctrl+K)", "搜索 QioQio (Ctrl+K)")
+    };
     let collapse_tooltip = if cfg!(target_os = "macos") {
         tr(locale, "Hide Sidebar (⌘B)", "隐藏侧边栏 (⌘B)")
     } else {
@@ -161,7 +181,6 @@ pub fn render_sidebar(
     } else {
         "Ctrl+N"
     };
-    let logo_path = brand_logo_path();
 
     v_flex()
         .flex_1()
@@ -187,9 +206,8 @@ pub fn render_sidebar(
                             .id("rail-mode-Workspace")
                             .cursor_pointer()
                             .items_center()
-                            .gap_2()
                             .px_1()
-                            .py_0p5()
+                            .py_1()
                             .rounded_md()
                             .hover(|s| s.bg(palette.bg_row_hover))
                             .on_click(move |_, _, cx| {
@@ -198,27 +216,29 @@ pub fn render_sidebar(
                                     cx.notify();
                                 });
                             })
-                            .child(
-                                div()
-                                    .w(px(23.0))
-                                    .h(px(23.0))
-                                    .rounded_md()
-                                    .overflow_hidden()
-                                    .child(img(logo_path).size(px(23.0))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(palette.fs(15.0))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child("QioQio"),
-                            )
+                            .child(render_brand_wordmark(px(21.0), palette))
                             .test_support(),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_0p5()
+                            .child(
+                                icon_button(
+                                    "sb-search-toggle",
+                                    LucideIcon::Search,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .tooltip(search_tooltip)
+                                .when(quick_search_open, |b| b.bg(palette.bg_row_active))
+                                .on_click(move |_, _, cx| {
+                                    st_search_top.update(cx, |s, cx| {
+                                        s.store.open_quick_search();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
                             .child(
                                 icon_button(
                                     "sb-nav-back",
@@ -277,13 +297,61 @@ pub fn render_sidebar(
                     ),
             )
         })
-        // Clean Primary Nav (New Thread / Providers & Models / Agents & Skills)
+        // Clean Primary Nav (New Thread / Models / Extensions + Search on macOS unified titlebar)
         .child(
             v_flex()
                 .px_3()
                 .pt_2()
-                .pb_4()
+                .pb_2()
                 .gap_0p5()
+                .when(unified_top, |nav| {
+                    let search_shortcut = if cfg!(target_os = "macos") {
+                        "⌘K"
+                    } else {
+                        "Ctrl+K"
+                    };
+                    nav.child(
+                        h_flex()
+                            .id("sb-search-toggle")
+                            .cursor_pointer()
+                            .w_full()
+                            .h(px(32.0))
+                            .px_2p5()
+                            .rounded_md()
+                            .items_center()
+                            .justify_between()
+                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .on_click(move |_, _, cx| {
+                                st_search_unified.update(cx, |s, cx| {
+                                    s.store.open_quick_search();
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        Icon::new(LucideIcon::Search)
+                                            .size(palette.icon(15.5))
+                                            .text_color(palette.text_secondary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.sm)
+                                            .text_color(palette.text_secondary)
+                                            .child(tr(locale, "Search", "搜索")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(search_shortcut),
+                            )
+                            .test_support(),
+                    )
+                })
                 .child(
                     h_flex()
                         .id("sb-new-thread")
@@ -443,220 +511,7 @@ pub fn render_sidebar(
                         .test_support(),
                 ),
         )
-        // Lightweight Project Filter Bar + Search toggle (replaces stacked Threads | Projects tabs)
-        .child({
-            let proj_menu_items = projects.clone();
-            let active_pid_menu = active_project_filter.clone();
-            let pal_pop = *palette;
-            let proj_popover = Popover::new("sb-project-filter-popover")
-                .anchor(Anchor::BottomLeft)
-                .offset(px(4.0))
-                .p_0()
-                .overflow_hidden()
-                .trigger(toolbar_select_trigger(
-                    "sb-project-filter",
-                    Some(
-                        Icon::new(if active_project_filter.is_some() {
-                            LucideIcon::Folder
-                        } else {
-                            LucideIcon::Layers
-                        })
-                        .size(palette.controls.icon_sm)
-                        .text_color(palette.text_secondary)
-                        .into_any_element(),
-                    ),
-                    active_project_label,
-                    None,
-                    None,
-                    palette.text_primary,
-                    Some(px(194.0)),
-                    palette,
-                ))
-                .content(move |_, _, cx| {
-                    let pop = cx.entity();
-                    let st_all = st_proj_menu.clone();
-                    let st_add = st_proj_menu.clone();
-                    let st_manage = st_proj_menu.clone();
-                    let all_selected = active_pid_menu.is_none();
-
-                    v_flex()
-                        .id("sb-project-menu")
-                        .w(px(244.0))
-                        .bg(pal_pop.bg_surface_elevated)
-                        .p_1p5()
-                        .gap_0p5()
-                        .child(select_menu_row(
-                            "sb-proj-opt-all",
-                            Some(
-                                Icon::new(LucideIcon::Layers)
-                                    .size(pal_pop.controls.icon_sm)
-                                    .text_color(pal_pop.text_secondary)
-                                    .into_any_element(),
-                            ),
-                            t(locale, UiText::SidebarAllProjects),
-                            Some(total_thread_count.to_string().into()),
-                            all_selected,
-                            None,
-                            &pal_pop,
-                            move |window, cx| {
-                                st_all.update(cx, |s, cx| {
-                                    s.store.sidebar_project_filter = None;
-                                    cx.notify();
-                                });
-                                pop.update(cx, |p, cx| p.dismiss(window, cx));
-                            },
-                        ))
-                        .children(proj_menu_items.iter().map(|proj| {
-                            let pop_p = cx.entity();
-                            let st_p = st_proj_menu.clone();
-                            let pid = proj.id.clone();
-                            let pid_click = proj.id.clone();
-                            let is_sel = active_pid_menu.as_deref() == Some(pid.as_str());
-                            let count = thread_counts_by_proj.get(&pid).copied().unwrap_or(0);
-                            select_menu_row(
-                                ElementId::Name(format!("sb-proj-opt-{pid}").into()),
-                                Some(project_folder_icon(false, &pal_pop).into_any_element()),
-                                proj.name.clone(),
-                                Some(count.to_string().into()),
-                                is_sel,
-                                None,
-                                &pal_pop,
-                                move |window, cx| {
-                                    let p_filter = pid_click.clone();
-                                    st_p.update(cx, |s, cx| {
-                                        s.store.sidebar_project_filter = Some(p_filter);
-                                        cx.notify();
-                                    });
-                                    pop_p.update(cx, |p, cx| p.dismiss(window, cx));
-                                },
-                            )
-                        }))
-                        .child(div().my_1().h(px(1.0)).bg(pal_pop.border_subtle))
-                        .child({
-                            let pop_add = cx.entity();
-                            h_flex()
-                                .id("sb-proj-opt-add")
-                                .cursor_pointer()
-                                .px_2()
-                                .py_1p5()
-                                .gap_2()
-                                .items_center()
-                                .rounded_md()
-                                .hover(|s| s.bg(pal_pop.bg_row_hover))
-                                .on_click(move |_, window, cx| {
-                                    pop_add.update(cx, |p, cx| p.dismiss(window, cx));
-                                    st_add.update(cx, |s, cx| {
-                                        s.store.command_palette_open = true;
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::FolderPlus)
-                                        .size(pal_pop.icon(13.5))
-                                        .text_color(pal_pop.text_secondary),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(pal_pop.fonts.xs)
-                                        .text_color(pal_pop.text_primary)
-                                        .child(t(locale, UiText::SidebarAddProject)),
-                                )
-                                .test_support()
-                        })
-                        .child({
-                            let pop_m = cx.entity();
-                            h_flex()
-                                .id("sb-proj-opt-manage")
-                                .cursor_pointer()
-                                .px_2()
-                                .py_1p5()
-                                .gap_2()
-                                .items_center()
-                                .rounded_md()
-                                .hover(|s| s.bg(pal_pop.bg_row_hover))
-                                .on_click(move |_, window, cx| {
-                                    pop_m.update(cx, |p, cx| p.dismiss(window, cx));
-                                    st_manage.update(cx, |s, cx| {
-                                        s.store.settings_tab = SettingsTab::GitWorktrees;
-                                        s.store.navigate_to_mode(
-                                            PrimaryMode::Settings,
-                                            timeline_scroll_y,
-                                            false,
-                                        );
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Settings2)
-                                        .size(pal_pop.icon(13.5))
-                                        .text_color(pal_pop.text_secondary),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(pal_pop.fonts.xs)
-                                        .text_color(pal_pop.text_primary)
-                                        .child(t(locale, UiText::SidebarManageProjects)),
-                                )
-                                .test_support()
-                        })
-                        .test_support()
-                });
-
-            h_flex()
-                .mx_2p5()
-                .px_0p5()
-                .pb_1p5()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .child(proj_popover)
-                .child(
-                    icon_button(
-                        "sb-search-toggle",
-                        LucideIcon::Search,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .tooltip(tr(locale, "Filter threads", "筛选对话"))
-                    .when(search_open, |b| b.bg(palette.bg_row_active))
-                    .on_click(move |_, _, cx| {
-                        st_search_toggle.update(cx, |s, cx| {
-                            s.store.sidebar_search_open = !s.store.sidebar_search_open;
-                            cx.notify();
-                        });
-                    }),
-                )
-        })
-        // Animated expandable Search Input (only takes vertical space when toggled open)
-        .when(search_open, |this| {
-            this.child(motion::animate_expand_reveal(
-                h_flex()
-                    .mx_2p5()
-                    .mb_1p5()
-                    .px_2()
-                    .h(palette.controls.compact_h)
-                    .items_center()
-                    .gap_1p5()
-                    .rounded(palette.controls.radius_sm)
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border_subtle)
-                    .child(
-                        Icon::new(LucideIcon::Search)
-                            .size(palette.controls.icon_sm)
-                            .text_color(palette.text_muted),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(search_input).small().appearance(false)),
-                    ),
-                "anim-sb-search-box",
-            ))
-        })
-        // Main Scrollable Thread / Project List (32px borderless single-line Orca rows)
+        // Main Scrollable Sidebar Content: Live sessions -> Pinned -> Projects Header + Grouped List
         .child(
             v_flex()
                 .flex_1()
@@ -748,23 +603,14 @@ pub fn render_sidebar(
                             })),
                     )
                 })
-                .when(matching_threads.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .py_8()
-                            .text_center()
-                            .text_size(palette.fonts.xs)
-                            .text_color(palette.text_muted)
-                            .child(t(locale, UiText::SidebarNoThreads)),
-                    )
-                })
-                .when(!matching_threads.is_empty(), |this| {
+                // Pinned section (shown above Projects only when at least one pinned thread exists)
+                .when(!pinned_threads.is_empty(), |this| {
                     this.child(
                         v_flex()
                             .id("sb-group-pinned")
-                            .pt_1()
-                            .gap_1()
+                            .pt_0p5()
+                            .pb_1()
+                            .gap(px(2.0))
                             .child(render_collapsible_group_header(
                                 "sb-pinned-toggle",
                                 t(locale, UiText::SidebarGroupPinned),
@@ -779,94 +625,105 @@ pub fn render_sidebar(
                                 },
                             ))
                             .when(pinned_open, |grp| {
-                                grp.when(pinned_threads.is_empty(), |g| {
-                                    g.child(
-                                        div()
-                                            .px_2p5()
-                                            .py_1()
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .child(t(locale, UiText::SidebarPinHint)),
-                                    )
-                                })
-                                .when(!pinned_threads.is_empty(), |g| {
-                                    g.child(
-                                        v_flex()
-                                            .gap_2()
-                                            .children(pinned_threads.iter().map(|thread| {
-                                                render_orca_thread_row(
-                                                    app_state,
-                                                    thread,
-                                                    store.thread_agent_backend(&thread.id),
-                                                    find_project(&projects, &thread.project_id),
-                                                    active_thread_id.as_deref()
-                                                        == Some(thread.id.as_str()),
-                                                    show_project_subtitle,
-                                                    "pinned",
-                                                    density,
-                                                    locale,
-                                                    palette,
-                                                )
-                                            })),
-                                    )
-                                })
+                                grp.child(v_flex().gap(px(1.5)).children(
+                                    pinned_threads.iter().map(|thread| {
+                                        render_orca_thread_row(
+                                            app_state,
+                                            thread,
+                                            store.thread_agent_backend(&thread.id),
+                                            find_project(&projects, &thread.project_id),
+                                            active_thread_id.as_deref() == Some(thread.id.as_str()),
+                                            false,
+                                            false,
+                                            "pinned",
+                                            timeline_scroll_y,
+                                            density,
+                                            locale,
+                                            palette,
+                                        )
+                                    }),
+                                ))
                             }),
                     )
-                    .child(
+                })
+                // Projects / Threads Section Bar (`项目 ⌄` + `[整理与排序]` + `[+]`)
+                .child(render_project_section_bar(
+                    app_state,
+                    &projects,
+                    &thread_counts_by_proj,
+                    total_thread_count,
+                    &active_project_filter,
+                    organize_mode,
+                    sort_order,
+                    timeline_scroll_y,
+                    locale,
+                    palette,
+                ))
+                // Grouped-by-project or Chronological thread list
+                .child(render_project_grouped_threads(
+                    app_state,
+                    &projects,
+                    &recent_threads,
+                    &active_project_filter,
+                    organize_mode,
+                    sort_order,
+                    &expanded_project_lists,
+                    active_thread_id.as_deref(),
+                    &query,
+                    timeline_scroll_y,
+                    density,
+                    locale,
+                    palette,
+                    cx,
+                ))
+                // Collapsible Archived section (only shown when archived threads exist)
+                .when(!archived_threads.is_empty(), |this| {
+                    this.child(
                         v_flex()
-                            .id("sb-group-recent")
-                            .pt_3()
-                            .gap_1()
+                            .id("sb-group-archived")
+                            .pt_2()
+                            .mt_1()
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .gap(px(2.0))
                             .child(render_collapsible_group_header(
-                                "sb-recent-toggle",
-                                t(locale, UiText::SidebarGroupRecent),
-                                recent_threads.len(),
-                                recent_open,
+                                "sb-archived-toggle",
+                                tr(locale, "Archived", "已归档"),
+                                archived_threads.len(),
+                                archived_open,
                                 palette,
                                 move |cx| {
-                                    st_recent_toggle.update(cx, |s, cx| {
-                                        s.store.recent_group_open = !s.store.recent_group_open;
+                                    st_archived_toggle.update(cx, |s, cx| {
+                                        s.store.archived_group_open = !s.store.archived_group_open;
                                         cx.notify();
                                     });
                                 },
                             ))
-                            .when(recent_open, |grp| {
-                                grp.when(recent_threads.is_empty(), |g| {
-                                    g.child(
-                                        div()
-                                            .px_2p5()
-                                            .py_1()
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .child(t(locale, UiText::SidebarNoThreads)),
-                                    )
-                                })
-                                .when(!recent_threads.is_empty(), |g| {
-                                    g.child(
-                                        v_flex()
-                                            .gap_2()
-                                            .children(recent_threads.iter().map(|thread| {
-                                                render_orca_thread_row(
-                                                    app_state,
-                                                    thread,
-                                                    store.thread_agent_backend(&thread.id),
-                                                    find_project(&projects, &thread.project_id),
-                                                    active_thread_id.as_deref()
-                                                        == Some(thread.id.as_str()),
-                                                    show_project_subtitle,
-                                                    "recent",
-                                                    density,
-                                                    locale,
-                                                    palette,
-                                                )
-                                            })),
-                                    )
-                                })
-                            }),
+                            .when(archived_open, |grp| {
+                                grp.child(v_flex().gap(px(1.5)).children(
+                                    archived_threads.iter().map(|thread| {
+                                        render_orca_thread_row(
+                                            app_state,
+                                            thread,
+                                            store.thread_agent_backend(&thread.id),
+                                            find_project(&projects, &thread.project_id),
+                                            active_thread_id.as_deref() == Some(thread.id.as_str()),
+                                            active_project_filter.is_none(),
+                                            false,
+                                            "archived",
+                                            timeline_scroll_y,
+                                            density,
+                                            locale,
+                                            palette,
+                                        )
+                                    }),
+                                ))
+                            })
+                            .test_support(),
                     )
                 }),
         )
-        // Sidebar Footer: Settings + Version
+        // Sidebar Footer: Settings
         .child(
             h_flex()
                 .mx_3()
@@ -874,13 +731,14 @@ pub fn render_sidebar(
                 .border_t_1()
                 .border_color(palette.border_subtle)
                 .items_center()
-                .justify_between()
                 .child(
                     h_flex()
                         .id("rail-mode-Settings")
                         .cursor_pointer()
+                        .w_full()
+                        .min_w_0()
                         .h(px(28.0))
-                        .px_2()
+                        .px_2p5()
                         .gap_2()
                         .items_center()
                         .rounded_md()
@@ -929,15 +787,9 @@ pub fn render_sidebar(
                                 .child(t(locale, UiText::ModeSettings)),
                         )
                         .test_support(),
-                )
-                .child(
-                    div()
-                        .px_1p5()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .child("v0.8"),
                 ),
         )
+        .into_any_element()
 }
 
 fn find_project<'a>(projects: &'a [Project], id: &str) -> Option<&'a Project> {

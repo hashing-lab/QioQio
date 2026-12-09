@@ -463,7 +463,16 @@ impl UiDriver {
 
     /// Switches primary left-rail surface (`Workspace`, `Resources`, `Integrations`, `Settings`).
     pub fn navigate_rail(&self, cx: &mut TestAppContext, mode: PrimaryMode) {
-        let id = format!("rail-mode-{}", mode.label());
-        self.click(cx, ElementId::Name(id.into()));
+        let id: ElementId = format!("rail-mode-{}", mode.label()).into();
+        if !self.exists(cx, id.clone())
+            && self.store_read(cx, |s| s.primary_mode) == PrimaryMode::Settings
+        {
+            // Option 1 Settings reuses the 264px sidebar (`← Back` = `rail-mode-Workspace`).
+            self.click(cx, "rail-mode-Workspace");
+            if mode == PrimaryMode::Workspace {
+                return;
+            }
+        }
+        self.click(cx, id);
     }
 }

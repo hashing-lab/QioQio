@@ -1,0 +1,483 @@
+//! QA audit — Navigation & shell surfaces (rail modes, sub-tabs, page back/forward,
+//! command palette, right dock, sidebar collapse, overlay layering).
+//!
+//! Verified element-ID ground truth at HEAD `192dd91`:
+//! - Settings sub-tabs: `subnav-Settings-{General & Appearance|Environment & Check|
+//!   Security & Approvals|Network & Service|Projects & Worktrees|Diagnostics & Advanced}`.
+//! - Scrollable containers register only `NamedChild(...)` paths — never assert on the bare
+//!   container id; use visible content anchors instead.
+
+mod qa_harness;
+mod ui_harness;
+
+use gpui_kit::ElementId;
+use qioqio_desktop::domain::{PresetId, RightDockTab};
+use qioqio_desktop::i18n::LanguagePreference;
+use qioqio_desktop::infra::http_client::GatewayProviderSummary;
+use qioqio_desktop::state::{IntegrationsTab, PrimaryMode, ResourcesTab, SettingsTab};
+use qa_harness::{QaCase, assert_in_viewport};
+use ui_harness::UiDriver;
+
+const VP: (f32, f32) = ui_harness::DEFAULT_VIEWPORT;
+
+fn launch_en(cx: &mut gpui_kit::TestAppContext) -> UiDriver {
+    let ui = UiDriver::launch(cx);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    ui
+}
+
+fn subnav(mode: &str, label: &str) -> ElementId {
+    ElementId::Name(format!("subnav-{mode}-{label}").into())
+}
+
+#[gpui_kit::test]
+fn qa_nav_all_modes_render_key_surfaces(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_all_modes_render_key_surfaces");
+    let ui = launch_en(cx);
+
+    ui.navigate_rail(cx, PrimaryMode::Workspace);
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Workspace
+    );
+    assert_in_viewport(&ui, cx, "cmp-card", VP, "workspace composer");
+
+    ui.navigate_rail(cx, PrimaryMode::Resources);
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Resources);
+    assert_in_viewport(&ui, cx, "res-prov-refresh", VP, "providers top actions");
+
+    ui.navigate_rail(cx, PrimaryMode::Integrations);
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Integrations
+    );
+    assert_in_viewport(&ui, cx, "int-agents-refresh", VP, "agents top actions");
+
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    assert_in_viewport(&ui, cx, "set-theme-light", VP, "settings theme cards");
+
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_settings_six_subtabs_render_and_switch(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_settings_six_subtabs_render_and_switch");
+    let ui = launch_en(cx);
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+
+    let tabs: [(&str, SettingsTab, Option<&str>); 8] = [
+        ("General", SettingsTab::General, Some("set-theme-light")),
+        ("Environment", SettingsTab::Environment, Some("env-chk-recheck")),
+        ("Modules", SettingsTab::Modules, Some("set-modules-scope-seg")),
+        ("Security", SettingsTab::Gateway, Some("set-net-refresh")),
+        ("Network", SettingsTab::Models, None),
+        ("Workspace", SettingsTab::GitWorktrees, Some("set-proj-add")),
+        ("Advanced", SettingsTab::StorageToml, None),
+        ("About", SettingsTab::About, Some("set-about-version")),
+    ];
+    for (label, expected_tab, anchor) in tabs {
+        let id = subnav("Settings", label);
+        assert!(
+            ui.exists(cx, id.clone()),
+            "settings sub-tab `{label}` missing from subnav"
+        );
+        // DEFECT EVIDENCE (QIOQIO-QA-0003): the 6-tab row overflows the 940px centered
+        // container AND the 1360px viewport; the last tab's center is off-window so a
+        // plain center click is a silent no-op. Record geometry, then click via a
+        // left-edge offset (inside the viewport) so the tab stays functionally testable.
+        let b = ui.bounds(cx, id.clone());
+        let right = f32::from(b.origin.x) + f32::from(b.size.width);
+        if right > VP.0 {
+            qa_harness::record(
+                "qa_def_0003_settings_subnav_overflows_viewport",
+                "FAIL",
+                &format!(
+                    "sub-tab `{label}` right edge {right:.0}px exceeds viewport width {}px; center click unreachable",
+                    VP.0
+                ),
+                0,
+            );
+            use gpui_kit::test::TestWindowExt as _;
+            use gpui_kit::AppContext as _;
+            let _ = cx.update_window(ui.handle.into(), |_, window, cx| {
+                window.click_at(id.clone(), gpui_kit::point(gpui_kit::px(6.0), gpui_kit::px(10.0)), cx);
+                window.render_frame(cx);
+            });
+        } else {
+            ui.click(cx, id.clone());
+        }
+        assert_eq!(
+            ui.store_read(cx, |s| s.settings_tab),
+            expected_tab,
+            "clicking sub-tab `{label}` must select it"
+        );
+        if let Some(anchor) = anchor
+            && ui.exists(cx, anchor) {
+                ui.assert_visible(cx, anchor);
+            }
+        ui.render(cx);
+    }
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_settings_appearance_tab_not_listed(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_settings_appearance_tab_not_listed");
+    let ui = launch_en(cx);
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.render(cx);
+    assert!(
+        !ui.exists(cx, subnav("Settings", "Appearance")),
+        "Appearance must not be a selectable sub-tab (maps to General)"
+    );
+    // General tab hosts typography + code sections (Appearance content lives there).
+    ui.scroll(cx, "set-language-row", -320.0);
+    ui.assert_visible(cx, "set-ui-latin-font-row");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_resources_three_subtabs(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_resources_three_subtabs");
+    let ui = launch_en(cx);
+    ui.navigate_rail(cx, PrimaryMode::Resources);
+
+    let tabs: [(&str, ResourcesTab, &str); 3] = [
+        ("Providers", ResourcesTab::Providers, "res-prov-refresh"),
+        ("Routing", ResourcesTab::Routing, "dry_run_model_input"),
+        ("Usage", ResourcesTab::Usage, "res-prov-refresh"),
+    ];
+    for (label, expected_tab, anchor) in tabs {
+        let id = subnav("Resources", label);
+        assert!(ui.exists(cx, id.clone()), "resources sub-tab `{label}` missing");
+        ui.click(cx, id);
+        assert_eq!(ui.store_read(cx, |s| s.resources_tab), expected_tab);
+        if ui.exists(cx, anchor) {
+            ui.assert_visible(cx, anchor);
+        }
+    }
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_integrations_four_subtabs(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_integrations_four_subtabs");
+    let ui = launch_en(cx);
+    ui.navigate_rail(cx, PrimaryMode::Integrations);
+
+    let tabs: [(&str, IntegrationsTab, &str); 4] = [
+        ("Agents", IntegrationsTab::Agents, "int-agents-refresh"),
+        ("Skills", IntegrationsTab::Capabilities, "int-caps-scan"),
+        ("Browser", IntegrationsTab::Browser, "int-ext-refresh"),
+        ("Endpoints", IntegrationsTab::Endpoints, "int-agents-refresh"),
+    ];
+    for (label, expected_tab, anchor) in tabs {
+        let id = subnav("Integrations", label);
+        assert!(ui.exists(cx, id.clone()), "integrations sub-tab `{label}` missing");
+        ui.click(cx, id);
+        assert_eq!(ui.store_read(cx, |s| s.integrations_tab), expected_tab);
+        if ui.exists(cx, anchor) {
+            ui.assert_visible(cx, anchor);
+        }
+    }
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_page_back_returns_through_modes(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_page_back_returns_through_modes");
+    let ui = launch_en(cx);
+
+    ui.navigate_rail(cx, PrimaryMode::Resources);
+    ui.navigate_rail(cx, PrimaryMode::Integrations);
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Settings
+    );
+
+    ui.assert_absent(cx, "hdr-page-back");
+    ui.click(cx, "rail-mode-Workspace");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Integrations);
+    ui.click(cx, "sb-nav-back");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Resources);
+    ui.click(cx, "sb-nav-back");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+
+    // Forward is THREAD-history forward (Workspace-scoped) per `navigate_forward` —
+    // it must not panic and must not leave a secondary mode active.
+    ui.click(cx, "sb-nav-fwd");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    qa_harness::record(
+        "qa_nav_forward_semantics",
+        "NOTE",
+        "sb-nav-fwd is thread-history forward only; page-mode snapshots have no forward restore",
+        0,
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_composer_draft_preserved_across_mode_switch(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_composer_draft_preserved_across_mode_switch");
+    let ui = launch_en(cx);
+    let draft = "修复 login.rs 的空指针\nFix the null deref and add tests 🧪";
+    ui.set_composer_text(cx, draft);
+
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.render(cx);
+    ui.navigate_rail(cx, PrimaryMode::Workspace);
+    ui.render(cx);
+
+    assert_eq!(
+        ui.composer_text(cx),
+        draft,
+        "composer draft must survive mode round-trip"
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_rapid_mode_switching_stability(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_rapid_mode_switching_stability");
+    let ui = launch_en(cx);
+    for _ in 0..2 {
+        for mode in [
+            PrimaryMode::Settings,
+            PrimaryMode::Resources,
+            PrimaryMode::Integrations,
+            PrimaryMode::Workspace,
+        ] {
+            ui.navigate_rail(cx, mode);
+        }
+    }
+    ui.render(cx);
+    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "cmp-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Workspace
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_command_palette_lifecycle(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_command_palette_lifecycle");
+    let ui = launch_en(cx);
+    ui.assert_absent(cx, "cmd-palette-card");
+
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-add");
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.assert_visible(cx, "cmd-pal-back");
+    assert!(ui.store_read(cx, |s| s.command_palette_open));
+
+    ui.input(cx, "zzz-no-match-qqq");
+    ui.render(cx);
+    // DEFECT EVIDENCE (QIOQIO-QA-0001): the palette footer advertises "Esc Close", but
+    // once the search input holds text, Escape never closes the palette (gpui-kit Input
+    // consumes the keystroke; global CloseOverlays binding has `None` key context).
+    let mut escapes = 0;
+    while ui.exists(cx, "cmd-palette-card") && escapes < 3 {
+        ui.press(cx, "escape");
+        escapes += 1;
+    }
+    if ui.exists(cx, "cmd-palette-card") {
+        qa_harness::record(
+            "qa_def_0001_palette_escape_trap_with_text",
+            "FAIL",
+            &format!(
+                "command palette stayed open after {escapes} Escape presses with non-empty \
+                 search text; footer hint says Esc Close; only cmd-pal-back click dismisses"
+            ),
+            0,
+        );
+        ui.click(cx, "cmd-pal-back");
+    }
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert!(!ui.store_read(cx, |s| s.command_palette_open));
+
+    // Reopen then close via the back row.
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-add");
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.click(cx, "cmd-pal-back");
+    ui.assert_absent(cx, "cmd-palette-card");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_right_dock_tabs_cycle_and_close(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_right_dock_tabs_cycle_and_close");
+    let ui = launch_en(cx);
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = true;
+        s.toggle_right_dock(RightDockTab::Files);
+    });
+
+    for (tab_id, tab) in [
+        ("dock-tab-files", RightDockTab::Files),
+        ("dock-tab-diff", RightDockTab::Diff),
+        ("dock-tab-tree", RightDockTab::SessionTree),
+        ("dock-tab-dev", RightDockTab::DevPanel),
+    ] {
+        ui.click(cx, tab_id);
+        assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), tab);
+        ui.assert_visible(cx, tab_id);
+    }
+
+    ui.click(cx, "dock-close");
+    assert!(!ui.store_read(cx, |s| s.right_dock_open));
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_sidebar_collapse_and_reopen(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_sidebar_collapse_and_reopen");
+    let ui = launch_en(cx);
+    ui.assert_visible(cx, "sb-new-thread");
+
+    ui.click(cx, "sb-collapse");
+    ui.render(cx);
+    assert!(!ui.store_read(cx, |s| s.sidebar_open));
+    ui.assert_absent(cx, "sb-new-thread");
+    ui.assert_visible(cx, "hdr-open-sb");
+
+    ui.click(cx, "hdr-open-sb");
+    ui.render(cx);
+    assert!(ui.store_read(cx, |s| s.sidebar_open));
+    ui.assert_visible(cx, "sb-new-thread");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_new_thread_button_creates_and_selects(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_new_thread_button_creates_and_selects");
+    let ui = launch_en(cx);
+    let (before_count, before_active) =
+        ui.store_read(cx, |s| (s.threads.len(), s.active_thread_id.clone()));
+
+    ui.click(cx, "sb-new-thread");
+    ui.render(cx);
+    let (after_count, after_active) =
+        ui.store_read(cx, |s| (s.threads.len(), s.active_thread_id.clone()));
+    assert_eq!(after_count, before_count + 1, "New Thread must create one thread");
+    assert_ne!(after_active, before_active, "New Thread must select the fresh thread");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_escape_closes_all_overlays(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_escape_closes_all_overlays");
+    let ui = launch_en(cx);
+
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-add");
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.open_model_picker(cx);
+    ui.open_agent_picker(cx);
+
+    // Layered close: one Escape dismisses the focused overlay (palette) first. Repeated
+    // Escapes must eventually close every popover — DEFECT EVIDENCE (QIOQIO-QA-0002):
+    // the agent runtime picker never closes via Escape (keyboard trap); dismiss via
+    // click-outside afterwards and record the failure evidence.
+    let mut escapes = 0;
+    for _ in 0..4 {
+        if !ui.exists(cx, "cmd-palette-card")
+            && !ui.exists(cx, "cmp-model-panel")
+            && !ui.exists(cx, "pop-backend-Native")
+        {
+            break;
+        }
+        ui.press(cx, "escape");
+        escapes += 1;
+    }
+    ui.assert_absent(cx, "cmd-palette-card");
+    ui.assert_absent(cx, "cmp-model-panel");
+    assert!(!ui.store_read(cx, |s| s.command_palette_open));
+    assert!(!ui.store_read(cx, |s| s.model_picker_open));
+
+    if ui.exists(cx, "pop-backend-Native") {
+        qa_harness::record(
+            "qa_def_0002_agent_picker_escape_keyboard_trap",
+            "FAIL",
+            &format!(
+                "agent picker popover stayed open after {escapes}+3 Escape presses (palette and \
+                 model picker closed); only click-outside dismisses it"
+            ),
+            0,
+        );
+        ui.click(cx, "cmp-card");
+    }
+    ui.assert_absent(cx, "pop-backend-Native");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_status_bar_visible_all_modes(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_status_bar_visible_all_modes");
+    let ui = launch_en(cx);
+    for mode in [
+        PrimaryMode::Workspace,
+        PrimaryMode::Resources,
+        PrimaryMode::Integrations,
+        PrimaryMode::Settings,
+    ] {
+        ui.navigate_rail(cx, mode);
+        assert_in_viewport(&ui, cx, "global-status-bar", VP, "status bar");
+        ui.assert_visible(cx, "sb-status-gw");
+        ui.assert_visible(cx, "sb-status-theme");
+        ui.assert_visible(cx, "sb-status-lang");
+    }
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_workspace_empty_quick_actions_present(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_workspace_empty_quick_actions_present");
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    ui.assert_visible(cx, "hero-start-without-project");
+    assert!(!ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_thread_has_messages));
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_nav_dev_presets_via_store_do_not_break_shell(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_dev_presets_via_store_do_not_break_shell");
+    for preset in PresetId::ALL {
+        let ui = UiDriver::launch_with_preset(cx, preset);
+        ui.render(cx);
+        ui.assert_visible(cx, "global-status-bar");
+        let has_timeline = ui.store_read(cx, |s| !s.timelines.is_empty());
+        eprintln!("QA-MATRIX preset={preset:?} timelines_populated={has_timeline}");
+    }
+    qa.pass();
+}
+
+/// Seeds one healthy provider with two discovered models (kept for future suites).
+#[allow(dead_code)]
+pub(crate) fn seed_provider(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext) {
+    ui.store_update(cx, |s| {
+        s.live_providers.push(GatewayProviderSummary {
+            id: "anthropic".to_owned(),
+            name: "Anthropic".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            protocol: "anthropic".to_owned(),
+            key_stored: true,
+            local: Some(false),
+            enabled: true,
+            health: "healthy".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec![
+                "claude-sonnet-4-5".to_owned(),
+                "claude-opus-4-5".to_owned(),
+            ]),
+            auth_type: Some("api_key".to_owned()),
+        });
+    });
+}

@@ -98,6 +98,15 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
             shortcut: Some("Shift+Tab"),
         },
         SlashCommandDef {
+            command: "/spawn",
+            description: tr(
+                locale,
+                "Spawn an isolated subagent to handle a focused subtask",
+                "创建独立子代理（subagent）执行专项子任务",
+            ),
+            shortcut: None,
+        },
+        SlashCommandDef {
             command: "/diff",
             description: tr(
                 locale,
@@ -130,6 +139,33 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
                 locale,
                 "Compact conversation context window usage",
                 "压缩当前对话上下文窗口占用",
+            ),
+            shortcut: None,
+        },
+        SlashCommandDef {
+            command: "/schedule",
+            description: tr(
+                locale,
+                "Manage or add scheduled prompts (in / every / cron)",
+                "管理或创建定时计划（一次性 / 间隔 / Cron）",
+            ),
+            shortcut: None,
+        },
+        SlashCommandDef {
+            command: "/task",
+            description: tr(
+                locale,
+                "Add or update a task item in the summary panel",
+                "在摘要面板中新增或更新任务步骤",
+            ),
+            shortcut: None,
+        },
+        SlashCommandDef {
+            command: "/milestone",
+            description: tr(
+                locale,
+                "Add or advance a milestone in the summary panel",
+                "在摘要面板中新增或推进里程碑",
             ),
             shortcut: None,
         },
@@ -169,7 +205,7 @@ pub fn mention_files_for(locale: Locale) -> Vec<(&'static str, &'static str)> {
         ),
         (
             "apps/web/src/components/ChatView.tsx",
-            tr(locale, "Reference T3 Code chat view", "参考 T3 Code 对话视图"),
+            tr(locale, "Reference desktop chat view", "桌面端参考对话视图"),
         ),
         (
             "Cargo.toml",
@@ -182,7 +218,7 @@ pub fn sample_prs() -> Vec<(&'static str, &'static str)> {
     vec![
         ("#142", "feat(worktree): serial merge queue & checkpoint refs"),
         ("#138", "fix(daemon): incremental attach replay cursor"),
-        ("#129", "feat(desktop): gpui-kit T3 Code UI replica"),
+        ("#129", "feat(desktop): native GPUI desktop workspace"),
     ]
 }
 
@@ -371,14 +407,16 @@ fn base_projects() -> Vec<Project> {
             default_branch: "main".into(),
             git_remote: "origin/main".into(),
             collapsed: false,
+            module_overrides: Default::default(),
         },
         Project {
-            id: "proj-t3".into(),
-            name: "t3-control-plane".into(),
-            root_path: "~/workspace/t3-control-plane".into(),
+            id: "proj-control".into(),
+            name: "qioqio-control-plane".into(),
+            root_path: "~/workspace/qioqio-control-plane".into(),
             default_branch: "main".into(),
             git_remote: "origin/main".into(),
             collapsed: false,
+            module_overrides: Default::default(),
         },
         Project {
             id: "proj-acme".into(),
@@ -386,7 +424,8 @@ fn base_projects() -> Vec<Project> {
             root_path: "~/workspace/acme-billing-api".into(),
             default_branch: "develop".into(),
             git_remote: "origin/develop".into(),
-            collapsed: true,
+            collapsed: false,
+            module_overrides: Default::default(),
         },
     ]
 }
@@ -398,12 +437,12 @@ fn base_threads() -> Vec<Thread> {
         Thread {
             id: "th-desktop-ui".into(),
             project_id: "proj-qioqio".into(),
-            title: "Build GPUI desktop crate matching T3 Code UI".into(),
+            title: "Build GPUI desktop workspace".into(),
             pinned: true,
             status: SessionStatus::Completed,
             work_mode: WorkMode::Act,
             workspace_strategy: WorkspaceStrategy::Worktree {
-                branch: "t3code/gpui-desktop".into(),
+                branch: "qioqio/gpui-desktop".into(),
                 path: ".worktrees/gpui-desktop".into(),
             },
             model_id: "claude-sonnet-4-5".into(),
@@ -418,9 +457,13 @@ fn base_threads() -> Vec<Thread> {
             diff_added: 44,
             diff_removed: 9,
             updated_at: "2m".into(),
+            created_at_ms: now_ms - 120 * min_ms,
             last_activity_ms: now_ms - 2 * min_ms,
             pinned_at_ms: now_ms - min_ms,
+            archived: false,
+            archived_at_ms: 0,
             unread: false,
+            module_overrides: Default::default(),
         },
         Thread {
             id: "th-merge-queue".into(),
@@ -430,7 +473,7 @@ fn base_threads() -> Vec<Thread> {
             status: SessionStatus::Idle,
             work_mode: WorkMode::Plan,
             workspace_strategy: WorkspaceStrategy::Worktree {
-                branch: "t3code/worktree-lock".into(),
+                branch: "qioqio/worktree-lock".into(),
                 path: ".worktrees/worktree-lock".into(),
             },
             model_id: "claude-opus-4-5".into(),
@@ -445,9 +488,13 @@ fn base_threads() -> Vec<Thread> {
             diff_added: 12,
             diff_removed: 3,
             updated_at: "18m".into(),
+            created_at_ms: now_ms - 180 * min_ms,
             last_activity_ms: now_ms - 18 * min_ms,
             pinned_at_ms: now_ms - 10 * min_ms,
+            archived: false,
+            archived_at_ms: 0,
             unread: false,
+            module_overrides: Default::default(),
         },
         Thread {
             id: "th-daemon-ws".into(),
@@ -469,9 +516,13 @@ fn base_threads() -> Vec<Thread> {
             diff_added: 27,
             diff_removed: 11,
             updated_at: "now".into(),
+            created_at_ms: now_ms - 45 * min_ms,
             last_activity_ms: now_ms - 500,
             pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
             unread: true,
+            module_overrides: Default::default(),
         },
         Thread {
             id: "th-hitl-guard".into(),
@@ -481,7 +532,7 @@ fn base_threads() -> Vec<Thread> {
             status: SessionStatus::PendingApproval,
             work_mode: WorkMode::Act,
             workspace_strategy: WorkspaceStrategy::Worktree {
-                branch: "t3code/m10-banner".into(),
+                branch: "qioqio/m10-banner".into(),
                 path: ".worktrees/m10-banner".into(),
             },
             model_id: "gemini-3-1-pro".into(),
@@ -496,19 +547,23 @@ fn base_threads() -> Vec<Thread> {
             diff_added: 6,
             diff_removed: 2,
             updated_at: "5m".into(),
+            created_at_ms: now_ms - 10 * min_ms,
             last_activity_ms: now_ms - 5 * min_ms,
             pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
             unread: true,
+            module_overrides: Default::default(),
         },
         Thread {
-            id: "th-t3-diff".into(),
-            project_id: "proj-t3".into(),
+            id: "th-ctrl-diff".into(),
+            project_id: "proj-control".into(),
             title: "Virtualized split diff viewport with Tree-sitter".into(),
             pinned: false,
             status: SessionStatus::Completed,
             work_mode: WorkMode::Auto,
             workspace_strategy: WorkspaceStrategy::Worktree {
-                branch: "t3code/split-diff".into(),
+                branch: "qioqio/split-diff".into(),
                 path: ".worktrees/split-diff".into(),
             },
             model_id: "glm-5.3".into(),
@@ -523,13 +578,17 @@ fn base_threads() -> Vec<Thread> {
             diff_added: 185,
             diff_removed: 64,
             updated_at: "1h".into(),
+            created_at_ms: now_ms - 200 * min_ms,
             last_activity_ms: now_ms - 60 * min_ms,
             pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
             unread: false,
+            module_overrides: Default::default(),
         },
         Thread {
-            id: "th-t3-term".into(),
-            project_id: "proj-t3".into(),
+            id: "th-ctrl-term".into(),
+            project_id: "proj-control".into(),
             title: "Alacritty VT100 truecolor grid renderer".into(),
             pinned: false,
             status: SessionStatus::WaitingUserInput,
@@ -547,9 +606,13 @@ fn base_threads() -> Vec<Thread> {
             diff_added: 0,
             diff_removed: 0,
             updated_at: "3h".into(),
+            created_at_ms: now_ms - 90 * min_ms,
             last_activity_ms: now_ms - 180 * min_ms,
             pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
             unread: false,
+            module_overrides: Default::default(),
         },
         Thread {
             id: "th-acme-stripe".into(),
@@ -559,7 +622,7 @@ fn base_threads() -> Vec<Thread> {
             status: SessionStatus::Error,
             work_mode: WorkMode::Act,
             workspace_strategy: WorkspaceStrategy::Worktree {
-                branch: "t3code/webhook-retry".into(),
+                branch: "qioqio/webhook-retry".into(),
                 path: ".worktrees/webhook-retry".into(),
             },
             model_id: "gpt-5.3-codex".into(),
@@ -574,9 +637,13 @@ fn base_threads() -> Vec<Thread> {
             diff_added: 19,
             diff_removed: 7,
             updated_at: "Yesterday".into(),
+            created_at_ms: now_ms - 25 * 60 * min_ms,
             last_activity_ms: now_ms - 24 * 60 * min_ms,
             pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
             unread: false,
+            module_overrides: Default::default(),
         },
     ]
 }
@@ -666,8 +733,9 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
                     delegated_agent: None,
                 },
             ],
-            work_log_collapsed: false,
+            work_log_collapsed: true,
             markdown: "### Summary of Changes\n\nI updated **`HarnessEngine::dispatch_turn`** to record a durable checkpoint reference before executing each turn and scoped the diff viewport accordingly.\n\n| Component | Change | Status |\n| --- | --- | --- |\n| `crates/core/src/engine.rs` | Resolve per-model token budget & emit pre-turn checkpoint | Verified |\n| `DiffPanel.tsx` | Support `Checkpoint #N` scope selector | Ready |\n| `software-dev.toml` | Enable `auto_checkpoint = true` by default | Added |\n\n```rust\npub async fn dispatch_turn(&mut self, turn: TurnInput) -> Result<TurnReceipt> {\n    let budget = self.resolve_context_budget(&turn.model_id);\n    self.emit_checkpoint_if_dirty(&turn.thread_id).await?;\n    let envelope = EventEnvelope::turn_started(turn.id, budget);\n    self.event_log.append_durable(envelope).await?;\n    self.run_agent_loop(turn).await\n}\n```\n\n> Use the **Diff Panel (`Ctrl+D`)** on the right or click **Inspect Diff** on the checkpoint divider below to review every hunk.".into(),
+            segments: Vec::new(),
             is_streaming: false,
             duration_ms: 8_420,
             tokens_in: 12_480,
@@ -678,7 +746,7 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
         TimelineItem::CheckpointMarker {
             id: "cp-1".into(),
             turn_index: 2,
-            git_ref: "refs/t3/checkpoints/turn-2".into(),
+            git_ref: "refs/qioqio/checkpoints/turn-2".into(),
             files_changed: 3,
             added: 44,
             removed: 9,
@@ -756,6 +824,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 }],
                 work_log_collapsed: false,
                 markdown: "### Zero-Block Terminal Pipeline\n\nThe terminal drawer isolates VT100 parsing from GPU rendering in three steps:\n\n1. Incoming byte chunks pass through `alacritty_terminal::vte::ansi::Processor`.\n2. The `Term` grid updates cell runes, flags, and SGR colors in place.\n3. GPUI paints a lightweight row snapshot...".into(),
+                segments: Vec::new(),
                 is_streaming: true,
                 duration_ms: 2_300,
                 tokens_in: 14_200,
@@ -769,6 +838,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                     id: "q-1".into(),
                     text: "After that, add a `neofetch` command to the mock terminal shell.".into(),
                     created_at: "09:32".into(),
+                    chips: Vec::new(),
                 }],
             );
         }
@@ -849,6 +919,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 ],
                 work_log_collapsed: false,
                 markdown: "Running parallel verification sweep across `sandbox` and `daemon`...".into(),
+                segments: Vec::new(),
                 is_streaming: true,
                 duration_ms: 6_840,
                 tokens_in: 18_300,
@@ -930,11 +1001,11 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
             items.push(TimelineItem::ProposedPlanCard {
                 id: "plan-1".into(),
                 title: "Implementation Plan: Multi-Agent Worktree Orchestration".into(),
-                markdown: "### Proposed Architecture\n\n- Isolate each spawned coding thread inside `.worktrees/<thread-id>`.\n- Record automatic checkpoints (`refs/t3/checkpoints/turn-N`) at turn boundaries.\n- Surface unified & split Tree-sitter diffs before merging via `WorktreeMergeQueue`.".into(),
+                markdown: "### Proposed Architecture\n\n- Isolate each spawned coding thread inside `.worktrees/<thread-id>`.\n- Record automatic checkpoints (`refs/qioqio/checkpoints/turn-N`) at turn boundaries.\n- Surface unified & split Tree-sitter diffs before merging via `WorktreeMergeQueue`.".into(),
                 steps: vec![
                     PlanStep {
                         id: "ps-1".into(),
-                        title: "Provision Git worktree & branch naming (`t3code/<slug>`)".into(),
+                        title: "Provision Git worktree & branch naming (`qioqio/<slug>`)".into(),
                         completed: true,
                     },
                     PlanStep {
@@ -962,7 +1033,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
             items.push(TimelineItem::CheckpointMarker {
                 id: "cp-2".into(),
                 turn_index: 3,
-                git_ref: "refs/t3/checkpoints/turn-3".into(),
+                git_ref: "refs/qioqio/checkpoints/turn-3".into(),
                 files_changed: 2,
                 added: 26,
                 removed: 4,

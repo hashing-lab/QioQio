@@ -1,14 +1,25 @@
 use super::*;
+use crate::infra::env_check::is_forbidden_abuse_provider_id;
 
-pub(super) fn ready_native_provider_ids(store: &crate::state::DesktopStore) -> std::collections::HashSet<&str> {
+pub(super) fn ready_native_provider_ids(
+    store: &crate::state::DesktopStore,
+) -> std::collections::HashSet<&str> {
     let mut ids = std::collections::HashSet::new();
     for prov in &store.live_providers {
-        if prov.enabled && (prov.key_stored || prov.is_local()) {
+        if prov.enabled
+            && (prov.key_stored || prov.is_local())
+            && !is_forbidden_abuse_provider_id(&prov.id)
+            && !is_forbidden_abuse_provider_id(&prov.name)
+        {
             ids.insert(prov.id.as_str());
         }
     }
     for sub in &store.live_subscriptions {
-        if sub.enabled && sub.token_stored {
+        if sub.enabled
+            && sub.token_stored
+            && !is_forbidden_abuse_provider_id(&sub.id)
+            && !is_forbidden_abuse_provider_id(&sub.adapter_id)
+        {
             ids.insert(sub.id.as_str());
             ids.insert(sub.adapter_id.as_str());
         }
@@ -16,41 +27,230 @@ pub(super) fn ready_native_provider_ids(store: &crate::state::DesktopStore) -> s
     ids
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerModelOrigin {
+    /// Natively advertised by an ACP adapter's live `session/new` `configOptions`.
+    LiveAcp(AgentBackend),
+    /// Model catalog entry backed by a ready `qioqiod` provider/subscription.
+    GatewayCatalog,
+    /// Model backed by an active `qioqiod` OAuth subscription.
+    GatewaySubscription,
+    /// Model discovered/configured on a ready `qioqiod` API-key or local provider.
+    GatewayProvider,
+    /// Built-in static mock model (Developer Mode only).
+    StaticMock,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickerModelRow {
     pub id: String,
     pub label: String,
+    /// Searchable metadata index (not rendered as a noisy second line).
     pub subtitle: String,
+    /// Concise 1-token source tag (e.g. `Codex`, `ZCode`, `Claude`, `Local`).
+    pub source_tag: Option<String>,
+    /// Rich multi-field technical detail shown strictly on hover tooltip.
+    pub tooltip_detail: String,
     pub provider_key: &'static str,
     pub brand: BrandIcon,
+    pub origin: PickerModelOrigin,
     pub is_live_acp: bool,
     pub is_mock: bool,
+    /// When `Some(agent)`, this model can only run under that external ACP agent and is
+    /// disabled under the currently selected agent (`QioQio` / Native) with a switch-agent hint.
+    pub requires_agent_switch: Option<AgentBackend>,
 }
 
-pub(super) fn format_clean_model_subtitle(
-    source: &str,
+impl PickerModelRow {
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.requires_agent_switch.is_some()
+    }
+}
+
+/// Produces a crisp model display label by stripping verbose internal account prefixes
+/// such as ZCode's `account:bigmodel-individual-coding-plan\GLM-5.3-Flash` -> `GLM-5.3-Flash`.
+#[must_use]
+pub fn clean_model_display_label(raw_label: &str, raw_id: &str) -> String {
+    let base = if raw_label.trim().is_empty() {
+        raw_id.trim()
+    } else {
+        raw_label.trim()
+    };
+    if let Some((_, tail)) = base.rsplit_once('\\')
+        && !tail.trim().is_empty()
+    {
+        return tail.trim().to_owned();
+    }
+    base.to_owned()
+}
+
+/// Returns the real upstream API provider/channel tag for a Gateway provider (`OpenRouter`,
+/// `BigModel`, `DeepSeek`, `OpenCode`, `Anthropic`, `Local`, etc.).
+///
+/// Crucially, credentials imported from external tools (`zcode-openrouter`, `"OpenRouter (ZCode)"`,
+/// `claude-code-settings` pointing at `open.bigmodel.cn`) are labeled by their actual upstream API
+/// host/service — NEVER `"ZCode"` — so users never mistake QioQio Gateway API models for ZCode ACP.
+pub(super) fn short_provider_tag(
+    prov: &crate::infra::http_client::GatewayProviderSummary,
+) -> String {
+    let url_low = prov.base_url.trim().to_ascii_lowercase();
+    let id_low = prov.id.trim().to_ascii_lowercase();
+    let name_raw = prov.display_name().trim();
+    let name_low = name_raw.to_ascii_lowercase();
+
+    if url_low.contains("openrouter.ai") || id_low.contains("openrouter") || name_low.contains("openrouter") {
+        return "OpenRouter".to_owned();
+    }
+    if url_low.contains("open.bigmodel.cn") || id_low.contains("bigmodel") || id_low.contains("zhipu") {
+        return "BigModel".to_owned();
+    }
+    if url_low.contains("opencode.ai") || id_low.contains("opencode") || name_low.contains("opencode") {
+        return "OpenCode".to_owned();
+    }
+    if url_low.contains("deepseek.com") || id_low.contains("deepseek") || name_low.contains("deepseek") {
+        return "DeepSeek".to_owned();
+    }
+    if url_low.contains("api.anthropic.com") {
+        return "Anthropic".to_owned();
+    }
+    if url_low.contains("api.openai.com") {
+        return "OpenAI".to_owned();
+    }
+    if url_low.contains("generativelanguage.googleapis.com") || id_low.contains("gemini") || id_low.contains("google") {
+        return "Gemini".to_owned();
+    }
+    if url_low.contains("moonshot.cn") || id_low.contains("moonshot") || id_low.contains("kimi") {
+        return "Kimi".to_owned();
+    }
+    if url_low.contains("minimax") || id_low.contains("minimax") {
+        return "MiniMax".to_owned();
+    }
+    if url_low.contains("volces.com") || id_low.contains("volc") || id_low.contains("ark") {
+        return "Volcengine".to_owned();
+    }
+    if prov.is_local()
+        || url_low.contains("127.0.0.1")
+        || url_low.contains("localhost")
+        || id_low.contains("ollama")
+        || id_low.contains("lmstudio")
+        || id_low.contains("llama")
+    {
+        return "Local".to_owned();
+    }
+    if id_low.contains("anthropic") || id_low.contains("claude") {
+        return "Anthropic".to_owned();
+    }
+    if id_low.contains("openai") || id_low.contains("codex") {
+        return "OpenAI".to_owned();
+    }
+    // Strip import-origin parentheticals like "(ZCode)" / "(settings.json)" / "(API Key)"
+    // so imported relays display their real upstream name without implying ACP execution.
+    let stripped = name_raw
+        .split('(')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name_raw);
+    stripped.chars().take(14).collect()
+}
+
+/// Returns `true` when `source_tag` already matches the selected vendor rail icon (redundant to
+/// repeat on every row); returns `false` for relay/aggregator channels like `OpenRouter` under
+/// `zhipu` so the user always sees which API provider actually serves the model.
+pub(super) fn source_tag_matches_vendor(vendor_key: &str, tag: &str) -> bool {
+    let t = tag.trim().to_ascii_lowercase();
+    match vendor_key {
+        "claude" => matches!(t.as_str(), "anthropic" | "claude"),
+        "openai" => matches!(t.as_str(), "openai" | "codex"),
+        "zhipu" => matches!(t.as_str(), "bigmodel" | "zhipu"),
+        "deepseek" => t == "deepseek",
+        "gemini" => matches!(t.as_str(), "gemini" | "google"),
+        "openrouter" => t == "openrouter",
+        "moonshot" => matches!(t.as_str(), "kimi" | "moonshot"),
+        "minimax" => t == "minimax",
+        "local" => matches!(t.as_str(), "local" | "ollama" | "lm studio"),
+        _ => false,
+    }
+}
+
+fn short_subscription_tag(sub: &qioqio_contract::api::SubscriptionAccount) -> String {
+    match sub.adapter_id.as_str() {
+        "openai_chatgpt" | "openai_siwc" => "Codex".to_owned(),
+        "claude_oauth" => "Claude".to_owned(),
+        "copilot" => "Copilot".to_owned(),
+        _ => sub
+            .label
+            .split(['/', '('])
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("OAuth")
+            .chars()
+            .take(12)
+            .collect(),
+    }
+}
+
+fn format_tooltip_detail(
+    label: &str,
     raw_id: &str,
-    display_label: &str,
+    source: &str,
     context: Option<&str>,
+    route_note: &str,
     extra: Option<&str>,
 ) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let s = source.trim();
-    if !s.is_empty() {
-        parts.push(s.to_owned());
-    }
+    let mut lines = Vec::new();
     let id_t = raw_id.trim();
-    let lbl_t = display_label.trim();
+    let lbl_t = label.trim();
     if !id_t.is_empty() && !id_t.eq_ignore_ascii_case(lbl_t) {
-        parts.push(id_t.to_owned());
+        lines.push(format!("{lbl_t} ({id_t})"));
+    } else if !lbl_t.is_empty() {
+        lines.push(lbl_t.to_owned());
+    }
+    let mut meta = Vec::new();
+    if !source.trim().is_empty() {
+        meta.push(source.trim().to_owned());
     }
     if let Some(ctx) = context.map(str::trim).filter(|v| !v.is_empty()) {
-        parts.push(ctx.to_owned());
+        meta.push(ctx.to_owned());
+    }
+    if !route_note.trim().is_empty() {
+        meta.push(route_note.trim().to_owned());
+    }
+    if !meta.is_empty() {
+        lines.push(meta.join(" · "));
     }
     if let Some(ex) = extra.map(str::trim).filter(|v| !v.is_empty()) {
-        parts.push(ex.to_owned());
+        lines.push(ex.to_owned());
     }
-    parts.join(" · ")
+    lines.join("\n")
+}
+
+/// Canonical left-rail filter key for a live or external ACP agent (`"acp:zcode"`, `"acp:claude"`, etc.).
+#[must_use]
+pub fn acp_rail_key(backend: AgentBackend) -> &'static str {
+    match backend {
+        AgentBackend::AcpZcode => "acp:zcode",
+        AgentBackend::AcpClaudeCode => "acp:claude",
+        AgentBackend::AcpCodex => "acp:codex",
+        AgentBackend::AcpPi => "acp:pi",
+        AgentBackend::AcpAntigravity => "acp:antigravity",
+        AgentBackend::Native => "native",
+    }
+}
+
+/// Parses an `"acp:*"` left-rail filter key back into its `AgentBackend`.
+#[must_use]
+pub fn parse_acp_rail_key(key: &str) -> Option<AgentBackend> {
+    match key {
+        "acp:zcode" => Some(AgentBackend::AcpZcode),
+        "acp:claude" => Some(AgentBackend::AcpClaudeCode),
+        "acp:codex" => Some(AgentBackend::AcpCodex),
+        "acp:pi" => Some(AgentBackend::AcpPi),
+        "acp:antigravity" => Some(AgentBackend::AcpAntigravity),
+        _ => None,
+    }
 }
 
 pub(super) fn provider_filter_key(brand: BrandIcon) -> &'static str {
@@ -61,13 +261,115 @@ pub(super) fn provider_filter_key(brand: BrandIcon) -> &'static str {
         BrandIcon::DeepSeek => "deepseek",
         BrandIcon::Gemini | BrandIcon::Antigravity => "gemini",
         BrandIcon::OpenRouter => "openrouter",
+        BrandIcon::Moonshot | BrandIcon::Kimi => "moonshot",
+        BrandIcon::MiniMax => "minimax",
+        BrandIcon::Ollama | BrandIcon::LmStudio => "local",
         _ => "other",
     }
 }
 
-/// Computes the ordered list of model picker rows (filtered by active Agent Runtime,
-/// provider/favorites rail selection, and search query) shared by UI rendering and keyboard nav.
-pub fn assemble_model_picker_catalog(store_snap: &crate::state::DesktopStore) -> Vec<PickerModelRow> {
+fn push_acp_choices_for_backend(
+    store_snap: &crate::state::DesktopStore,
+    owner_backend: AgentBackend,
+    is_direct_active_acp: bool,
+    locale: Locale,
+    seen: &mut std::collections::HashSet<String>,
+    rows: &mut Vec<PickerModelRow>,
+) {
+    for choice in store_snap.dynamic_acp_models_for_backend(owner_backend) {
+        if owner_backend != AgentBackend::AcpAntigravity
+            && is_forbidden_abuse_provider_id(&choice.value)
+        {
+            continue;
+        }
+        if !seen.insert(choice.value.clone()) {
+            continue;
+        }
+        let hint = choice.group.as_deref().unwrap_or(&choice.value);
+        let inferred_brand = BrandIcon::for_provider_or_model(&format!(
+            "{} {} {}",
+            choice.label, choice.value, hint
+        ));
+        let brand = if inferred_brand == BrandIcon::QioQio {
+            BrandIcon::for_agent_backend(owner_backend)
+        } else {
+            inferred_brand
+        };
+        let label = clean_model_display_label(&choice.label, &choice.value);
+        let src_name = choice
+            .group
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} ACP", owner_backend.short_label()));
+        let route_note = if locale == Locale::ZhCn {
+            format!("经由 {} ACP", owner_backend.short_label())
+        } else {
+            format!("Via {} ACP", owner_backend.short_label())
+        };
+        let requires_agent_switch = (!is_direct_active_acp).then_some(owner_backend);
+        let base_tooltip = format_tooltip_detail(
+            &label,
+            &choice.value,
+            &src_name,
+            None,
+            &route_note,
+            choice.description.as_deref(),
+        );
+        let tooltip_detail = if let Some(target_agent) = requires_agent_switch {
+            let switch_hint = if locale == Locale::ZhCn {
+                format!(
+                    "需切换到 {} Agent 才能使用此模型",
+                    target_agent.short_label()
+                )
+            } else {
+                format!(
+                    "Switch to {} agent to use this model",
+                    target_agent.short_label()
+                )
+            };
+            format!("{switch_hint}\n{base_tooltip}")
+        } else {
+            base_tooltip
+        };
+        let subtitle = format!(
+            "{src_name} {} {}",
+            choice.value,
+            choice.description.as_deref().unwrap_or("")
+        );
+        rows.push(PickerModelRow {
+            id: choice.value.clone(),
+            label,
+            subtitle,
+            source_tag: Some(owner_backend.short_label().to_owned()),
+            tooltip_detail,
+            // ACP-backed models belong to their owning ACP agent rail key (`acp:*`),
+            // never polluting upper vendor buckets (e.g. ZCode's qwen/doubao under Zhipu).
+            provider_key: acp_rail_key(owner_backend),
+            brand,
+            origin: PickerModelOrigin::LiveAcp(owner_backend),
+            is_live_acp: is_direct_active_acp,
+            is_mock: false,
+            requires_agent_switch,
+        });
+    }
+}
+
+/// Computes the ordered unified list of model picker rows.
+///
+/// - **Antigravity (`AcpAntigravity`)**: strictly isolated to its own official `agy acp` models
+///   (hard anti-abuse redline — never reverse-proxied or mixed into the cross-agent pool).
+/// - **All other agents (`Native`/QioQio, `Claude Code`, `Codex`, `ZCode`, `Pi`)**:
+///   1. Active ACP backend's own live ACP models (direct native path),
+///   2. Unified `qioqiod` Gateway pool (all ready catalog models, OAuth subscriptions, and
+///      configured/scanned providers incl. ZCode — routed via loopback `qioqiod` `/v1` proxy),
+///   3. For `Native` (`QioQio`): also surfaces probed non-Antigravity ACP-only account models
+///      (such as ZCode's `account:bigmodel-individual-coding-plan\...`) delegated cleanly via
+///      official ACP,
+///   4. Static mock catalog strictly when `is_dev_mode && !is_acp`.
+pub fn assemble_model_picker_catalog(
+    store_snap: &crate::state::DesktopStore,
+) -> Vec<PickerModelRow> {
     let locale = store_snap.active_locale();
     let live_backend = store_snap.active_agent_backend;
     let is_acp = live_backend != AgentBackend::Native;
@@ -75,53 +377,54 @@ pub fn assemble_model_picker_catalog(store_snap: &crate::state::DesktopStore) ->
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
 
-    if is_acp {
-        for choice in store_snap.dynamic_acp_models_for_active_backend() {
-            if seen.insert(choice.value.clone()) {
-                let hint = choice.group.as_deref().unwrap_or(&choice.value);
-                let inferred_brand = BrandIcon::for_provider_or_model(&format!(
-                    "{} {} {}",
-                    choice.label, choice.value, hint
-                ));
-                let brand = if inferred_brand == BrandIcon::QioQio {
-                    BrandIcon::for_agent_backend(live_backend)
-                } else {
-                    inferred_brand
-                };
-                let src = choice
-                    .group
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{} ACP", live_backend.short_label()));
-                let subtitle = format_clean_model_subtitle(
-                    &src,
-                    &choice.value,
-                    &choice.label,
-                    None,
-                    choice.description.as_deref(),
-                );
-                rows.push(PickerModelRow {
-                    id: choice.value.clone(),
-                    label: choice.label.clone(),
-                    subtitle,
-                    provider_key: provider_filter_key(brand),
-                    brand,
-                    is_live_acp: true,
-                    is_mock: false,
-                });
-            }
-        }
+    // Hard redline: Antigravity stays strictly on official `agy acp` only.
+    if live_backend == AgentBackend::AcpAntigravity {
+        push_acp_choices_for_backend(
+            store_snap,
+            AgentBackend::AcpAntigravity,
+            true,
+            locale,
+            &mut seen,
+            &mut rows,
+        );
         return rows;
     }
 
+    // 1. Active ACP backend's own live ACP models first (native direct path)
+    if is_acp {
+        push_acp_choices_for_backend(
+            store_snap,
+            live_backend,
+            true,
+            locale,
+            &mut seen,
+            &mut rows,
+        );
+    }
+
+    let gw_route_note = if is_acp {
+        if locale == Locale::ZhCn {
+            format!("跨 Agent · 经由 QioQio 网关代理至 {}", live_backend.short_label())
+        } else {
+            format!("Cross-agent · Via QioQio Gateway into {}", live_backend.short_label())
+        }
+    } else if locale == Locale::ZhCn {
+        "经由 QioQio 本地网关".to_owned()
+    } else {
+        "Via QioQio Gateway".to_owned()
+    };
+
+    // 2. Unified `qioqiod` Gateway Pool (catalog + OAuth subscriptions + API-key/local providers)
     let ready_provider_ids = ready_native_provider_ids(store_snap);
     for m in &store_snap.live_model_catalog {
-        if !m.enabled || ready_provider_ids.is_empty() {
+        if !m.enabled || ready_provider_ids.is_empty() || is_forbidden_abuse_provider_id(&m.id) {
             continue;
         }
-        let prov_str = if m.providers.is_empty() {
-            tr(locale, "Gateway", "本地网关").to_owned()
+        let (prov_str, short_tag) = if m.providers.is_empty() {
+            (
+                tr(locale, "Gateway", "本地网关").to_owned(),
+                tr(locale, "Gateway", "网关").to_owned(),
+            )
         } else {
             let ready_provs: Vec<&str> = m
                 .providers
@@ -132,56 +435,84 @@ pub fn assemble_model_picker_catalog(store_snap: &crate::state::DesktopStore) ->
             if ready_provs.is_empty() {
                 continue;
             }
-            ready_provs.join(", ")
+            let mut labels: Vec<String> = Vec::new();
+            for pid in &ready_provs {
+                let lbl = store_snap
+                    .live_providers
+                    .iter()
+                    .find(|p| p.id == *pid)
+                    .map(short_provider_tag)
+                    .or_else(|| {
+                        store_snap
+                            .live_subscriptions
+                            .iter()
+                            .find(|s| s.id == *pid || s.adapter_id == *pid)
+                            .map(short_subscription_tag)
+                    })
+                    .unwrap_or_else(|| (*pid).to_owned());
+                if !labels.contains(&lbl) {
+                    labels.push(lbl);
+                }
+            }
+            let tag = labels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ready_provs[0].to_owned());
+            (labels.join(", "), tag)
         };
         if seen.insert(m.id.clone()) {
             let brand = BrandIcon::for_provider_or_model(&format!("{} {}", m.id, prov_str));
-            let label = if m.label.trim().is_empty() {
-                m.id.clone()
-            } else {
-                m.label.clone()
-            };
-            let subtitle = format_clean_model_subtitle(
-                &prov_str,
-                &m.id,
-                &label,
-                Some(m.context.as_str()),
-                None,
-            );
+            let label = clean_model_display_label(&m.label, &m.id);
+            let ctx = (!m.context.trim().is_empty()).then_some(m.context.as_str());
+            let tooltip_detail =
+                format_tooltip_detail(&label, &m.id, &prov_str, ctx, &gw_route_note, None);
+            let subtitle = format!("{prov_str} {} {}", m.id, m.context);
             rows.push(PickerModelRow {
                 id: m.id.clone(),
                 label,
                 subtitle,
+                source_tag: Some(short_tag),
+                tooltip_detail,
                 provider_key: provider_filter_key(brand),
                 brand,
+                origin: PickerModelOrigin::GatewayCatalog,
                 is_live_acp: false,
                 is_mock: false,
+                requires_agent_switch: None,
             });
         }
     }
 
     for sub in &store_snap.live_subscriptions {
-        if !sub.enabled || !sub.token_stored {
+        if !sub.enabled
+            || !sub.token_stored
+            || is_forbidden_abuse_provider_id(&sub.id)
+            || is_forbidden_abuse_provider_id(&sub.adapter_id)
+        {
             continue;
         }
-        let acct = sub
+        let short_tag = short_subscription_tag(sub);
+        // Only show human-readable email identity (with `@`) in hover tooltip; omit raw UUID hashes.
+        let email_hint = sub
             .account_identity
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let plan = sub
+            .filter(|s| s.contains('@'));
+        let mut src_parts = vec![sub.label.trim().to_owned()];
+        if let Some(plan) = sub
             .plan_type
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let mut src_parts = vec![sub.label.trim().to_owned()];
-        if let Some(p) = plan
-            && !sub.label.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            && !sub
+                .label
+                .to_ascii_lowercase()
+                .contains(&plan.to_ascii_lowercase())
         {
-            src_parts.push(p.to_owned());
+            src_parts.push(plan.to_owned());
         }
-        if let Some(a) = acct {
-            src_parts.push(a.to_owned());
+        if let Some(email) = email_hint {
+            src_parts.push(email.to_owned());
         }
         let source_desc = src_parts.join(" · ");
 
@@ -192,55 +523,106 @@ pub fn assemble_model_picker_catalog(store_snap: &crate::state::DesktopStore) ->
                 .map(|m| m.id.clone()),
         );
         for mid in sub_models {
+            if is_forbidden_abuse_provider_id(&mid) {
+                continue;
+            }
             if seen.insert(mid.clone()) {
                 let brand = BrandIcon::for_provider_or_model(&format!("{mid} {}", sub.adapter_id));
-                let subtitle = format_clean_model_subtitle(&source_desc, &mid, &mid, None, None);
+                let label = clean_model_display_label(&mid, &mid);
+                let tooltip_detail = format_tooltip_detail(
+                    &label,
+                    &mid,
+                    &source_desc,
+                    None,
+                    &gw_route_note,
+                    None,
+                );
+                let subtitle = format!("{short_tag} {source_desc} {mid}");
                 rows.push(PickerModelRow {
-                    id: mid.clone(),
-                    label: mid,
+                    id: mid,
+                    label,
                     subtitle,
+                    source_tag: Some(short_tag.clone()),
+                    tooltip_detail,
                     provider_key: provider_filter_key(brand),
                     brand,
+                    origin: PickerModelOrigin::GatewaySubscription,
                     is_live_acp: false,
                     is_mock: false,
+                    requires_agent_switch: None,
                 });
             }
         }
     }
 
     for prov in &store_snap.live_providers {
-        if !prov.enabled || (!prov.key_stored && !prov.is_local()) {
+        if !prov.enabled
+            || (!prov.key_stored && !prov.is_local())
+            || is_forbidden_abuse_provider_id(&prov.id)
+            || is_forbidden_abuse_provider_id(&prov.name)
+        {
             continue;
         }
+        let short_tag = short_provider_tag(prov);
         if let Some(ref discovered) = prov.discovered_models {
             for mid in discovered {
+                if is_forbidden_abuse_provider_id(mid) {
+                    continue;
+                }
                 if seen.insert(mid.clone()) {
                     let brand = BrandIcon::for_provider_or_model(&format!(
-                        "{mid} {} {}",
-                        prov.id, prov.name
+                        "{mid} {short_tag} {}",
+                        prov.base_url
                     ));
-                    let subtitle = format_clean_model_subtitle(
-                        prov.display_name(),
+                    let label = clean_model_display_label(mid, mid);
+                    let tooltip_detail = format_tooltip_detail(
+                        &label,
                         mid,
-                        mid,
+                        &short_tag,
                         None,
+                        &gw_route_note,
                         None,
                     );
+                    let subtitle = format!("{short_tag} {mid}");
                     rows.push(PickerModelRow {
                         id: mid.clone(),
-                        label: mid.clone(),
+                        label,
                         subtitle,
+                        source_tag: Some(short_tag.clone()),
+                        tooltip_detail,
                         provider_key: provider_filter_key(brand),
                         brand,
+                        origin: PickerModelOrigin::GatewayProvider,
                         is_live_acp: false,
                         is_mock: false,
+                        requires_agent_switch: None,
                     });
                 }
             }
         }
     }
 
-    if is_dev_mode {
+    // 3. In Native (QioQio) mode, still list probed non-Antigravity ACP-only models
+    //    (e.g. ZCode's `account:bigmodel-individual-coding-plan\GLM-5.3-Flash`) in a disabled
+    //    state with a hover tooltip prompting the user to switch to the owning ACP agent.
+    if !is_acp {
+        for owner in [
+            AgentBackend::AcpZcode,
+            AgentBackend::AcpClaudeCode,
+            AgentBackend::AcpCodex,
+            AgentBackend::AcpPi,
+        ] {
+            push_acp_choices_for_backend(store_snap, owner, false, locale, &mut seen, &mut rows);
+        }
+    }
+
+    // 4. Static mock catalog strictly for Developer Mode in Native mode
+    if is_dev_mode && !is_acp {
+        let mock_route = if locale == Locale::ZhCn {
+            "内置静态 Mock（仅开发者模式）"
+        } else {
+            "Built-in static mock (Developer Mode only)"
+        };
         for m in catalog_models() {
             if seen.insert(m.id.clone()) {
                 let brand = BrandIcon::for_provider_or_model(&format!("{} {}", m.id, m.provider));
@@ -249,21 +631,27 @@ pub fn assemble_model_picker_catalog(store_snap: &crate::state::DesktopStore) ->
                 } else {
                     format!("{}k", m.context_limit / 1_000)
                 };
-                let subtitle = format_clean_model_subtitle(
-                    &m.provider,
-                    &m.id,
+                let tooltip_detail = format_tooltip_detail(
                     &m.display_name,
+                    &m.id,
+                    &m.provider,
                     Some(&ctx_label),
+                    mock_route,
                     None,
                 );
+                let subtitle = format!("{} {} {ctx_label}", m.provider, m.id);
                 rows.push(PickerModelRow {
                     id: m.id.clone(),
                     label: m.display_name,
                     subtitle,
+                    source_tag: None,
+                    tooltip_detail,
                     provider_key: provider_filter_key(brand),
                     brand,
+                    origin: PickerModelOrigin::StaticMock,
                     is_live_acp: false,
                     is_mock: true,
+                    requires_agent_switch: None,
                 });
             }
         }
@@ -272,20 +660,50 @@ pub fn assemble_model_picker_catalog(store_snap: &crate::state::DesktopStore) ->
     rows
 }
 
+/// Resolves the effective left-rail selection key against the current catalog so stale
+/// selections automatically fall back to `None` (`All`).
 #[must_use]
-pub fn filtered_model_picker_rows(store_snap: &crate::state::DesktopStore) -> Vec<PickerModelRow> {
-    let rows = assemble_model_picker_catalog(store_snap);
+pub(super) fn resolve_effective_rail_key<'a>(
+    selected: Option<&'a str>,
+    rows: &[PickerModelRow],
+) -> Option<&'a str> {
+    let key = selected?;
+    if key == FAVORITES_PROVIDER_KEY {
+        return Some(key);
+    }
+    if rows.iter().any(|r| r.provider_key == key) {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// Applies Option 3 left-rail filtering + search query:
+/// - `All` (`None`): shows currently usable models (`!r.is_disabled()`) when query is empty so
+///   external ACP-only models never spam the default list; when searching, matching external ACP
+///   models also appear below usable matches (disabled with hover switch guidance).
+/// - `Favorites`: favorited usable models.
+/// - Upper vendor key (`claude`, `openai`, `zhipu`, ...): strictly currently usable models for that vendor.
+/// - ACP agent key (`acp:zcode`, `acp:claude`, ...): all models owned by that ACP agent (unlocked
+///   when active, or disabled + switchable banner when viewing another external agent under QioQio).
+#[must_use]
+pub(super) fn filter_model_picker_rows_with_catalog(
+    store_snap: &crate::state::DesktopStore,
+    rows: Vec<PickerModelRow>,
+) -> Vec<PickerModelRow> {
     let query = store_snap.model_picker_query.trim().to_ascii_lowercase();
-    let selected_provider = store_snap.model_picker_provider.as_deref();
-    let available_provider_keys: std::collections::HashSet<&'static str> =
-        rows.iter().map(|r| r.provider_key).collect();
+    let effective_rail =
+        resolve_effective_rail_key(store_snap.model_picker_provider.as_deref(), &rows);
 
     rows.into_iter()
         .filter(|r| {
-            let prov_ok = match selected_provider {
-                None => true,
-                Some(FAVORITES_PROVIDER_KEY) => store_snap.is_favorite_model(&r.id),
-                Some(p) => !available_provider_keys.contains(p) || r.provider_key == p,
+            let prov_ok = match effective_rail {
+                None => !r.is_disabled() || !query.is_empty(),
+                Some(FAVORITES_PROVIDER_KEY) => {
+                    !r.is_disabled() && store_snap.is_favorite_model(&r.id)
+                }
+                Some(p) if parse_acp_rail_key(p).is_some() => r.provider_key == p,
+                Some(p) => !r.is_disabled() && r.provider_key == p,
             };
             let q_ok = query.is_empty()
                 || r.label.to_ascii_lowercase().contains(&query)
@@ -294,4 +712,83 @@ pub fn filtered_model_picker_rows(store_snap: &crate::state::DesktopStore) -> Ve
             prov_ok && q_ok
         })
         .collect()
+}
+
+#[must_use]
+pub fn filtered_model_picker_rows(store_snap: &crate::state::DesktopStore) -> Vec<PickerModelRow> {
+    let rows = assemble_model_picker_catalog(store_snap);
+    filter_model_picker_rows_with_catalog(store_snap, rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::http_client::GatewayProviderSummary;
+
+    fn sample_provider(id: &str, name: &str, base_url: &str, protocol: &str) -> GatewayProviderSummary {
+        GatewayProviderSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            base_url: base_url.to_owned(),
+            protocol: protocol.to_owned(),
+            key_stored: true,
+            local: Some(false),
+            enabled: true,
+            health: "ok".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: None,
+            auth_type: Some("api_key".to_owned()),
+        }
+    }
+
+    #[test]
+    fn imported_gateway_providers_use_real_upstream_channel_not_zcode() {
+        let openrouter = sample_provider(
+            "zcode-openrouter",
+            "OpenRouter (ZCode)",
+            "https://openrouter.ai/api/v1",
+            "openai-compat",
+        );
+        assert_eq!(short_provider_tag(&openrouter), "OpenRouter");
+
+        let bigmodel_from_cc = sample_provider(
+            "claude-code-settings",
+            "Claude Code (settings.json)",
+            "https://open.bigmodel.cn/api/anthropic",
+            "anthropic",
+        );
+        assert_eq!(short_provider_tag(&bigmodel_from_cc), "BigModel");
+
+        let deepseek = sample_provider(
+            "zcode-deepseek",
+            "DeepSeek (ZCode)",
+            "https://api.deepseek.com/v1",
+            "openai-compat",
+        );
+        assert_eq!(short_provider_tag(&deepseek), "DeepSeek");
+
+        let opencode = sample_provider(
+            "zcode-opencode-go-messages",
+            "OpenCode Go (Anthropic) (ZCode)",
+            "https://opencode.ai/zen/v1",
+            "anthropic",
+        );
+        assert_eq!(short_provider_tag(&opencode), "OpenCode");
+
+        let relay = sample_provider(
+            "zcode-new-provider-4",
+            "openkey.world (ZCode)",
+            "https://gateway.openkey.world",
+            "anthropic",
+        );
+        assert_eq!(short_provider_tag(&relay), "openkey.world");
+
+        // Under Zhipu filter, OpenRouter is a relay channel so its tag must stay visible,
+        // while direct BigModel matches the Zhipu vendor icon.
+        assert!(!source_tag_matches_vendor("zhipu", "OpenRouter"));
+        assert!(source_tag_matches_vendor("zhipu", "BigModel"));
+        assert!(source_tag_matches_vendor("openai", "Codex"));
+    }
 }

@@ -1,0 +1,384 @@
+{
+  "commit": "192dd915401edee82d3df0eeb453f1b8290fb6d8",
+  "platform": "linux (Manjaro 6.12, Wayland/X11 available, offscreen WGPU headless renderer)",
+  "defects": [
+    {
+      "id": "QIOQIO-QA-0001",
+      "title": "命令面板在有搜索文本时 Escape 完全失效（键盘陷阱）",
+      "severity": "P1",
+      "status": "confirmed",
+      "area": "Command Palette / i18n-independent",
+      "language": "both",
+      "theme": "all",
+      "window": "any",
+      "preconditions": [
+        "打开命令面板（sb-project-filter → Add Project）",
+        "在搜索框输入任意文本"
+      ],
+      "reproduction_steps": [
+        "启动 qioqio-desktop（任意主题/语言）",
+        "点击侧边栏项目过滤器 → Add Project 打开命令面板",
+        "输入任意查询文本（例如 zzz）",
+        "按 Escape 一次或多次",
+        "观察面板保持打开；command_palette_open 状态仍为 true"
+      ],
+      "expected": "面板页脚明示 \"Esc Close\"；Escape 应关闭面板（惯例：先清空查询，再按关闭）",
+      "actual": "输入文本后 3 次 Escape 均无反应，面板无法用键盘关闭；仅点击 cmd-pal-back 按钮可关闭",
+      "evidence_test": "qa_audit_navigation::qa_nav_command_palette_lifecycle",
+      "evidence_record": "qa_def_0001_palette_escape_trap_with_text (qa-results.jsonl)",
+      "related_source": [
+        "crates/desktop/src/ui/shell/mod.rs:114 (KeyBinding::new(\"escape\", CloseOverlays, None) — 无 key context)",
+        "crates/desktop/src/ui/shell/mod.rs:1385 (CloseOverlays 处理器)",
+        "gpui-kit-0.11.0 Input 组件在含文本时可能吞掉 Escape（Hypothesis，未验证上游实现）"
+      ],
+      "suspected_cause": "Hypothesis: gpui-kit Input 在有文本时消费 Escape（例如清空/失焦语义）并 stop_propagation，全局 CloseOverlays 动作从未收到按键；空文本时不消费所以正常",
+      "suggested_fix": "为命令面板输入框注册显式 Escape 处理（清空查询或关闭面板），或在 Input 上禁用 Escape 消费；为全局 CloseOverlays 绑定添加覆盖输入上下文的 key context",
+      "reproduction_rate": "3/3 deterministic"
+    },
+    {
+      "id": "QIOQIO-QA-0002",
+      "title": "Agent 运行时选择器弹层无法用 Escape 关闭（对比 Model Picker 可以）",
+      "severity": "P2",
+      "status": "confirmed",
+      "area": "Composer Agent Picker",
+      "language": "both",
+      "theme": "all",
+      "window": "any",
+      "preconditions": [
+        "工作区空线程，Composer 可见"
+      ],
+      "reproduction_steps": [
+        "点击 Composer 工具栏的运行时按钮（cmp-backend-btn）打开 Agent 选择弹层",
+        "按 Escape 最多 3 次",
+        "观察弹层保持打开（pop-backend-Native 仍在元素树中）"
+      ],
+      "expected": "Escape 关闭弹层（与 Model Picker 行为一致，符合任务规范 §5.1 Escape 正确关闭）",
+      "actual": "Escape 完全无效；仅点击弹层外部或再次点击触发按钮可关闭。多层叠加时（面板+Model Picker+Agent Picker 同时开）关闭其它层后 Agent Picker 依旧卡住",
+      "evidence_test": "qa_audit_navigation::qa_nav_escape_closes_all_overlays",
+      "evidence_record": "qa_def_0002_agent_picker_escape_keyboard_trap (qa-results.jsonl)",
+      "related_source": [
+        "crates/desktop/src/ui/composer/pickers.rs:120-131 (cmp-backend popover)",
+        "对比: crates/desktop/src/ui/composer/model_picker.rs (Esc 键处理于 415-463 行)"
+      ],
+      "suspected_cause": "Hypothesis: backend/mode/effort 弹层未实现键盘处理与焦点跟踪（model_picker 有 model_picker_focus_index 与 Esc 处理，backend picker 没有），无焦点时 Escape 无法路由到弹层",
+      "suggested_fix": "为 cmp-backend / cmp-mode / cmp-effort 弹层补齐与 model_picker 相同的 Esc 处理与焦点管理",
+      "reproduction_rate": "3/3 deterministic"
+    },
+    {
+      "id": "QIOQIO-QA-0003",
+      "title": "Settings 子标签行溢出容器与视口，最后一个标签在常见窗口尺寸下鼠标不可达",
+      "severity": "P2",
+      "status": "confirmed",
+      "area": "Settings navigation",
+      "language": "both",
+      "theme": "all",
+      "window": "1024x680 / 1280x720 / 1366x768 / 1440x900（默认）全部受影响；1920x1080 起正常",
+      "preconditions": [
+        "默认或常见笔记本窗口尺寸"
+      ],
+      "reproduction_steps": [
+        "以 1440x900（默认）窗口打开 Settings（侧边栏底部 Settings）",
+        "观察子标签行：Diagnostics & Advanced 的右缘 x≈1564 超出 1440 视口（940px 居中容器被溢出内容撑破）",
+        "点击最后一个标签的中心 → 无反应（点击点在窗口外）",
+        "仅点击其暴露在窗口内的左边缘窄条才可选中"
+      ],
+      "expected": "子标签行完整显示在 940px 容器与视口内（换行、收缩或横向滚动）",
+      "actual": "6 个标签 gap_6 横向排布总宽 ~1182px > 940px 容器 > 1360/1440px 视口；overflow 未处理",
+      "impact_matrix": {
+        "1024x680": "sixth tab right=1486px, overflow 462px",
+        "1280x720": "sixth tab right=1486px, overflow 206px",
+        "1366x768": "sixth tab right=1527px, overflow 161px",
+        "1440x900": "sixth tab right=1564px, overflow 124px",
+        "1920x1080": "PASS (1804px < 1920px)",
+        "2560x1440": "PASS (2124px < 2560px)",
+        "zh-CN 1440x900": "全部 6 个中文标签可见且右缘 ≤1440px（溢出为英文标签长度驱动）"
+      },
+      "evidence_test": "qa_audit_layout::qa_layout_settings_subnav_overflow_matrix + qa_audit_navigation::qa_nav_settings_six_subtabs_render_and_switch",
+      "evidence_record": "qa_def_0003_settings_subnav_overflows_viewport + qa_layout_settings_subnav_fit records",
+      "related_source": [
+        "crates/desktop/src/ui/workspace_views/mod.rs:110-144 (render_page_subtabs: h_flex().gap_6() 不换行)",
+        "crates/desktop/src/ui/workspace_views/settings/mod.rs:45-52 (max_w(px(940)) 容器)"
+      ],
+      "suspected_cause": "h_flex 子标签不换行不收缩；6 个长英文标签总宽超过 max_w 容器；容器无横向裁剪保护",
+      "suggested_fix": "子标签行允许 flex_wrap（或横向 Scrollable），或缩短标签文案（如 Diagnostics）；为 render_page_subtabs 增加 overflow 自适应",
+      "reproduction_rate": "deterministic，已量化 6 个窗口尺寸"
+    },
+    {
+      "id": "QIOQIO-QA-0004",
+      "title": "UI 门禁在 HEAD 处于红色状态：ui_interactions 2 个既有用例失败（折叠线以下元素可见性假设过期）",
+      "severity": "P2",
+      "status": "confirmed",
+      "area": "Test infrastructure / Settings typography",
+      "language": "n/a",
+      "theme": "n/a",
+      "window": "1360x900 测试窗口",
+      "preconditions": [
+        "运行 ./crates/desktop/scripts/run-ui-tests.sh"
+      ],
+      "reproduction_steps": [
+        "git checkout 192dd91",
+        "./crates/desktop/scripts/run-ui-tests.sh",
+        "观察 ui_layout_alignment_and_unified_font_size_presets 与 ui_code_font_reset_tooltip_matches_default_13_5 失败"
+      ],
+      "expected": "UI 门禁脚本全绿（项目纪律要求 UI gate 通过）",
+      "actual": "31 通过 / 2 失败。根因：typography 面板重构（7d007af 加入字体选择器+预览）使 Settings General 页变高，set-font-stepper 与 set-code-theme-btn 落到滚动折叠线以下；测试未滚动即断言 visible/window.click（gpui-kit 的 visible 要求与视口相交）。非产品功能回归（控件仍存在且可用，需滚动到可见）",
+      "evidence_test": "existing tests/ui_interactions.rs::{ui_layout_alignment_and_unified_font_size_presets, ui_code_font_reset_tooltip_matches_default_13_5}",
+      "related_source": [
+        "crates/desktop/src/ui/workspace_views/settings/typography_panel.rs (新增 UI 字体选择器使页面变高)",
+        "gpui-base-0.11.0/src/test_support.rs (visible = opacity>0 ∧ 与视口相交)"
+      ],
+      "suspected_cause": "测试对页面高度的隐式假设（未滚动即要求元素可见）",
+      "suggested_fix": "更新两个测试：先 ui.scroll(cx, \"set-language-row\", -N) 折叠线以下锚点再断言；或以滚动后的 bounds 断言替代可见性断言",
+      "reproduction_rate": "deterministic"
+    },
+    {
+      "id": "QIOQIO-QA-0005",
+      "title": "persistence_regressions 静默拾取过期的 qioqio-harness 二进制导致假失败",
+      "severity": "P3",
+      "status": "confirmed",
+      "area": "Test infrastructure / Testability gap",
+      "language": "n/a",
+      "theme": "n/a",
+      "window": "n/a",
+      "preconditions": [
+        "CARGO_TARGET_DIR 下存在旧的 qioqio-harness 二进制且未显式设置 QIOQIO_HARNESS_BIN"
+      ],
+      "reproduction_steps": [
+        "环境存在 /data/cargo-target/qioqio-harness/debug/qioqio-harness（12月6日构建，落后 HEAD 1.5 天）",
+        "cargo test -p qioqio-desktop --test persistence_regressions",
+        "3 个 real_* 用例全部失败（active_context_tokens_est 停留 0，12s 超时）"
+      ],
+      "expected": "测试发现二进制版本与工作区不一致时拒绝使用或告警",
+      "actual": "find_workspace_harness_bin 静默选择旧二进制并以之运行真实 E2E，产生与当前代码无关的 3/3 假失败；重建后同测试 3/3 通过",
+      "evidence_test": "crates/desktop/tests/persistence_regressions.rs:55-80 (find_workspace_harness_bin)",
+      "related_source": [
+        "crates/desktop/tests/persistence_regressions.rs:55 (CARGO_TARGET_DIR 优先查找，无版本指纹校验)"
+      ],
+      "suspected_cause": "二进制发现逻辑无新鲜度检查",
+      "suggested_fix": "比较二进制 mtime 与工作区最新 commit/构建指纹，过期则打印显眼警告或直接失败提示重建",
+      "reproduction_rate": "deterministic（环境依赖）"
+    },
+    {
+      "id": "QIOQIO-QA-0006",
+      "title": "全局快捷键分发依赖焦点上下文：侧边栏广告的 Ctrl+N 在 composer 聚焦时无效",
+      "severity": "P2",
+      "status": "confirmed",
+      "area": "Keyboard / Composer / Sidebar",
+      "language": "both",
+      "theme": "all",
+      "window": "any",
+      "preconditions": [
+        "composer 文本框持有焦点（应用默认主输入面）"
+      ],
+      "reproduction_steps": [
+        "启动应用，点击 composer 输入框使其聚焦",
+        "按 Ctrl+N（侧边栏 New Thread 按钮明确标注该快捷键）",
+        "观察无新线程创建；点击状态栏后再按 Ctrl+N 则正常创建"
+      ],
+      "expected": "文档化快捷键在任意焦点下触发",
+      "actual": "Ctrl+N 的分发随焦点元素不同而不同（composer 聚焦时被 readline 式 ctrl-n 光标下移语义吞掉；某些其他焦点目标也会丢弃）。跨运行还观察到非确定性（同测试两种上下文结果互换），说明焦点/分发链路脆弱",
+      "evidence_test": "qa_audit_keyboard::qa_kb_ctrl_n_new_thread_shortcut",
+      "evidence_record": "qa_kb_ctrl_n_focus_context_matrix (NOTE, per-context matrix)",
+      "related_source": [
+        "crates/desktop/src/ui/shell/mod.rs:83-112 (global_key_bindings, None key context)",
+        "crates/desktop/src/ui/sidebar/mod.rs:289 (sb-new-thread 显示 Ctrl+N 提示)"
+      ],
+      "suspected_cause": "Hypothesis: gpui-kit Textarea 实现了 emacs/readline 编辑键（ctrl-a/b/n/f…）并 stop_propagation；全局绑定无 key context 无法在输入上下文中竞争",
+      "suggested_fix": "为输入框排除 ctrl-n/ctrl-b（或提供 cmd 级 fallback），或为全局绑定声明更高优先级 key context；同时审计 ctrl-d/j/k/, 的输入框行为",
+      "reproduction_rate": "focus 依赖；跨运行非确定"
+    },
+    {
+      "id": "QIOQIO-QA-0007",
+      "title": "Diff 面板顶部工具栏在窄窗口下 diffstat（+N -M）与视图切换/提交按钮重叠裁切",
+      "severity": "P2",
+      "status": "confirmed",
+      "area": "Diff Panel",
+      "language": "both",
+      "theme": "all（light/night/cream/midnight 截图均在）",
+      "window": "1440x900（默认，+右 Dock）已出现挤压；1024x680 明确重叠",
+      "preconditions": [
+        "打开右侧 Diff 面板",
+        "存在已变更文件"
+      ],
+      "reproduction_steps": [
+        "1440x900 打开 workspace 并打开右 Dock Diff 标签",
+        "观察工具栏：分支、单栏视图/双栏对比分段、+44 -9 统计、提交按钮",
+        "diffstat 被分段控件/提交按钮遮挡（1024x680 最明显：+44 9 中间被裁）"
+      ],
+      "expected": "工具栏元素完整可见、互不重叠（必要时换行或收纳）",
+      "actual": "分段控件与提交按钮之间的 diffstat 文本被硬裁/重叠，三个主题与两个窗口尺寸的截图均复现",
+      "evidence_test": "截图: screenshots/{night,cream,light,midnight}/workspace_chat_*_1440x900_16px.png 与 cream/workspace_chat_cream_zh_1024x680_16px.png",
+      "evidence_record": "VISUAL_AUDIT.md QA-0007 条目",
+      "related_source": [
+        "crates/desktop/src/ui/diff_panel.rs:105-204 (toolbar 分支按钮/分段/diffstat/提交布局)"
+      ],
+      "suspected_cause": "工具栏 flex 行不收缩不换行，右 Dock 最窄 300px 时预算不足",
+      "suggested_fix": "窄宽度下收纳 diffstat 进 tooltip 或允许 toolbar flex_wrap；给分段控件设 min_width 并让 diffstat flex_shrink",
+      "reproduction_rate": "deterministic（截图证据）"
+    },
+    {
+      "id": "QIOQIO-QA-0008",
+      "title": "时间线元信息行（模型 · tokens）窄窗格下硬裁切无省略号",
+      "severity": "P3",
+      "status": "confirmed",
+      "area": "Messages Timeline",
+      "language": "both",
+      "theme": "all",
+      "window": "1024x680（右 Dock 开启）最明显",
+      "preconditions": [
+        "窄聊天窗格中存在完成回合"
+      ],
+      "reproduction_steps": [
+        "1024x680 打开右 Dock",
+        "查看助手回合底部 meta 行",
+        "行尾 token 数在窗格边缘被硬裁（无 …）"
+      ],
+      "expected": "溢出文本以省略号截断或换行",
+      "actual": "`claude-sonnet-4-5 14420 tok` 直接被边缘切断",
+      "evidence_test": "截图 cream/workspace_chat_cream_zh_1024x680_16px.png",
+      "related_source": [
+        "crates/desktop/src/ui/messages_timeline/turns.rs:900-925 (meta 行)"
+      ],
+      "suspected_cause": "meta 行 flex 不收缩，无 min_length/ellipsis 处理",
+      "suggested_fix": "meta 行使用 truncate/ellipsis（palette 已有文本截断工具）",
+      "reproduction_rate": "deterministic（截图证据）"
+    },
+    {
+      "id": "QIOQIO-QA-0009",
+      "title": "Preset 通知卡悬浮层遮挡主内容（demo/开发 UX）",
+      "severity": "P3",
+      "status": "confirmed",
+      "area": "Toast / Preset chip",
+      "language": "both",
+      "theme": "all",
+      "window": "all（1024x680 最明显）",
+      "preconditions": [
+        "通过预设/Dev 面板应用任一 mock 预设"
+      ],
+      "reproduction_steps": [
+        "应用 Multi-File Diff & Checkpoints 预设",
+        "观察顶部悬浮 Preset 卡",
+        "卡片覆盖工具结果表格与正文（1024x680 还盖住助手文本）"
+      ],
+      "expected": "通知类悬浮层不遮挡正文或快速可关闭",
+      "actual": "卡片默认停在内容上方（有复制/关闭按钮），遮盖被测内容；demo 场景影响可用性",
+      "evidence_test": "截图 workspace_chat_*（4 主题）与 1024x680",
+      "related_source": [
+        "crates/desktop/src/ui/shell/mod.rs:1460-1557 (overlay 渲染顺序)"
+      ],
+      "suspected_cause": "悬浮层 z 顺序设计如此；卡内关闭按钮存在但默认停留",
+      "suggested_fix": "自动缩短停留时长或移到不遮挡 Timeline 的角落（Settings 页已是 bottom-right 且不遮主区）",
+      "reproduction_rate": "deterministic（截图证据）"
+    },
+    {
+      "id": "QIOQIO-QA-0010",
+      "title": "Antigravity 反代模板 chip 功能红线守住但缺 a11y disabled 语义（读屏不可感知禁用态）",
+      "severity": "P3",
+      "status": "observation",
+      "area": "Provider Modal / 合规红线",
+      "language": "both",
+      "theme": "all",
+      "window": "any",
+      "preconditions": [
+        "打开 Provider 添加模态"
+      ],
+      "reproduction_steps": [
+        "打开 Provider 模态（资源页 → 添加）",
+        "观察 Antigravity（反代）模板 chip：半透明(0.45)+禁止光标+悬停 tooltip『QioQio 不支持滥用』",
+        "点击 chip → add_provider_template 不变（无 on_click，功能不可选）",
+        "但元素未设置 a11y disabled 标志：快照 disabled()=None，读屏无法感知禁用态"
+      ],
+      "expected": "AGENTS.md 红线：strictly in disabled state（含 a11y 语义）+ hover tooltip + 零启用/绕过入口",
+      "actual": "功能（不可选）与视觉（暗淡/tooltip 精确文案）均满足；无任何启用/绕过入口；仅 a11y 树未暴露 disabled 状态",
+      "evidence_test": "qa_audit_provider_modal::qa_prov_antigravity_reverse_proxy_disabled_redline",
+      "evidence_record": "qa_prov_antigravity_chip_a11y_disabled_absent (NOTE) + qa_prov_antigravity_chip_disabled",
+      "related_source": [
+        "crates/desktop/src/ui/provider_modal.rs:456-476（cursor_not_allowed+opacity+tooltip，无 on_click、无 disabled 交互标志）"
+      ],
+      "suspected_cause": "blocked 分支用样式+tooltip+省略 on_click 实现禁用，未链 .disabled(true) 交互标志",
+      "suggested_fix": "为 blocked 分支补 .disabled(true)（gpui interactivity），使 a11y 树正确暴露禁用态；保持现有视觉与 tooltip",
+      "reproduction_rate": "deterministic"
+    },
+    {
+      "id": "QIOQIO-QA-0011",
+      "title": "live_workspace_e2e 在 CARGO_TARGET_DIR 布局下静默跳过（harness 查找启发式失效）",
+      "severity": "P3",
+      "status": "confirmed",
+      "area": "Test infrastructure / 静默跳过",
+      "language": "n/a",
+      "theme": "n/a",
+      "window": "n/a",
+      "preconditions": [
+        "CARGO_TARGET_DIR 指向共享目录（如 /data/cargo-target），测试二进制位于 build/<hash>/out/ 而非 deps/"
+      ],
+      "reproduction_steps": [
+        "cargo test -p qioqio-desktop --test live_workspace_e2e",
+        "测试 0.1-0.2s 即 ok —— find_workspace_harness_bin() 从 current_exe 向上找 deps/ 布局",
+        "实际二进制路径为 build/<hash>/out/live_workspace_e2e，其旁无 qioqio-harness",
+        "命中 else 分支静默 return，测试名仍计为 PASS"
+      ],
+      "expected": "找不到二进制时应打印 SKIP 记录或失败（CI 严格模式），且尊重 QIOQIO_HARNESS_BIN",
+      "actual": "静默跳过，覆盖率虚高；与 QA-0005 同族（二进制发现逻辑脆弱）",
+      "evidence_test": "tests/live_workspace_e2e.rs:35-45,100-103",
+      "evidence_record": "本轮核查记录（0.10s ok + 无 skip 打印 + 路径实锤）",
+      "related_source": [
+        "crates/desktop/tests/live_workspace_e2e.rs:35（只查 deps 布局，不读 QIOQIO_HARNESS_BIN）"
+      ],
+      "suspected_cause": "路径启发式未覆盖 build/<hash>/out 布局；未复用 persistence_regressions 的多级查找",
+      "suggested_fix": "复用 persistence_regressions::find_workspace_harness_bin 的查找链（含 QIOQIO_HARNESS_BIN + workspace target），找不到时 eprintln SKIP 便于 CI 感知",
+      "reproduction_rate": "deterministic"
+    }
+  ],
+  "testability_gaps": [
+    {
+      "area": "usr-bubble-* / asst-* / think-hdr-* / wl-hdr-* / turn-tok-*",
+      "detail": "时间线纯展示元素带 id 但无 .test_support()，无头自动化不可见；只能锚定可交互后代（copy/fork/revert/retry 等 Button 会注册）",
+      "source": "crates/desktop/src/ui/messages_timeline/turns.rs"
+    },
+    {
+      "area": "AskUser 选项行 ask-{card}-{opt}",
+      "detail": "自定义 h_flex 行无 test_support 且无法点击（submit Button 可点）；选择只能走 store",
+      "source": "crates/desktop/src/ui/messages_timeline/cards.rs:371"
+    },
+    {
+      "area": "sb-group-pinned / sb-group-recent",
+      "detail": "侧边栏分组头未注册；分组归属只能靠行 id 前缀推断",
+      "source": "crates/desktop/src/ui/sidebar/mod.rs:765-821"
+    },
+    {
+      "area": "Model Picker 搜索框",
+      "detail": "Input 无元素 id、shell 无访问器；store.model_picker_query 可驱动列表过滤但清除按钮可见性读 Input 实体（双真相源）",
+      "source": "crates/desktop/src/ui/composer/model_picker.rs:640-675, :113"
+    },
+    {
+      "area": "err-copy-* / err-sel-* / err-providers-*",
+      "detail": "错误卡部分按钮未注册（retry/selfcheck/dismiss 正常）",
+      "source": "crates/desktop/src/ui/messages_timeline/cards.rs:657-790"
+    },
+    {
+      "area": "元素枚举 API",
+      "detail": "gpui-kit 测试扩展没有公开的“枚举全部已注册元素”接口，无法对整树做 key-leak/覆盖扫描（label 扫描需 a11y label 支持）",
+      "source": "gpui-kit-0.11.0 test API"
+    },
+    {
+      "area": "IME 组合输入",
+      "detail": "无头 GPUI 无法模拟中文输入法组合态；登记为实机测试项",
+      "source": "—"
+    },
+    {
+      "area": "macOS / Windows 平台",
+      "detail": "本环境仅 Linux；两平台仅能提供手工清单",
+      "source": "—"
+    },
+    {
+      "area": "终端抽屉 tab 条 / 控制键",
+      "detail": "term-tab-{idx} 与 drawer 控制按钮未接 .test_support()，store 已种子 2 个终端但自动化不可见；分栏与抽屉开关经 store+status bar 断言",
+      "source": "crates/desktop/src/ui/terminal_drawer.rs:105"
+    },
+    {
+      "area": "Provider 模态输入框",
+      "detail": "名称/URL Input 实体无元素 id，无法无头输入；空提交校验路径经 add-prov-submit + add_provider_error 验证",
+      "source": "crates/desktop/src/ui/provider_modal.rs:640+"
+    }
+  ]
+}

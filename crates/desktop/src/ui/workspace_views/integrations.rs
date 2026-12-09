@@ -36,6 +36,7 @@ pub fn render_integrations_view(
         .child(
             v_flex()
                 .w_full()
+                .min_w_0()
                 .max_w(px(940.0))
                 .mx_auto()
                 .pb_16()
@@ -677,80 +678,77 @@ pub fn render_integrations_view(
                                                         });
                                                     }),
                                                 )
-                                                .context_menu(move |menu, _, _| {
+                                                .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                                                    cx.stop_propagation();
                                                     let st_t = st_ep_ctx.clone();
                                                     let st_c = st_ep_ctx.clone();
                                                     let st_d = st_ep_ctx.clone();
                                                     let id_t = eid_ctx.clone();
                                                     let id_d = eid_ctx.clone();
                                                     let hc = hosts_copy.clone();
-                                                    menu.item(
-                                                        PopupMenuItem::new(if enabled {
-                                                            tr(
-                                                                int_locale,
-                                                                "Disable endpoint",
-                                                                "停用端点",
-                                                            )
+                                                    let menu = ContextMenuBuilder::new(format!(
+                                                        "gw-ep-{id_t}"
+                                                    ))
+                                                    .item(
+                                                        "ep-toggle",
+                                                        if enabled {
+                                                            tr(int_locale, "Disable", "停用")
                                                         } else {
-                                                            tr(
-                                                                int_locale,
-                                                                "Enable endpoint",
-                                                                "启用端点",
-                                                            )
-                                                        })
-                                                        .on_click(move |_, _, cx| {
+                                                            tr(int_locale, "Enable", "启用")
+                                                        },
+                                                        Some(LucideIcon::Check),
+                                                        move |_, cx| {
                                                             let id = id_t.clone();
                                                             st_t.update(cx, |s, cx| {
                                                                 s.toggle_gateway_endpoint(
                                                                     id, !enabled, cx,
                                                                 );
                                                             });
-                                                        }),
+                                                        },
                                                     )
                                                     .item(
-                                                        PopupMenuItem::new(tr(
-                                                            int_locale,
-                                                            "Copy hosts",
-                                                            "复制域名列表",
-                                                        ))
-                                                            .icon(Icon::new(LucideIcon::Copy))
-                                                            .on_click(move |_, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(
-                                                                        hc.clone(),
+                                                        "ep-copy-hosts",
+                                                        tr(int_locale, "Copy hosts", "复制域名"),
+                                                        Some(LucideIcon::Copy),
+                                                        move |_, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    hc.clone(),
+                                                                ),
+                                                            );
+                                                            st_c.update(cx, |s, cx| {
+                                                                s.store.push_toast(
+                                                                    ToastLevel::Info,
+                                                                    tr(
+                                                                        int_locale,
+                                                                        "Copied endpoint hosts",
+                                                                        "已复制端点域名",
                                                                     ),
+                                                                    None,
                                                                 );
-                                                                st_c.update(cx, |s, cx| {
-                                                                    s.store.push_toast(
-                                                                        ToastLevel::Info,
-                                                                        tr(
-                                                                            int_locale,
-                                                                            "Copied endpoint hosts",
-                                                                            "已复制端点域名",
-                                                                        ),
-                                                                        None,
-                                                                    );
-                                                                    cx.notify();
-                                                                });
-                                                            }),
+                                                                cx.notify();
+                                                            });
+                                                        },
                                                     )
                                                     .separator()
-                                                    .item(
-                                                        PopupMenuItem::new(tr(
-                                                            int_locale,
-                                                            "Delete custom endpoint",
-                                                            "删除自定义端点",
-                                                        ))
-                                                            .icon(Icon::new(LucideIcon::Trash))
-                                                            .on_click(move |_, _, cx| {
-                                                                let id = id_d.clone();
-                                                                st_d.update(cx, |s, cx| {
-                                                                    s.delete_gateway_endpoint(
-                                                                        id, cx,
-                                                                    );
-                                                                });
-                                                            }),
-                                                    )
+                                                    .danger_item(
+                                                        "ep-delete",
+                                                        tr(int_locale, "Delete", "删除"),
+                                                        Some(LucideIcon::Trash),
+                                                        move |_, cx| {
+                                                            let id = id_d.clone();
+                                                            st_d.update(cx, |s, cx| {
+                                                                s.delete_gateway_endpoint(id, cx);
+                                                            });
+                                                        },
+                                                    );
+                                                    open_context_menu(
+                                                        &st_ep_ctx,
+                                                        ev.position,
+                                                        menu,
+                                                        window,
+                                                        cx,
+                                                    );
                                                 })
                                         })),
                                 )
@@ -843,25 +841,33 @@ pub fn render_integrations_view(
                                                                     )
                                                                 }),
                                                         )
-                                                        .context_menu(move |menu, _, _| {
+                                                        .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                                                            cx.stop_propagation();
                                                             let st_rm = st_b.clone();
                                                             let id_rm = bid.clone();
-                                                            menu.item(
-                                                                PopupMenuItem::new(tr(
-                                                                    int_locale,
-                                                                    "Remove bypass rule",
-                                                                    "移除绕过规则",
-                                                                ))
-                                                                .icon(Icon::new(LucideIcon::Trash))
-                                                                .on_click(move |_, _, cx| {
+                                                            let menu = ContextMenuBuilder::new(
+                                                                format!("gw-bypass-{id_rm}"),
+                                                            )
+                                                            .danger_item(
+                                                                "bypass-remove",
+                                                                tr(int_locale, "Remove", "移除"),
+                                                                Some(LucideIcon::Trash),
+                                                                move |_, cx| {
                                                                     let id = id_rm.clone();
                                                                     st_rm.update(cx, |s, cx| {
                                                                         s.delete_gateway_bypass_rule(
                                                                             id, cx,
                                                                         );
                                                                     });
-                                                                }),
-                                                            )
+                                                                },
+                                                            );
+                                                            open_context_menu(
+                                                                &st_b,
+                                                                ev.position,
+                                                                menu,
+                                                                window,
+                                                                cx,
+                                                            );
                                                         })
                                                 }))
                                             }),

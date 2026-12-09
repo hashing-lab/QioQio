@@ -1,6 +1,6 @@
 use super::super::*;
 use super::font_picker::build_font_picker_popover;
-use crate::theme::{ResolvedUiTypography, UiFontMode, UiFontRole};
+use crate::theme::{ResolvedUiTypography, UiFontRole};
 
 pub(super) fn render_ui_typography_section(
     app_state: &Entity<AppState>,
@@ -14,7 +14,6 @@ pub(super) fn render_ui_typography_section(
     let locale = store.active_locale();
     let cfg = &store.config;
     let current_font = cfg.clamped_ui_font_size();
-    let is_custom = cfg.ui_typography.mode == UiFontMode::Custom;
     let fallback_resolved;
     let resolved = match resolved_ui {
         Some(r) => r,
@@ -39,8 +38,8 @@ pub(super) fn render_ui_typography_section(
                     tr(locale, "Typography", "字体 Typography"),
                     Some(tr(
                         locale,
-                        "Cross-platform UI font strategy, independent Latin/CJK pairing, and size.",
-                        "跨平台界面字体策略、中西文字体独立搭配与字号。",
+                        "Independent Latin & Chinese font pairing and UI font size.",
+                        "独立搭配中西文字体并调节界面字号。",
                     )),
                     palette,
                 ))
@@ -64,11 +63,9 @@ pub(super) fn render_ui_typography_section(
         )
         .child(
             settings_group_card(palette)
-                .child(render_font_mode_row(app_state, cfg.ui_typography.mode, locale, palette))
                 .child(render_script_font_row(
                     app_state,
                     UiFontRole::Latin,
-                    is_custom,
                     resolved,
                     ui_font_search,
                     store.ui_font_picker_target,
@@ -78,7 +75,6 @@ pub(super) fn render_ui_typography_section(
                 .child(render_script_font_row(
                     app_state,
                     UiFontRole::Cjk,
-                    is_custom,
                     resolved,
                     ui_font_search,
                     store.ui_font_picker_target,
@@ -97,104 +93,10 @@ pub(super) fn render_ui_typography_section(
         .into_any_element()
 }
 
-fn render_font_mode_row(
-    app_state: &Entity<AppState>,
-    active_mode: UiFontMode,
-    locale: Locale,
-    palette: &T3Palette,
-) -> AnyElement {
-    let st_mode = app_state.clone();
-    let pal = *palette;
-    h_flex()
-        .id("set-ui-font-mode-row")
-        .w_full()
-        .min_w_0()
-        .py_3p5()
-        .gap_4()
-        .justify_between()
-        .items_center()
-        .border_b_1()
-        .border_color(palette.border_subtle)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_size(palette.fs(13.5))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .child(tr(locale, "Interface Font Strategy", "界面字体策略")),
-                )
-                .child(
-                    div()
-                        .text_size(palette.fs(12.0))
-                        .text_color(palette.text_muted)
-                        .child(tr(
-                            locale,
-                            "Choose platform-recommended, system, cross-platform unified, or custom fonts.",
-                            "选择平台推荐、跟随系统、跨平台统一或自定义中西文字体。",
-                        )),
-                ),
-        )
-        .child(
-            Popover::new("set-ui-font-mode-popover")
-                .anchor(Anchor::BottomRight)
-                .offset(px(4.0))
-                .p_0()
-                .overflow_hidden()
-                .trigger(select_trigger(
-                    "set-ui-font-mode-btn",
-                    Some(
-                        Icon::new(LucideIcon::Type)
-                            .size(palette.controls.icon_sm)
-                            .text_color(palette.text_secondary)
-                            .into_any_element(),
-                    ),
-                    active_mode.label_for(locale),
-                    px(228.0),
-                    palette,
-                ))
-                .content(move |_, _, cx| {
-                    let pop = cx.entity();
-                    v_flex()
-                        .w(px(236.0))
-                        .bg(pal.bg_surface_elevated)
-                        .p_1()
-                        .gap_0p5()
-                        .children(UiFontMode::ALL.iter().copied().map(|mode| {
-                            let pop_row = pop.clone();
-                            let st_row = st_mode.clone();
-                            let selected = active_mode == mode;
-                            select_menu_row(
-                                ElementId::Name(format!("set-ui-font-mode-{}", mode.id_slug()).into()),
-                                None,
-                                mode.label_for(locale),
-                                None,
-                                selected,
-                                None,
-                                &pal,
-                                move |window, cx| {
-                                    st_row.update(cx, |s, cx| {
-                                        s.store.set_ui_font_mode(mode);
-                                        cx.notify();
-                                    });
-                                    pop_row.update(cx, |p, cx| p.dismiss(window, cx));
-                                },
-                            )
-                        }))
-                }),
-        )
-        .test_support()
-        .into_any_element()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_script_font_row(
     app_state: &Entity<AppState>,
     role: UiFontRole,
-    is_custom: bool,
     resolved: &ResolvedUiTypography,
     ui_font_search: Option<&Entity<InputState>>,
     open_target: Option<UiFontRole>,
@@ -247,15 +149,11 @@ fn render_script_font_row(
                 tr(locale, "Platform fallback active", "已启用平台回退字体").to_owned(),
             ),
         }
-    } else if role == UiFontRole::Latin && resolved.mode == UiFontMode::System {
-        resolved.system_source.clone()
     } else {
         None
     };
 
-    let right_control: AnyElement = if is_custom
-        && let Some(search_input) = ui_font_search
-    {
+    let right_control: AnyElement = if let Some(search_input) = ui_font_search {
         build_font_picker_popover(
             app_state,
             role,

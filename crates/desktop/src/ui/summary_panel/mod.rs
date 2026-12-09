@@ -1,0 +1,1043 @@
+//! Codex 风格消息区悬浮摘要面板（三态：`Expanded` 卡片 / `Pill` 紧凑胶囊 / `Hidden` 隐藏）。
+//!
+//! 特性：
+//! - 空白新对话不渲染任何卡片或胶囊；
+//! - 无滚动条设计：无数据的分区自动隐藏不占位；条目较多时自动按视口预算折叠并提供平滑展开/收起；
+//! - 自适应布局：宽屏（`>= 860px` 且未挤占右侧栏）时与时间线右侧让位平滑联动，彻底避免遮挡右对齐用户气泡；
+//!   窄屏或右侧栏打开时自动折叠为紧凑胶囊，点击胶囊可临时浮层展开；
+//! - 全链路基于 `gpui-kit` 原生样式与 `palette.fonts.*` / `palette.controls.*`，零硬编码字号。
+
+use chrono::Utc;
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
+
+use crate::domain::{
+    RightDockTab, SummaryPanelMode, SummarySectionVisibility, ThreadSummarySnapshot,
+    format_countdown_label,
+};
+use crate::i18n::{Locale, tr};
+use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
+use crate::theme::T3Palette;
+use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
+use crate::ui::controls::{bubble_divider, style_floating_bubble};
+use crate::ui::motion::{self, SessionDotKind};
+
+mod sections;
+use sections::*;
+
+/// 摘要面板展开卡片宽度（`296px`，贴近 Codex 悬浮摘要卡比例）。
+pub const SUMMARY_CARD_WIDTH_PX: f32 = 296.0;
+/// 宽屏自动让位右内边距（`20px` 右偏移 + `296px` 卡片 + `16px` 视觉呼吸缝隙）。
+pub const SUMMARY_GUTTER_EXPANDED_PX: f32 = 332.0;
+/// 默认时间线右内边距（`24px` = `pr_6()`）。
+pub const SUMMARY_GUTTER_COMPACT_PX: f32 = 24.0;
+/// 宽屏自适应让位阈值（低于此宽度自动折叠为紧凑胶囊，保证消息区阅读舒适度）。
+pub const SUMMARY_WIDE_MIN_CHAT_WIDTH_PX: f32 = 860.0;
+/// 右侧栏打开时要求更充裕的聊天气泡宽度阈值。
+pub const SUMMARY_DOCK_OPEN_MIN_CHAT_WIDTH_PX: f32 = 920.0;
+
+/// 摘要面板当前的有效渲染决策（同时驱动悬浮层与时间线自适应让位动画）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SummaryLayoutDecision {
+    pub effective_mode: SummaryPanelMode,
+    /// 为 `true` 时表示时间线右侧需要预留 `SUMMARY_GUTTER_EXPANDED_PX` 避免遮挡右对齐用户气泡。
+    pub reserve_right_gutter: bool,
+    /// 为 `true` 时表示处于窄屏自动折叠状态。
+    pub is_narrow_auto_pill: bool,
+}
+
+/// 纯函数计算摘要面板的自适应布局决策（供 `messages_timeline` 与单元测试共同复用）。
+#[must_use]
+pub fn compute_summary_layout(
+    configured: SummaryPanelMode,
+    available_chat_w: f32,
+    right_dock_open: bool,
+    narrow_overlay_expanded: bool,
+) -> SummaryLayoutDecision {
+    let wide_enough = if right_dock_open {
+        available_chat_w >= SUMMARY_DOCK_OPEN_MIN_CHAT_WIDTH_PX
+    } else {
+        available_chat_w >= SUMMARY_WIDE_MIN_CHAT_WIDTH_PX
+    };
+    match configured {
+        SummaryPanelMode::Hidden => SummaryLayoutDecision {
+            effective_mode: SummaryPanelMode::Hidden,
+            reserve_right_gutter: false,
+            is_narrow_auto_pill: false,
+        },
+        SummaryPanelMode::Pill => SummaryLayoutDecision {
+            effective_mode: SummaryPanelMode::Pill,
+            reserve_right_gutter: false,
+            is_narrow_auto_pill: false,
+        },
+        SummaryPanelMode::Expanded => {
+            if wide_enough {
+                SummaryLayoutDecision {
+                    effective_mode: SummaryPanelMode::Expanded,
+                    reserve_right_gutter: true,
+                    is_narrow_auto_pill: false,
+                }
+            } else if narrow_overlay_expanded {
+                SummaryLayoutDecision {
+                    effective_mode: SummaryPanelMode::Expanded,
+                    reserve_right_gutter: false,
+                    is_narrow_auto_pill: false,
+                }
+            } else {
+                SummaryLayoutDecision {
+                    effective_mode: SummaryPanelMode::Pill,
+                    reserve_right_gutter: false,
+                    is_narrow_auto_pill: true,
+                }
+            }
+        }
+    }
+}
+
+/// 基于当前窗口高度与实际可见分区数，动态计算各分区的折叠预览条目上限与展开上限（杜绝滚动与裁剪）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SummaryRowBudget {
+    /// 折叠态每个多行分区默认展示的条目数（1 或 2）。
+    pub preview_limit: usize,
+    /// 单分区展开态允许展示的最大条目数（随视口高度自适应，永不撑破消息区）。
+    pub expanded_limit: usize,
+}
+
+pub(super) fn compute_row_budget(viewport_h: f32, active_list_sections: usize) -> SummaryRowBudget {
+    let avail_chat_h = (viewport_h - 300.0).max(220.0);
+    let preview_limit = if avail_chat_h < 420.0 && active_list_sections >= 2 {
+        1
+    } else {
+        2
+    };
+    let reserved_other = 120.0 + (active_list_sections.saturating_sub(1) as f32) * 86.0;
+    let remaining = (avail_chat_h - reserved_other).max(110.0);
+    let expanded_limit = ((remaining / 30.0).floor() as usize).clamp(3, 8);
+    SummaryRowBudget {
+        preview_limit,
+        expanded_limit,
+    }
+}
+
+/// 构造摘要面板统一 `...` / 右键菜单（三态切换 + 快捷新增条目 + 5 大模块显隐勾选 + 刷新）。
+pub fn build_summary_context_menu(
+    app_state: &Entity<AppState>,
+    configured_mode: SummaryPanelMode,
+    sections: SummarySectionVisibility,
+    locale: Locale,
+) -> ContextMenuBuilder {
+    let st_exp = app_state.clone();
+    let st_pill = app_state.clone();
+    let st_hide = app_state.clone();
+    let st_diff = app_state.clone();
+    let st_task = app_state.clone();
+    let st_sched = app_state.clone();
+    let st_next = app_state.clone();
+    let st_ms = app_state.clone();
+    let st_add_task = app_state.clone();
+    let st_add_ms = app_state.clone();
+    let st_manage = app_state.clone();
+    let st_ref = app_state.clone();
+
+    ContextMenuBuilder::new("summary-panel-menu")
+        .header(tr(locale, "Summary Panel", "摘要面板"))
+        .item_full(
+            "sum-menu-expanded",
+            SummaryPanelMode::Expanded.label_for(locale),
+            Some(LucideIcon::ListTodo),
+            None,
+            ContextMenuTone::Default,
+            false,
+            configured_mode == SummaryPanelMode::Expanded,
+            move |_, cx| {
+                st_exp.update(cx, |s, cx| {
+                    s.store.set_summary_panel_mode(SummaryPanelMode::Expanded);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-menu-pill",
+            SummaryPanelMode::Pill.label_for(locale),
+            Some(LucideIcon::ChevronsDownUp),
+            None,
+            ContextMenuTone::Default,
+            false,
+            configured_mode == SummaryPanelMode::Pill,
+            move |_, cx| {
+                st_pill.update(cx, |s, cx| {
+                    s.store.set_summary_panel_mode(SummaryPanelMode::Pill);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-menu-hidden",
+            SummaryPanelMode::Hidden.label_for(locale),
+            Some(LucideIcon::X),
+            None,
+            ContextMenuTone::Default,
+            false,
+            configured_mode == SummaryPanelMode::Hidden,
+            move |_, cx| {
+                st_hide.update(cx, |s, cx| {
+                    s.store.set_summary_panel_mode(SummaryPanelMode::Hidden);
+                    cx.notify();
+                });
+            },
+        )
+        .separator()
+        .header(tr(locale, "Quick Add", "快速添加"))
+        .item(
+            "sum-menu-add-task",
+            tr(locale, "Add Next Step...", "新增下一步计划…"),
+            Some(LucideIcon::Plus),
+            move |_, cx| {
+                st_add_task.update(cx, |s, cx| {
+                    s.store.config.summary_sections.next_steps = true;
+                    s.store.set_summary_panel_mode(SummaryPanelMode::Expanded);
+                    s.store.summary_expand.next_steps_collapsed = false;
+                    s.store.summary_expand.quick_add_target = Some(SummaryQuickAddTarget::Task);
+                    cx.notify();
+                });
+            },
+        )
+        .item(
+            "sum-menu-add-milestone",
+            tr(locale, "Add Milestone...", "新增里程碑…"),
+            Some(LucideIcon::Milestone),
+            move |_, cx| {
+                st_add_ms.update(cx, |s, cx| {
+                    s.store.config.summary_sections.milestones = true;
+                    s.store.set_summary_panel_mode(SummaryPanelMode::Expanded);
+                    s.store.summary_expand.milestones_collapsed = false;
+                    s.store.summary_expand.quick_add_target =
+                        Some(SummaryQuickAddTarget::Milestone);
+                    cx.notify();
+                });
+            },
+        )
+        .item(
+            "sum-menu-manage-schedules",
+            tr(locale, "New / Manage Schedules...", "新建 / 管理定时计划…"),
+            Some(LucideIcon::CalendarClock),
+            move |_, cx| {
+                st_manage.update(cx, |s, cx| {
+                    s.store.open_schedule_modal(None);
+                    s.refresh_schedules_from_daemon(cx);
+                    cx.notify();
+                });
+            },
+        )
+        .separator()
+        .header(tr(locale, "Visible Sections", "显示模块"))
+        .item_full(
+            "sum-sec-toggle-diff",
+            tr(locale, "Changes (Diff)", "变更行数"),
+            Some(LucideIcon::Diff),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.diff,
+            move |_, cx| {
+                st_diff.update(cx, |s, cx| {
+                    s.store.toggle_summary_section(SummarySectionKind::Diff);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-task",
+            tr(locale, "Current Task", "当前任务"),
+            Some(LucideIcon::Activity),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.current_task,
+            move |_, cx| {
+                st_task.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::CurrentTask);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-schedule",
+            tr(locale, "Schedules", "定时计划"),
+            Some(LucideIcon::CalendarClock),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.schedule,
+            move |_, cx| {
+                st_sched.update(cx, |s, cx| {
+                    s.store.toggle_summary_section(SummarySectionKind::Schedule);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-next",
+            tr(locale, "Next Steps", "下一步计划"),
+            Some(LucideIcon::ListTodo),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.next_steps,
+            move |_, cx| {
+                st_next.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::NextSteps);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-milestones",
+            tr(locale, "Milestones", "里程碑"),
+            Some(LucideIcon::Milestone),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.milestones,
+            move |_, cx| {
+                st_ms.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::Milestones);
+                    cx.notify();
+                });
+            },
+        )
+        .separator()
+        .item(
+            "sum-menu-refresh-diff",
+            tr(locale, "Refresh Diff", "刷新变更统计"),
+            Some(LucideIcon::RefreshCw),
+            move |_, cx| {
+                st_ref.update(cx, |s, cx| {
+                    s.refresh_live_git_diff(cx);
+                    s.refresh_schedules_from_daemon(cx);
+                    cx.notify();
+                });
+            },
+        )
+}
+
+/// 渲染消息区右上角悬浮摘要层（当空对话或模式为 `Hidden` 时返回 `None`）。
+pub fn render_thread_summary_overlay(
+    app_state: &Entity<AppState>,
+    quick_add_input: &Entity<InputState>,
+    layout: SummaryLayoutDecision,
+    palette: &T3Palette,
+    window: &mut Window,
+    cx: &App,
+) -> Option<AnyElement> {
+    if layout.effective_mode == SummaryPanelMode::Hidden {
+        return None;
+    }
+    let store = &app_state.read(cx).store;
+    let snapshot = store.active_thread_summary()?;
+    let locale = store.active_locale();
+    let configured_mode = store.config.summary_panel_mode;
+    let sections = store.config.summary_sections;
+    let anim_gen = store.summary_anim_generation;
+    let viewport_h = f32::from(window.viewport_size().height);
+
+    match layout.effective_mode {
+        SummaryPanelMode::Hidden => None,
+        SummaryPanelMode::Pill => Some(render_summary_pill(
+            app_state,
+            &snapshot,
+            configured_mode,
+            sections,
+            layout.is_narrow_auto_pill,
+            anim_gen,
+            locale,
+            palette,
+        )),
+        SummaryPanelMode::Expanded => Some(render_summary_card(
+            app_state,
+            quick_add_input,
+            &snapshot,
+            configured_mode,
+            sections,
+            !layout.reserve_right_gutter,
+            viewport_h,
+            anim_gen,
+            locale,
+            palette,
+            cx,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_summary_pill(
+    app_state: &Entity<AppState>,
+    snap: &ThreadSummarySnapshot,
+    configured_mode: SummaryPanelMode,
+    sections: SummarySectionVisibility,
+    is_narrow_auto: bool,
+    anim_gen: u64,
+    locale: Locale,
+    palette: &T3Palette,
+) -> AnyElement {
+    let now_ms = Utc::now().timestamp_millis();
+    let st_click = app_state.clone();
+    let st_ctx = app_state.clone();
+    let expand_tip = tr(
+        locale,
+        "Expand summary panel (right-click for options)",
+        "展开摘要面板（右键查看更多选项）",
+    );
+
+    let progress_chip: Option<String> = if snap.milestones_total > 0 {
+        Some(format!("{}/{}", snap.milestones_reached, snap.milestones_total))
+    } else if snap.tasks_total > 0 {
+        Some(format!("{}/{}", snap.tasks_done, snap.tasks_total))
+    } else {
+        None
+    };
+    let next_sched_chip = snap
+        .next_schedule_ms
+        .map(|ms| format_countdown_label(now_ms, ms, locale));
+
+    let pill_inner = style_floating_bubble(
+        h_flex()
+            .id("thread-summary-pill")
+            .cursor_pointer()
+            .h(px(32.0))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .hover(|s| {
+                s.bg(palette.bg_row_hover)
+                    .border_color(palette.border_focus.opacity(0.55))
+            })
+            .tooltip(move |window, cx| Tooltip::new(expand_tip).build(window, cx))
+            .on_click(move |_, _, cx| {
+                st_click.update(cx, |s, cx| {
+                    if is_narrow_auto {
+                        s.store.summary_expand.narrow_overlay_expanded = true;
+                        s.store.summary_anim_generation =
+                            s.store.summary_anim_generation.wrapping_add(1);
+                    } else {
+                        s.store.set_summary_panel_mode(SummaryPanelMode::Expanded);
+                    }
+                    cx.notify();
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                let menu = build_summary_context_menu(&st_ctx, configured_mode, sections, locale);
+                open_context_menu(&st_ctx, ev.position, menu, window, cx);
+                cx.stop_propagation();
+            }),
+        palette,
+    )
+    .rounded_full()
+    .child(
+        Icon::new(LucideIcon::ListTodo)
+            .size(palette.icon(13.5))
+            .text_color(if snap.is_working {
+                palette.accent
+            } else {
+                palette.text_secondary
+            }),
+    )
+    .when(snap.is_working, |row| {
+        row.child(div().size(px(6.0)).rounded_full().bg(palette.status_running))
+    })
+    .when_some(snap.branch_name.clone(), |row, branch| {
+        let is_wt = snap.is_worktree;
+        row.child(
+            h_flex()
+                .id("summary-pill-branch")
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    Icon::new(if is_wt {
+                        LucideIcon::GitFork
+                    } else {
+                        LucideIcon::GitBranch
+                    })
+                    .size(palette.icon(11.5))
+                    .text_color(if is_wt {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    }),
+                )
+                .child(
+                    div()
+                        .max_w(px(if is_narrow_auto { 72.0 } else { 96.0 }))
+                        .truncate()
+                        .font_family(palette.mono_font_family)
+                        .text_size(palette.fonts.micro)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(if is_wt {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        .child(branch),
+                )
+                .test_support(),
+        )
+        .when(sections.diff, |r| {
+            r.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
+        })
+    })
+    .when(sections.diff, |row| {
+        row.child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .font_family(palette.mono_font_family)
+                .text_size(palette.fonts.micro)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child(
+                    div()
+                        .text_color(palette.diff_add_fg)
+                        .child(format!("+{}", snap.diff_added)),
+                )
+                .child(
+                    div()
+                        .text_color(palette.diff_del_fg)
+                        .child(format!("-{}", snap.diff_removed)),
+                ),
+        )
+    })
+    .when_some(progress_chip, |row, label| {
+        row.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
+            .child(
+                div()
+                    .text_size(palette.fonts.micro)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .child(label),
+            )
+    })
+    .when_some(next_sched_chip, |row, countdown| {
+        row.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::new(LucideIcon::Clock)
+                            .size(palette.icon(11.0))
+                            .text_color(palette.accent),
+                    )
+                    .child(
+                        div()
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_secondary)
+                            .child(countdown),
+                    ),
+            )
+    })
+    .child(
+        Icon::new(LucideIcon::ChevronDown)
+            .size(palette.icon(12.0))
+            .text_color(palette.text_muted),
+    )
+    .test_support();
+
+    motion::animate_summary_pill_enter(
+        pill_inner,
+        ElementId::Name(format!("anim-summary-pill-{anim_gen}").into()),
+    )
+    .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_summary_card(
+    app_state: &Entity<AppState>,
+    quick_add_input: &Entity<InputState>,
+    snap: &ThreadSummarySnapshot,
+    configured_mode: SummaryPanelMode,
+    sections: SummarySectionVisibility,
+    is_narrow_overlay: bool,
+    viewport_h: f32,
+    anim_gen: u64,
+    locale: Locale,
+    palette: &T3Palette,
+    cx: &App,
+) -> AnyElement {
+    let store = &app_state.read(cx).store;
+    let adding_task = store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Task);
+    let adding_ms =
+        store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Milestone);
+
+    // 仅渲染真正有数据（或正在内联新增）的分区，绝不显示无数据的空占位行
+    let show_diff = sections.diff;
+    let show_task = sections.current_task && snap.current_task.is_some();
+    let show_schedule = sections.schedule && !snap.schedules.is_empty();
+    let show_next = sections.next_steps && (!snap.next_steps.is_empty() || adding_task);
+    let show_milestones = sections.milestones && (!snap.milestones.is_empty() || adding_ms);
+
+    let active_list_sections = usize::from(show_schedule)
+        + usize::from(show_next)
+        + usize::from(show_milestones);
+    let budget = compute_row_budget(viewport_h, active_list_sections);
+
+    let st_fold = app_state.clone();
+    let st_more = app_state.clone();
+    let st_diff = app_state.clone();
+    let fold_tip = tr(locale, "Collapse to pill", "折叠为胶囊");
+    let more_tip = tr(locale, "Summary panel options", "摘要面板选项");
+
+    // 严禁内部滚动：自然随有效数据伸缩，超出条目通过手风琴折叠/展开控制高度
+    let mut body = v_flex()
+        .id("thread-summary-body")
+        .w_full()
+        .min_w_0()
+        .px_2p5()
+        .pb_2p5()
+        .gap_1p5();
+
+    let mut rendered_any = false;
+
+    if let Some(ref branch) = snap.branch_name {
+        rendered_any = true;
+        let st_git = app_state.clone();
+        let is_wt = snap.is_worktree;
+        let wt_path_opt = snap.worktree_path.clone();
+        let branch_tip = if is_wt {
+            match wt_path_opt.as_deref() {
+                Some(p) => format!(
+                    "Worktree · {branch} ({p}) — {}",
+                    tr(
+                        locale,
+                        "Click for Git actions (Commit / Push / Merge)",
+                        "点击打开 Git 操作（提交 / 推送 / 合并）",
+                    )
+                ),
+                None => format!(
+                    "Worktree · {branch} — {}",
+                    tr(
+                        locale,
+                        "Click for Git actions (Commit / Push / Merge)",
+                        "点击打开 Git 操作（提交 / 推送 / 合并）",
+                    )
+                ),
+            }
+        } else {
+            format!(
+                "{branch} — {}",
+                tr(
+                    locale,
+                    "Click for Git actions (Commit / Push / PR)",
+                    "点击打开 Git 操作（提交 / 推送 / PR）",
+                )
+            )
+        };
+
+        body = body.child(
+            v_flex()
+                .id("summary-branch-row")
+                .cursor_pointer()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .gap_0p5()
+                .rounded_md()
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .tooltip(move |window, cx| Tooltip::new(branch_tip.clone()).build(window, cx))
+                .on_click(move |_, _, cx| {
+                    st_git.update(cx, |s, cx| {
+                        s.store.git_modal_open = true;
+                        s.refresh_live_git_diff(cx);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(if is_wt {
+                                        LucideIcon::GitFork
+                                    } else {
+                                        LucideIcon::GitBranch
+                                    })
+                                    .size(palette.icon(13.5))
+                                    .text_color(if is_wt {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(palette.mono_font_family)
+                                        .text_size(palette.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(if is_wt {
+                                            palette.accent
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .child(branch.clone()),
+                                ),
+                        )
+                        .child(if is_wt {
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(palette.accent_soft)
+                                .text_size(palette.fonts.micro)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.accent)
+                                .child("Worktree")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_shrink_0()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(tr(locale, "Local", "本机"))
+                                .into_any_element()
+                        }),
+                )
+                .when_some(is_wt.then_some(()).and(wt_path_opt), |row, wp| {
+                    row.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .pl(px(19.5))
+                            .truncate()
+                            .font_family(palette.mono_font_family)
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(wp),
+                    )
+                })
+                .test_support(),
+        );
+    }
+
+    if show_diff {
+        rendered_any = true;
+        let files_label = if snap.diff_files > 0 {
+            Some(match locale {
+                Locale::EnUs => format!("{} files", snap.diff_files),
+                Locale::ZhCn => format!("{} 文件", snap.diff_files),
+            })
+        } else {
+            None
+        };
+        body = body.child(
+            h_flex()
+                .id("summary-diff-row")
+                .cursor_pointer()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .on_click(move |_, _, cx| {
+                    st_diff.update(cx, |s, cx| {
+                        s.store.right_dock_open = true;
+                        s.store.right_dock_tab = RightDockTab::Diff;
+                        s.refresh_live_git_diff(cx);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            Icon::new(LucideIcon::Diff)
+                                .size(palette.icon(14.0))
+                                .text_color(palette.text_primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Changes", "变更")),
+                        )
+                        .when_some(files_label, |row, fl| {
+                            row.child(
+                                div()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(fl),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .font_family(palette.mono_font_family)
+                        .text_size(palette.fonts.xs)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(
+                            div()
+                                .text_color(palette.diff_add_fg)
+                                .child(format!("+{}", snap.diff_added)),
+                        )
+                        .child(
+                            div()
+                                .text_color(palette.diff_del_fg)
+                                .child(format!("-{}", snap.diff_removed)),
+                        ),
+                )
+                .test_support(),
+        );
+    }
+
+    if show_task {
+        if rendered_any {
+            body = body.child(bubble_divider(palette));
+        }
+        rendered_any = true;
+        body = body.child(render_current_task_section(
+            app_state, snap, locale, palette,
+        ));
+    }
+
+    if show_schedule {
+        if rendered_any {
+            body = body.child(bubble_divider(palette));
+        }
+        rendered_any = true;
+        body = body.child(render_schedule_section(
+            app_state, snap, budget, locale, palette, cx,
+        ));
+    }
+
+    if show_next {
+        if rendered_any {
+            body = body.child(bubble_divider(palette));
+        }
+        rendered_any = true;
+        body = body.child(render_next_steps_section(
+            app_state,
+            quick_add_input,
+            snap,
+            budget,
+            locale,
+            palette,
+            cx,
+        ));
+    }
+
+    if show_milestones {
+        if rendered_any {
+            body = body.child(bubble_divider(palette));
+        }
+        rendered_any = true;
+        body = body.child(render_milestones_section(
+            app_state,
+            quick_add_input,
+            snap,
+            budget,
+            locale,
+            palette,
+            cx,
+        ));
+    }
+
+    if !rendered_any {
+        body = body.child(
+            div()
+                .px_2()
+                .py_1()
+                .text_size(palette.fonts.micro)
+                .text_color(palette.text_muted)
+                .child(tr(
+                    locale,
+                    "Click ··· to enable sections or add items",
+                    "点击 ··· 开启模块或快速添加条目",
+                )),
+        );
+    }
+
+    let card = style_floating_bubble(
+        v_flex()
+            .id("thread-summary-card")
+            .w(px(SUMMARY_CARD_WIDTH_PX))
+            .min_w_0()
+            .overflow_hidden(),
+        palette,
+    )
+    .rounded(px(14.0))
+    // Top Header Row matching Codex's clean muted title + fold + `...`
+    .child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .pt_2p5()
+            .pb_1p5()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .when(snap.is_working, |row| {
+                        row.child(motion::render_session_status_dot(
+                            SessionDotKind::Running,
+                            palette.status_running,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(palette.fonts.xs)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_muted)
+                            .child(snap.header_label.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .id("summary-fold-pill")
+                            .cursor_pointer()
+                            .size(px(24.0))
+                            .rounded_md()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .tooltip(move |window, cx| Tooltip::new(fold_tip).build(window, cx))
+                            .on_click(move |_, _, cx| {
+                                st_fold.update(cx, |s, cx| {
+                                    if is_narrow_overlay {
+                                        s.store.summary_expand.narrow_overlay_expanded = false;
+                                        s.store.summary_anim_generation =
+                                            s.store.summary_anim_generation.wrapping_add(1);
+                                    } else {
+                                        s.store.set_summary_panel_mode(SummaryPanelMode::Pill);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                Icon::new(LucideIcon::ChevronsDownUp)
+                                    .size(palette.icon(13.0))
+                                    .text_color(palette.text_muted),
+                            )
+                            .test_support(),
+                    )
+                    .child(
+                        h_flex()
+                            .id("summary-more-menu")
+                            .cursor_pointer()
+                            .size(px(24.0))
+                            .rounded_md()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .tooltip(move |window, cx| Tooltip::new(more_tip).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                let menu = build_summary_context_menu(
+                                    &st_more,
+                                    configured_mode,
+                                    sections,
+                                    locale,
+                                );
+                                open_context_menu(&st_more, ev.position, menu, window, cx);
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Ellipsis)
+                                    .size(palette.icon(13.5))
+                                    .text_color(palette.text_muted),
+                            )
+                            .test_support(),
+                    ),
+            ),
+    )
+    .child(body)
+    .test_support();
+
+    motion::animate_summary_card_enter(
+        card,
+        ElementId::Name(format!("anim-summary-card-{anim_gen}").into()),
+    )
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_layout_reserves_gutter_on_wide_and_folds_on_narrow_or_dock() {
+        let wide = compute_summary_layout(SummaryPanelMode::Expanded, 1080.0, false, false);
+        assert_eq!(wide.effective_mode, SummaryPanelMode::Expanded);
+        assert!(wide.reserve_right_gutter);
+        assert!(!wide.is_narrow_auto_pill);
+
+        let dock_open = compute_summary_layout(SummaryPanelMode::Expanded, 690.0, true, false);
+        assert_eq!(dock_open.effective_mode, SummaryPanelMode::Pill);
+        assert!(!dock_open.reserve_right_gutter);
+        assert!(dock_open.is_narrow_auto_pill);
+
+        let narrow_click = compute_summary_layout(SummaryPanelMode::Expanded, 690.0, true, true);
+        assert_eq!(narrow_click.effective_mode, SummaryPanelMode::Expanded);
+        assert!(!narrow_click.reserve_right_gutter);
+
+        let hidden = compute_summary_layout(SummaryPanelMode::Hidden, 1280.0, false, false);
+        assert_eq!(hidden.effective_mode, SummaryPanelMode::Hidden);
+        assert!(!hidden.reserve_right_gutter);
+    }
+
+    #[test]
+    fn row_budget_tightens_on_compact_viewport_without_scrolling() {
+        let tall = compute_row_budget(900.0, 3);
+        assert_eq!(tall.preview_limit, 2);
+        assert!(tall.expanded_limit >= 5);
+
+        let short = compute_row_budget(680.0, 3);
+        assert_eq!(short.preview_limit, 1);
+        assert!(short.expanded_limit >= 3);
+    }
+}

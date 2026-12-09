@@ -796,8 +796,12 @@ pub fn git_worktree_add(
     Ok(worktree_path.to_path_buf())
 }
 
-/// Removes a Git worktree cleanly (`git worktree remove --force`).
+/// Removes a Git worktree cleanly (`git worktree remove --force`) and prunes stale admin entries.
 pub fn git_worktree_remove(repo_dir: &Path, worktree_path: &Path) -> Result<(), String> {
+    if !worktree_path.exists() {
+        git_worktree_prune(repo_dir);
+        return Ok(());
+    }
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -813,6 +817,7 @@ pub fn git_worktree_remove(repo_dir: &Path, worktree_path: &Path) -> Result<(), 
             stderr
         });
     }
+    git_worktree_prune(repo_dir);
     Ok(())
 }
 
@@ -1059,6 +1064,9 @@ pub fn git_recent_commits(repo_dir: &Path, limit: usize) -> Vec<(String, String)
         })
         .collect()
 }
+
+mod worktree;
+pub use worktree::*;
 
 #[cfg(test)]
 mod tests;

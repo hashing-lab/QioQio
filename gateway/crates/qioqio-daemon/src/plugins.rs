@@ -936,7 +936,7 @@ fn cleanup_plugin_resources(rec: &PluginRecord, extensions: &ExtensionStore) {
 }
 
 fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
-    let core = s.trim().trim_start_matches('v').split('-').next()?;
+    let core = s.trim().trim_start_matches('v').split(['-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
@@ -1304,5 +1304,15 @@ mod tests {
         assert_eq!(host.list_external_mcp().len(), 1);
         assert!(host.delete_external_mcp("mcp-2").unwrap());
         assert!(host.list_external_mcp().is_empty());
+    }
+
+    #[test]
+    fn parse_semver_and_constraints_handle_multi_digit_minor_and_build_metadata() {
+        assert_eq!(parse_semver("0.10.0+abc123.release"), Some((0, 10, 0)));
+        assert_eq!(parse_semver("v0.11.2-rc.1"), Some((0, 11, 2)));
+        assert!(check_version_constraint("0.10.0", ">=0.9.0"));
+        assert!(check_version_constraint("0.11.0", ">0.10.0"));
+        assert!(!check_version_constraint("0.9.0", ">=0.10.0"));
+        assert!(check_version_constraint("0.10.0-rc.1", ">=0.10.0"));
     }
 }

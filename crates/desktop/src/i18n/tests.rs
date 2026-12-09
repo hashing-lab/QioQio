@@ -316,6 +316,7 @@ fn inline_tr_and_localized_domain_infra_helpers_return_bilingual_text() {
         assert!(!ApprovalDecision::AllowOnce.label_for(loc).is_empty());
         assert!(!PlanStatus::Approved.label_for(loc).is_empty());
         assert!(!ErrorKind::RateLimit429.badge_for(loc).is_empty());
+        assert!(!ErrorKind::ExecutionFailed.badge_for(loc).is_empty());
         assert!(!DevPanelTab::Presets.label_for(loc).is_empty());
         assert!(!PresetId::IdleWorkspace.title_for(loc).is_empty());
         assert!(!PresetId::IdleWorkspace.description_for(loc).is_empty());

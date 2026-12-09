@@ -103,6 +103,14 @@ pub struct ServeOptions {
     pub quic_relay_listen: Option<std::net::SocketAddr>,
     /// Stage 11.3：可选 UDP/QUIC 安全透传中继上游目标地址（绝不做 HTTP/3 MITM）。
     pub quic_relay_upstream: Option<std::net::SocketAddr>,
+    /// 可选覆盖编译期源码指纹（供 `qioqiod` 组合根注入 16 位十六进制源码指纹，不依赖 SemVer 版本号）。
+    pub source_fingerprint: Option<String>,
+    /// 可选覆盖启动期可执行文件 SHA-256（缺省时由 `start_runtime` 启动时计算一次并驻留内存）。
+    pub binary_sha256: Option<String>,
+    /// 可选覆盖编译期构建 profile（`debug` / `release`）。
+    pub build_profile: Option<String>,
+    /// 可选覆盖编译期构建时间戳（秒）。
+    pub build_timestamp: Option<u64>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -126,6 +134,10 @@ impl std::fmt::Debug for ServeOptions {
             .field("socket_process", &self.socket_process.is_some())
             .field("quic_relay_listen", &self.quic_relay_listen)
             .field("quic_relay_upstream", &self.quic_relay_upstream)
+            .field("source_fingerprint", &self.source_fingerprint)
+            .field("binary_sha256", &self.binary_sha256)
+            .field("build_profile", &self.build_profile)
+            .field("build_timestamp", &self.build_timestamp)
             .finish()
     }
 }
@@ -328,6 +340,8 @@ pub struct DaemonRuntime {
     pub capability_updates: Arc<crate::capability_updates::CapabilityUpdateService>,
     /// 浏览器扩展私有协议短期配对会话存储（仅内存 180s TTL）。
     pub extension_pairing: Arc<crate::extension_pairing::ExtensionPairingStore>,
+    /// 权威定时/周期调度任务存储与运行历史（持久化 `<home>/config/schedules.json`）。
+    pub schedules: Arc<crate::schedules::ScheduleStore>,
     /// Stage 08：防抖 System Proxy Watchdog（瞬态 RPC 免疫、外部修改绝不覆盖）。
     pub watchdog: Mutex<qioqio_platform::SystemProxyWatchdog>,
     /// Stage 08：UDP/QUIC 安全透传与被动 Initial JA4 观测器。
@@ -367,8 +381,16 @@ pub struct DaemonRuntime {
     pub started_at: Instant,
     /// 进程启动 UNIX 毫秒时间戳。
     pub started_unix_ms: u64,
-    /// 单实例锁（持有至进程结束）。
-    _instance_lock: InstanceLock,
+    /// 编译期源码内容指纹（不依赖 SemVer 版本号）。
+    pub source_fingerprint: Option<String>,
+    /// 启动期一次性计算的当前可执行文件 SHA-256 摘要。
+    pub binary_sha256: Option<String>,
+    /// 可选覆盖构建 profile。
+    pub build_profile_override: Option<String>,
+    /// 可选覆盖构建时间戳（秒）。
+    pub build_timestamp_override: Option<u64>,
+    /// 单实例锁（关机写入 `phase=stopped` 后立刻释放，避免其他 `Arc<DaemonRuntime>` 持有者拖住文件锁）。
+    instance_lock: Mutex<Option<InstanceLock>>,
 }
 
 /// 监听句柄与重启材料。
@@ -416,6 +438,8 @@ impl StartedRuntime {
         let supervision_task = tokio::spawn(run_supervision(Arc::clone(&runtime)));
         let capability_updater_task =
             tokio::spawn(run_capability_auto_updater(Arc::clone(&runtime)));
+        let schedule_task =
+            tokio::spawn(crate::schedules::run_schedule_loop(Arc::clone(&runtime)));
         let mut shutdown_rx = self.shutdown_rx;
 
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -445,6 +469,7 @@ impl StartedRuntime {
                     }
                     supervision_task.abort();
                     capability_updater_task.abort();
+                    schedule_task.abort();
                     result
                         .map_err(|err| DaemonError::Other(format!("control task panicked: {err}")))?
                         .map_err(|err| DaemonError::Other(err.to_string()))?;
@@ -457,14 +482,26 @@ impl StartedRuntime {
         control_task.abort();
         supervision_task.abort();
         capability_updater_task.abort();
+        schedule_task.abort();
         // 优雅收尾：先恢复系统代理（`POST /api/shutdown`、SIGTERM、SIGINT
-        // 汇流到同一路径），再停监听。restore 失败绝不阻塞退出——journal
-        // 留非终态给启动期恢复（t-takeover-restore）。
-        shutdown_restore(&runtime).await;
+        // 汇流到同一路径），再停监听。restore/MCP 断开均设上限，绝不阻塞退出或长期滞留 daemon.lock。
+        if tokio::time::timeout(Duration::from_secs(5), shutdown_restore(&runtime))
+            .await
+            .is_err()
+        {
+            runtime.logger.warn(
+                "shutdown_restore_timeout",
+                serde_json::json!({ "timeout_secs": 5 }),
+            );
+        }
         let _ = runtime
             .tool_runtime
             .cancel_all_active("daemon shutting down");
-        runtime.mcp_client.disconnect_all().await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.mcp_client.disconnect_all(),
+        )
+        .await;
         runtime.launch.shutdown_all();
         runtime.stop_listeners();
         runtime.requests.flush();
@@ -477,6 +514,8 @@ impl StartedRuntime {
         }
         runtime.publish_health_event("stopped");
         write_daemon_state(&runtime, RuntimePhase::Stopped);
+        // 写入 phase=stopped 后立刻释放单实例文件锁，杜绝任何剩余 Arc<DaemonRuntime> 阻塞新实例启动。
+        runtime.release_instance_lock();
         runtime
             .logger
             .info("shutdown", serde_json::json!({"graceful": true}));
@@ -987,6 +1026,21 @@ impl DaemonRuntime {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// 订阅关机状态变化（供 `qioqiod` 主线程响应 `POST /api/shutdown` 并干净退出）。
+    #[must_use]
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// 显式释放单实例文件锁（幂等；写入 `phase=stopped` 后立刻调用）。
+    pub fn release_instance_lock(&self) {
+        let mut guard = self
+            .instance_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.take();
+    }
+
     /// 停止 Gateway/Frontend/QUIC 监听（幂等）。
     pub fn stop_listeners(&self) {
         let mut listeners = self
@@ -1324,13 +1378,22 @@ impl DaemonRuntime {
         } else {
             None
         };
+        let build_profile = self
+            .build_profile_override
+            .clone()
+            .unwrap_or_else(|| qioqio_core::BUILD_PROFILE.to_string());
+        let build_timestamp = self
+            .build_timestamp_override
+            .unwrap_or_else(qioqio_core::build_timestamp_secs);
         qioqio_contract::DaemonBuildInfo {
             version: qioqio_core::VERSION.to_string(),
             git_sha: qioqio_core::GIT_SHA.to_string(),
             build_id: qioqio_core::build_id(),
-            build_profile: qioqio_core::BUILD_PROFILE.to_string(),
-            build_timestamp: qioqio_core::build_timestamp_secs(),
+            build_profile,
+            build_timestamp,
             api_revision: qioqio_core::DAEMON_API_REVISION,
+            source_fingerprint: self.source_fingerprint.clone(),
+            binary_sha256: self.binary_sha256.clone(),
             started_at: Some(self.started_unix_ms),
             binary_path,
             home_dir,
@@ -1351,6 +1414,33 @@ impl DaemonRuntime {
             mitm: listeners.mitm.as_ref().map_or(0, MitmHandle::port),
         }
     }
+}
+
+/// Computes the lowercase hex SHA-256 digest of a file on disk (streaming in 64 KiB chunks).
+/// Used once at daemon startup so running processes retain their true executable digest even if
+/// the binary on disk is later overwritten during local development.
+#[must_use]
+pub fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
 }
 
 /// 策略存储装载结果。
@@ -1932,6 +2022,16 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         options.scan_home_override.clone(),
     );
     let extension_pairing = Arc::new(crate::extension_pairing::ExtensionPairingStore::new());
+    let schedules = Arc::new(crate::schedules::ScheduleStore::load_or_init(Some(
+        paths.schedules_file(),
+    )));
+    tool_runtime.register_dynamic_handler(
+        "qioqio.schedule.manage".into(),
+        Arc::new(crate::schedules::ScheduleManageToolHandler::new(
+            Arc::clone(&schedules),
+            Arc::clone(&bus),
+        )),
+    );
     let capability_bridge = crate::capability_bridge::DaemonCapabilityBridge::new(
         Arc::clone(&capabilities),
         Arc::clone(&tool_runtime),
@@ -2085,6 +2185,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         mcp_server,
         capability_updates,
         extension_pairing,
+        schedules,
         watchdog: Mutex::new(qioqio_platform::SystemProxyWatchdog::default()),
         quic_observer,
         tls_compat,
@@ -2105,7 +2206,11 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         control_port: AtomicU16::new(control_port),
         started_at: Instant::now(),
         started_unix_ms: crate::events::now_unix_ms(),
-        _instance_lock: instance_lock,
+        source_fingerprint: options.source_fingerprint.clone(),
+        binary_sha256: options.binary_sha256.clone(),
+        build_profile_override: options.build_profile.clone(),
+        build_timestamp_override: options.build_timestamp,
+        instance_lock: Mutex::new(Some(instance_lock)),
     });
 
     // 启动期 journal 恢复（t-takeover-restore ④；NET-3）：崩溃 / launchd

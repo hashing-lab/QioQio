@@ -9,3 +9,4 @@ pub mod markdown;
 pub mod service;
 pub mod syntax;
 pub mod terminal;
+pub mod version_consistency;

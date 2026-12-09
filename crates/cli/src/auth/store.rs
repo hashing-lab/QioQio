@@ -180,6 +180,25 @@ pub fn resolve_external_ref(
                 }
             }
             "aider" => parse_aider_conf_file(&target_path, &mut parsed, &mut warnings),
+            "zcode" => {
+                if target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("provider_config.json"))
+                {
+                    super::scanner::parse_zcode_provider_config_file(
+                        &target_path,
+                        &mut parsed,
+                        &mut warnings,
+                    );
+                } else {
+                    super::scanner::parse_zcode_config_file(
+                        &target_path,
+                        &mut parsed,
+                        &mut warnings,
+                    );
+                }
+            }
             other => bail!("unsupported external_ref source '{other}'"),
         }
         let matched = parsed

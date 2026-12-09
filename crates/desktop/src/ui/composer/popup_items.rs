@@ -1,0 +1,667 @@
+use std::ops::Range;
+use std::path::Path;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::input::Position;
+use gpui_kit::component::input::TextareaState;
+use gpui_kit::{App, Entity, Focusable as _, Keystroke, ScrollHandle, Window};
+
+use crate::domain::{ContextChipKind, mention_files_for, sample_prs, slash_commands_for};
+use crate::i18n::{Locale, tr};
+use crate::infra::config::DesktopConfig;
+use crate::state::{AppState, ComposerPopupKind, DesktopStore};
+
+pub(crate) use super::popup_fuzzy::{
+    detect_composer_popup_trigger, fuzzy_match_scored, shift_ranges, split_path_highlights,
+};
+#[cfg(test)]
+pub(crate) use super::popup_fuzzy::DetectedPopupTrigger;
+
+/// Maximum number of ranked workspace files shown in the scrollable `@` popup.
+pub(crate) const MAX_MENTION_ITEMS: usize = 50;
+/// Maximum number of local skills shown in the `$` popup.
+pub(crate) const MAX_SKILL_ITEMS: usize = 40;
+/// Maximum number of recent commits / PRs shown in the `#` popup.
+pub(crate) const MAX_REF_ITEMS: usize = 30;
+/// Number of items jumped on `PageUp` / `PageDown` (matches visible window height).
+pub(crate) const POPUP_PAGE_STEP: usize = 6;
+
+/// Action executed when a popup candidate is accepted via click, `Enter`, or `Tab`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerPopupCommit {
+    AttachChip {
+        kind: ContextChipKind,
+        label: String,
+        detail: String,
+    },
+    SlashCommand {
+        command: String,
+        needs_arg: bool,
+    },
+}
+
+/// Single source of truth for a rendered and keyboard-selectable composer autocomplete row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerPopupItem {
+    /// Stable ElementId preserving existing UI test hooks (`mf-*`, `sk-*`, `sc-*`, `pr-*`).
+    pub id: String,
+    pub icon: LucideIcon,
+    /// Primary column label (e.g. `shell.rs`, `/compare`, `$smart-contract-audit`, `#a1b2c3d`).
+    pub primary: String,
+    pub primary_highlights: Vec<Range<usize>>,
+    /// Optional muted prefix/arg hint next to `primary` (e.g. `crates/desktop/src/ui/` or `<prompt>`).
+    pub secondary: Option<String>,
+    pub secondary_highlights: Vec<Range<usize>>,
+    /// Trailing single-line description.
+    pub description: String,
+    pub description_highlights: Vec<Range<usize>>,
+    /// Optional right-aligned shortcut or skill source badge (`Shift+Tab`, `workspace`).
+    pub badge: Option<String>,
+    pub commit: ComposerPopupCommit,
+}
+
+/// Built popup candidate list plus total unfiltered catalog size (for `selected / total` counter).
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltPopupCatalog {
+    pub items: Vec<ComposerPopupItem>,
+    pub total_available: usize,
+}
+
+/// Semantic file icon matching `attachments.rs` for consistent visual cues.
+pub(crate) fn file_icon_for_path(path: &str) -> LucideIcon {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cc" | "cpp" | "h" | "hpp"
+        | "java" | "kt" | "swift" | "sh" | "bash" | "zsh" | "sql" | "html" | "css" | "scss"
+        | "json" | "toml" | "yaml" | "yml" | "xml" | "sol" => LucideIcon::FileCode,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => LucideIcon::FileImage,
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar" => LucideIcon::FileArchive,
+        "md" | "txt" | "log" | "csv" | "pdf" | "doc" | "docx" => LucideIcon::FileText,
+        _ => LucideIcon::File,
+    }
+}
+
+fn slash_command_meta(command: &str) -> (LucideIcon, Option<&'static str>) {
+    match command {
+        "/plan" => (LucideIcon::Eye, None),
+        "/act" => (LucideIcon::Shield, None),
+        "/auto" => (LucideIcon::Sparkles, None),
+        "/spawn" => (LucideIcon::GitFork, Some("<task>")),
+        "/diff" => (LucideIcon::Diff, None),
+        "/terminal" => (LucideIcon::Terminal, None),
+        "/checkpoint" => (LucideIcon::Archive, None),
+        "/compact" => (LucideIcon::Minimize2, None),
+        "/schedule" => (LucideIcon::CalendarClock, Some("[add ...]")),
+        "/task" => (LucideIcon::ListTodo, Some("[add <text>]")),
+        "/milestone" => (LucideIcon::Milestone, Some("[add <text>]")),
+        "/clear" => (LucideIcon::Trash, None),
+        "/compare" => (LucideIcon::GitFork, Some("<prompt>")),
+        "/distill" => (LucideIcon::Sparkles, Some("<name>")),
+        "/tree" => (LucideIcon::Layers, None),
+        "/agent" => (LucideIcon::Cpu, Some("<backend>")),
+        "/commit" => (LucideIcon::GitBranch, Some("<msg>")),
+        "/doctor" => (LucideIcon::Wrench, None),
+        "/daemon" => (LucideIcon::Link, None),
+        "/status" => (LucideIcon::RefreshCw, None),
+        _ => (LucideIcon::Terminal, None),
+    }
+}
+
+/// Builds the ordered, fuzzy-ranked popup catalog shared by both rendering and keyboard commit.
+pub(crate) fn build_popup_items(
+    store: &DesktopStore,
+    kind: ComposerPopupKind,
+    query: &str,
+    locale: Locale,
+) -> BuiltPopupCatalog {
+    let q = query.trim();
+    match kind {
+        ComposerPopupKind::MentionFile => build_mention_items(store, q, locale),
+        ComposerPopupKind::SlashCommand => build_slash_items(q, locale),
+        ComposerPopupKind::Skill => build_skill_items(store, q),
+        ComposerPopupKind::PullRequest => build_ref_items(store, q),
+    }
+}
+
+fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> BuiltPopupCatalog {
+    let raw_entries: Vec<(String, String, bool)> = if !store.workspace_files.is_empty() {
+        store
+            .workspace_files
+            .iter()
+            .map(|p| (p.clone(), String::new(), true))
+            .collect()
+    } else {
+        mention_files_for(locale)
+            .into_iter()
+            .map(|(p, d)| (p.to_owned(), d.to_owned(), false))
+            .collect()
+    };
+    let total_available = raw_entries.len();
+
+    let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
+    for (orig_idx, (path, desc, is_real_workspace)) in raw_entries.into_iter().enumerate() {
+        let (dir_prefix, basename) = match path.rfind('/') {
+            Some(slash) => (Some(path[..=slash].to_owned()), path[slash + 1..].to_owned()),
+            None => (None, path.clone()),
+        };
+
+        let (score, base_hl, dir_hl, desc_hl) = if query.is_empty() {
+            (0, Vec::new(), Vec::new(), Vec::new())
+        } else if let Some(bm) = fuzzy_match_scored(&basename, query) {
+            (
+                bm.score + 48 - (path.len() as i32) / 8,
+                bm.ranges,
+                Vec::new(),
+                Vec::new(),
+            )
+        } else if let Some(pm) = fuzzy_match_scored(&path, query) {
+            let split_at = dir_prefix.as_ref().map_or(0, String::len);
+            let (d_hl, b_hl) = split_path_highlights(&pm.ranges, split_at);
+            (pm.score, b_hl, d_hl, Vec::new())
+        } else if !desc.is_empty()
+            && let Some(dm) = fuzzy_match_scored(&desc, query)
+        {
+            (dm.score - 25, Vec::new(), Vec::new(), dm.ranges)
+        } else {
+            continue;
+        };
+
+        let chip_detail = if is_real_workspace || !path.is_empty() {
+            path.clone()
+        } else {
+            desc.clone()
+        };
+
+        scored.push((
+            score,
+            orig_idx,
+            ComposerPopupItem {
+                id: format!("mf-{path}"),
+                icon: file_icon_for_path(&path),
+                primary: basename,
+                primary_highlights: base_hl,
+                secondary: dir_prefix,
+                secondary_highlights: dir_hl,
+                description: desc,
+                description_highlights: desc_hl,
+                badge: None,
+                commit: ComposerPopupCommit::AttachChip {
+                    kind: ContextChipKind::File,
+                    label: format!("@{path}"),
+                    detail: chip_detail,
+                },
+            },
+        ));
+    }
+
+    if !query.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.truncate(MAX_MENTION_ITEMS);
+
+    BuiltPopupCatalog {
+        items: scored.into_iter().map(|(_, _, item)| item).collect(),
+        total_available,
+    }
+}
+
+fn build_slash_items(query: &str, locale: Locale) -> BuiltPopupCatalog {
+    let mut cmds: Vec<(&'static str, &'static str, Option<&'static str>)> =
+        slash_commands_for(locale)
+            .into_iter()
+            .map(|sc| (sc.command, sc.description, sc.shortcut))
+            .collect();
+    cmds.extend([
+        (
+            "/compare",
+            tr(
+                locale,
+                "Run prompt in parallel across 2 isolated Git worktrees",
+                "在 2 个隔离 Git Worktree 智能体中并行对比执行",
+            ),
+            None,
+        ),
+        (
+            "/distill",
+            tr(
+                locale,
+                "Save active thread as a reusable local `$skill`",
+                "将当前对话提炼保存为可复用 `$skill`",
+            ),
+            None,
+        ),
+        (
+            "/tree",
+            tr(
+                locale,
+                "Toggle Event Tree & Blackboard inspector in right dock",
+                "打开或关闭右侧事件树与共享黑板面板",
+            ),
+            None,
+        ),
+        (
+            "/agent",
+            tr(
+                locale,
+                "Switch execution agent (native | claude | codex | antigravity | zcode | pi)",
+                "切换执行智能体（native | claude | codex | antigravity | zcode | pi）",
+            ),
+            None,
+        ),
+        (
+            "/commit",
+            tr(
+                locale,
+                "Open Git modal or commit staged changes directly",
+                "打开 Git 操作弹窗或直接提交已暂存更改",
+            ),
+            None,
+        ),
+        (
+            "/doctor",
+            tr(
+                locale,
+                "Audit missing tools/keys and one-click repair",
+                "打开环境自检页面，检测缺失工具或凭据并一键修复",
+            ),
+            None,
+        ),
+        (
+            "/daemon",
+            tr(
+                locale,
+                "Start or connect local unified `qioqiod` daemon",
+                "启动或连接本地统一网关服务 `qioqiod`",
+            ),
+            None,
+        ),
+        (
+            "/status",
+            tr(
+                locale,
+                "Refresh Git diff, Gateway health, and hosted sessions",
+                "刷新 Git 变更、网关健康状态与托管会话",
+            ),
+            None,
+        ),
+    ]);
+    let total_available = cmds.len();
+    let normalized_q = query.trim_start_matches('/');
+
+    let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
+    for (orig_idx, (command, description, shortcut)) in cmds.into_iter().enumerate() {
+        let (icon, arg_hint) = slash_command_meta(command);
+        let cmd_body = command.trim_start_matches('/');
+
+        let (score, pri_hl, desc_hl) = if normalized_q.is_empty() {
+            (0, Vec::new(), Vec::new())
+        } else if let Some(cm) = fuzzy_match_scored(cmd_body, normalized_q) {
+            (cm.score + 55, shift_ranges(cm.ranges, 1), Vec::new())
+        } else if let Some(dm) = fuzzy_match_scored(description, normalized_q) {
+            (dm.score - 20, Vec::new(), dm.ranges)
+        } else {
+            continue;
+        };
+
+        scored.push((
+            score,
+            orig_idx,
+            ComposerPopupItem {
+                id: format!("sc-{command}"),
+                icon,
+                primary: command.to_owned(),
+                primary_highlights: pri_hl,
+                secondary: arg_hint.map(str::to_owned),
+                secondary_highlights: Vec::new(),
+                description: description.to_owned(),
+                description_highlights: desc_hl,
+                badge: shortcut.map(str::to_owned),
+                commit: ComposerPopupCommit::SlashCommand {
+                    command: command.to_owned(),
+                    needs_arg: arg_hint.is_some(),
+                },
+            },
+        ));
+    }
+
+    if !normalized_q.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    BuiltPopupCatalog {
+        items: scored.into_iter().map(|(_, _, item)| item).collect(),
+        total_available,
+    }
+}
+
+fn build_skill_items(store: &DesktopStore, query: &str) -> BuiltPopupCatalog {
+    let total_available = store.local_skills.len();
+    let normalized_q = query.trim_start_matches('$');
+    let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
+
+    for (orig_idx, sk) in store.local_skills.iter().enumerate() {
+        let desc = if sk.description.is_empty() {
+            sk.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            sk.description.clone()
+        };
+
+        let (score, pri_hl, desc_hl) = if normalized_q.is_empty() {
+            (0, Vec::new(), Vec::new())
+        } else if let Some(nm) = fuzzy_match_scored(&sk.name, normalized_q) {
+            (nm.score + 50, shift_ranges(nm.ranges, 1), Vec::new())
+        } else if let Some(dm) = fuzzy_match_scored(&desc, normalized_q) {
+            (dm.score - 20, Vec::new(), dm.ranges)
+        } else if let Some(sm) = fuzzy_match_scored(&sk.source_label, normalized_q) {
+            (sm.score - 30, Vec::new(), Vec::new())
+        } else {
+            continue;
+        };
+
+        scored.push((
+            score,
+            orig_idx,
+            ComposerPopupItem {
+                id: format!("sk-{}", sk.name),
+                icon: LucideIcon::Sparkles,
+                primary: format!("${}", sk.name),
+                primary_highlights: pri_hl,
+                secondary: None,
+                secondary_highlights: Vec::new(),
+                description: desc,
+                description_highlights: desc_hl,
+                badge: (!sk.source_label.trim().is_empty()).then(|| sk.source_label.clone()),
+                commit: ComposerPopupCommit::AttachChip {
+                    kind: ContextChipKind::Skill,
+                    label: format!("${}", sk.name),
+                    detail: sk.path.display().to_string(),
+                },
+            },
+        ));
+    }
+
+    if !normalized_q.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.truncate(MAX_SKILL_ITEMS);
+
+    BuiltPopupCatalog {
+        items: scored.into_iter().map(|(_, _, item)| item).collect(),
+        total_available,
+    }
+}
+
+fn build_ref_items(store: &DesktopStore, query: &str) -> BuiltPopupCatalog {
+    let raw_entries: Vec<(String, String, bool)> = if !store.recent_git_commits.is_empty() {
+        store
+            .recent_git_commits
+            .iter()
+            .map(|(sha, subj)| (format!("#{sha}"), subj.clone(), true))
+            .collect()
+    } else if DesktopConfig::dev_mock_enabled() {
+        sample_prs()
+            .into_iter()
+            .map(|(pr, title)| (pr.to_owned(), title.to_owned(), false))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let total_available = raw_entries.len();
+    let normalized_q = query.trim_start_matches('#');
+
+    let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
+    for (orig_idx, (ref_label, title, is_commit)) in raw_entries.into_iter().enumerate() {
+        let ref_body = ref_label.trim_start_matches('#');
+        let (score, pri_hl, desc_hl) = if normalized_q.is_empty() {
+            (0, Vec::new(), Vec::new())
+        } else if let Some(rm) = fuzzy_match_scored(ref_body, normalized_q) {
+            (rm.score + 45, shift_ranges(rm.ranges, 1), Vec::new())
+        } else if let Some(tm) = fuzzy_match_scored(&title, normalized_q) {
+            (tm.score, Vec::new(), tm.ranges)
+        } else {
+            continue;
+        };
+
+        scored.push((
+            score,
+            orig_idx,
+            ComposerPopupItem {
+                id: format!("pr-{ref_label}"),
+                icon: if is_commit {
+                    LucideIcon::GitBranch
+                } else {
+                    LucideIcon::GitPullRequest
+                },
+                primary: ref_label.clone(),
+                primary_highlights: pri_hl,
+                secondary: None,
+                secondary_highlights: Vec::new(),
+                description: title.clone(),
+                description_highlights: desc_hl,
+                badge: None,
+                commit: ComposerPopupCommit::AttachChip {
+                    kind: ContextChipKind::PullRequest,
+                    label: ref_label,
+                    detail: title,
+                },
+            },
+        ));
+    }
+
+    if !normalized_q.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.truncate(MAX_REF_ITEMS);
+
+    BuiltPopupCatalog {
+        items: scored.into_iter().map(|(_, _, item)| item).collect(),
+        total_available,
+    }
+}
+
+/// Replaces the active trigger token in `cur` using `token_range` (falling back to the last trigger char).
+pub(crate) fn strip_active_trigger_token(
+    cur: &str,
+    token_range: Option<&Range<usize>>,
+    fallback_trigger: char,
+) -> String {
+    if let Some(range) = token_range
+        && range.start <= range.end
+        && range.end <= cur.len()
+        && cur.is_char_boundary(range.start)
+        && cur.is_char_boundary(range.end)
+    {
+        return format!("{}{}", &cur[..range.start], &cur[range.end..]);
+    }
+    cur.rsplit_once(fallback_trigger)
+        .map(|(prefix, _)| prefix.to_owned())
+        .unwrap_or_else(|| cur.to_owned())
+}
+
+fn set_textarea_value_and_focus_end(
+    inp: &mut TextareaState,
+    text: String,
+    window: &mut Window,
+    cx: &mut gpui_kit::Context<TextareaState>,
+) {
+    let last_line = text.bytes().filter(|&b| b == b'\n').count() as u32;
+    let last_col = text
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .encode_utf16()
+        .count() as u32;
+    inp.set_value(text, window, cx);
+    inp.set_cursor_position(Position::new(last_line, last_col), window, cx);
+    inp.focus_handle(cx).focus(window, cx);
+}
+
+/// Unified commit path for mouse click, `Enter`, and `Tab` on a composer popup item.
+pub(crate) fn commit_composer_popup_item(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    item: &ComposerPopupItem,
+    prefer_insert_only: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let token_range = app_state.read(cx).store.composer_popup_token_range.clone();
+    match &item.commit {
+        ComposerPopupCommit::AttachChip {
+            kind,
+            label,
+            detail,
+        } => {
+            let fallback_ch = match kind {
+                ContextChipKind::Skill => '$',
+                ContextChipKind::PullRequest => '#',
+                _ => '@',
+            };
+            composer_input.update(cx, |i, cx| {
+                let cur = i.value().to_string();
+                let replaced = strip_active_trigger_token(&cur, token_range.as_ref(), fallback_ch);
+                set_textarea_value_and_focus_end(i, replaced, window, cx);
+            });
+            let chip_kind = kind.clone();
+            let chip_label = label.clone();
+            let chip_detail = detail.clone();
+            app_state.update(cx, |s, cx| {
+                s.store
+                    .add_composer_chip(chip_kind, &chip_label, &chip_detail);
+                s.store.dismiss_composer_popup();
+                cx.notify();
+            });
+        }
+        ComposerPopupCommit::SlashCommand { command, needs_arg } => {
+            if prefer_insert_only || *needs_arg {
+                let inserted = format!("{command} ");
+                composer_input.update(cx, |i, cx| {
+                    set_textarea_value_and_focus_end(i, inserted, window, cx);
+                });
+                app_state.update(cx, |s, cx| {
+                    s.store.dismiss_composer_popup();
+                    cx.notify();
+                });
+            } else {
+                let cmd_text = command.clone();
+                composer_input.update(cx, |i, cx| {
+                    i.set_value("", window, cx);
+                });
+                app_state.update(cx, |s, cx| {
+                    s.store.dismiss_composer_popup();
+                    s.submit_prompt_and_stream(cmd_text, cx);
+                });
+            }
+        }
+    }
+}
+
+/// Handles Codex-style keyboard navigation (`Up`/`Down`/`Ctrl+P`/`Ctrl+N`/`PageUp`/`PageDown`/
+/// `Tab`/`Enter`/`Esc`) when the composer autocomplete popup is open. Returns `true` if handled.
+pub(crate) fn handle_composer_popup_keystroke(
+    keystroke: &Keystroke,
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    popup_scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(kind) = app_state.read(cx).store.composer_popup else {
+        return false;
+    };
+    let key = keystroke.key.as_str();
+    let mods = &keystroke.modifiers;
+    let ctrl_only = mods.control && !mods.platform && !mods.alt && !mods.shift;
+    let no_mod = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+
+    let step: Option<isize> = if (key == "up" && no_mod) || (ctrl_only && key == "p") {
+        Some(-1)
+    } else if (key == "down" && no_mod) || (ctrl_only && key == "n") {
+        Some(1)
+    } else if key == "pageup" && no_mod {
+        Some(-(POPUP_PAGE_STEP as isize))
+    } else if key == "pagedown" && no_mod {
+        Some(POPUP_PAGE_STEP as isize)
+    } else {
+        None
+    };
+
+    if let Some(delta) = step {
+        let wrap = delta.abs() == 1;
+        app_state.update(cx, |s, cx| {
+            let locale = s.store.active_locale();
+            let q = s.store.composer_popup_query.clone();
+            let count = build_popup_items(&s.store, kind, &q, locale).items.len();
+            if count > 0 {
+                let cur = s.store.composer_popup_selected.min(count - 1);
+                let next = if wrap {
+                    if delta < 0 {
+                        if cur == 0 { count - 1 } else { cur - 1 }
+                    } else {
+                        (cur + 1) % count
+                    }
+                } else if delta < 0 {
+                    cur.saturating_sub((-delta) as usize)
+                } else {
+                    (cur + (delta as usize)).min(count - 1)
+                };
+                s.store.composer_popup_selected = next;
+                popup_scroll.scroll_to_item(next);
+                cx.notify();
+            }
+        });
+        return true;
+    }
+
+    if (key == "tab" || key == "enter") && no_mod {
+        let chosen = {
+            let store = &app_state.read(cx).store;
+            let cat = build_popup_items(
+                store,
+                kind,
+                &store.composer_popup_query,
+                store.active_locale(),
+            );
+            if cat.items.is_empty() {
+                None
+            } else {
+                let idx = store.composer_popup_selected.min(cat.items.len() - 1);
+                Some(cat.items[idx].clone())
+            }
+        };
+        if let Some(item) = chosen {
+            commit_composer_popup_item(
+                app_state,
+                composer_input,
+                &item,
+                key == "tab",
+                window,
+                cx,
+            );
+            return true;
+        }
+        return false;
+    }
+
+    if key == "escape" {
+        app_state.update(cx, |s, cx| {
+            s.store.dismiss_composer_popup();
+            cx.notify();
+        });
+        return true;
+    }
+
+    false
+}
+
+#[cfg(test)]
+#[path = "popup_items_tests.rs"]
+mod tests;

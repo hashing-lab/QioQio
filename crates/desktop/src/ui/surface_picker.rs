@@ -10,7 +10,7 @@ use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, IntegrationsTab, PrimaryMode};
 use crate::theme::T3Palette;
 
-/// T3 Code-inspired `Open a surface` right-pane launcher (Image 4):
+/// `Open a surface` right-pane launcher:
 /// clean centered list of workspace surfaces with single-letter `kbd` badges.
 pub fn render_surface_picker(
     app_state: &Entity<AppState>,
@@ -102,7 +102,10 @@ pub fn render_surface_picker(
                                         "tree" => {
                                             s.store.right_dock_tab = RightDockTab::SessionTree;
                                         }
-                                        "terminal" => s.store.terminal_open = true,
+                                        "terminal" => {
+                                            s.store.terminal_open = true;
+                                            s.ensure_active_terminal_pty(cx);
+                                        }
                                         "pr" => s.store.git_modal_open = true,
                                         "dev" => {
                                             s.store.right_dock_tab = RightDockTab::DevPanel;

@@ -3282,6 +3282,7 @@ pub fn default_builtin_handler_ids() -> BTreeSet<String> {
         "qioqio.clipboard.read",
         "qioqio.clipboard.write",
         "qioqio.http.local_request",
+        "qioqio.schedule.manage",
     ]
     .into_iter()
     .map(str::to_string)
@@ -3773,6 +3774,39 @@ fn build_tools_catalog(
                     "timeoutMs": { "type": "integer", "minimum": 500, "maximum": 30000 }
                 },
                 "required": ["url"],
+                "additionalProperties": false
+            }),
+        ),
+        builtin_tool_record(
+            "tool-native-schedule-manage",
+            "qioqio.schedule.manage",
+            "查询、创建、修改、暂停、恢复或删除定时/周期任务（Once / Interval / 5 字段 Cron），由 qioqiod 持久调度执行",
+            "native",
+            "qioqio-daemon::ScheduleStore",
+            false,
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "create", "update", "pause", "resume", "delete"] },
+                    "id": { "type": "string" },
+                    "projectId": { "type": "string" },
+                    "projectRoot": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "sessionDir": { "type": "string" },
+                    "title": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "triggerKind": { "type": "string", "enum": ["once", "interval", "cron"] },
+                    "runAt": { "type": "string" },
+                    "runAtMs": { "type": "integer" },
+                    "everySecs": { "type": "integer", "minimum": 60 },
+                    "interval": { "type": "string" },
+                    "cron": { "type": "string" },
+                    "workMode": { "type": "string", "enum": ["plan", "act", "auto"] },
+                    "enabled": { "type": "boolean" },
+                    "tzOffsetSecs": { "type": "integer" },
+                    "maxRuns": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["action"],
                 "additionalProperties": false
             }),
         ),

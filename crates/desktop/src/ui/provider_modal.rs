@@ -2,9 +2,9 @@ use std::collections::HashSet;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -33,8 +33,40 @@ pub struct ProviderTemplate {
     pub name: &'static str,
     pub base_url: &'static str,
     pub protocol: &'static str,
+    pub default_test_model: &'static str,
     pub local: bool,
     pub abuse_blocked: bool,
+}
+
+/// Returns a sensible low-cost default model ID for `ping`/`pong` connectivity checks.
+#[must_use]
+pub fn default_test_model_for_provider(id: &str, protocol: &str, base_url: &str) -> &'static str {
+    let hint = format!("{id} {base_url}").to_ascii_lowercase();
+    if hint.contains("bigmodel") || hint.contains("zhipu") || hint.contains("glm") {
+        return "glm-4.7";
+    }
+    if hint.contains("deepseek") {
+        return "deepseek-chat";
+    }
+    if hint.contains("openrouter") {
+        return "openai/gpt-4o-mini";
+    }
+    if hint.contains("moonshot") || hint.contains("kimi") {
+        return "moonshot-v1-8k";
+    }
+    if hint.contains("minimax") {
+        return "MiniMax-Text-01";
+    }
+    if hint.contains("127.0.0.1") || hint.contains("localhost") || hint.contains("ollama") {
+        return "";
+    }
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => "claude-haiku-4-5",
+        "gemini" => "gemini-2.5-flash",
+        _ if hint.contains("gemini") || hint.contains("googleapis") => "gemini-2.5-flash",
+        _ if hint.contains("openai") => "gpt-4o-mini",
+        _ => "",
+    }
 }
 
 impl ProviderTemplate {
@@ -54,6 +86,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "Anthropic",
         base_url: "https://api.anthropic.com",
         protocol: "anthropic",
+        default_test_model: "claude-haiku-4-5",
         local: false,
         abuse_blocked: false,
     },
@@ -63,6 +96,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "OpenAI",
         base_url: "https://api.openai.com/v1",
         protocol: "openai-compat",
+        default_test_model: "gpt-4o-mini",
         local: false,
         abuse_blocked: false,
     },
@@ -72,6 +106,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
         protocol: "openai-compat",
+        default_test_model: "deepseek-chat",
         local: false,
         abuse_blocked: false,
     },
@@ -81,6 +116,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "Google Gemini",
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         protocol: "openai-compat",
+        default_test_model: "gemini-2.5-flash",
         local: false,
         abuse_blocked: false,
     },
@@ -90,6 +126,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "BigModel (GLM Official)",
         base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
         protocol: "openai-compat",
+        default_test_model: "glm-4.7",
         local: false,
         abuse_blocked: false,
     },
@@ -99,6 +136,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
         protocol: "openai-compat",
+        default_test_model: "openai/gpt-4o-mini",
         local: false,
         abuse_blocked: false,
     },
@@ -108,6 +146,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "Moonshot (Kimi)",
         base_url: "https://api.moonshot.cn/v1",
         protocol: "openai-compat",
+        default_test_model: "moonshot-v1-8k",
         local: false,
         abuse_blocked: false,
     },
@@ -117,6 +156,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "MiniMax",
         base_url: "https://api.minimax.chat/v1",
         protocol: "openai-compat",
+        default_test_model: "MiniMax-Text-01",
         local: false,
         abuse_blocked: false,
     },
@@ -126,6 +166,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "Local Ollama",
         base_url: "http://127.0.0.1:11434/v1",
         protocol: "openai-compat",
+        default_test_model: "",
         local: true,
         abuse_blocked: false,
     },
@@ -135,6 +176,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "Custom Provider",
         base_url: "https://api.example.com/v1",
         protocol: "openai-compat",
+        default_test_model: "",
         local: false,
         abuse_blocked: false,
     },
@@ -144,6 +186,7 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         name: "Antigravity Reverse Proxy",
         base_url: "",
         protocol: "blocked",
+        default_test_model: "",
         local: false,
         abuse_blocked: true,
     },
@@ -189,6 +232,7 @@ pub fn render_provider_modal(
     provider_name: &Entity<InputState>,
     provider_url: &Entity<InputState>,
     add_provider_key: &Entity<InputState>,
+    provider_test_model: &Entity<InputState>,
     oauth_code: &Entity<InputState>,
     palette: &T3Palette,
     _window: &mut Window,
@@ -298,6 +342,11 @@ pub fn render_provider_modal(
     } else {
         tpl.base_url.to_owned()
     };
+    let fallback_test_model = if active_tab == ProviderModalTab::LocalServer {
+        String::new()
+    } else {
+        tpl.default_test_model.to_owned()
+    };
     let current_proto = if add_protocol.trim().is_empty() {
         tpl.protocol.to_owned()
     } else {
@@ -305,6 +354,11 @@ pub fn render_provider_modal(
     };
 
     let url_for_test = provider_url.clone();
+    let key_for_test = add_provider_key.clone();
+    let model_for_test = provider_test_model.clone();
+    let fallback_url_for_test = fallback_url.clone();
+    let fallback_model_for_test = fallback_test_model.clone();
+    let proto_for_test = current_proto.clone();
     let edit_id_for_test = editing_id.clone();
 
     let name_for_sub = provider_name.clone();
@@ -448,37 +502,36 @@ pub fn render_provider_modal(
                                                         ),
                                                     );
                                                     if tpl_item.abuse_blocked {
-                                                        return h_flex()
-                                                            .id(ElementId::Name(
-                                                                format!(
-                                                                    "add-prov-tpl-{}",
-                                                                    tpl_item.id
-                                                                )
+                                                        return Button::new(ElementId::Name(
+                                                            format!("add-prov-tpl-{}", tpl_item.id)
                                                                 .into(),
-                                                            ))
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .cursor_not_allowed()
-                                                            .opacity(0.45)
-                                                            .px_2p5()
-                                                            .py_1()
-                                                            .rounded_md()
-                                                            .border_1()
-                                                            .border_color(palette.border_subtle)
-                                                            .text_size(palette.fonts.xs)
-                                                            .text_color(palette.text_muted)
-                                                            .tooltip(|window, cx| {
-                                                                Tooltip::new(ANTI_ABUSE_TOOLTIP)
-                                                                    .build(window, cx)
-                                                            })
-                                                            .child(render_brand_icon(
-                                                                tpl_brand,
-                                                                palette.icon(13.0),
-                                                                palette,
-                                                            ))
-                                                            .child(tpl_item.label_for(locale))
-                                                            .test_support()
-                                                            .into_any_element();
+                                                        ))
+                                                        .ghost()
+                                                        .with_size(gpui_kit::component::Size::Small)
+                                                        .disabled(true)
+                                                        .cursor_not_allowed()
+                                                        .opacity(0.45)
+                                                        .h_auto()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(palette.border_subtle)
+                                                        .text_size(palette.fonts.xs)
+                                                        .text_color(palette.text_muted)
+                                                        .tooltip(ANTI_ABUSE_TOOLTIP)
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(render_brand_icon(
+                                                                    tpl_brand,
+                                                                    palette.icon(13.0),
+                                                                    palette,
+                                                                ))
+                                                                .child(tpl_item.label_for(locale)),
+                                                        )
+                                                        .into_any_element();
                                                     }
                                                     let active = idx == tpl_idx;
                                                     let already_cfg =
@@ -486,9 +539,11 @@ pub fn render_provider_modal(
                                                     let st_t = app_state.clone();
                                                     let n_in = provider_name.clone();
                                                     let u_in = provider_url.clone();
+                                                    let m_in = provider_test_model.clone();
                                                     let t_name = tpl_item.name;
                                                     let t_url = tpl_item.base_url;
                                                     let t_proto = tpl_item.protocol;
+                                                    let t_model = tpl_item.default_test_model;
                                                     h_flex()
                                                         .id(ElementId::Name(
                                                             format!("add-prov-tpl-{}", tpl_item.id)
@@ -498,20 +553,25 @@ pub fn render_provider_modal(
                                                         .gap_1p5()
                                                         .cursor_pointer()
                                                         .px_2p5()
-                                                        .py_1()
-                                                        .rounded_md()
+                                                        .py_1p5()
+                                                        .rounded_lg()
                                                         .border_1()
                                                         .border_color(if active {
-                                                            palette.border_focus
+                                                            palette.accent
                                                         } else {
                                                             palette.border_subtle
                                                         })
                                                         .bg(if active {
                                                             palette.bg_row_active
                                                         } else {
-                                                            gpui_kit::transparent_black()
+                                                            palette.bg_sidebar
                                                         })
                                                         .text_size(palette.fonts.xs)
+                                                        .font_weight(if active {
+                                                            gpui_kit::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        })
                                                         .text_color(if active {
                                                             palette.text_primary
                                                         } else {
@@ -524,6 +584,9 @@ pub fn render_provider_modal(
                                                             });
                                                             u_in.update(cx, |i, cx| {
                                                                 i.set_value(t_url, window, cx);
+                                                            });
+                                                            m_in.update(cx, |i, cx| {
+                                                                i.set_value(t_model, window, cx);
                                                             });
                                                             st_t.update(cx, |s, cx| {
                                                                 s.store.add_provider_template = idx;
@@ -564,7 +627,13 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_secondary)
                                                 .child(t(locale, UiText::ProvidersDisplayName)),
                                         )
-                                        .child(Input::new(provider_name).small()),
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(provider_name).small(),
+                                                provider_name,
+                                                app_state,
+                                            ),
+                                        ),
                                 )
                                 .child(
                                     v_flex()
@@ -575,7 +644,13 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_secondary)
                                                 .child(t(locale, UiText::ProvidersBaseUrl)),
                                         )
-                                        .child(Input::new(provider_url).small()),
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(provider_url).small(),
+                                                provider_url,
+                                                app_state,
+                                            ),
+                                        ),
                                 )
                                 .child(
                                     v_flex()
@@ -635,7 +710,13 @@ pub fn render_provider_modal(
                                                     t(locale, UiText::ProvidersApiKeyKeychain)
                                                 }),
                                         )
-                                        .child(Input::new(add_provider_key).small().mask_toggle())
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(add_provider_key).small().mask_toggle(),
+                                                add_provider_key,
+                                                app_state,
+                                            ),
+                                        )
                                         .when(is_editing, |hint| {
                                             hint.child(
                                                 div()
@@ -644,6 +725,39 @@ pub fn render_provider_modal(
                                                     .child(t(locale, UiText::ModalKeyKeepHint)),
                                             )
                                         }),
+                                )
+                                .child(
+                                    v_flex()
+                                        .id("add-prov-test-model-field")
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(tr(
+                                                    locale,
+                                                    "Test Model (Ping/Pong)",
+                                                    "测试模型（Ping/Pong 连通性测试）",
+                                                )),
+                                        )
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(provider_test_model).small(),
+                                                provider_test_model,
+                                                app_state,
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_muted)
+                                                .child(tr(
+                                                    locale,
+                                                    "Sends a real minimal ping/pong inference request (consumes tiny quota) to verify latency and credentials.",
+                                                    "点击「测试连接」将真实发送极简 ping/pong 推理请求（消耗极少额度），返回实时延迟与响应。",
+                                                )),
+                                        )
+                                        .test_support(),
                                 )
                             })
                             // Tab 2: Local Server Presets (Ollama / LM Studio / vLLM)
@@ -662,6 +776,7 @@ pub fn render_provider_modal(
                                         local_presets.into_iter().map(|(pid, label, url)| {
                                             let n_in = provider_name.clone();
                                             let u_in = provider_url.clone();
+                                            let m_in = provider_test_model.clone();
                                             let st_l = app_state.clone();
                                             action_button(
                                                 ElementId::Name(
@@ -675,6 +790,7 @@ pub fn render_provider_modal(
                                             .on_click(move |_, window, cx| {
                                                 n_in.update(cx, |i, cx| i.set_value(label, window, cx));
                                                 u_in.update(cx, |i, cx| i.set_value(url, window, cx));
+                                                m_in.update(cx, |i, cx| i.set_value("", window, cx));
                                                 st_l.update(cx, |s, cx| {
                                                     s.store.add_provider_protocol =
                                                         "openai-compat".to_owned();
@@ -694,7 +810,13 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_secondary)
                                                 .child(t(locale, UiText::ProvidersDisplayName)),
                                         )
-                                        .child(Input::new(provider_name).small()),
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(provider_name).small(),
+                                                provider_name,
+                                                app_state,
+                                            ),
+                                        ),
                                 )
                                 .child(
                                     v_flex()
@@ -705,7 +827,36 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_secondary)
                                                 .child(t(locale, UiText::ProvidersBaseUrl)),
                                         )
-                                        .child(Input::new(provider_url).small()),
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(provider_url).small(),
+                                                provider_url,
+                                                app_state,
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .id("add-prov-test-model-field")
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(tr(
+                                                    locale,
+                                                    "Test Model (optional — auto-detects first local model)",
+                                                    "测试模型（可选，留空将自动探测首个本地模型）",
+                                                )),
+                                        )
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(provider_test_model).small(),
+                                                provider_test_model,
+                                                app_state,
+                                            ),
+                                        )
+                                        .test_support(),
                                 )
                                 .child(
                                     div()
@@ -933,7 +1084,13 @@ pub fn render_provider_modal(
                                                         )
                                                     })
                                                     .when(!is_device, |p| {
-                                                        p.child(Input::new(oauth_code).small())
+                                                        p.child(
+                                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                                Input::new(oauth_code).small(),
+                                                                oauth_code,
+                                                                app_state,
+                                                            ),
+                                                        )
                                                     })
                                                     .when_some(flow.error.clone(), |p, err| {
                                                         p.child(
@@ -984,15 +1141,21 @@ pub fn render_provider_modal(
                                 body.child(
                                     h_flex()
                                         .id("add-prov-test-feedback")
-                                        .px_2p5()
-                                        .py_1p5()
+                                        .px_3()
+                                        .py_2()
                                         .gap_2()
                                         .items_center()
-                                        .rounded_lg()
+                                        .rounded_xl()
                                         .bg(if is_ok {
                                             palette.success_soft
                                         } else {
                                             palette.danger_soft
+                                        })
+                                        .border_1()
+                                        .border_color(if is_ok {
+                                            palette.success.opacity(0.32)
+                                        } else {
+                                            palette.danger.opacity(0.32)
                                         })
                                         .child(
                                             Icon::new(if is_ok {
@@ -1009,6 +1172,8 @@ pub fn render_provider_modal(
                                         )
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .text_size(palette.fonts.xs)
                                                 .text_color(if is_ok {
                                                     palette.success
@@ -1016,7 +1181,8 @@ pub fn render_provider_modal(
                                                     palette.danger
                                                 })
                                                 .child(msg),
-                                        ),
+                                        )
+                                        .test_support(),
                                 )
                             })
                             // Inline Validation / Server Error Banner
@@ -1024,12 +1190,14 @@ pub fn render_provider_modal(
                                 body.child(
                                     h_flex()
                                         .id("add-prov-error")
-                                        .px_2p5()
-                                        .py_1p5()
+                                        .px_3()
+                                        .py_2()
                                         .gap_2()
                                         .items_center()
-                                        .rounded_lg()
+                                        .rounded_xl()
                                         .bg(palette.danger_soft)
+                                        .border_1()
+                                        .border_color(palette.danger.opacity(0.32))
                                         .child(
                                             Icon::new(LucideIcon::CircleAlert)
                                                 .size(palette.icon(13.5))
@@ -1037,6 +1205,8 @@ pub fn render_provider_modal(
                                         )
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .text_size(palette.fonts.xs)
                                                 .text_color(palette.danger)
                                                 .child(err_msg),
@@ -1058,17 +1228,13 @@ pub fn render_provider_modal(
                             .child(
                                 div().when(
                                     is_editing
-                                        || active_tab == ProviderModalTab::LocalServer,
+                                        || active_tab != ProviderModalTab::OAuth,
                                     |slot| {
                                         slot.child(
                                             action_button(
                                                 "add-prov-test",
                                                 if testing {
                                                     t(locale, UiText::ModalTesting)
-                                                } else if active_tab
-                                                    == ProviderModalTab::LocalServer
-                                                {
-                                                    t(locale, UiText::ModalProbeLocal)
                                                 } else {
                                                     t(locale, UiText::ModalTestConnection)
                                                 },
@@ -1078,12 +1244,36 @@ pub fn render_provider_modal(
                                             )
                                             .disabled(testing)
                                             .on_click(move |_, _, cx| {
-                                                let url_val =
+                                                let raw_url =
                                                     url_for_test.read(cx).value().to_string();
+                                                let effective_url = if raw_url.trim().is_empty() {
+                                                    fallback_url_for_test.clone()
+                                                } else {
+                                                    raw_url.trim().to_owned()
+                                                };
+                                                let raw_key =
+                                                    key_for_test.read(cx).value().to_string();
+                                                let key_opt = (!raw_key.trim().is_empty())
+                                                    .then(|| raw_key.trim().to_owned());
+                                                let raw_model =
+                                                    model_for_test.read(cx).value().to_string();
+                                                let effective_model = if raw_model.trim().is_empty()
+                                                {
+                                                    fallback_model_for_test.clone()
+                                                } else {
+                                                    raw_model.trim().to_owned()
+                                                };
                                                 let eid = edit_id_for_test.clone();
+                                                let proto = proto_for_test.clone();
                                                 st_test.update(cx, |s, cx| {
                                                     s.probe_provider_modal_connection(
-                                                        eid, url_val, cx,
+                                                        eid,
+                                                        effective_url,
+                                                        proto,
+                                                        key_opt,
+                                                        effective_model,
+                                                        is_local_tab,
+                                                        cx,
                                                     );
                                                 });
                                             }),
@@ -1209,6 +1399,7 @@ pub fn render_provider_modal(
                                                                 base_url: effective_url,
                                                                 protocol: submit_proto.clone(),
                                                                 local: is_local_tab,
+                                                                discovered_models: None,
                                                             };
                                                             st_submit.update(cx, |s, cx| {
                                                                 s.create_gateway_provider_with_key(

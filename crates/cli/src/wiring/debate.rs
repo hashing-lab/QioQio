@@ -14,7 +14,7 @@ use qioqio_profiles::ProfileConfig;
 use serde_json::json;
 
 use crate::mock_script::ScriptedMockLlm;
-use crate::policy::{EventEnrichingSession, RubricNormalizingLlm};
+use crate::policy::{EventEnrichingSession, LlmTraceSink, RubricNormalizingLlm, TracingLlmProvider};
 use crate::progress::ProgressReporter;
 use super::exec_run::{effective_model_for_role, make_agent_task};
 use super::llm::build_llm_for_role;
@@ -30,6 +30,7 @@ pub(crate) async fn run_coordinated_group_debate(
     progress: &ProgressReporter,
     base_ctx: &ExecutionContext,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
+    llm_trace: Option<&Arc<LlmTraceSink>>,
 ) -> Result<AgentRunOutcome> {
     let mut total_usage = TokenUsage::default();
     let mut total_steps = 0usize;
@@ -83,7 +84,9 @@ pub(crate) async fn run_coordinated_group_debate(
                 .get("reviewer")
                 .and_then(|r| r.model.clone())
                 .unwrap_or_else(|| profile.model.default_model.clone()),
-            provider: Arc::new(RubricNormalizingLlm::new(reviewer_llm)),
+            provider: Arc::new(RubricNormalizingLlm::new(
+                TracingLlmProvider::wrap_optional(reviewer_llm, "reviewer", llm_trace),
+            )),
             reasoning_effort: Some(qioqio_core::ReasoningEffort::High),
         }];
         let critic = CleanCriticPlugin::new(critic_cfg, panel);

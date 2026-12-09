@@ -29,7 +29,9 @@ use gpui_kit::{
 use tempfile::TempDir;
 
 use qioqio_desktop::domain::{
-    HandoffStatus, PresetId, SessionStatus, ThemePreference, TimelineItem, ToolKind, ToolStatus,
+    HandoffStatus, MilestoneSource, MilestoneStatus, PresetId, ScheduleRunStatus, ScheduleTrigger,
+    ScheduleWorkMode, ScheduledTask, SessionStatus, SummaryPanelMode, TaskSource, TaskStepStatus,
+    ThemePreference, ThreadMilestone, ThreadTaskItem, TimelineItem, ToolKind, ToolStatus,
     WorkLogEntry,
 };
 use qioqio_desktop::i18n::LanguagePreference;
@@ -54,6 +56,7 @@ use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
 struct HeadlessHarness {
     cx: HeadlessAppContext,
     handle: AnyWindowHandle,
+    shell: Entity<DesktopShell>,
     app_state: Entity<AppState>,
     _tmp: TempDir,
 }
@@ -91,7 +94,7 @@ impl HeadlessHarness {
 
         let app_state = cx.update(|cx| cx.new(|_| AppState::new(store)));
         let app_for_win = app_state.clone();
-        let handle = cx
+        let (handle, shell) = cx
             .update(|cx| {
                 let bounds = Bounds {
                     origin: Point::default(),
@@ -108,12 +111,12 @@ impl HeadlessHarness {
                     move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
                 )
             })
-            .expect("open offscreen DesktopShell window")
-            .0;
+            .expect("open offscreen DesktopShell window");
 
         let mut harness = Self {
             cx,
             handle,
+            shell,
             app_state,
             _tmp: tmp,
         };
@@ -145,6 +148,23 @@ impl HeadlessHarness {
         });
         self.settle_frames();
         out
+    }
+
+    fn type_composer_text(&mut self, text: &str) {
+        let shell = self.shell.clone();
+        let val = text.to_owned();
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                let inp = shell.read(cx).composer_input();
+                inp.update(cx, |i, cx| {
+                    i.set_value("", window, cx);
+                    i.focus(window, cx);
+                });
+                window.input(&val, cx);
+                window.render_frame(cx);
+            })
+            .expect("type offscreen composer text");
+        self.settle_frames();
     }
 
     fn click(&mut self, id: impl Into<ElementId>) {
@@ -203,7 +223,7 @@ fn seed_handoff_thread(store: &mut DesktopStore) {
     let src_tid = store
         .threads
         .iter()
-        .find(|t| t.id == "th-t3-term")
+        .find(|t| t.id == "th-ctrl-term")
         .map(|t| t.id.clone())
         .unwrap_or_else(|| "th-desktop-ui".to_owned());
     let payload = store.build_session_handoff_prompt(
@@ -392,6 +412,504 @@ fn capture_headless_showcase_screenshots() {
     if should_run(&filter, "night_chat") {
         let mut h = HeadlessHarness::launch(std_size, ThemePreference::Dark, PresetId::IdleWorkspace);
         h.capture_png(&out_dir.join("night_chat.png"));
+    }
+
+    let seed_summary_demo = |store: &mut DesktopStore| {
+        store.toasts.clear();
+        let Some(tid) = store.active_thread_id.clone() else {
+            return;
+        };
+        let proj_id = store
+            .active_project()
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        store.thread_tasks.insert(
+            tid.clone(),
+            vec![
+                ThreadTaskItem {
+                    id: "demo-t-1".into(),
+                    thread_id: tid.clone(),
+                    title: "实现自适应摘要面板与动画过渡".into(),
+                    status: TaskStepStatus::InProgress,
+                    source: TaskSource::NativePlan,
+                    detail: "crates/desktop/src/ui/summary_panel".into(),
+                    updated_at_ms: now_ms,
+                },
+                ThreadTaskItem {
+                    id: "demo-t-2".into(),
+                    thread_id: tid.clone(),
+                    title: "补充四主题视觉回归与防遮挡校验".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: now_ms,
+                },
+                ThreadTaskItem {
+                    id: "demo-t-2b".into(),
+                    thread_id: tid.clone(),
+                    title: "接入 qioqiod 客户端单写者租约心跳".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: now_ms,
+                },
+                ThreadTaskItem {
+                    id: "demo-t-2c".into(),
+                    thread_id: tid.clone(),
+                    title: "整理交付报告并校验 CLI 兼容".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: now_ms,
+                },
+                ThreadTaskItem {
+                    id: "demo-t-3".into(),
+                    thread_id: tid.clone(),
+                    title: "同步 qioqiod 后台定时调度循环".into(),
+                    status: TaskStepStatus::Completed,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: now_ms,
+                },
+            ],
+        );
+        store.thread_milestones.insert(
+            tid.clone(),
+            vec![
+                ThreadMilestone {
+                    id: "demo-m-1".into(),
+                    thread_id: tid.clone(),
+                    title: "qioqiod Schedule 协议就绪".into(),
+                    status: MilestoneStatus::Reached,
+                    source: MilestoneSource::Agent,
+                    checkpoint_git_ref: None,
+                    reached_at_ms: Some(now_ms - 180_000),
+                },
+                ThreadMilestone {
+                    id: "demo-m-2".into(),
+                    thread_id: tid.clone(),
+                    title: "Desktop 三态摘要与弹窗联调".into(),
+                    status: MilestoneStatus::Active,
+                    source: MilestoneSource::Agent,
+                    checkpoint_git_ref: None,
+                    reached_at_ms: None,
+                },
+                ThreadMilestone {
+                    id: "demo-m-3".into(),
+                    thread_id: tid.clone(),
+                    title: "全仓 Gate 与截图验收".into(),
+                    status: MilestoneStatus::Planned,
+                    source: MilestoneSource::User,
+                    checkpoint_git_ref: None,
+                    reached_at_ms: None,
+                },
+            ],
+        );
+        store.scheduled_tasks = vec![
+            ScheduledTask {
+                id: "demo-sched-1".into(),
+                project_id: proj_id.clone(),
+                project_root: None,
+                thread_id: Some(tid.clone()),
+                session_dir: None,
+                title: "每 30 分钟巡检构建与测试".into(),
+                prompt: "运行 cargo test 并汇总潜在回归".into(),
+                trigger: ScheduleTrigger::Interval { every_secs: 1800 },
+                work_mode: ScheduleWorkMode::Act,
+                enabled: true,
+                tz_offset_secs: 8 * 3600,
+                next_run_at_ms: Some(now_ms + 12 * 60_000),
+                last_run_at_ms: Some(now_ms - 18 * 60_000),
+                last_status: ScheduleRunStatus::Succeeded,
+                last_error: None,
+                run_count: 3,
+                max_runs: None,
+                created_at_ms: now_ms - 7_200_000,
+                updated_at_ms: now_ms - 18 * 60_000,
+            },
+            ScheduledTask {
+                id: "demo-sched-2".into(),
+                project_id: proj_id.clone(),
+                project_root: None,
+                thread_id: None,
+                session_dir: None,
+                title: "工作日早 09:00 依赖安全审计".into(),
+                prompt: "检查依赖更新并生成简报".into(),
+                trigger: ScheduleTrigger::Cron {
+                    expr: "0 9 * * 1-5".into(),
+                },
+                work_mode: ScheduleWorkMode::Plan,
+                enabled: true,
+                tz_offset_secs: 8 * 3600,
+                next_run_at_ms: Some(now_ms + 8 * 3_600_000),
+                last_run_at_ms: None,
+                last_status: ScheduleRunStatus::Idle,
+                last_error: None,
+                run_count: 0,
+                max_runs: None,
+                created_at_ms: now_ms - 3_600_000,
+                updated_at_ms: now_ms - 3_600_000,
+            },
+            ScheduledTask {
+                id: "demo-sched-3".into(),
+                project_id: proj_id,
+                project_root: None,
+                thread_id: Some(tid),
+                session_dir: None,
+                title: "每 2 小时同步远端分支差异".into(),
+                prompt: "检查上游主分支变更并汇总冲突风险".into(),
+                trigger: ScheduleTrigger::Interval { every_secs: 7200 },
+                work_mode: ScheduleWorkMode::Plan,
+                enabled: true,
+                tz_offset_secs: 8 * 3600,
+                next_run_at_ms: Some(now_ms + 2 * 3_600_000),
+                last_run_at_ms: None,
+                last_status: ScheduleRunStatus::Idle,
+                last_error: None,
+                run_count: 0,
+                max_runs: None,
+                created_at_ms: now_ms - 1_800_000,
+                updated_at_ms: now_ms - 1_800_000,
+            },
+        ];
+    };
+
+    for (shot, theme) in [
+        ("summary_cream_expanded", ThemePreference::QioQioCream),
+        ("summary_midnight_expanded", ThemePreference::QioQioMidnight),
+        ("summary_light_expanded", ThemePreference::Light),
+        ("summary_night_expanded", ThemePreference::Dark),
+    ] {
+        if should_run(&filter, shot) {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(seed_summary_demo);
+            h.capture_png(&out_dir.join(format!("{shot}.png")));
+        }
+    }
+
+    if should_run(&filter, "summary_cream_pill") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            seed_summary_demo(s);
+            s.set_summary_panel_mode(SummaryPanelMode::Pill);
+        });
+        h.capture_png(&out_dir.join("summary_cream_pill.png"));
+    }
+
+    if should_run(&filter, "summary_schedule_modal") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            seed_summary_demo(s);
+            s.open_schedule_modal(None);
+        });
+        h.capture_png(&out_dir.join("summary_schedule_modal.png"));
+    }
+
+    if should_run(&filter, "summary_cream_minimal") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.toasts.clear();
+            // Clear checkpoints & tasks/schedules so ONLY Diff has data (Codex minimal parity)
+            if let Some(tid) = s.active_thread_id.clone() {
+                if let Some(items) = s.timelines.get_mut(&tid) {
+                    items.retain(|i| !matches!(i, TimelineItem::CheckpointMarker { .. }));
+                }
+                s.thread_tasks.remove(&tid);
+                s.thread_milestones.remove(&tid);
+            }
+            s.scheduled_tasks.clear();
+        });
+        h.capture_png(&out_dir.join("summary_cream_minimal.png"));
+    }
+
+    for (shot, theme) in [
+        ("summary_worktree_cream", ThemePreference::QioQioCream),
+        ("summary_worktree_midnight", ThemePreference::QioQioMidnight),
+    ] {
+        if should_run(&filter, shot) {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                seed_summary_demo(s);
+                if let Some(tid) = s.active_thread_id.clone()
+                    && let Some(t) = s.threads.iter_mut().find(|t| t.id == tid)
+                {
+                    t.workspace_strategy =
+                        qioqio_desktop::domain::WorkspaceStrategy::Worktree {
+                            branch: "feat/summary-panel".into(),
+                            path: "/home/hunter/.qioqio/worktrees/qioqio-harness/feat-summary-panel"
+                                .into(),
+                        };
+                }
+            });
+            h.capture_png(&out_dir.join(format!("{shot}.png")));
+        }
+    }
+
+    let seed_worktree_switcher_demo = |store: &mut DesktopStore| {
+        store.toasts.clear();
+        store.primary_mode = PrimaryMode::Workspace;
+        store.create_thread(None, Some("New thread".into()));
+        if let Some(p) = store.projects.first_mut() {
+            p.name = "qioqio-harness".into();
+            p.root_path = "/data/git/qioqio-harness".into();
+            p.default_branch = "main".into();
+        }
+        store.git_branches = vec![
+            "main".into(),
+            "feat/worktree-switcher".into(),
+            "feat/summary-panel".into(),
+            "fix/compact-bounds".into(),
+            "release/v0.12".into(),
+        ];
+        store.git_worktrees = vec![
+            qioqio_desktop::infra::git::GitWorktreeInfo {
+                path: PathBuf::from("/data/git/qioqio-harness"),
+                branch: Some("main".into()),
+                head_sha: "abc1234".into(),
+                is_main: true,
+                is_detached: false,
+                is_locked: false,
+                prunable: false,
+            },
+            qioqio_desktop::infra::git::GitWorktreeInfo {
+                path: PathBuf::from("/home/hunter/.qioqio/worktrees/qioqio-harness/feat-summary-panel"),
+                branch: Some("feat/summary-panel".into()),
+                head_sha: "def5678".into(),
+                is_main: false,
+                is_detached: false,
+                is_locked: false,
+                prunable: false,
+            },
+            qioqio_desktop::infra::git::GitWorktreeInfo {
+                path: PathBuf::from("/home/hunter/.qioqio/worktrees/qioqio-harness/qioqio-wt-cli-delta"),
+                branch: Some("qioqio/wt-cli-delta".into()),
+                head_sha: "9876543".into(),
+                is_main: false,
+                is_detached: false,
+                is_locked: false,
+                prunable: false,
+            },
+        ];
+    };
+
+    if should_run(&filter, "worktree_shelf_cream") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(seed_worktree_switcher_demo);
+        h.capture_png(&out_dir.join("worktree_shelf_cream.png"));
+    }
+
+    if should_run(&filter, "worktree_shelf_light") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::Light,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(seed_worktree_switcher_demo);
+        h.capture_png(&out_dir.join("worktree_shelf_light.png"));
+    }
+
+    for (shot, theme) in [
+        ("worktree_switcher_cream", ThemePreference::QioQioCream),
+        ("worktree_switcher_midnight", ThemePreference::QioQioMidnight),
+        ("worktree_switcher_light", ThemePreference::Light),
+        ("worktree_switcher_night", ThemePreference::Dark),
+    ] {
+        if should_run(&filter, shot) {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(seed_worktree_switcher_demo);
+            h.click("cmp-branch-badge");
+            h.capture_png(&out_dir.join(format!("{shot}.png")));
+        }
+    }
+
+    for (shot, theme) in [
+        ("worktree_active_cream", ThemePreference::QioQioCream),
+        ("worktree_active_light", ThemePreference::Light),
+    ] {
+        if should_run(&filter, shot) {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                seed_worktree_switcher_demo(s);
+                let live_linked =
+                    qioqio_desktop::infra::git::git_list_worktrees(std::path::Path::new(
+                        "/data/git/qioqio-harness",
+                    ))
+                    .into_iter()
+                    .find(|wt| !wt.is_main && wt.path.is_dir());
+                if let Some(tid) = s.active_thread_id.clone()
+                    && let Some(t) = s.threads.iter_mut().find(|t| t.id == tid)
+                {
+                    if let Some(wt) = live_linked {
+                        t.workspace_strategy =
+                            qioqio_desktop::domain::WorkspaceStrategy::Worktree {
+                                branch: wt.branch.unwrap_or_else(|| "qioqio/wt-active".into()),
+                                path: wt.path.display().to_string(),
+                            };
+                    } else {
+                        t.workspace_strategy =
+                            qioqio_desktop::domain::WorkspaceStrategy::Worktree {
+                                branch: "feat/summary-panel".into(),
+                                path: "/home/hunter/.qioqio/worktrees/qioqio-harness/feat-summary-panel"
+                                    .into(),
+                            };
+                    }
+                }
+            });
+            h.click("cmp-branch-badge");
+            h.capture_png(&out_dir.join(format!("{shot}.png")));
+        }
+    }
+
+    for (shot, theme) in [
+        ("consistency_modal_simplified_cream", ThemePreference::QioQioCream),
+        ("consistency_modal_simplified_midnight", ThemePreference::QioQioMidnight),
+    ] {
+        if should_run(&filter, shot) {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                use qioqio_desktop::infra::version_consistency::{
+                    ComponentConsistencyStatus, ComponentIdentityCheck, RuntimeComponent,
+                    RuntimeConsistencyReport,
+                };
+                s.toasts.clear();
+                let rep = RuntimeConsistencyReport {
+                    checked_at: "17:08:00".to_owned(),
+                    workspace_root: Some(PathBuf::from("/data/git/qioqio-harness")),
+                    desktop: ComponentIdentityCheck {
+                        component: RuntimeComponent::Desktop,
+                        status: ComponentConsistencyStatus::Consistent,
+                        expected_fp: "b81ca0e200000000".to_owned(),
+                        actual_fp: Some("b81ca0e200000000".to_owned()),
+                        expected_profile: "debug".to_owned(),
+                        actual_profile: Some("debug".to_owned()),
+                        running_pid: Some(1001),
+                        binary_path: Some(PathBuf::from("/data/cargo-target/debug/qioqio-desktop")),
+                        suggested_binary_path: None,
+                        detail: "consistent".to_owned(),
+                    },
+                    cli: ComponentIdentityCheck {
+                        component: RuntimeComponent::Cli,
+                        status: ComponentConsistencyStatus::StaleBinary,
+                        expected_fp: "e56693f000000000".to_owned(),
+                        actual_fp: Some("52c3ea0c00000000".to_owned()),
+                        expected_profile: "debug".to_owned(),
+                        actual_profile: Some("debug".to_owned()),
+                        running_pid: None,
+                        binary_path: Some(PathBuf::from("/data/cargo-target/debug/qioqio-harness")),
+                        suggested_binary_path: None,
+                        detail: "stale CLI".to_owned(),
+                    },
+                    daemon: ComponentIdentityCheck {
+                        component: RuntimeComponent::Daemon,
+                        status: ComponentConsistencyStatus::NotRunning,
+                        expected_fp: "57dec7f400000000".to_owned(),
+                        actual_fp: Some("57dec7f400000000".to_owned()),
+                        expected_profile: "debug".to_owned(),
+                        actual_profile: Some("debug".to_owned()),
+                        running_pid: None,
+                        binary_path: Some(PathBuf::from("/data/cargo-target/debug/qioqiod")),
+                        suggested_binary_path: None,
+                        detail: "stopped".to_owned(),
+                    },
+                };
+                s.runtime_consistency_auto_attempted_sig = Some(rep.mismatch_signature());
+                s.runtime_consistency_last_error =
+                    Some("cargo build -p qioqio-cli failed (exit code 101)".to_owned());
+                s.runtime_consistency = Some(rep);
+            });
+            h.capture_png(&out_dir.join(format!("{shot}.png")));
+        }
+    }
+
+    if should_run(&filter, "settings_env_consistency_cream") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            use qioqio_desktop::infra::version_consistency::{
+                ComponentConsistencyStatus, ComponentIdentityCheck, RuntimeComponent,
+                RuntimeConsistencyReport,
+            };
+            s.toasts.clear();
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = qioqio_desktop::state::SettingsTab::Environment;
+            let rep = RuntimeConsistencyReport {
+                checked_at: "17:08:00".to_owned(),
+                workspace_root: Some(PathBuf::from("/data/git/qioqio-harness")),
+                desktop: ComponentIdentityCheck {
+                    component: RuntimeComponent::Desktop,
+                    status: ComponentConsistencyStatus::Consistent,
+                    expected_fp: "b81ca0e200000000".to_owned(),
+                    actual_fp: Some("b81ca0e200000000".to_owned()),
+                    expected_profile: "debug".to_owned(),
+                    actual_profile: Some("debug".to_owned()),
+                    running_pid: Some(1001),
+                    binary_path: Some(PathBuf::from("/data/cargo-target/debug/qioqio-desktop")),
+                    suggested_binary_path: None,
+                    detail: "consistent".to_owned(),
+                },
+                cli: ComponentIdentityCheck {
+                    component: RuntimeComponent::Cli,
+                    status: ComponentConsistencyStatus::StaleBinary,
+                    expected_fp: "e56693f000000000".to_owned(),
+                    actual_fp: Some("52c3ea0c00000000".to_owned()),
+                    expected_profile: "debug".to_owned(),
+                    actual_profile: Some("debug".to_owned()),
+                    running_pid: None,
+                    binary_path: Some(PathBuf::from("/data/cargo-target/debug/qioqio-harness")),
+                    suggested_binary_path: None,
+                    detail: "stale CLI".to_owned(),
+                },
+                daemon: ComponentIdentityCheck {
+                    component: RuntimeComponent::Daemon,
+                    status: ComponentConsistencyStatus::NotRunning,
+                    expected_fp: "57dec7f400000000".to_owned(),
+                    actual_fp: Some("57dec7f400000000".to_owned()),
+                    expected_profile: "debug".to_owned(),
+                    actual_profile: Some("debug".to_owned()),
+                    running_pid: None,
+                    binary_path: Some(PathBuf::from("/data/cargo-target/debug/qioqiod")),
+                    suggested_binary_path: None,
+                    detail: "stopped".to_owned(),
+                },
+            };
+            s.runtime_consistency_dismissed_sig = Some(rep.mismatch_signature());
+            s.runtime_consistency = Some(rep);
+        });
+        h.capture_png(&out_dir.join("settings_env_consistency_cream.png"));
+    }
+
+    if should_run(&filter, "worktree_settings_cream") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            seed_worktree_switcher_demo(s);
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = qioqio_desktop::state::SettingsTab::GitWorktrees;
+        });
+        h.capture_png(&out_dir.join("worktree_settings_cream.png"));
     }
 
     if should_run(&filter, "model_switch_popover") {
@@ -649,6 +1167,1245 @@ fn capture_headless_showcase_screenshots() {
             };
         });
         h.capture_png(&out_dir.join("typography_compare_custom.png"));
+    }
+
+    if should_run(&filter, "model_picker_compact") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::Light,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.live_providers.clear();
+            s.live_subscriptions.clear();
+            s.live_subscriptions.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "codex-chatgpt-oauth",
+                    "providerId": "openai",
+                    "adapterId": "openai_chatgpt",
+                    "label": "Codex / ChatGPT OAuth (plus)",
+                    "enabled": true,
+                    "authMethod": "oauth_pkce",
+                    "authStatus": "active",
+                    "availability": "available",
+                    "health": "ok",
+                    "tokenStored": true,
+                    "accountIdentity": "5mgvs7z54r-raw-uuid",
+                    "planType": "plus",
+                    "availableModels": ["gpt-6-luna", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"],
+                    "discoveredModels": [],
+                    "createdAt": 0.0,
+                    "updatedAt": 0.0
+                }))
+                .expect("codex sub"),
+            );
+            s.live_providers.push(GatewayProviderSummary {
+                id: "anthropic".to_owned(),
+                name: "Anthropic".to_owned(),
+                base_url: "https://api.anthropic.com".to_owned(),
+                protocol: "anthropic".to_owned(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "healthy".to_owned(),
+                p50: None,
+                err_rate: None,
+                last_error: None,
+                discovered_models: Some(vec![
+                    "claude-sonnet-4-6".to_owned(),
+                    "claude-opus-4-6".to_owned(),
+                    "claude-haiku-4-5".to_owned(),
+                ]),
+                auth_type: Some("api_key".to_owned()),
+            });
+            s.live_providers.push(GatewayProviderSummary {
+                id: "zcode-deepseek".to_owned(),
+                name: "DeepSeek (ZCode)".to_owned(),
+                base_url: "https://api.deepseek.com/v1".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "healthy".to_owned(),
+                p50: None,
+                err_rate: None,
+                last_error: None,
+                discovered_models: Some(vec![
+                    "deepseek-reasoner".to_owned(),
+                    "deepseek-chat".to_owned(),
+                ]),
+                auth_type: Some("api_key".to_owned()),
+            });
+            s.record_acp_capabilities(
+                "acp:zcode",
+                vec![qioqio_desktop::state::AcpDynamicConfigOption {
+                    id: "model".to_owned(),
+                    name: "Model".to_owned(),
+                    category: Some("model".to_owned()),
+                    current_value: Some(
+                        "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
+                    ),
+                    choices: vec![qioqio_desktop::state::AcpConfigChoice {
+                        value: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
+                        label: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
+                        group: None,
+                        description: None,
+                    }],
+                }],
+            );
+            s.set_active_model("claude-sonnet-4-6");
+            s.model_picker_open = true;
+            s.model_picker_provider = None;
+        });
+        h.capture_png(&out_dir.join("model_picker_all.png"));
+
+        h.update_store(|s| {
+            s.model_picker_provider = Some("openai".to_owned());
+        });
+        h.capture_png(&out_dir.join("model_picker_filtered_openai.png"));
+
+        h.update_store(|s| {
+            s.model_picker_provider = Some("__favorites__".to_owned());
+        });
+        h.capture_png(&out_dir.join("model_picker_empty_favorites.png"));
+    }
+
+    if should_run(&filter, "chat_timeline_simplified") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::Light,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.right_dock_open = false;
+            s.terminal_open = false;
+            let tid = s.active_thread_id.clone().expect("active thread");
+            if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                th.title = "hi".to_owned();
+                th.model_id = "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned();
+                th.status = qioqio_desktop::domain::SessionStatus::Streaming;
+            }
+            s.timelines.insert(
+                tid,
+                vec![
+                    qioqio_desktop::domain::TimelineItem::UserMessage {
+                        id: "u-shot-wait".to_owned(),
+                        text: "hi".to_owned(),
+                        chips: Vec::new(),
+                        timestamp: "18:30".to_owned(),
+                    },
+                    qioqio_desktop::domain::TimelineItem::AssistantTurn {
+                        id: "t-shot-wait".to_owned(),
+                        model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
+                        agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        thinking: None,
+                        work_log: Vec::new(),
+                        work_log_collapsed: false,
+                        markdown: String::new(),
+                        segments: Vec::new(),
+                        is_streaming: true,
+                        duration_ms: 0,
+                        tokens_in: 0,
+                        tokens_out: 0,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+        });
+        h.capture_png(&out_dir.join("timeline_streaming_waiting.png"));
+
+        h.update_store(|s| {
+            let tid = s.active_thread_id.clone().expect("active thread");
+            if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                th.status = qioqio_desktop::domain::SessionStatus::Completed;
+            }
+            s.timelines.insert(
+                tid,
+                vec![
+                    qioqio_desktop::domain::TimelineItem::UserMessage {
+                        id: "u-shot-1".to_owned(),
+                        text: "hi".to_owned(),
+                        chips: Vec::new(),
+                        timestamp: "18:30".to_owned(),
+                    },
+                    qioqio_desktop::domain::TimelineItem::AssistantTurn {
+                        id: "t-shot-1".to_owned(),
+                        model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
+                        agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        thinking: Some(qioqio_desktop::domain::ThinkingBlock {
+                            text: "正在思考...".to_owned(),
+                            duration_ms: 0,
+                            expanded: true,
+                            is_active: false,
+                        }),
+                        work_log: Vec::new(),
+                        work_log_collapsed: false,
+                        markdown: "Hi! How can I help you today?".to_owned(),
+                        segments: Vec::new(),
+                        is_streaming: false,
+                        duration_ms: 920,
+                        tokens_in: 13_200,
+                        tokens_out: 80,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                    qioqio_desktop::domain::TimelineItem::UserMessage {
+                        id: "u-shot-2".to_owned(),
+                        text: "what's the time".to_owned(),
+                        chips: Vec::new(),
+                        timestamp: "18:31".to_owned(),
+                    },
+                    qioqio_desktop::domain::TimelineItem::AssistantTurn {
+                        id: "t-shot-2".to_owned(),
+                        model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
+                        agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        thinking: Some(qioqio_desktop::domain::ThinkingBlock {
+                            text: "正在思考...The user asks \"what's the time\". The simplest way to answer is to run the `date` command. Let me do that.".to_owned(),
+                            duration_ms: 1_240,
+                            expanded: false,
+                            is_active: false,
+                        }),
+                        work_log: Vec::new(),
+                        work_log_collapsed: false,
+                        markdown: "It's 6:31:18 PM (18:31:18) CST on Tuesday, December 8, 2026.".to_owned(),
+                        segments: Vec::new(),
+                        is_streaming: false,
+                        duration_ms: 2_410,
+                        tokens_in: 26_000,
+                        tokens_out: 108,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+        });
+        h.capture_png(&out_dir.join("timeline_completed_clean.png"));
+    }
+
+    if should_run(&filter, "tool_disclosure_clean") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            use qioqio_desktop::domain::{
+                ThinkingBlock, TimelineItem, ToolKind, ToolStatus, TurnSegment, WorkLogEntry,
+            };
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.right_dock_open = false;
+            s.terminal_open = false;
+            let tid = s.active_thread_id.clone().expect("active thread");
+            if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                th.title = "运行桌面端测试套件".to_owned();
+                th.model_id = "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned();
+                th.status = qioqio_desktop::domain::SessionStatus::Completed;
+            }
+            s.timelines.insert(
+                tid,
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "u-td-1".to_owned(),
+                        text: "运行桌面端单元测试和 QA 回归套件".to_owned(),
+                        chips: Vec::new(),
+                        timestamp: "19:52".to_owned(),
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "t-td-1".to_owned(),
+                        model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash"
+                            .to_owned(),
+                        agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        thinking: Some(ThinkingBlock {
+                            text: "Split suites so each target reports timing independently."
+                                .to_owned(),
+                            duration_ms: 9_000,
+                            expanded: false,
+                            is_active: false,
+                        }),
+                        work_log: vec![
+                            WorkLogEntry {
+                                id: "e-read-1".to_owned(),
+                                kind: ToolKind::Read,
+                                title: "read".to_owned(),
+                                target: "crates/desktop/src/ui/messages_timeline/turns.rs"
+                                    .to_owned(),
+                                status: ToolStatus::Success,
+                                duration_ms: 48,
+                                summary: String::new(),
+                                detail_output: "pub(super) fn render_assistant_turn(...)".to_owned(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "e-cmd-lib".to_owned(),
+                                kind: ToolKind::Bash,
+                                title: "Run desktop library unit tests".to_owned(),
+                                target: "cargo test --locked -p qioqio-desktop --lib".to_owned(),
+                                status: ToolStatus::Success,
+                                duration_ms: 1_090,
+                                summary: String::new(),
+                                detail_output: "cargo test: 108 passed (1 suite, 1.09s)".to_owned(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "e-cmd-qa".to_owned(),
+                                kind: ToolKind::Bash,
+                                title: "Run QA timeline, composer, and navigation tests".to_owned(),
+                                target: "RUSTC_WRAPPER=\"\" CARGO_TARGET_DIR=/data/git/qioqio-harness/target cargo test --locked -p qioqio-desktop --test qa_audit_timeline --test qa_audit_composer --test qa_audit_navigation".to_owned(),
+                                status: ToolStatus::Success,
+                                duration_ms: 49_000,
+                                summary: String::new(),
+                                detail_output: "cargo test: 38 passed (3 suites, 49.0s)".to_owned(),
+                                expanded: true,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "e-cmd-ui".to_owned(),
+                                kind: ToolKind::Bash,
+                                title: "Run targeted UI interaction tests".to_owned(),
+                                target: "cargo test --locked -p qioqio-desktop --test ui_interactions -- ui_simplified_timeline".to_owned(),
+                                status: ToolStatus::Success,
+                                duration_ms: 9_600,
+                                summary: String::new(),
+                                detail_output: "cargo test: 6 passed (1 suite, 9.6s)".to_owned(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                        ],
+                        work_log_collapsed: false,
+                        markdown: "测试合并执行耗时较长，我将其拆分为单套件逐一运行以便快速定位进度与结果。".to_owned(),
+                        segments: vec![
+                            TurnSegment::Thinking(ThinkingBlock {
+                                text: "Split suites so each target reports timing independently."
+                                    .to_owned(),
+                                duration_ms: 9_000,
+                                expanded: false,
+                                is_active: false,
+                            }),
+                            TurnSegment::Markdown {
+                                id: "md-0".to_owned(),
+                                text: "测试合并执行耗时较长，我将其拆分为单套件逐一运行以便快速定位进度与结果。".to_owned(),
+                            },
+                            TurnSegment::ToolGroup {
+                                id: "grp-1".to_owned(),
+                                entry_ids: vec!["e-read-1".to_owned(), "e-cmd-lib".to_owned()],
+                                collapsed: true,
+                            },
+                            TurnSegment::Markdown {
+                                id: "md-2".to_owned(),
+                                text: "`qioqio-desktop --lib` 108/108 单元测试全部通过。继续运行 `qa_audit_timeline`、`qa_audit_composer`、`qa_audit_navigation` 与新增 UI 交互测试。".to_owned(),
+                            },
+                            TurnSegment::ToolGroup {
+                                id: "grp-3".to_owned(),
+                                entry_ids: vec!["e-cmd-qa".to_owned(), "e-cmd-ui".to_owned()],
+                                collapsed: false,
+                            },
+                            TurnSegment::Markdown {
+                                id: "md-4".to_owned(),
+                                text: "全部 38 项 QA 回归与 6 项 UI 交互测试均已通过。".to_owned(),
+                            },
+                        ],
+                        is_streaming: false,
+                        duration_ms: 61_200,
+                        tokens_in: 14_200,
+                        tokens_out: 310,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+        });
+        h.capture_png(&out_dir.join("tool_disclosure_midnight.png"));
+
+        h.update_store(|s| {
+            s.set_theme_mode(ThemePreference::Light);
+        });
+        h.capture_png(&out_dir.join("tool_disclosure_light.png"));
+    }
+
+    if should_run(&filter, "queue_tray_and_consistency") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            use qioqio_desktop::domain::{
+                ContextChip, ContextChipKind, QueuedMessage, SessionStatus, TimelineItem,
+                ToolKind, ToolStatus, TurnSegment, WorkLogEntry,
+            };
+            use qioqio_desktop::infra::service::AgentBackend;
+            use qioqio_desktop::infra::version_consistency::{
+                ComponentConsistencyStatus, ComponentIdentityCheck, RuntimeComponent,
+                RuntimeConsistencyReport,
+            };
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.right_dock_open = false;
+            s.terminal_open = false;
+            let tid = s.active_thread_id.clone().expect("active thread");
+            if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                th.title = "队列与构建一致性验收".to_owned();
+                th.model_id = "account:bigmodel-individual-coding-plan\\GLM-5.4".to_owned();
+                th.status = SessionStatus::Streaming;
+            }
+            s.timelines.insert(
+                tid.clone(),
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "u-qc-1".to_owned(),
+                        text: "list file".to_owned(),
+                        chips: Vec::new(),
+                        timestamp: "20:45".to_owned(),
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "t-qc-1".to_owned(),
+                        model_id: "account:bigmodel-individual-coding-plan\\GLM-5.4".to_owned(),
+                        agent_backend: Some(AgentBackend::AcpZcode),
+                        thinking: None,
+                        work_log: vec![WorkLogEntry {
+                            id: "e-ls".to_owned(),
+                            kind: ToolKind::Bash,
+                            title: "List files in current directory".to_owned(),
+                            target: "ls -la /home/hunter/.qioqio/desktop/scratch".to_owned(),
+                            status: ToolStatus::Success,
+                            duration_ms: 1_420,
+                            summary: String::new(),
+                            detail_output: "755  .agents/\n755  .aws/\n755  .codex/\n755  .git/\n755  .qioqio/".to_owned(),
+                            expanded: false,
+                            diff_stats: None,
+                            delegated_agent: None,
+                        }],
+                        work_log_collapsed: true,
+                        markdown: "当前目录只包含 5 个隐藏目录：`.agents/`、`.aws/`、`.codex/`、`.git/`、`.qioqio/`。".to_owned(),
+                        segments: vec![
+                            TurnSegment::ToolGroup {
+                                id: "grp-0".to_owned(),
+                                entry_ids: vec!["e-ls".to_owned()],
+                                collapsed: true,
+                            },
+                            TurnSegment::Markdown {
+                                id: "md-1".to_owned(),
+                                text: "当前目录只包含 5 个隐藏目录：`.agents/`、`.aws/`、`.codex/`、`.git/`、`.qioqio/`。".to_owned(),
+                            },
+                        ],
+                        is_streaming: false,
+                        duration_ms: 15_200,
+                        tokens_in: 13_349,
+                        tokens_out: 275,
+                        cached_tokens: 5_376,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+            s.queued_messages.insert(
+                tid,
+                vec![
+                    QueuedMessage {
+                        id: "q-vis-1".to_owned(),
+                        text: "list current dir again and verify git status".to_owned(),
+                        created_at: "20:46".to_owned(),
+                        chips: vec![ContextChip {
+                            id: "chip-vis-1".to_owned(),
+                            kind: ContextChipKind::File,
+                            label: "@Cargo.toml".to_owned(),
+                            detail: "Cargo.toml".to_owned(),
+                        }],
+                    },
+                    QueuedMessage {
+                        id: "q-vis-2".to_owned(),
+                        text: "然后运行一次 clippy 确认零警告".to_owned(),
+                        created_at: "20:46".to_owned(),
+                        chips: Vec::new(),
+                    },
+                ],
+            );
+            s.runtime_consistency_details_open = true;
+            s.runtime_consistency = Some(RuntimeConsistencyReport {
+                checked_at: "21:16:00".to_owned(),
+                workspace_root: Some(std::path::PathBuf::from("/data/git/qioqio-harness")),
+                desktop: ComponentIdentityCheck {
+                    component: RuntimeComponent::Desktop,
+                    status: ComponentConsistencyStatus::Consistent,
+                    expected_fp: "9a3f18c2d014e7b5".to_owned(),
+                    actual_fp: Some("9a3f18c2d014e7b5".to_owned()),
+                    expected_profile: "debug".to_owned(),
+                    actual_profile: Some("debug".to_owned()),
+                    running_pid: Some(12041),
+                    binary_path: Some(std::path::PathBuf::from(
+                        "/data/cargo-target/qioqio-harness/debug/qioqio-desktop",
+                    )),
+                    suggested_binary_path: None,
+                    detail: "consistent".to_owned(),
+                },
+                cli: ComponentIdentityCheck {
+                    component: RuntimeComponent::Cli,
+                    status: ComponentConsistencyStatus::LegacyBuild,
+                    expected_fp: "4e8c91a7b20f31dd".to_owned(),
+                    actual_fp: None,
+                    expected_profile: "debug".to_owned(),
+                    actual_profile: None,
+                    running_pid: None,
+                    binary_path: Some(std::path::PathBuf::from(
+                        "/data/cargo-target/qioqio-harness/debug/qioqio-harness",
+                    )),
+                    suggested_binary_path: None,
+                    detail: "legacy CLI binary".to_owned(),
+                },
+                daemon: ComponentIdentityCheck {
+                    component: RuntimeComponent::Daemon,
+                    status: ComponentConsistencyStatus::StaleRunning,
+                    expected_fp: "7c2105f8aa9044be".to_owned(),
+                    actual_fp: Some("10ab44e90122cc01".to_owned()),
+                    expected_profile: "debug".to_owned(),
+                    actual_profile: Some("debug".to_owned()),
+                    running_pid: Some(4242),
+                    binary_path: Some(std::path::PathBuf::from(
+                        "/data/cargo-target/qioqio-harness/debug/qioqiod",
+                    )),
+                    suggested_binary_path: Some(std::path::PathBuf::from(
+                        "/data/cargo-target/qioqio-harness/debug/qioqiod",
+                    )),
+                    detail: "stale daemon".to_owned(),
+                },
+            });
+        });
+        h.capture_png(&out_dir.join("queue_and_consistency_cream.png"));
+
+        h.update_store(|s| {
+            s.set_theme_mode(ThemePreference::QioQioMidnight);
+        });
+        h.capture_png(&out_dir.join("queue_and_consistency_midnight.png"));
+    }
+
+    if should_run(&filter, "unified_floating_menus") {
+        use gpui_kit::assets::IconName as LucideIcon;
+        use qioqio_desktop::ui::context_menu::{
+            ContextMenuBuilder, ContextMenuTone, open_context_menu,
+        };
+
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+        });
+
+        // 1. Sidebar Thread Right-Click Menu (Cream & Midnight) — concise copy, Danger Delete
+        let open_thread_menu = |h: &mut HeadlessHarness| {
+            let app = h.app_state.clone();
+            let _ = h.cx.update_window(h.handle, |_, window, cx| {
+                let menu = ContextMenuBuilder::new("shot-thread")
+                    .item("open", "打开", Some(LucideIcon::MessageSquare), |_, _| {})
+                    .item("stop", "停止", Some(LucideIcon::Pause), |_, _| {})
+                    .item("pin", "置顶", Some(LucideIcon::Pin), |_, _| {})
+                    .item("copy", "复制标题", Some(LucideIcon::Copy), |_, _| {})
+                    .separator()
+                    .danger_item("delete", "删除", Some(LucideIcon::Trash), |_, _| {});
+                open_context_menu(&app, gpui_kit::point(px(210.0), px(255.0)), menu, window, cx);
+            });
+            h.update_store(|s| {
+                if let Some(m) = s.active_context_menu.as_mut() {
+                    m.selected_index = Some(1);
+                }
+            });
+        };
+        open_thread_menu(&mut h);
+        h.capture_png(&out_dir.join("context_menu_thread_cream.png"));
+
+        h.update_store(|s| {
+            s.set_theme_mode(ThemePreference::QioQioMidnight);
+        });
+        open_thread_menu(&mut h);
+        h.capture_png(&out_dir.join("context_menu_thread_midnight.png"));
+
+        // 2. Composer Edit Context Menu (zh-CN localized, zero shortcut clutter)
+        h.update_store(|s| {
+            s.set_theme_mode(ThemePreference::QioQioCream);
+        });
+        {
+            let app = h.app_state.clone();
+            let _ = h.cx.update_window(h.handle, |_, window, cx| {
+                let menu = ContextMenuBuilder::new("shot-edit")
+                    .item_full(
+                        "edit-cut",
+                        "剪切",
+                        Some(LucideIcon::Scissors),
+                        None,
+                        ContextMenuTone::Default,
+                        true,
+                        false,
+                        |_, _| {},
+                    )
+                    .item_full(
+                        "edit-copy",
+                        "复制",
+                        Some(LucideIcon::Copy),
+                        None,
+                        ContextMenuTone::Default,
+                        true,
+                        false,
+                        |_, _| {},
+                    )
+                    .item("edit-paste", "粘贴", Some(LucideIcon::ClipboardPaste), |_, _| {})
+                    .separator()
+                    .item("edit-select-all", "全选", Some(LucideIcon::Check), |_, _| {});
+                open_context_menu(&app, gpui_kit::point(px(540.0), px(610.0)), menu, window, cx);
+            });
+            h.update_store(|s| {
+                if let Some(m) = s.active_context_menu.as_mut() {
+                    m.selected_index = Some(2);
+                }
+            });
+        }
+        h.capture_png(&out_dir.join("context_menu_edit_cream.png"));
+
+        // 3. Terminal Viewport Context Menu (Midnight — 复制全部 / 清空 / 重启, zero shortcuts)
+        h.update_store(|s| {
+            s.set_theme_mode(ThemePreference::QioQioMidnight);
+            s.terminal_open = true;
+        });
+        {
+            let app = h.app_state.clone();
+            let _ = h.cx.update_window(h.handle, |_, window, cx| {
+                let menu = ContextMenuBuilder::new("shot-term")
+                    .item_full(
+                        "term-copy",
+                        "复制",
+                        Some(LucideIcon::Copy),
+                        None,
+                        ContextMenuTone::Default,
+                        true,
+                        false,
+                        |_, _| {},
+                    )
+                    .item("term-paste", "粘贴", Some(LucideIcon::ClipboardPaste), |_, _| {})
+                    .item("term-select-all", "全选", Some(LucideIcon::Check), |_, _| {})
+                    .separator()
+                    .item("term-copy-all", "复制全部", Some(LucideIcon::Copy), |_, _| {})
+                    .item("term-clear", "清空", Some(LucideIcon::RefreshCw), |_, _| {})
+                    .item("term-restart", "重启", Some(LucideIcon::RotateCcw), |_, _| {});
+                open_context_menu(&app, gpui_kit::point(px(580.0), px(590.0)), menu, window, cx);
+            });
+            h.update_store(|s| {
+                if let Some(m) = s.active_context_menu.as_mut() {
+                    m.selected_index = Some(5);
+                }
+            });
+        }
+        h.capture_png(&out_dir.join("context_menu_terminal_midnight.png"));
+    }
+
+    if should_run(&filter, "popover_placements") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+        });
+
+        // 1. Sidebar "全部项目" dropdown (opens cleanly BELOW trigger, left-aligned)
+        h.click("sb-project-filter");
+        h.capture_png(&out_dir.join("popover_project_filter_cream.png"));
+        h.click("sb-proj-opt-all");
+
+        // 2. Settings Appearance: CJK font near top (opens BELOW) + Code Theme near bottom (auto-flips ABOVE)
+        h.update_store(|s| {
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::General;
+        });
+        h.scroll("set-language-row", -680.0);
+        h.click("set-ui-cjk-font-btn");
+        h.capture_png(&out_dir.join("popover_settings_font_below_cream.png"));
+        h.click("set-font-picker-auto");
+
+        h.click("set-code-theme-btn");
+        h.capture_png(&out_dir.join("popover_settings_code_theme_flip_cream.png"));
+
+        // 3. Bottom Status Bar theme picker in Midnight (opens cleanly ABOVE trigger, left-aligned)
+        let mut h_mid = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h_mid.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+        });
+        h_mid.click("sb-status-theme");
+        h_mid.capture_png(&out_dir.join("popover_status_theme_midnight.png"));
+    }
+
+    if should_run(&filter, "sidebar_grouping_and_search") {
+        let seed_grouped = |s: &mut DesktopStore| {
+            s.clear_toasts();
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+            for title in [
+                "修复 RDP 中文输入法",
+                "复审 QioQio 合并就绪性",
+                "审查 QioQio 控制系统与工程边界",
+                "排查 RDP 频繁断连",
+            ] {
+                s.create_thread(Some("proj-qioqio".to_owned()), Some(title.to_owned()));
+            }
+            s.select_thread("th-desktop-ui");
+        };
+
+        // 1. Cream: Project-grouped sidebar with `展开显示` + Organize/Sort popover open
+        let mut h_cream = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h_cream.update_store(seed_grouped);
+        h_cream.click("sb-organize-btn");
+        h_cream.capture_png(&out_dir.join("sidebar_project_grouped_cream.png"));
+        h_cream.click("sb-org-by-project");
+
+        // 2. Cream: Centered ChatGPT/Codex-style Quick Search modal
+        h_cream.click("sb-search-toggle");
+        h_cream.capture_png(&out_dir.join("quick_search_modal_cream.png"));
+
+        // 3. Midnight: Project-grouped sidebar + `展开显示` (direct comparison to Figure 1 & 2)
+        let mut h_mid = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h_mid.update_store(seed_grouped);
+        h_mid.capture_png(&out_dir.join("sidebar_project_grouped_midnight.png"));
+
+        // 4. Midnight: Centered Quick Search modal (direct comparison to Figure 1)
+        h_mid.click("sb-search-toggle");
+        h_mid.capture_png(&out_dir.join("quick_search_modal_midnight.png"));
+    }
+
+    if should_run(&filter, "archive_and_agent_animation") {
+        let seed_archive_state = |s: &mut DesktopStore| {
+            s.clear_toasts();
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+            // Archive one completed thread so the bottom collapsible `已归档 (1)` section is populated
+            s.archive_thread("th-ctrl-diff");
+            s.archived_group_open = true;
+            s.clear_toasts();
+            s.select_thread("th-desktop-ui");
+        };
+
+        // 1. Cream: Right-side Agent icons (side-to-side fade sweep on running `th-daemon-ws`,
+        //    amber halo on waiting rows) + expanded bottom `已归档 (1)` section
+        let mut h_cream = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h_cream.update_store(seed_archive_state);
+        h_cream.cx.advance_clock(Duration::from_millis(320));
+        h_cream.capture_png(&out_dir.join("sidebar_agent_and_archive_cream.png"));
+
+        // 2. Midnight: Same sidebar view in dark QioQio Midnight theme
+        let mut h_mid = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h_mid.update_store(seed_archive_state);
+        h_mid.cx.advance_clock(Duration::from_millis(320));
+        h_mid.capture_png(&out_dir.join("sidebar_agent_and_archive_midnight.png"));
+
+        // 3. Cream: Settings → Workspace showing Archived Chats management section
+        h_cream.update_store(|s| {
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::GitWorktrees;
+        });
+        h_cream.scroll("set-proj-add", -480.0);
+        h_cream.capture_png(&out_dir.join("settings_archived_chats_cream.png"));
+
+        // 4. Cream: Settings → Modules (Global/Project/Session layered hot-plug UI + expanded trace)
+        let mut h_mods_cream = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h_mods_cream.update_store(|s| {
+            use qioqio_desktop::domain::ModuleScope;
+            s.set_language(LanguagePreference::ZhCn);
+            s.runtime_consistency = None;
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::Modules;
+            s.modules_scope = ModuleScope::Session;
+            s.config.module_overrides.insert("m01_exact_search".to_owned(), true);
+            s.config.module_overrides.insert("m07_deterministic_verifier".to_owned(), true);
+            if let Some(p) = s.projects.first_mut() {
+                p.module_overrides.insert("m07_deterministic_verifier".to_owned(), false);
+            }
+            if let Some(t) = s.active_thread().map(|t| t.id.clone()) {
+                if let Some(th) = s.threads.iter_mut().find(|x| x.id == t) {
+                    th.module_overrides.insert("m08_clean_critic".to_owned(), true);
+                }
+                s.modules_selected_thread_id = Some(t);
+            }
+            s.modules_expanded_id = Some("m01_exact_search".to_owned());
+        });
+        h_mods_cream.cx.advance_clock(Duration::from_millis(320));
+        h_mods_cream.update_store(|s| {
+            s.runtime_consistency = None;
+        });
+        h_mods_cream.capture_png(&out_dir.join("settings_modules_cream.png"));
+
+        // 5. Midnight: Settings → Modules (Project scope dark theme visual check)
+        let mut h_mods_mid = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h_mods_mid.update_store(|s| {
+            use qioqio_desktop::domain::ModuleScope;
+            s.set_language(LanguagePreference::ZhCn);
+            s.runtime_consistency = None;
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::Modules;
+            s.modules_scope = ModuleScope::Project;
+            s.config.module_overrides.insert("m01_exact_search".to_owned(), true);
+            if let Some(p) = s.projects.first_mut() {
+                p.module_overrides.insert("m04_state_blackboard".to_owned(), true);
+                p.module_overrides.insert("m12_temporary_scaffolds".to_owned(), false);
+            }
+            s.modules_expanded_id = None;
+        });
+        h_mods_mid.cx.advance_clock(Duration::from_millis(320));
+        h_mods_mid.update_store(|s| {
+            s.runtime_consistency = None;
+        });
+        h_mods_mid.capture_png(&out_dir.join("settings_modules_midnight.png"));
+
+        // 6. Cream: Workspace with right-click Session Modules Popup floating cleanly
+        h_mods_cream.update_store(|s| {
+            s.runtime_consistency = None;
+            s.primary_mode = PrimaryMode::Workspace;
+            if let Some(tid) = s.active_thread_id.clone() {
+                s.open_modules_popup_for_session(tid);
+            }
+        });
+        h_mods_cream.cx.advance_clock(Duration::from_millis(320));
+        h_mods_cream.update_store(|s| {
+            s.runtime_consistency = None;
+        });
+        h_mods_cream.capture_png(&out_dir.join("sidebar_modules_popup_cream.png"));
+    }
+
+    if should_run(&filter, "logo_trace_copy") {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent};
+        use qioqio_desktop::domain::{EVENTS_LOG_FILE_NAME, LLM_TRACE_FILE_NAME};
+
+        // 1. Cream: New QioQio SVG wordmark + right-click thread Copy cascading submenu
+        let mut h_copy = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        let tid = h_copy.cx.update(|cx| {
+            h_copy.app_state.update(cx, |s, cx| {
+                s.store.clear_toasts();
+                s.store.runtime_consistency = None;
+                s.store.set_language(LanguagePreference::ZhCn);
+                cx.notify();
+            });
+            h_copy
+                .app_state
+                .read(cx)
+                .store
+                .threads
+                .iter()
+                .find(|t| !t.pinned && !t.archived)
+                .expect("sidebar thread")
+                .id
+                .clone()
+        });
+        h_copy.settle_frames();
+        let row_id = ElementId::Name(format!("wb-card-recent-{tid}").into());
+        let row_pos = h_copy
+            .cx
+            .update_window(h_copy.handle, |_, window, _| {
+                window.find(row_id).bounds().center()
+            })
+            .expect("read row bounds");
+        let _ = h_copy.cx.update_window(h_copy.handle, |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: row_pos,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+        h_copy.settle_frames();
+        h_copy.click("ctx-sub-thread-copy");
+        h_copy.cx.advance_clock(Duration::from_millis(260));
+        h_copy.update_store(|s| {
+            s.runtime_consistency = None;
+        });
+        h_copy.capture_png(&out_dir.join("sidebar_copy_submenu_cream.png"));
+
+        // Seed realistic multi-call LLM trace + tool executions for the full-page Call Trace captures
+        let session_dir = h_copy.update_store(|s| s.thread_session_dir(&tid));
+        let _ = std::fs::create_dir_all(&session_dir);
+        let trace_1 = serde_json::json!({
+            "schema_version": 1,
+            "seq": 1,
+            "call_id": "shot-call-1",
+            "started_at": "2026-12-09T09:12:04Z",
+            "finished_at": "2026-12-09T09:12:06Z",
+            "duration_ms": 1480,
+            "ttft_ms": 310,
+            "role": "worker",
+            "provider_id": "anthropic",
+            "stream": true,
+            "request": {
+                "model": "claude-sonnet-4-5",
+                "prefix_hash": "a9f3c1e28b",
+                "static_system_prefix": "You are QioQio Harness, a pure-Rust engineering agent.\nAlways inspect files before editing \"critical\" code.\nReturn concise, verifiable diffs.",
+                "messages": [
+                    {"role": "user", "content": "请检查 crates/desktop/src/ui/sidebar/thread_row.rs 的右键菜单结构，并把复制升级为二级菜单。"}
+                ],
+                "tools": [
+                    {"name": "read", "description": "Read a UTF-8 file from the workspace", "parameters_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {"name": "rg_search", "description": "Fast regex code search via ripgrep", "parameters_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}}}
+                ],
+                "visible_tools": ["read", "rg_search"],
+                "reasoning_effort": "medium",
+                "temperature": 0.2,
+                "max_tokens": 8192
+            },
+            "response": {
+                "model": "claude-sonnet-4-5",
+                "content": "",
+                "reasoning_content": "先读取 thread_row.rs 和 context_menu.rs，确认右键菜单构建方式。",
+                "tool_calls": [
+                    {"call_id": "tc-shot-1", "name": "read", "arguments": {"path": "crates/desktop/src/ui/sidebar/thread_row.rs", "start_line": 650, "end_line": 796}}
+                ],
+                "usage": {"input_tokens": 3120, "output_tokens": 185, "cached_tokens": 2100, "cache_creation_tokens": 0, "reasoning_tokens": 64},
+                "finish_reason": "tool_calls"
+            }
+        });
+        let trace_2 = serde_json::json!({
+            "schema_version": 1,
+            "seq": 2,
+            "call_id": "shot-call-2",
+            "started_at": "2026-12-09T09:12:08Z",
+            "finished_at": "2026-12-09T09:12:10Z",
+            "duration_ms": 2140,
+            "ttft_ms": 420,
+            "role": "worker",
+            "provider_id": "anthropic",
+            "stream": true,
+            "request": {
+                "model": "claude-sonnet-4-5",
+                "prefix_hash": "a9f3c1e28b",
+                "static_system_prefix": "You are QioQio Harness, a pure-Rust engineering agent.\nAlways inspect files before editing \"critical\" code.\nReturn concise, verifiable diffs.",
+                "messages": [
+                    {"role": "user", "content": "请检查 crates/desktop/src/ui/sidebar/thread_row.rs 的右键菜单结构，并把复制升级为二级菜单。"},
+                    {"role": "assistant", "content": "", "reasoning_content": "先读取 thread_row.rs 和 context_menu.rs，确认右键菜单构建方式。", "tool_calls": [{"call_id": "tc-shot-1", "name": "read", "arguments": {"path": "crates/desktop/src/ui/sidebar/thread_row.rs"}}]},
+                    {"role": "tool", "tool_call_id": "tc-shot-1", "tool_name": "read", "content": "688: let menu = ContextMenuBuilder::new(format!(\"thread-row-{}\", id_open))\n765:     .item(\"thread-copy-title\", tr(locale, \"Copy title\", \"复制标题\"), ...)"}
+                ],
+                "tools": [
+                    {"name": "read", "description": "Read a UTF-8 file from the workspace", "parameters_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {"name": "rg_search", "description": "Fast regex code search via ripgrep", "parameters_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}}}
+                ],
+                "visible_tools": ["read", "rg_search"],
+                "reasoning_effort": "medium",
+                "temperature": 0.2,
+                "max_tokens": 8192
+            },
+            "response": {
+                "model": "claude-sonnet-4-5",
+                "content": "已定位 ContextMenuBuilder，建议新增 Submenu 变体并支持悬停桥与键盘左右方向键展开/收起，随后将「复制」改为二级菜单，支持项目路径、会话路径、日志路径和会话 ID。",
+                "reasoning_content": "ContextMenuEntry 目前仅有 Item/Separator/Header，需要增加 Submenu 并保持与浮层气泡一致的视觉规范。",
+                "tool_calls": [],
+                "usage": {"input_tokens": 3680, "output_tokens": 412, "cached_tokens": 2740, "cache_creation_tokens": 0, "reasoning_tokens": 110},
+                "finish_reason": "stop"
+            },
+            "error": null
+        });
+        let _ = std::fs::write(
+            session_dir.join(LLM_TRACE_FILE_NAME),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&trace_1).unwrap(),
+                serde_json::to_string(&trace_2).unwrap()
+            ),
+        );
+        let mut ev_tc = qioqio_core::EventEnvelope::new(
+            None,
+            qioqio_core::AgentId::from_string("worker"),
+            qioqio_core::ExecutorKind::Native,
+            qioqio_core::EventPayload::ToolCall {
+                call_id: qioqio_core::ToolCallId::from_string("tc-shot-1"),
+                tool_name: "read".to_owned(),
+                arguments: serde_json::json!({"path": "crates/desktop/src/ui/sidebar/thread_row.rs"}),
+            },
+        );
+        ev_tc.timestamp = chrono::DateTime::parse_from_rfc3339("2026-12-09T09:12:07Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut ev_tr = qioqio_core::EventEnvelope::new(
+            Some(ev_tc.id.clone()),
+            qioqio_core::AgentId::from_string("worker"),
+            qioqio_core::ExecutorKind::Native,
+            qioqio_core::EventPayload::ToolResult {
+                call_id: qioqio_core::ToolCallId::from_string("tc-shot-1"),
+                tool_name: "read".to_owned(),
+                output: qioqio_core::ToolOutput::ok("Read 146 lines from thread_row.rs"),
+                duration_ms: 18,
+            },
+        );
+        ev_tr.timestamp = chrono::DateTime::parse_from_rfc3339("2026-12-09T09:12:07Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let _ = std::fs::write(
+            session_dir.join(EVENTS_LOG_FILE_NAME),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&ev_tc).unwrap(),
+                serde_json::to_string(&ev_tr).unwrap()
+            ),
+        );
+
+        // 2. Cream: Full-page Call Trace V2 — Default Conversation Stream (rendered JSON dialogue)
+        h_copy.update_store(|s| {
+            s.active_context_menu = None;
+            s.runtime_consistency = None;
+            s.open_call_trace_for_thread(tid.clone(), 0.0);
+        });
+        h_copy.cx.advance_clock(Duration::from_millis(260));
+        h_copy.update_store(|s| {
+            s.runtime_consistency = None;
+        });
+        h_copy.capture_png(&out_dir.join("call_trace_stream_cream.png"));
+
+        // 2a. Cream: Conversation Stream with inline full-text Search bar + highlights
+        h_copy.update_store(|s| {
+            s.open_call_trace_search();
+            s.set_call_trace_search_query("thread_row".to_owned());
+            s.runtime_consistency = None;
+        });
+        h_copy.cx.advance_clock(Duration::from_millis(260));
+        h_copy.capture_png(&out_dir.join("call_trace_search_cream.png"));
+
+        // 2b. Cream: Single-Call Detail Request tab + Raw JSON Code / Tree
+        h_copy.update_store(|s| {
+            s.close_call_trace_search(true);
+            s.set_call_trace_view_mode(qioqio_desktop::domain::CallTraceViewMode::Detail);
+            s.set_call_trace_detail_tab(qioqio_desktop::domain::CallTraceDetailTab::Request);
+            s.runtime_consistency = None;
+        });
+        h_copy.cx.advance_clock(Duration::from_millis(260));
+        h_copy.capture_png(&out_dir.join("call_trace_view_cream.png"));
+
+        h_copy.update_store(|s| {
+            s.set_call_trace_detail_tab(qioqio_desktop::domain::CallTraceDetailTab::RawJson);
+            s.set_call_trace_json_mode(qioqio_desktop::domain::JsonViewMode::Code);
+            s.runtime_consistency = None;
+        });
+        h_copy.cx.advance_clock(Duration::from_millis(260));
+        h_copy.capture_png(&out_dir.join("call_trace_json_code_cream.png"));
+
+        h_copy.update_store(|s| {
+            s.set_call_trace_json_mode(qioqio_desktop::domain::JsonViewMode::Tree);
+            s.runtime_consistency = None;
+        });
+        h_copy.cx.advance_clock(Duration::from_millis(260));
+        h_copy.capture_png(&out_dir.join("call_trace_json_tree_cream.png"));
+
+        // 3. Midnight: Full-page Call Trace V2 — Conversation Stream + Search + Detail
+        let mut h_mid = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        let mid_dir = h_mid.update_store(|s| s.thread_session_dir(&tid));
+        let _ = std::fs::create_dir_all(&mid_dir);
+        let _ = std::fs::copy(
+            session_dir.join(LLM_TRACE_FILE_NAME),
+            mid_dir.join(LLM_TRACE_FILE_NAME),
+        );
+        let _ = std::fs::copy(
+            session_dir.join(EVENTS_LOG_FILE_NAME),
+            mid_dir.join(EVENTS_LOG_FILE_NAME),
+        );
+        h_mid.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.open_call_trace_for_thread(tid.clone(), 0.0);
+        });
+        h_mid.cx.advance_clock(Duration::from_millis(260));
+        h_mid.update_store(|s| {
+            s.runtime_consistency = None;
+        });
+        h_mid.capture_png(&out_dir.join("call_trace_stream_midnight.png"));
+
+        // 3a. Midnight: Inline Search bar + highlights
+        h_mid.update_store(|s| {
+            s.open_call_trace_search();
+            s.set_call_trace_search_query("thread_row".to_owned());
+            s.runtime_consistency = None;
+        });
+        h_mid.cx.advance_clock(Duration::from_millis(260));
+        h_mid.capture_png(&out_dir.join("call_trace_search_midnight.png"));
+
+        // 3b. Midnight: Single-Call Detail Response + Raw JSON Code / Tree
+        h_mid.update_store(|s| {
+            s.close_call_trace_search(true);
+            s.set_call_trace_view_mode(qioqio_desktop::domain::CallTraceViewMode::Detail);
+            s.set_call_trace_detail_tab(qioqio_desktop::domain::CallTraceDetailTab::Response);
+            s.runtime_consistency = None;
+        });
+        h_mid.cx.advance_clock(Duration::from_millis(260));
+        h_mid.capture_png(&out_dir.join("call_trace_view_midnight.png"));
+
+        h_mid.update_store(|s| {
+            s.set_call_trace_detail_tab(qioqio_desktop::domain::CallTraceDetailTab::RawJson);
+            s.set_call_trace_json_mode(qioqio_desktop::domain::JsonViewMode::Code);
+            s.runtime_consistency = None;
+        });
+        h_mid.cx.advance_clock(Duration::from_millis(260));
+        h_mid.capture_png(&out_dir.join("call_trace_json_code_midnight.png"));
+
+        h_mid.update_store(|s| {
+            s.set_call_trace_json_mode(qioqio_desktop::domain::JsonViewMode::Tree);
+            s.runtime_consistency = None;
+        });
+        h_mid.cx.advance_clock(Duration::from_millis(260));
+        h_mid.capture_png(&out_dir.join("call_trace_json_tree_midnight.png"));
+    }
+
+    if should_run(&filter, "composer_popup_slash_cream") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+        });
+        h.type_composer_text("/");
+        h.update_store(|s| {
+            s.composer_popup_selected = 2;
+            s.runtime_consistency = None;
+        });
+        h.cx.advance_clock(Duration::from_millis(260));
+        h.capture_png(&out_dir.join("composer_popup_slash_cream.png"));
+    }
+
+    if should_run(&filter, "composer_popup_slash_midnight") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+        });
+        h.type_composer_text("/cm");
+        h.update_store(|s| {
+            s.composer_popup_selected = 0;
+            s.runtime_consistency = None;
+        });
+        h.cx.advance_clock(Duration::from_millis(260));
+        h.capture_png(&out_dir.join("composer_popup_slash_midnight.png"));
+    }
+
+    if should_run(&filter, "composer_popup_mention_fuzzy_cream") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.workspace_files = vec![
+                "crates/desktop/src/ui/composer/popups.rs".to_owned(),
+                "crates/desktop/src/ui/composer/popup_items.rs".to_owned(),
+                "crates/desktop/src/ui/shell/mod.rs".to_owned(),
+                "crates/desktop/src/ui/sidebar/thread_row.rs".to_owned(),
+                "crates/core/src/engine.rs".to_owned(),
+                "crates/daemon/src/server.rs".to_owned(),
+                "crates/sandbox/src/worktree.rs".to_owned(),
+                "Cargo.toml".to_owned(),
+            ];
+        });
+        h.type_composer_text("帮我 review @pop");
+        h.update_store(|s| {
+            s.composer_popup_selected = 0;
+            s.runtime_consistency = None;
+        });
+        h.cx.advance_clock(Duration::from_millis(260));
+        h.capture_png(&out_dir.join("composer_popup_mention_fuzzy_cream.png"));
+    }
+
+    if should_run(&filter, "composer_popup_skill_midnight") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.local_skills = vec![
+                qioqio_desktop::infra::service::LocalSkillInfo {
+                    name: "smart-contract-audit".to_owned(),
+                    description: "DVD-v4 驱动的智能合约安全审计工作流与漏洞模式检查".to_owned(),
+                    path: PathBuf::from("skills/smart-contract-audit/SKILL.md"),
+                    source_label: "workspace".to_owned(),
+                },
+                qioqio_desktop::infra::service::LocalSkillInfo {
+                    name: "ctf-pentest".to_owned(),
+                    description: "渗透测试与 CTF 自动化侦察、利用与证据归档手册".to_owned(),
+                    path: PathBuf::from("skills/ctf-pentest/SKILL.md"),
+                    source_label: "workspace".to_owned(),
+                },
+                qioqio_desktop::infra::service::LocalSkillInfo {
+                    name: "rust-perf-profiling".to_owned(),
+                    description: "火焰图采样与异步锁竞争性能瓶颈定位指南".to_owned(),
+                    path: PathBuf::from("~/.qioqio/skills/rust-perf-profiling/SKILL.md"),
+                    source_label: "global".to_owned(),
+                },
+            ];
+        });
+        h.type_composer_text("使用 $sca");
+        h.update_store(|s| {
+            s.composer_popup_selected = 0;
+            s.runtime_consistency = None;
+        });
+        h.cx.advance_clock(Duration::from_millis(260));
+        h.capture_png(&out_dir.join("composer_popup_skill_midnight.png"));
     }
 }
 

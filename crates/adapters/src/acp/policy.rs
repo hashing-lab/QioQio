@@ -41,7 +41,7 @@ pub(super) fn extract_content_text(block: &ContentBlock) -> String {
     }
 }
 
-fn tool_kind_to_str(kind: ToolKind) -> String {
+pub(super) fn tool_kind_to_str(kind: ToolKind) -> String {
     match kind {
         ToolKind::Read => "read",
         ToolKind::Edit => "edit",

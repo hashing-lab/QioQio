@@ -21,6 +21,7 @@ pub struct ScannerEnv {
     pub codex_home: Option<PathBuf>,
     pub claude_config_dir: Option<PathBuf>,
     pub gemini_cli_home: Option<PathBuf>,
+    pub zcode_home: Option<PathBuf>,
     pub aider_conf: Option<PathBuf>,
     pub path: Option<OsString>,
     pub vars: BTreeMap<String, String>,
@@ -42,6 +43,7 @@ impl ScannerEnv {
             codex_home: non_empty_path_var("CODEX_HOME"),
             claude_config_dir: non_empty_path_var("CLAUDE_CONFIG_DIR"),
             gemini_cli_home: non_empty_path_var("GEMINI_CLI_HOME"),
+            zcode_home: non_empty_path_var("ZCODE_HOME"),
             aider_conf: non_empty_path_var("AIDER_CONF"),
             path: std::env::var_os("PATH"),
             vars,
@@ -125,9 +127,9 @@ pub(crate) use super::scanner_agents::{
     parse_gemini_env_file, parse_gemini_yaml_file, parse_opencode_auth_file, parse_pi_auth_file,
     parse_pi_models_file,
 };
-use super::scanner_agents::{
-    scan_claude, scan_codex, scan_gemini, scan_opencode, scan_pi,
-};
+use super::scanner_agents::{scan_claude, scan_codex, scan_gemini, scan_opencode, scan_pi};
+pub(crate) use super::scanner_zcode::{parse_zcode_config_file, parse_zcode_provider_config_file};
+use super::scanner_zcode::scan_zcode;
 
 /// Scans all supported local AI agent configs, host `*_API_KEY` env vars, and ACP adapters on `PATH`.
 pub fn scan_host_credentials(env: &ScannerEnv) -> ScanReport {
@@ -137,6 +139,7 @@ pub fn scan_host_credentials(env: &ScannerEnv) -> ScanReport {
     scan_codex(env, &mut report);
     scan_claude(env, &mut report);
     scan_gemini(env, &mut report);
+    scan_zcode(env, &mut report);
     scan_aider(env, &mut report);
     scan_host_env(env, &mut report);
     report.acp_adapters = scan_acp_adapters(env, &report.credentials);
@@ -271,11 +274,13 @@ pub fn scan_acp_adapters(
     let has_pi_cred = creds.iter().any(|c| c.source == CredSourceKind::Pi);
     let has_gemini_cred = creds.iter().any(|c| c.source == CredSourceKind::Gemini);
     let has_opencode_cred = creds.iter().any(|c| c.source == CredSourceKind::OpenCode);
+    let has_zcode_cred = creds.iter().any(|c| c.source == CredSourceKind::ZCode);
 
     let specs: &[(&str, &str, &str, bool, bool)] = &[
         ("claude-agent-acp", "Claude Code ACP", "anthropic", true, has_claude_oauth),
         ("codex-acp", "Codex CLI ACP", "openai", true, has_codex_oauth),
         ("pi-acp", "Pi Agent ACP", "openrouter", false, has_pi_cred),
+        ("zcode-acp-server", "ZCode ACP", "zhipu", false, has_zcode_cred),
         ("gemini-cli", "Gemini CLI", "gemini", false, has_gemini_cred),
         ("opencode", "OpenCode CLI", "opencode", false, has_opencode_cred),
     ];

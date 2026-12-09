@@ -636,6 +636,7 @@ pub(crate) fn parse_claude_settings_file(
     }
 }
 
+
 pub(super) fn scan_gemini(env: &ScannerEnv, report: &mut ScanReport) {
     let mut env_paths = Vec::new();
     let mut seen = BTreeSet::new();
@@ -761,4 +762,5 @@ pub(crate) fn parse_gemini_yaml_file(
         });
     }
 }
+
 

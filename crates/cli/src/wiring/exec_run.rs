@@ -19,8 +19,9 @@ use tokio::sync::oneshot;
 use crate::commands::RunArgs;
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
-    EventEnrichingSession, RubricNormalizingLlm, SafetyObservingDispatcher, StdinHitlApprover,
-    collect_workspace_env_secrets, ensure_qioqio_git_excluded,
+    EventEnrichingSession, LlmTraceSink, RubricNormalizingLlm, SafetyObservingDispatcher,
+    StdinHitlApprover, TracingLlmProvider, collect_workspace_env_secrets,
+    ensure_qioqio_git_excluded,
 };
 use crate::progress::ProgressReporter;
 use super::DEFAULT_STATIC_PREFIX;
@@ -235,6 +236,7 @@ pub(super) async fn exec_run_inner(
     if redact_enabled {
         enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
     }
+    let llm_trace = LlmTraceSink::for_session_dir(&session_dir, Some(enriching_session.redactor()));
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
     let session = if let Some(sender) = stream_json {
         let (session, output) =
@@ -278,7 +280,10 @@ pub(super) async fn exec_run_inner(
     let reviewer_llm: Option<Arc<dyn LlmProvider>> = if mock_script.is_some() || !is_offline_env() {
         build_llm_for_role(&profile, "reviewer", mock_script.as_ref())
             .ok()
-            .map(|p| Arc::new(RubricNormalizingLlm::new(p)) as Arc<dyn LlmProvider>)
+            .map(|p| {
+                let traced = TracingLlmProvider::wrap(p, "reviewer", Arc::clone(&llm_trace));
+                Arc::new(RubricNormalizingLlm::new(traced)) as Arc<dyn LlmProvider>
+            })
     } else {
         None
     };
@@ -301,6 +306,7 @@ pub(super) async fn exec_run_inner(
         true,
         true,
         None,
+        Some(&llm_trace),
     )?;
     if redact_enabled && let Some(m10) = &assembled.safety_guard {
         m10.redactor()
@@ -372,6 +378,7 @@ pub(super) async fn exec_run_inner(
             ExecutorKindTag::Native => {
                 // Only build native LLM if needed later, or fail-closed if no mock_script & offline when executed
                 if let Ok(llm) = build_llm_for_role(&profile, &role_name, mock_script.as_ref()) {
+                    let llm = TracingLlmProvider::wrap(llm, role_name.clone(), Arc::clone(&llm_trace));
                     let cfg = NativeExecutorConfig::new(format!("native-{role_name}"))
                         .with_supported_roles(vec![role_name.clone()])
                         .with_engine_config(engine_config.clone());
@@ -531,6 +538,7 @@ pub(super) async fn exec_run_inner(
                     &base_ctx,
                     merge_queue.as_ref(),
                     mock_script.as_ref(),
+                    Some(&llm_trace),
                 )
                 .await?
             } else if mock_script.as_ref().is_some_and(|s| {
@@ -615,6 +623,7 @@ pub(super) async fn exec_run_inner(
                     &base_ctx,
                     merge_queue.as_ref(),
                     mock_script.as_ref(),
+                    Some(&llm_trace),
                 )
                 .await?
             } else if has_debate_roles || (mock_script.is_none() && role_executors.len() >= 2) {
@@ -627,6 +636,7 @@ pub(super) async fn exec_run_inner(
                     &progress,
                     &base_ctx,
                     mock_script.as_ref(),
+                    Some(&llm_trace),
                 )
                 .await?
             } else {

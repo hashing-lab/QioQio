@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "QioQio 能力协作助手",
-  "version": "0.1.0",
+  "version": "0.8.0",
   "description": "在主流 AI 网页对话中安全协作调用本地 QioQio Tools、Skills 与 MCP 能力。",
   "icons": {
     "16": "icons/icon-16.png",

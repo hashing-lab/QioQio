@@ -62,6 +62,7 @@ pub fn classify_complexity_tier(prompt: &str) -> (AdaptiveComplexityTier, String
         "migrate",
         "architecture",
         "multi-agent",
+        "subagent",
         "parallel",
         "swarm",
         "across all",
@@ -71,6 +72,8 @@ pub fn classify_complexity_tier(prompt: &str) -> (AdaptiveComplexityTier, String
         "架构",
         "多模块",
         "并发",
+        "子代理",
+        "子智能体",
     ]
     .iter()
     .any(|kw| lower.contains(kw));
@@ -235,5 +238,13 @@ mod tests {
         assert!(plan.active_plugins.iter().any(|p| p == "m11_multi_agent_orchestrator"));
         assert!(plan.active_plugins.iter().any(|p| p == "m04_state_blackboard"));
         assert!(!plan.active_plugins.iter().any(|p| p == "m12_temporary_scaffolds"));
+    }
+
+    #[test]
+    fn subagent_prompt_stays_complex_and_keeps_m11_enabled() {
+        let cfg = PluginsConfig::default();
+        let plan = plan_adaptive_plugins("请创建子代理检查认证模块", &cfg);
+        assert_eq!(plan.tier, AdaptiveComplexityTier::Complex);
+        assert!(plan.active_plugins.iter().any(|p| p == "m11_multi_agent_orchestrator"));
     }
 }

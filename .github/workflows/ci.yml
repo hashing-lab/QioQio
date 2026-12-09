@@ -24,6 +24,8 @@ jobs:
           toolchain: "1.100.0"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Verify workspace version consistency
+        run: python3 scripts/version.py check
       - name: Check workspace compilation
         run: cargo check --workspace --all-targets --locked
       - name: Run workspace clippy gate
@@ -82,6 +84,8 @@ jobs:
           python-version: "3.12"
       - name: Run mock ACP agent unit tests
         run: python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
+      - name: Run versioning CLI unit tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   browser-extension:
     name: Browser Extension Protocol Tests

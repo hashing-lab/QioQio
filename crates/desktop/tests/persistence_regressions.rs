@@ -30,10 +30,52 @@ impl Drop for ChildGuard {
     }
 }
 
+fn newest_rs_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut latest = None;
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(sub) = newest_rs_mtime(&path) {
+                latest = Some(latest.map_or(sub, |cur: std::time::SystemTime| cur.max(sub)));
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+        {
+            latest = Some(latest.map_or(modified, |cur: std::time::SystemTime| cur.max(modified)));
+        }
+    }
+    latest
+}
+
+fn warn_if_harness_stale(bin: &Path) {
+    let Ok(bin_meta) = fs::metadata(bin) else {
+        return;
+    };
+    let Ok(bin_mtime) = bin_meta.modified() else {
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src_mtime = ["crates/cli/src", "crates/daemon/src", "crates/core/src"]
+        .into_iter()
+        .filter_map(|rel| newest_rs_mtime(&root.join(rel)))
+        .max();
+    if let Some(src_t) = src_mtime
+        && src_t > bin_mtime
+    {
+        eprintln!(
+            "[persistence_regressions] WARNING: {} is older than workspace sources; rebuild with `cargo build --locked -p qioqio-cli --bin qioqio-harness`",
+            bin.display()
+        );
+    }
+}
+
 fn require_workspace_harness_bin() -> Option<PathBuf> {
     let found = find_workspace_harness_bin();
     if let Some(ref bin) = found {
         let canonical = fs::canonicalize(bin).unwrap_or_else(|_| bin.clone());
+        warn_if_harness_stale(&canonical);
         eprintln!(
             "[persistence_regressions] using qioqio-harness binary: {}",
             canonical.display()
@@ -70,13 +112,19 @@ fn find_workspace_harness_bin() -> Option<PathBuf> {
     let workspace_target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for profile in ["debug", "release"] {
         let candidate = workspace_target.join(profile).join("qioqio-harness");
         if candidate.is_file() {
-            return Some(candidate);
+            let mtime = fs::metadata(&candidate)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, candidate));
+            }
         }
     }
-    None
+    best.map(|(_, p)| p)
 }
 
 fn workspace_profiles_dir() -> PathBuf {
@@ -1144,4 +1192,172 @@ fn real_external_daemon_cold_start_atomic_projection_under_persistent_sqlite_fau
     );
 
     srv_handle.abort();
+}
+
+#[test]
+fn modules_three_scope_persistence_profile_toml_autosync_and_overlay_roundtrip() {
+    use std::sync::Arc;
+    use qioqio_desktop::domain::{
+        ModulePreset, ModuleScope, ModuleValueOrigin, read_project_profile_module_overrides,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project_dir = tmp.path().join("demo-repo");
+    fs::create_dir_all(project_dir.join(".qioqio")).expect("mkdir .qioqio");
+    // Pre-existing project profile settings that MUST be preserved across auto-sync
+    fs::write(
+        project_dir.join(".qioqio").join("profile.toml"),
+        "[ux]\ndefault_scenario = \"software-dev\"\n\n[model]\ndefault_model = \"claude-sonnet-4-5\"\n",
+    )
+    .expect("seed existing profile.toml");
+
+    let cfg_path = tmp.path().join("desktop").join("desktop.toml");
+    let db_path = tmp.path().join("desktop").join("desktop.db");
+    let cfg = DesktopConfig {
+        use_in_memory_db: false,
+        auto_start_daemon: false,
+        ..DesktopConfig::default()
+    };
+    cfg.save(&cfg_path).expect("save seed desktop.toml");
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
+
+    let (pid, tid, overlay_path) = {
+        let mut store = DesktopStore::bootstrap(
+            Arc::clone(&rt),
+            cfg_path.clone(),
+            db_path.clone(),
+            false,
+            TracingRingBuffer::new(),
+        );
+        store.add_project_from_path(&project_dir);
+        let opened_tid = store
+            .active_thread_id
+            .clone()
+            .expect("active thread created for opened project");
+        let opened_pid = store
+            .threads
+            .iter()
+            .find(|t| t.id == opened_tid)
+            .unwrap()
+            .project_id
+            .clone();
+
+        // 1. Global override: enable M01, enable M07
+        store.toggle_module_override(ModuleScope::Global, None, None, "m01_exact_search");
+        store.toggle_module_override(
+            ModuleScope::Global,
+            None,
+            None,
+            "m07_deterministic_verifier",
+        );
+
+        // 2. Project override: disable M07, disable M12 -> MUST auto-write .qioqio/profile.toml
+        store.toggle_module_override(
+            ModuleScope::Project,
+            Some(&opened_pid),
+            None,
+            "m07_deterministic_verifier",
+        );
+        store.set_module_override_value(
+            ModuleScope::Project,
+            Some(&opened_pid),
+            None,
+            "m12_temporary_scaffolds",
+            Some(false),
+        );
+
+        let proj_profile_raw =
+            fs::read_to_string(project_dir.join(".qioqio").join("profile.toml"))
+                .expect("read auto-synced profile.toml");
+        assert!(
+            proj_profile_raw.contains("default_scenario = \"software-dev\""),
+            "existing [ux] preserved in .qioqio/profile.toml"
+        );
+        assert!(
+            proj_profile_raw.contains("disable_scaffolds = true"),
+            "m12 disabled syncs disable_scaffolds = true"
+        );
+        let disk_proj_ov = read_project_profile_module_overrides(&project_dir);
+        assert_eq!(disk_proj_ov.get("m07_deterministic_verifier"), Some(&false));
+        assert_eq!(disk_proj_ov.get("m12_temporary_scaffolds"), Some(&false));
+
+        // 3. Session override: enable M08 only for this thread
+        store.toggle_module_override(
+            ModuleScope::Session,
+            None,
+            Some(&opened_tid),
+            "m08_clean_critic",
+        );
+
+        // 4. Materialize runtime overlay TOML for this thread
+        let ov_path = store
+            .materialize_thread_module_overlay(&opened_tid)
+            .expect("overlay file created");
+        assert!(ov_path.is_file());
+        let ov_text = fs::read_to_string(&ov_path).expect("read overlay");
+        assert!(ov_text.contains("m01_exact_search"));
+        assert!(ov_text.contains("m08_clean_critic"));
+        assert!(ov_text.contains("m07_deterministic_verifier"));
+        assert!(ov_text.contains("disable_scaffolds = true"));
+
+        (opened_pid, opened_tid, ov_path)
+    };
+
+    // 5. Cold restart DesktopStore from same desktop.toml + desktop.db -> all 3 layers survive!
+    let mut store2 = DesktopStore::bootstrap(
+        Arc::clone(&rt),
+        cfg_path,
+        db_path,
+        false,
+        TracingRingBuffer::new(),
+    );
+    let resolved = store2.resolve_modules_for_context(ModuleScope::Session, Some(&pid), Some(&tid));
+    let find = |id: &str| resolved.iter().find(|m| m.spec.id == id).copied().unwrap();
+    assert!(find("m01_exact_search").effective);
+    assert_eq!(find("m01_exact_search").origin, ModuleValueOrigin::Global);
+    assert!(!find("m07_deterministic_verifier").effective);
+    assert_eq!(
+        find("m07_deterministic_verifier").origin,
+        ModuleValueOrigin::Project
+    );
+    assert!(find("m08_clean_critic").effective);
+    assert_eq!(find("m08_clean_critic").origin, ModuleValueOrigin::Session);
+
+    // 6. Preset application in Project scope auto-syncs .qioqio/profile.toml, then full reset cleans up
+    store2.apply_module_preset(ModuleScope::Project, Some(&pid), None, ModulePreset::Full);
+    let after_full = read_project_profile_module_overrides(&project_dir);
+    assert_eq!(after_full.get("m08_clean_critic"), Some(&true));
+
+    store2.clear_scope_module_overrides(ModuleScope::Session, None, Some(&tid));
+    store2.clear_scope_module_overrides(ModuleScope::Project, Some(&pid), None);
+    store2.clear_scope_module_overrides(ModuleScope::Global, None, None);
+
+    // With all user overrides cleared, Desktop still defaults M11 (subagents) on in the runtime
+    // overlay while dropping every cleared user override and removing [plugins] from .qioqio/profile.toml.
+    let resolved_default =
+        store2.resolve_modules_for_context(ModuleScope::Session, Some(&pid), Some(&tid));
+    let m11_default = resolved_default
+        .iter()
+        .find(|m| m.spec.id == "m11_multi_agent_orchestrator")
+        .copied()
+        .expect("m11 in resolved catalog");
+    assert!(m11_default.effective);
+    assert_eq!(m11_default.origin, ModuleValueOrigin::Default);
+
+    let default_ov = store2
+        .materialize_thread_module_overlay(&tid)
+        .expect("Desktop default materializes M11 overlay");
+    assert_eq!(default_ov, overlay_path);
+    let default_ov_text = fs::read_to_string(&default_ov).expect("read default overlay");
+    assert!(default_ov_text.contains("m11_multi_agent_orchestrator"));
+    assert!(!default_ov_text.contains("m01_exact_search"));
+    assert!(!default_ov_text.contains("m07_deterministic_verifier"));
+    assert!(!default_ov_text.contains("m08_clean_critic"));
+    assert!(!default_ov_text.contains("disable_scaffolds"));
+
+    let cleaned_profile = fs::read_to_string(project_dir.join(".qioqio").join("profile.toml"))
+        .expect("read cleaned profile.toml");
+    assert!(cleaned_profile.contains("default_scenario = \"software-dev\""));
+    assert!(!cleaned_profile.contains("[plugins"));
+    assert!(read_project_profile_module_overrides(&project_dir).is_empty());
 }

@@ -1,14 +1,15 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::Config as TermConfig;
 use alacritty_terminal::term::cell::Flags as CellFlags;
+use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
 use rightkit_pty::{PtyCommand, PtySize};
 use tokio::io::AsyncReadExt;
@@ -16,6 +17,22 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::infra::git::resolve_existing_dir;
+
+/// Live lifecycle status of an [`EmbeddedTerminal`]'s OS PTY session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PtyStatus {
+    Idle,
+    Running { shell: String },
+    Exited { shell: String, code: Option<i32> },
+    Failed { shell: String, error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalViewportSnapshot {
+    pub lines: Vec<TerminalRenderLine>,
+    /// Cursor `(row_idx_in_lines, col)` when `SHOW_CURSOR` is enabled.
+    pub cursor: Option<(usize, usize)>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalColor {
@@ -38,6 +55,168 @@ pub struct TerminalSpan {
 pub struct TerminalRenderLine {
     pub row: usize,
     pub spans: Vec<TerminalSpan>,
+}
+
+/// Character grid coordinate inside a [`TerminalViewportSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalGridPos {
+    pub row: usize,
+    pub col: usize,
+}
+
+/// Interactive mouse text selection across terminal grid rows and columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: TerminalGridPos,
+    pub focus: TerminalGridPos,
+    pub dragging: bool,
+}
+
+impl TerminalSelection {
+    /// Returns `(start, end)` ordered chronologically by `(row, col)`.
+    #[must_use]
+    pub fn ordered(self) -> (TerminalGridPos, TerminalGridPos) {
+        if (self.anchor.row, self.anchor.col) <= (self.focus.row, self.focus.col) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.focus
+    }
+
+    /// Returns the selected character half-open range `[start_col, end_col)` on `row`.
+    #[must_use]
+    pub fn row_col_range(self, row: usize, line_char_len: usize) -> Option<(usize, usize)> {
+        if self.is_empty() || line_char_len == 0 {
+            return None;
+        }
+        let (start, end) = self.ordered();
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let from = if row == start.row {
+            start.col.min(line_char_len)
+        } else {
+            0
+        };
+        let to = if row == end.row {
+            end.col.min(line_char_len)
+        } else {
+            line_char_len
+        };
+        (from < to).then_some((from, to))
+    }
+}
+
+/// Concatenates styled spans of a terminal line into plain text.
+#[must_use]
+pub fn line_plain_text(line: &TerminalRenderLine) -> String {
+    line.spans.iter().map(|s| s.text.as_str()).collect()
+}
+
+/// Extracts plain text covered by `sel` across single or multiple rows.
+#[must_use]
+pub fn extract_selection_text(lines: &[TerminalRenderLine], sel: TerminalSelection) -> String {
+    if sel.is_empty() || lines.is_empty() {
+        return String::new();
+    }
+    let (start, end) = sel.ordered();
+    let first_row = start.row.min(lines.len().saturating_sub(1));
+    let last_row = end.row.min(lines.len().saturating_sub(1));
+    let mut out = Vec::with_capacity(last_row - first_row + 1);
+    for (offset, line) in lines[first_row..=last_row].iter().enumerate() {
+        let row = first_row + offset;
+        let full = line_plain_text(line);
+        let chars: Vec<char> = full.chars().collect();
+        let from = if row == start.row {
+            start.col.min(chars.len())
+        } else {
+            0
+        };
+        let to = if row == end.row {
+            end.col.min(chars.len())
+        } else {
+            chars.len()
+        };
+        let slice: String = if from < to {
+            chars[from..to].iter().collect()
+        } else {
+            String::new()
+        };
+        if row < end.row {
+            out.push(slice.trim_end().to_owned());
+        } else {
+            out.push(slice);
+        }
+    }
+    out.join("\n")
+}
+
+/// Returns `(start_col, end_col)` character bounds for double-click word selection.
+#[must_use]
+pub fn word_bounds_at(line_text: &str, col: usize) -> (usize, usize) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        Word,
+        Space,
+        Punct,
+    }
+    let classify = |c: char| {
+        if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '~') {
+            Class::Word
+        } else if c.is_whitespace() {
+            Class::Space
+        } else {
+            Class::Punct
+        }
+    };
+    let chars: Vec<char> = line_text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = col.min(chars.len().saturating_sub(1));
+    let target = classify(chars[idx]);
+    let mut start = idx;
+    while start > 0 && classify(chars[start - 1]) == target {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && classify(chars[end]) == target {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Returns `true` when terminal scroll offset is at (or within `16px` of) the bottom.
+#[must_use]
+pub fn is_scroll_at_bottom(max_y: f32, offset_y: f32) -> bool {
+    max_y <= 1.0 || (max_y + offset_y).max(0.0) <= 16.0
+}
+
+/// Updates sticky terminal auto-scroll state on a mouse-wheel `ScrollWheelEvent`:
+/// scrolling upward pauses auto-scroll; scrolling back down to the bottom resumes it.
+#[must_use]
+pub fn evaluate_terminal_scroll_wheel(
+    currently_auto: bool,
+    wheel_delta_y: f32,
+    max_y: f32,
+    offset_y: f32,
+) -> bool {
+    if max_y <= 1.0 {
+        return true;
+    }
+    if wheel_delta_y > 0.5 {
+        return false;
+    }
+    if wheel_delta_y < -0.5 {
+        let next_off_y = (offset_y + wheel_delta_y).clamp(-max_y, 0.0);
+        return is_scroll_at_bottom(max_y, offset_y) || is_scroll_at_bottom(max_y, next_off_y);
+    }
+    currently_auto
 }
 
 struct TermDims {
@@ -119,6 +298,54 @@ pub fn resolve_interactive_shell() -> String {
     "sh".to_string()
 }
 
+/// Returns the short executable name of the default interactive shell (e.g. `zsh`, `bash`, `sh`).
+#[must_use]
+pub fn default_shell_name() -> String {
+    let shell = resolve_interactive_shell();
+    Path::new(&shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh")
+        .to_string()
+}
+
+/// Resolves a guaranteed-existing directory for spawning a real PTY shell:
+/// prefers `preferred` when it exists on disk, then the process current working directory,
+/// then `$HOME`, and finally the system temp directory.
+#[must_use]
+pub fn resolve_terminal_cwd(preferred: Option<&str>) -> PathBuf {
+    if let Some(dir) = preferred.and_then(resolve_existing_dir) {
+        return dir;
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.is_dir()
+    {
+        return cwd;
+    }
+    if let Some(home) = resolve_existing_dir("~") {
+        return home;
+    }
+    std::env::temp_dir()
+}
+
+/// Formats an absolute working directory path compactly (collapsing `$HOME` to `~`).
+#[must_use]
+pub fn display_short_cwd(cwd: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        if cwd == home {
+            return "~".to_string();
+        }
+        if let Some(rest) = cwd.strip_prefix(&home)
+            && rest.starts_with('/')
+        {
+            return format!("~{rest}");
+        }
+    }
+    cwd.to_string()
+}
+
 /// Translates a GPUI keyboard event into VT100/ANSI byte sequences for a live PTY.
 #[must_use]
 pub fn encode_keystroke_to_pty(
@@ -126,8 +353,17 @@ pub fn encode_keystroke_to_pty(
     key_char: Option<&str>,
     ctrl: bool,
     alt: bool,
+    shift: bool,
 ) -> Option<Vec<u8>> {
     if ctrl {
+        match key {
+            "up" => return Some(b"\x1b[1;5A".to_vec()),
+            "down" => return Some(b"\x1b[1;5B".to_vec()),
+            "right" => return Some(b"\x1b[1;5C".to_vec()),
+            "left" => return Some(b"\x1b[1;5D".to_vec()),
+            "space" => return Some(vec![0x00]),
+            _ => {}
+        }
         if key.len() == 1 {
             let b = key.as_bytes()[0].to_ascii_lowercase();
             if b.is_ascii_lowercase() {
@@ -137,11 +373,28 @@ pub fn encode_keystroke_to_pty(
                 b'[' => return Some(vec![0x1b]),
                 b'\\' => return Some(vec![0x1c]),
                 b']' => return Some(vec![0x1d]),
+                b'6' | b'^' => return Some(vec![0x1e]),
+                b'-' | b'_' | b'/' => return Some(vec![0x1f]),
                 b' ' => return Some(vec![0x00]),
                 _ => {}
             }
         }
         return None;
+    }
+
+    if alt {
+        match key {
+            "up" => return Some(b"\x1b[1;3A".to_vec()),
+            "down" => return Some(b"\x1b[1;3B".to_vec()),
+            "right" => return Some(b"\x1b[1;3C".to_vec()),
+            "left" => return Some(b"\x1b[1;3D".to_vec()),
+            "backspace" => return Some(b"\x1b\x7f".to_vec()),
+            _ => {}
+        }
+    }
+
+    if shift && key == "tab" {
+        return Some(b"\x1b[Z".to_vec());
     }
 
     let seq: Option<&'static [u8]> = match key {
@@ -155,9 +408,22 @@ pub fn encode_keystroke_to_pty(
         "left" => Some(b"\x1b[D"),
         "home" => Some(b"\x1b[H"),
         "end" => Some(b"\x1b[F"),
+        "insert" => Some(b"\x1b[2~"),
         "delete" => Some(b"\x1b[3~"),
         "pageup" => Some(b"\x1b[5~"),
         "pagedown" => Some(b"\x1b[6~"),
+        "f1" => Some(b"\x1bOP"),
+        "f2" => Some(b"\x1bOQ"),
+        "f3" => Some(b"\x1bOR"),
+        "f4" => Some(b"\x1bOS"),
+        "f5" => Some(b"\x1b[15~"),
+        "f6" => Some(b"\x1b[17~"),
+        "f7" => Some(b"\x1b[18~"),
+        "f8" => Some(b"\x1b[19~"),
+        "f9" => Some(b"\x1b[20~"),
+        "f10" => Some(b"\x1b[21~"),
+        "f11" => Some(b"\x1b[23~"),
+        "f12" => Some(b"\x1b[24~"),
         "space" => Some(b" "),
         _ => None,
     };
@@ -177,7 +443,7 @@ pub fn encode_keystroke_to_pty(
     None
 }
 
-/// Real `alacritty_terminal` VT100/ANSI emulator backing the T3 Code terminal drawer.
+/// Real `alacritty_terminal` VT100/ANSI emulator backing the QioQio desktop terminal drawer.
 pub struct EmbeddedTerminal {
     pub id: String,
     pub title: String,
@@ -187,6 +453,7 @@ pub struct EmbeddedTerminal {
     term: Term<VoidListener>,
     processor: Processor,
     pty: Option<PtySessionHandle>,
+    pty_status: Arc<Mutex<PtyStatus>>,
 }
 
 impl EmbeddedTerminal {
@@ -197,7 +464,7 @@ impl EmbeddedTerminal {
             columns: cols,
             screen_lines: rows,
         };
-        let mut instance = Self {
+        Self {
             id: id.into(),
             title: title.into(),
             cwd: cwd.into(),
@@ -206,9 +473,8 @@ impl EmbeddedTerminal {
             term: Term::new(TermConfig::default(), &dims, VoidListener),
             processor: Processor::new(),
             pty: None,
-        };
-        instance.feed_banner();
-        instance
+            pty_status: Arc::new(Mutex::new(PtyStatus::Idle)),
+        }
     }
 
     #[must_use]
@@ -224,7 +490,42 @@ impl EmbeddedTerminal {
             .map(|p| p.shell_name.as_str())
     }
 
-    /// Starts a persistent interactive shell (`$SHELL`) in a real OS PTY if `cwd` exists on disk.
+    #[must_use]
+    pub fn pty_status(&self) -> PtyStatus {
+        if let Some(shell) = self.pty_shell_name() {
+            return PtyStatus::Running {
+                shell: shell.to_string(),
+            };
+        }
+        self.pty_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(PtyStatus::Idle)
+    }
+
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[must_use]
+    pub fn show_cursor(&self) -> bool {
+        self.term.mode().contains(TermMode::SHOW_CURSOR)
+    }
+
+    #[must_use]
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Starts a persistent interactive shell (`$SHELL`) in a real OS PTY.
+    /// Automatically resolves `cwd` to a real existing directory on disk (`cwd` -> process cwd -> `$HOME` -> temp)
+    /// so the terminal always connects to a genuine interactive shell instead of a demo stub.
     /// Returns a byte receiver that should be drained into [`Self::feed_bytes`].
     pub fn start_pty_session(
         &mut self,
@@ -233,7 +534,10 @@ impl EmbeddedTerminal {
         if self.has_live_pty() {
             return None;
         }
-        let dir = resolve_existing_dir(&self.cwd)?;
+        let dir = resolve_terminal_cwd(Some(&self.cwd));
+        self.cwd = dir.display().to_string();
+        self.clear();
+
         let shell_path = resolve_interactive_shell();
         let shell_name = Path::new(&shell_path)
             .file_name()
@@ -245,9 +549,15 @@ impl EmbeddedTerminal {
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_task = alive.clone();
+        let status_shared = Arc::new(Mutex::new(PtyStatus::Running {
+            shell: shell_name.clone(),
+        }));
+        self.pty_status = status_shared.clone();
+
         let cols = self.cols.clamp(20, u16::MAX as usize) as u16;
         let rows = self.rows.clamp(4, u16::MAX as usize) as u16;
         let shell_for_spawn = shell_path.clone();
+        let shell_name_task = shell_name.clone();
 
         rt.spawn(async move {
             let mut cmd = PtyCommand::new(&shell_for_spawn);
@@ -262,7 +572,16 @@ impl EmbeddedTerminal {
                 Ok(c) => c,
                 Err(err) => {
                     alive_task.store(false, Ordering::SeqCst);
-                    let msg = format!("\x1b[31mfailed starting PTY shell `{shell_for_spawn}`: {err}\x1b[0m\r\n");
+                    let err_str = err.to_string();
+                    if let Ok(mut st) = status_shared.lock() {
+                        *st = PtyStatus::Failed {
+                            shell: shell_name_task.clone(),
+                            error: err_str.clone(),
+                        };
+                    }
+                    let msg = format!(
+                        "\x1b[31mfailed starting PTY shell `{shell_for_spawn}`: {err_str}\x1b[0m\r\n"
+                    );
                     let _ = out_tx.send(msg.into_bytes());
                     return;
                 }
@@ -272,6 +591,13 @@ impl EmbeddedTerminal {
                 Ok(Some(r)) => r,
                 _ => {
                     alive_task.store(false, Ordering::SeqCst);
+                    if let Ok(mut st) = status_shared.lock() {
+                        *st = PtyStatus::Failed {
+                            shell: shell_name_task.clone(),
+                            error: "PTY reader unavailable".to_string(),
+                        };
+                    }
+                    drop(child);
                     return;
                 }
             };
@@ -279,12 +605,19 @@ impl EmbeddedTerminal {
                 Ok(Some(w)) => w,
                 _ => {
                     alive_task.store(false, Ordering::SeqCst);
+                    if let Ok(mut st) = status_shared.lock() {
+                        *st = PtyStatus::Failed {
+                            shell: shell_name_task.clone(),
+                            error: "PTY writer unavailable".to_string(),
+                        };
+                    }
+                    drop(child);
                     return;
                 }
             };
 
             let tx_read = out_tx.clone();
-            let read_task = tokio::spawn(async move {
+            let mut read_task = tokio::spawn(async move {
                 let mut reader = reader;
                 let mut buf = [0u8; 4096];
                 while let Ok(n) = reader.read(&mut buf).await {
@@ -296,6 +629,12 @@ impl EmbeddedTerminal {
                     }
                 }
             });
+
+            let mut graceful_exit = false;
+            let mut wait_tick = tokio::time::interval(Duration::from_millis(250));
+            wait_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate initial tick.
+            wait_tick.tick().await;
 
             loop {
                 tokio::select! {
@@ -314,22 +653,68 @@ impl EmbeddedTerminal {
                             }
                         }
                     }
-                    wait_res = child.wait() => {
-                        let summary = match wait_res {
-                            Ok(status) if status.success() => "\r\n\x1b[90m[shell exited (0)]\x1b[0m\r\n".to_string(),
-                            Ok(status) => format!(
+                    _ = &mut read_task => {
+                        graceful_exit = true;
+                        let exit_status = match child.try_wait() {
+                            Ok(Some(st)) => Some(st),
+                            _ => tokio::time::timeout(Duration::from_millis(200), child.wait())
+                                .await
+                                .ok()
+                                .and_then(Result::ok),
+                        };
+                        let exit_code = exit_status
+                            .as_ref()
+                            .and_then(std::process::ExitStatus::code);
+                        if let Ok(mut st) = status_shared.lock() {
+                            *st = PtyStatus::Exited {
+                                shell: shell_name_task.clone(),
+                                code: exit_code,
+                            };
+                        }
+                        let summary = match exit_status {
+                            Some(status) if status.success() => "\r\n\x1b[90m[shell exited (0)]\x1b[0m\r\n".to_string(),
+                            Some(status) => format!(
                                 "\r\n\x1b[33m[shell exited ({})]\x1b[0m\r\n",
                                 status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())
                             ),
-                            Err(_) => "\r\n\x1b[90m[shell closed]\x1b[0m\r\n".to_string(),
+                            None => "\r\n\x1b[90m[shell closed]\x1b[0m\r\n".to_string(),
                         };
                         let _ = out_tx.send(summary.into_bytes());
                         break;
+                    }
+                    _ = wait_tick.tick() => {
+                        if let Ok(Some(status)) = child.try_wait() {
+                            graceful_exit = true;
+                            let _ = tokio::time::timeout(Duration::from_millis(120), &mut read_task).await;
+                            let exit_code = status.code();
+                            if let Ok(mut st) = status_shared.lock() {
+                                *st = PtyStatus::Exited {
+                                    shell: shell_name_task.clone(),
+                                    code: exit_code,
+                                };
+                            }
+                            let summary = if status.success() {
+                                "\r\n\x1b[90m[shell exited (0)]\x1b[0m\r\n".to_string()
+                            } else {
+                                format!(
+                                    "\r\n\x1b[33m[shell exited ({})]\x1b[0m\r\n",
+                                    exit_code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())
+                                )
+                            };
+                            let _ = out_tx.send(summary.into_bytes());
+                            break;
+                        }
                     }
                 }
             }
 
             alive_task.store(false, Ordering::SeqCst);
+            if !graceful_exit
+                && let Ok(mut st) = status_shared.lock()
+                && matches!(*st, PtyStatus::Running { .. })
+            {
+                *st = PtyStatus::Idle;
+            }
             drop(writer);
             drop(child);
             read_task.abort();
@@ -361,20 +746,9 @@ impl EmbeddedTerminal {
 
     pub fn stop_pty(&mut self) {
         self.pty = None;
-    }
-
-    fn feed_banner(&mut self) {
-        let mode_lbl = if resolve_existing_dir(&self.cwd).is_some() {
-            "live shell"
-        } else {
-            "demo shell"
-        };
-        let banner = format!(
-            "\x1b[1;36mqioqio-desktop\x1b[0m \x1b[90m· alacritty_terminal v0.26 · {} ({})\x1b[0m\r\n\
-             \x1b[32m➜\x1b[0m \x1b[1;34m{}\x1b[0m Ready.\r\n",
-            mode_lbl, self.title, self.cwd
-        );
-        self.feed_bytes(banner.as_bytes());
+        if let Ok(mut st) = self.pty_status.lock() {
+            *st = PtyStatus::Idle;
+        }
     }
 
     pub fn set_cwd(&mut self, cwd: impl Into<String>) {
@@ -453,7 +827,7 @@ impl EmbeddedTerminal {
     }
 
     pub fn clear(&mut self) {
-        self.feed_bytes(b"\x1b[2J\x1b[H");
+        self.feed_bytes(b"\x1b[3J\x1b[2J\x1b[H");
     }
 
     pub fn cursor_position(&self) -> (usize, usize) {
@@ -500,7 +874,7 @@ impl EmbeddedTerminal {
             }
             "git status" => {
                 self.feed_bytes(
-                    b"On branch \x1b[1;35mt3code/gpui-desktop\x1b[0m\r\n\
+                    b"On branch \x1b[1;35mqioqio/gpui-desktop\x1b[0m\r\n\
                       Changes to be committed:\r\n\
                       \x1b[32m\tmodified:   crates/core/src/engine.rs\x1b[0m\r\n\
                       Changes not staged for commit:\r\n\
@@ -511,8 +885,8 @@ impl EmbeddedTerminal {
             }
             "git log" => {
                 self.feed_bytes(
-                    b"\x1b[33m9f2a1c4\x1b[0m (HEAD -> t3code/gpui-desktop) feat(desktop): add T3 Code GPUI shell\r\n\
-                      \x1b[33m7b0e8d1\x1b[0m (refs/t3/checkpoints/turn-2) checkpoint: durable pre-turn snapshot\r\n\
+                    b"\x1b[33m9f2a1c4\x1b[0m (HEAD -> qioqio/gpui-desktop) feat(desktop): add QioQio GPUI shell\r\n\
+                      \x1b[33m7b0e8d1\x1b[0m (refs/qioqio/checkpoints/turn-2) checkpoint: durable pre-turn snapshot\r\n\
                       \x1b[33m4c11a90\x1b[0m (main) chore: release v0.7.0\r\n",
                 );
             }
@@ -535,17 +909,42 @@ impl EmbeddedTerminal {
 
     /// Extracts visible grid rows from `alacritty_terminal::Term` into merged styled spans.
     pub fn snapshot_lines(&self) -> Vec<TerminalRenderLine> {
-        let grid = self.term.grid();
-        let mut lines = Vec::with_capacity(self.rows);
+        self.snapshot_viewport(0).lines
+    }
 
-        for row in 0..self.rows {
-            let line = Line(row as i32);
+    /// Extracts scrollback history (up to `max_history` rows in normal mode) + active viewport rows
+    /// along with the active cursor `(line_idx, col)` for interactive rendering.
+    pub fn snapshot_viewport(&self, max_history: usize) -> TerminalViewportSnapshot {
+        let grid = self.term.grid();
+        let alt_screen = self.is_alt_screen();
+        let history_take = if alt_screen {
+            0
+        } else {
+            grid.history_size().min(max_history)
+        };
+        let total = history_take + self.rows;
+        let mut lines = Vec::with_capacity(total);
+
+        let cursor_point = grid.cursor.point;
+        let cursor_screen_row = cursor_point.line.0.max(0) as usize;
+        let cursor_line_idx = history_take + cursor_screen_row.min(self.rows.saturating_sub(1));
+        let cursor_grid_col = cursor_point.column.0.min(self.cols.saturating_sub(1));
+        let mut cursor_char_col = cursor_grid_col;
+
+        for idx in 0..total {
+            let line = Line(idx as i32 - history_take as i32);
             let mut spans: Vec<TerminalSpan> = Vec::new();
+            let mut emitted_chars = 0usize;
+            let is_cursor_row = idx == cursor_line_idx;
             for col in 0..self.cols {
+                if is_cursor_row && col == cursor_grid_col {
+                    cursor_char_col = emitted_chars;
+                }
                 let cell = &grid[line][Column(col)];
                 if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
                     continue;
                 }
+                emitted_chars += 1;
                 let mut fg = map_color(cell.fg, true);
                 let mut bg = map_color(cell.bg, false);
                 if cell.flags.contains(CellFlags::INVERSE) {
@@ -589,14 +988,22 @@ impl EmbeddedTerminal {
                 }
             }
 
-            lines.push(TerminalRenderLine { row, spans });
+            lines.push(TerminalRenderLine { row: idx, spans });
         }
 
-        // Trim trailing completely blank lines while preserving at least one visible line.
-        while lines.len() > 1 && lines.last().is_some_and(|l| l.spans.is_empty()) {
-            lines.pop();
+        // In normal screen mode, trim trailing completely blank lines below the cursor
+        // while keeping at least the cursor row so the live cursor stays visible.
+        if !alt_screen {
+            let keep_min = (cursor_line_idx + 1).max(1).min(lines.len());
+            while lines.len() > keep_min && lines.last().is_some_and(|l| l.spans.is_empty()) {
+                lines.pop();
+            }
         }
-        lines
+
+        let cursor = self
+            .show_cursor()
+            .then_some((cursor_line_idx.min(lines.len().saturating_sub(1)), cursor_char_col));
+        TerminalViewportSnapshot { lines, cursor }
     }
 
     pub fn plain_text_snapshot(&self) -> String {
@@ -748,7 +1155,7 @@ mod tests {
 
         term.execute_mock_command("git status");
         let text = term.plain_text_snapshot();
-        assert!(text.contains("t3code/gpui-desktop"));
+        assert!(text.contains("qioqio/gpui-desktop"));
         assert!(text.contains("crates/core/src/engine.rs"));
 
         term.clear();
@@ -765,7 +1172,8 @@ mod tests {
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
         let mut term = EmbeddedTerminal::new("t-live", "sh", dir.path().display().to_string());
-        assert!(term.plain_text_snapshot().contains("live shell"));
+        assert!(term.plain_text_snapshot().trim().is_empty());
+        assert_eq!(term.cwd, dir.path().display().to_string());
 
         // cd into nested directory
         assert!(term.spawn_real_command(&rt, "cd nested").is_none());
@@ -845,13 +1253,107 @@ mod tests {
 
     #[test]
     fn keystroke_encoder_maps_ctrl_arrows_and_chars() {
-        assert_eq!(encode_keystroke_to_pty("c", None, true, false), Some(vec![3]));
-        assert_eq!(encode_keystroke_to_pty("d", None, true, false), Some(vec![4]));
-        assert_eq!(encode_keystroke_to_pty("enter", None, false, false), Some(b"\r".to_vec()));
-        assert_eq!(encode_keystroke_to_pty("up", None, false, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(encode_keystroke_to_pty("c", None, true, false, false), Some(vec![3]));
+        assert_eq!(encode_keystroke_to_pty("d", None, true, false, false), Some(vec![4]));
+        assert_eq!(encode_keystroke_to_pty("enter", None, false, false, false), Some(b"\r".to_vec()));
+        assert_eq!(encode_keystroke_to_pty("up", None, false, false, false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(encode_keystroke_to_pty("tab", None, false, false, true), Some(b"\x1b[Z".to_vec()));
         assert_eq!(
-            encode_keystroke_to_pty("a", Some("a"), false, false),
+            encode_keystroke_to_pty("a", Some("a"), false, false, false),
             Some(b"a".to_vec())
         );
+    }
+
+    #[test]
+    fn start_pty_falls_back_from_nonexistent_virtual_cwd_to_real_shell() {
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
+        let mut term = EmbeddedTerminal::new("t-fallback", "zsh", "~/does-not-exist-qioqio-virtual");
+        let mut rx = term
+            .start_pty_session(&rt)
+            .expect("should resolve fallback cwd and spawn real PTY");
+        assert!(term.has_live_pty());
+        assert!(matches!(term.pty_status(), PtyStatus::Running { .. }));
+        assert!(Path::new(&term.cwd).is_dir(), "cwd must resolve to a real existing directory");
+
+        assert!(term.send_pty_line("echo PTY_REAL_FALLBACK_OK && exit"));
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                tokio::select! {
+                    chunk = rx.recv() => match chunk {
+                        Some(bytes) => {
+                            term.feed_bytes(&bytes);
+                            if term.plain_text_snapshot().contains("PTY_REAL_FALLBACK_OK") {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+        });
+        let text = term.plain_text_snapshot();
+        assert!(
+            text.contains("PTY_REAL_FALLBACK_OK"),
+            "real PTY should execute commands even when initial cwd was virtual: {text}"
+        );
+        term.stop_pty();
+    }
+
+    #[test]
+    fn selection_extraction_handles_forward_reverse_and_word_bounds() {
+        let mk_line = |row: usize, text: &str| TerminalRenderLine {
+            row,
+            spans: vec![TerminalSpan {
+                text: text.to_owned(),
+                fg: TerminalColor::DefaultFg,
+                bg: TerminalColor::DefaultBg,
+                bold: false,
+                dim: false,
+            }],
+        };
+        let lines = vec![
+            mk_line(0, "cargo test --locked"),
+            mk_line(1, "running 5 tests"),
+            mk_line(2, "test result: ok."),
+        ];
+
+        // Forward single-line
+        let single = TerminalSelection {
+            anchor: TerminalGridPos { row: 0, col: 6 },
+            focus: TerminalGridPos { row: 0, col: 10 },
+            dragging: false,
+        };
+        assert_eq!(extract_selection_text(&lines, single), "test");
+
+        // Reverse multi-line (focus above anchor)
+        let multi_rev = TerminalSelection {
+            anchor: TerminalGridPos { row: 2, col: 4 },
+            focus: TerminalGridPos { row: 0, col: 11 },
+            dragging: false,
+        };
+        assert_eq!(
+            extract_selection_text(&lines, multi_rev),
+            "--locked\nrunning 5 tests\ntest"
+        );
+
+        // Word bounds on path/flag
+        assert_eq!(word_bounds_at("cd /data/git/qioqio-harness && ls", 8), (3, 27));
+        assert_eq!(word_bounds_at("cd /data/git/qioqio-harness && ls", 2), (2, 3));
+    }
+
+    #[test]
+    fn sticky_terminal_scroll_pauses_on_scroll_up_and_resumes_at_bottom() {
+        assert!(is_scroll_at_bottom(0.0, 0.0));
+        assert!(is_scroll_at_bottom(400.0, -390.0));
+        assert!(!is_scroll_at_bottom(400.0, -300.0));
+
+        // Wheel up pauses auto-scroll immediately
+        assert!(!evaluate_terminal_scroll_wheel(true, 24.0, 400.0, -400.0));
+        // Wheel down mid-history keeps auto-scroll paused until reaching bottom
+        assert!(!evaluate_terminal_scroll_wheel(false, -30.0, 400.0, -250.0));
+        // Wheel down reaching within bottom threshold resumes auto-scroll
+        assert!(evaluate_terminal_scroll_wheel(false, -40.0, 400.0, -370.0));
     }
 }

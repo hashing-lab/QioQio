@@ -1,0 +1,469 @@
+//! Headless GPUI UI audit & regression suite for the floating Summary Panel & Schedule system.
+//!
+//! Covers:
+//! 1. Empty new thread hides BOTH Summary Card and Compact Pill (`is_empty_thread`).
+//! 2. Non-empty thread hides empty sections (no empty placeholder rows) and renders zero scrollbars.
+//! 3. Three-state transitions (`Expanded -> Pill -> Hidden -> Expanded`), section toggles, and `desktop.toml` persistence.
+//! 4. Anti-occlusion geometry: right-aligned user bubbles never collide with the `296px` card on `1360x900`,
+//!    and opening Right Dock (`Diff`) auto-folds the card to a compact pill without cramping messages.
+//! 5. Multi-item collapse/expand (`sum-*-expand-toggle`), whole-section fold/unfold (`summary-sec-*-toggle`),
+//!    accordion mutual-exclusion (prevents vertical overflow without scroll), and live `PlanUpdated` / SQLite persistence.
+//! 6. `ScheduleModal` CRUD via `···` menu, `/schedule` / `/task` / `/milestone` slash commands, and busy-thread safe queueing.
+
+mod ui_harness;
+
+use chrono::Utc;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, ElementId, TestAppContext, px, size};
+
+use qioqio_desktop::domain::{
+    MilestoneSource, MilestoneStatus, PresetId, RightDockTab, ScheduleRunStatus, ScheduleTrigger,
+    ScheduleWorkMode, ScheduledTask, SessionStatus, SummaryPanelMode, TaskSource, TaskStepStatus,
+    ThreadMilestone, ThreadTaskItem, TimelineItem,
+};
+use qioqio_desktop::infra::config::DesktopConfig;
+use qioqio_desktop::state::{LiveTurnEvent, SummaryQuickAddTarget};
+
+use ui_harness::UiDriver;
+
+/// Empty new thread MUST show neither the expanded summary card nor the compact pill.
+/// Once a plain message exists without tasks/schedules/milestones, ONLY the Diff anchor row is
+/// shown — all empty sections are completely omitted.
+#[gpui_kit::test]
+fn ui_summary_panel_absent_on_empty_thread_and_hides_empty_sections(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    ui.assert_absent(cx, "thread-summary-card");
+    ui.assert_absent(cx, "thread-summary-pill");
+    ui.assert_absent(cx, "summary-branch-row");
+    ui.assert_visible(cx, "cmp-workspace-shelf");
+    ui.assert_visible(cx, "hdr-toggle-summary");
+
+    // Plain turn without tasks/schedules/milestones: hides Top Context Shelf, shows card +
+    // Branch/Worktree identity + Diff row, hides all 4 empty sections.
+    ui.seed_completed_turn(
+        cx,
+        "Audit the authentication middleware and add regression tests",
+        "Inspected auth.rs and prepared the test plan.",
+    );
+    ui.render(cx);
+
+    ui.assert_absent(cx, "cmp-workspace-shelf");
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.assert_visible(cx, "summary-branch-row");
+    ui.assert_visible(cx, "summary-diff-row");
+    ui.assert_absent(cx, "summary-sec-task");
+    ui.assert_absent(cx, "summary-sec-schedule");
+    ui.assert_absent(cx, "summary-sec-next");
+    ui.assert_absent(cx, "summary-sec-milestones");
+
+    // Quick-add from `...` menu reveals the Next Steps section immediately for first-item entry.
+    ui.click(cx, "summary-more-menu");
+    ui.assert_visible(cx, "ctx-item-sum-menu-add-task");
+    ui.click(cx, "ctx-item-sum-menu-add-task");
+    ui.assert_visible(cx, "summary-sec-next");
+    assert_eq!(
+        ui.store_read(cx, |s| s.summary_expand.quick_add_target),
+        Some(SummaryQuickAddTarget::Task)
+    );
+}
+
+/// Verifies 3-state transitions (`Expanded -> Pill -> Expanded -> Hidden -> Expanded`),
+/// `...` context menu section toggles, and silent `desktop.toml` persistence.
+#[gpui_kit::test]
+fn ui_summary_panel_three_state_transitions_and_toml_persistence(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.store_update(cx, |s| {
+        s.add_milestone("Alpha Ship");
+    });
+    ui.render(cx);
+
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.assert_visible(cx, "summary-branch-row");
+    ui.assert_visible(cx, "summary-sec-milestones");
+    ui.assert_absent(cx, "thread-summary-pill");
+    ui.assert_absent(cx, "cmp-workspace-shelf");
+
+    // 1. Fold to compact pill via card's collapse button
+    ui.click(cx, "summary-fold-pill");
+    ui.assert_absent(cx, "thread-summary-card");
+    ui.assert_visible(cx, "thread-summary-pill");
+    ui.assert_visible(cx, "summary-pill-branch");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.summary_panel_mode),
+        SummaryPanelMode::Pill
+    );
+
+    // Verify persisted immediately to desktop.toml
+    let cfg_path = ui.store_read(cx, |s| s.config_path.clone());
+    let reloaded = DesktopConfig::load_or_default(&cfg_path).expect("reload config");
+    assert_eq!(reloaded.summary_panel_mode, SummaryPanelMode::Pill);
+
+    // 2. Click compact pill to expand back to card
+    ui.click(cx, "thread-summary-pill");
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.assert_absent(cx, "thread-summary-pill");
+
+    // 3. Click header toggle button -> Hidden
+    ui.click(cx, "hdr-toggle-summary");
+    ui.assert_absent(cx, "thread-summary-card");
+    ui.assert_absent(cx, "thread-summary-pill");
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.summary_panel_mode),
+        SummaryPanelMode::Hidden
+    );
+
+    // 4. Click header toggle button again -> Expanded
+    ui.click(cx, "hdr-toggle-summary");
+    ui.assert_visible(cx, "thread-summary-card");
+
+    // 5. Open `...` menu and toggle off Milestones section -> hides section & persists to TOML
+    ui.click(cx, "summary-more-menu");
+    ui.assert_visible(cx, "ctx-item-sum-sec-toggle-milestones");
+    ui.click(cx, "ctx-item-sum-sec-toggle-milestones");
+    ui.assert_absent(cx, "summary-sec-milestones");
+    let reloaded2 = DesktopConfig::load_or_default(&cfg_path).expect("reload config 2");
+    assert!(!reloaded2.summary_sections.milestones);
+    assert!(reloaded2.summary_sections.diff);
+}
+
+/// Verifies anti-occlusion geometry on wide (`1360x900`) and adaptive folding when Right Dock opens
+/// or viewport shrinks below the wide threshold.
+#[gpui_kit::test]
+fn ui_summary_panel_anti_occlusion_geometry_and_adaptive_dock_folding(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+
+    let first_usr_id = ui
+        .store_read(cx, |s| {
+            s.active_timeline().iter().find_map(|item| match item {
+                TimelineItem::UserMessage { id, .. } => Some(format!("usr-bubble-{id}")),
+                _ => None,
+            })
+        })
+        .expect("preset should contain a UserMessage");
+
+    let card_bounds = ui.bounds(cx, "thread-summary-card");
+    let bubble_bounds = ui.bounds(cx, ElementId::Name(first_usr_id.clone().into()));
+    let bubble_right = bubble_bounds.origin.x + bubble_bounds.size.width;
+    let card_left = card_bounds.origin.x;
+
+    assert!(
+        bubble_right <= card_left,
+        "right-aligned user bubble right edge ({bubble_right:?}) must NOT overlap summary card left edge ({card_left:?})"
+    );
+
+    // Composer card MUST stay strictly vertically aligned with the message column
+    // when Summary Card is expanded AND when folded to a compact pill.
+    let cmp_expanded = ui.bounds(cx, "cmp-card");
+    let cmp_expanded_right = cmp_expanded.origin.x + cmp_expanded.size.width;
+    assert!(
+        (f32::from(bubble_right) - f32::from(cmp_expanded_right)).abs() <= 1.5,
+        "composer right ({cmp_expanded_right:?}) must align vertically with timeline right ({bubble_right:?}) when summary card is expanded"
+    );
+    ui.click(cx, "summary-fold-pill");
+    ui.render(cx);
+    let bubble_pill_b = ui.bounds(cx, ElementId::Name(first_usr_id.into()));
+    let cmp_pill_b = ui.bounds(cx, "cmp-card");
+    let bubble_pill_right = bubble_pill_b.origin.x + bubble_pill_b.size.width;
+    let cmp_pill_right = cmp_pill_b.origin.x + cmp_pill_b.size.width;
+    assert!(
+        (f32::from(bubble_pill_right) - f32::from(cmp_pill_right)).abs() <= 1.5,
+        "composer right ({cmp_pill_right:?}) must align vertically with timeline right ({bubble_pill_right:?}) when summary card is folded"
+    );
+    ui.click(cx, "thread-summary-pill");
+    ui.render(cx);
+
+    // Click Diff row inside Summary Card -> opens Right Dock on Diff tab AND adaptively folds card to Pill
+    ui.click(cx, "summary-diff-row");
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::Diff);
+    ui.assert_absent(cx, "thread-summary-card");
+    ui.assert_visible(cx, "thread-summary-pill");
+
+    // Clicking the auto-folded pill in docked mode opens the card as a temporary overlay; Esc closes it
+    ui.click(cx, "thread-summary-pill");
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "thread-summary-card");
+    ui.assert_visible(cx, "thread-summary-pill");
+
+    // Narrow viewport (`980x760`) also auto-folds to compact pill
+    let narrow = UiDriver::launch_with_size(cx, size(px(980.0), px(760.0)));
+    narrow.store_update(cx, |s| s.apply_preset(PresetId::IdleWorkspace));
+    narrow.render(cx);
+    narrow.assert_absent(cx, "thread-summary-card");
+    narrow.assert_visible(cx, "thread-summary-pill");
+}
+
+/// Verifies live `PlanUpdated` ingestion, non-scrolling multi-item collapse/expand + accordion
+/// mutual exclusion, whole-section collapse/expand, and inline task/milestone SQLite persistence.
+#[gpui_kit::test]
+fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    // Push a rich live PlanUpdated with 1 active task, 4 pending next steps, and 4 milestones
+    ui.store_update(cx, |s| {
+        s.apply_live_turn_event(LiveTurnEvent::PlanUpdated {
+            thread_id: tid.clone(),
+            turn_id: "turn-plan-1".into(),
+            tasks: vec![
+                ThreadTaskItem {
+                    id: "t-live-1".into(),
+                    thread_id: tid.clone(),
+                    title: "Implement schedule endpoint".into(),
+                    status: TaskStepStatus::InProgress,
+                    source: TaskSource::NativePlan,
+                    detail: "qioqiod /api/schedules".into(),
+                    updated_at_ms: 100,
+                },
+                ThreadTaskItem {
+                    id: "t-live-2".into(),
+                    thread_id: tid.clone(),
+                    title: "Add headless UI tests".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 100,
+                },
+                ThreadTaskItem {
+                    id: "t-live-3".into(),
+                    thread_id: tid.clone(),
+                    title: "Wire cron preview".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 100,
+                },
+                ThreadTaskItem {
+                    id: "t-live-4".into(),
+                    thread_id: tid.clone(),
+                    title: "Polish light/dark borders".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 100,
+                },
+                ThreadTaskItem {
+                    id: "t-live-5".into(),
+                    thread_id: tid.clone(),
+                    title: "Publish walkthrough".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 100,
+                },
+            ],
+            milestones: vec![
+                ThreadMilestone {
+                    id: "m-live-1".into(),
+                    thread_id: tid.clone(),
+                    title: "Phase 1 Backend Green".into(),
+                    status: MilestoneStatus::Active,
+                    source: MilestoneSource::Agent,
+                    checkpoint_git_ref: None,
+                    reached_at_ms: None,
+                },
+                ThreadMilestone {
+                    id: "m-live-2".into(),
+                    thread_id: tid.clone(),
+                    title: "Phase 2 Tools Ready".into(),
+                    status: MilestoneStatus::Planned,
+                    source: MilestoneSource::Agent,
+                    checkpoint_git_ref: None,
+                    reached_at_ms: None,
+                },
+                ThreadMilestone {
+                    id: "m-live-3".into(),
+                    thread_id: tid.clone(),
+                    title: "Phase 3 Desktop Sync".into(),
+                    status: MilestoneStatus::Planned,
+                    source: MilestoneSource::Agent,
+                    checkpoint_git_ref: None,
+                    reached_at_ms: None,
+                },
+            ],
+        });
+    });
+    ui.render(cx);
+
+    // Compact preview shows first 2 next steps and hides #3/#4 behind `sum-next-expand-toggle`
+    ui.assert_visible(cx, "sum-cur-done-t-live-1");
+    ui.assert_visible(cx, "sum-next-t-live-2");
+    ui.assert_visible(cx, "sum-next-t-live-3");
+    ui.assert_absent(cx, "sum-next-t-live-4");
+    ui.assert_visible(cx, "sum-next-expand-toggle");
+
+    // Expand Next Steps -> reveals #4 & #5 cleanly without overflow
+    ui.click(cx, "sum-next-expand-toggle");
+    ui.assert_visible(cx, "sum-next-t-live-4");
+    ui.assert_visible(cx, "sum-next-t-live-5");
+
+    // Expanding Milestones accordion automatically collapses Next Steps back to compact preview
+    ui.assert_visible(cx, "sum-ms-expand-toggle");
+    ui.assert_absent(cx, "sum-ms-m-live-3");
+    ui.click(cx, "sum-ms-expand-toggle");
+    ui.assert_visible(cx, "sum-ms-m-live-3");
+    ui.assert_absent(cx, "sum-next-t-live-4");
+
+    // Whole-section collapse on Next Steps hides all its rows while keeping its header toggle visible
+    ui.click(cx, "summary-sec-next-toggle");
+    ui.assert_absent(cx, "sum-next-t-live-2");
+    ui.assert_visible(cx, "summary-sec-next-toggle");
+    ui.click(cx, "summary-sec-next-toggle");
+    ui.assert_visible(cx, "sum-next-t-live-2");
+
+    // Click milestone to advance Active -> Reached and verify persisted to SQLite
+    ui.click(cx, "sum-ms-m-live-1");
+    let persisted_ms = ui.store_read(cx, |s| s.db.load_all_thread_milestones().unwrap());
+    assert_eq!(persisted_ms[&tid][0].status, MilestoneStatus::Reached);
+
+    // Inline quick-add a user task
+    ui.click(cx, "summary-task-add");
+    let shell = ui.shell.clone();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let inp = shell.read(cx).summary_quick_add_input();
+        inp.update(cx, |i, cx| {
+            i.set_value("Verify 4 themes", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("set quick add text");
+    ui.click(cx, "summary-quick-add-confirm");
+
+    let persisted_tasks = ui.store_read(cx, |s| s.db.load_all_thread_tasks().unwrap());
+    assert!(
+        persisted_tasks[&tid]
+            .iter()
+            .any(|t| t.title == "Verify 4 themes" && t.source == TaskSource::User),
+        "inline user task must persist in SQLite"
+    );
+}
+
+/// Verifies Schedule Modal creation via `...` menu when schedules section is hidden, multi-schedule
+/// inline expand/collapse, `/schedule` & `/task` & `/milestone` slash commands, and busy-queue safety.
+#[gpui_kit::test]
+fn ui_schedule_modal_slash_commands_and_busy_queue_safety(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    // Schedules section is hidden when empty; open Schedule Modal via `...` menu
+    ui.assert_absent(cx, "summary-sec-schedule");
+    ui.click(cx, "summary-more-menu");
+    ui.assert_visible(cx, "ctx-item-sum-menu-manage-schedules");
+    ui.click(cx, "ctx-item-sum-menu-manage-schedules");
+    ui.assert_visible(cx, "schedule-modal");
+    ui.assert_visible(cx, "sched-save-btn");
+
+    // Fill Title, Trigger, Prompt and save
+    let shell = ui.shell.clone();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let t_inp = shell.read(cx).schedule_title_input();
+        let tr_inp = shell.read(cx).schedule_trigger_input();
+        let p_inp = shell.read(cx).schedule_prompt_input();
+        t_inp.update(cx, |i, cx| i.set_value("Hourly CI Check", window, cx));
+        tr_inp.update(cx, |i, cx| i.set_value("1h", window, cx));
+        p_inp.update(cx, |i, cx| {
+            i.set_value("Run cargo test and summarize", window, cx)
+        });
+        window.render_frame(cx);
+    })
+    .expect("fill schedule modal inputs");
+
+    ui.click(cx, "sched-save-btn");
+    ui.assert_absent(cx, "schedule-modal");
+    ui.assert_visible(cx, "summary-sec-schedule");
+
+    let sched_id = ui
+        .store_read(cx, |s| {
+            s.scheduled_tasks
+                .iter()
+                .find(|t| t.title == "Hourly CI Check")
+                .map(|t| t.id.clone())
+        })
+        .expect("created schedule must exist in store");
+    ui.assert_visible(cx, format!("sum-sched-{sched_id}"));
+
+    // Pause via summary card inline toggle button
+    ui.click(cx, format!("sum-sched-toggle-{sched_id}"));
+    assert!(
+        !ui.store_read(cx, |s| s
+            .scheduled_tasks
+            .iter()
+            .find(|t| t.id == sched_id)
+            .unwrap()
+            .enabled),
+        "inline pause must disable schedule"
+    );
+
+    // 2. Slash commands add 2 more schedules (total 3 -> triggers inline expand/collapse), plus task & milestone
+    ui.app_state.update(cx, |s, cx| {
+        s.submit_prompt_and_stream(
+            "/schedule add every 15m Check git status and report regressions".into(),
+            cx,
+        );
+        s.submit_prompt_and_stream(
+            "/schedule add every 30m Sweep lint warnings".into(),
+            cx,
+        );
+        s.submit_prompt_and_stream("/task add Review PR comments".into(), cx);
+        s.submit_prompt_and_stream("/milestone add Release Candidate Ready".into(), cx);
+    });
+    ui.render(cx);
+
+    assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.len()), 3);
+    ui.assert_visible(cx, "sum-sched-expand-toggle");
+    ui.click(cx, "sum-sched-expand-toggle");
+    assert!(ui.store_read(cx, |s| s.summary_expand.schedules_expanded));
+
+    assert!(ui.store_read(cx, |s| s
+        .thread_tasks
+        .get(&tid)
+        .is_some_and(|v| v.iter().any(|t| t.title == "Review PR comments"))));
+    assert!(ui.store_read(cx, |s| s
+        .thread_milestones
+        .get(&tid)
+        .is_some_and(|v| v.iter().any(|m| m.title == "Release Candidate Ready"))));
+
+    // 3. Safe busy-thread dispatch: insert an already-due schedule while active thread is Streaming
+    let now_ms = Utc::now().timestamp_millis();
+    ui.store_update(cx, |s| {
+        s.set_active_status(SessionStatus::Streaming);
+        s.upsert_local_schedule(ScheduledTask {
+            id: "sched-due-busy".into(),
+            project_id: s.active_project().map(|p| p.id.clone()).unwrap_or_default(),
+            project_root: None,
+            thread_id: Some(tid.clone()),
+            session_dir: None,
+            title: "Due During Stream".into(),
+            prompt: "Summarize diff after turn".into(),
+            trigger: ScheduleTrigger::Once {
+                run_at_ms: now_ms - 1_000,
+            },
+            work_mode: ScheduleWorkMode::Act,
+            enabled: true,
+            tz_offset_secs: 0,
+            next_run_at_ms: Some(now_ms - 1_000),
+            last_run_at_ms: None,
+            last_status: ScheduleRunStatus::Idle,
+            last_error: None,
+            run_count: 0,
+            max_runs: None,
+            created_at_ms: now_ms - 60_000,
+            updated_at_ms: now_ms - 60_000,
+        });
+    });
+
+    ui.app_state.update(cx, |s, cx| {
+        s.tick_schedules_live(cx);
+    });
+    ui.render(cx);
+
+    let queued = ui.store_read(cx, |s| s.queued_messages.get(&tid).cloned().unwrap_or_default());
+    assert!(
+        queued
+            .iter()
+            .any(|q| q.text.contains("[Schedule · Due During Stream]")),
+        "due schedule firing during an active turn must enqueue into queued_messages safely"
+    );
+}

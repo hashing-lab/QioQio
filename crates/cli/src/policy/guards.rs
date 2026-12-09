@@ -1,6 +1,19 @@
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use qioqio_profiles::{ProfileConfig, TopologyKind};
+
+/// Built-in default `roles.worker.visible_tools` list shipped in `profiles/scenarios/minimal.toml`.
+pub const MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS: &[&str] = &[
+    "read",
+    "write",
+    "hashline_edit",
+    "apply_patch",
+    "bash_pty",
+    "audited_rg",
+    "harness_status",
+    "switch_scenario",
+];
 
 pub const DEFAULT_ORCHESTRATOR_PLANNER_PROMPT: &str = "You are the Planner in orchestrator_worker mode. Perform read-only reconnaissance only; do NOT edit files or duplicate Worker implementation work. Produce a concise, actionable, step-by-step plan (files, symbols, verification steps) that will be written to blackboard key 'planner/plan' for the downstream Worker.";
 
@@ -22,6 +35,68 @@ pub fn is_default_readonly_orchestrator_planner(profile: &ProfileConfig, role: &
             .roles
             .get("planner")
             .is_none_or(|b| b.visible_tools.is_none())
+}
+
+/// Resolves the effective `visible_tools` allowlist for `role`, preserving any custom role mask
+/// verbatim while automatically unlocking tools belonging to optional plugins (such as
+/// `m11_multi_agent_orchestrator` -> `spawn_subagent`) explicitly enabled over the unmodified
+/// `minimal` scenario baseline (e.g., via Desktop's module overlay or CLI `/plugins enable`).
+pub fn effective_role_visible_tools(
+    profile: &ProfileConfig,
+    role: &str,
+) -> Option<BTreeSet<String>> {
+    let role_visible = profile.roles.get(role)?.visible_tools.as_ref()?;
+    let mut set: BTreeSet<String> = role_visible.iter().cloned().collect();
+    let is_minimal_default_mask = set.len() == MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS.len()
+        && MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS
+            .iter()
+            .all(|name| set.contains(*name));
+    if profile.scenario.id == "minimal"
+        && role == profile.scenario.default_role
+        && is_minimal_default_mask
+    {
+        for plugin_id in profile.plugins.effective_enabled() {
+            match plugin_id.as_str() {
+                "m01_exact_search" => {
+                    if profile.plugins.config.m01_exact_search.enable_ast_grep {
+                        set.insert("ast_grep_wrapper".to_owned());
+                    }
+                }
+                "m03_deferred_tools" => {
+                    set.insert("tool_search".to_owned());
+                    if profile.plugins.config.m03_deferred_tools.enable_codemode {
+                        set.insert("code_mode".to_owned());
+                    }
+                }
+                "m04_state_blackboard" => {
+                    for tool in [
+                        "bb_read",
+                        "bb_write",
+                        "bb_claim",
+                        "bb_release",
+                        "bb_list",
+                        "update_plan",
+                    ] {
+                        set.insert(tool.to_owned());
+                    }
+                }
+                "m07_deterministic_verifier" => {
+                    set.insert("deterministic_verify".to_owned());
+                }
+                "m11_multi_agent_orchestrator" => {
+                    for tool in [
+                        "spawn_subagent",
+                        "orchestrate_team",
+                        "list_available_executors",
+                    ] {
+                        set.insert(tool.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(set)
 }
 
 /// Returns the effective role instruction prompt for `role`, falling back to the default

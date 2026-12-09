@@ -12,6 +12,7 @@
 pub mod api;
 pub mod error;
 pub mod ports;
+pub mod schedule;
 pub mod version;
 
 pub use api::*;
@@ -21,4 +22,5 @@ pub use ports::{
     DEFAULT_LAUNCH_POOL, DEFAULT_MITM_PORT, DEFAULT_SOCKS_PORT, DEFAULT_UPSTREAM, MAX_PORT,
     MIN_PORT, PortViolation, PortsConfig, UpstreamSpec, parse_upstream_str,
 };
+pub use schedule::*;
 pub use version::{CONTRACT_HEADER, CONTRACT_HEADER_VALUE, CONTRACT_VERSION};

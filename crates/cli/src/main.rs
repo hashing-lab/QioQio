@@ -618,8 +618,73 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::Auth(args)) => {
             qioqio_cli::auth::auth_cli::exec_auth(args)?;
         }
+        Some(Commands::BuildInfo(args)) => {
+            print_cli_build_info(args.json)?;
+        }
     }
     Ok(true)
+}
+
+const CLI_SOURCE_FP: &str = env!("QIOQIO_CLI_SOURCE_FP");
+const EXPECTED_DAEMON_SOURCE_FP: &str = env!("QIOQIO_EXPECTED_DAEMON_SOURCE_FP");
+const CLI_BUILD_PROFILE: &str = env!("QIOQIO_BUILD_PROFILE");
+const CLI_BUILD_TIMESTAMP: &str = env!("QIOQIO_BUILD_TIMESTAMP");
+const CLI_GIT_SHA: &str = env!("QIOQIO_GIT_SHA");
+
+fn print_cli_build_info(as_json: bool) -> anyhow::Result<()> {
+    let exe_path = std::env::current_exe().ok();
+    let binary_stamp = exe_path.as_deref().and_then(executable_file_stamp);
+    let build_ts = CLI_BUILD_TIMESTAMP.parse::<u64>().unwrap_or(0);
+    if as_json {
+        let payload = serde_json::json!({
+            "component": "cli",
+            "version": env!("CARGO_PKG_VERSION"),
+            "source_fingerprint": CLI_SOURCE_FP,
+            "expected_daemon_source_fingerprint": EXPECTED_DAEMON_SOURCE_FP,
+            "build_profile": CLI_BUILD_PROFILE,
+            "build_timestamp": build_ts,
+            "git_sha": CLI_GIT_SHA,
+            "binary_path": exe_path.as_ref().map(|p| p.display().to_string()),
+            "binary_stamp": binary_stamp,
+            "binary_sha256": serde_json::Value::Null,
+        });
+        println!("{}", serde_json::to_string(&payload)?);
+    } else {
+        println!(
+            "qioqio-harness {} (fp {}, expected-daemon-fp {}, profile {}, git {})",
+            env!("CARGO_PKG_VERSION"),
+            CLI_SOURCE_FP,
+            EXPECTED_DAEMON_SOURCE_FP,
+            CLI_BUILD_PROFILE,
+            CLI_GIT_SHA,
+        );
+    }
+    Ok(())
+}
+
+fn executable_file_stamp(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(format!(
+            "u:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            mtime_nanos
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(format!("w:{}:{}", meta.len(), mtime_nanos))
+    }
 }
 
 #[tokio::main]

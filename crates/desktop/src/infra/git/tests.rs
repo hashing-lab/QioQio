@@ -253,3 +253,105 @@ fn initializes_new_git_project_and_lists_recent_commits() {
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].1, "chore: initial readme");
 }
+
+#[test]
+fn parses_worktree_porcelain_and_computes_canonical_paths() {
+    let porcelain = "\
+worktree /repo/qioqio-harness
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /home/user/.qioqio/worktrees/qioqio-harness/feat-switcher
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/switcher
+locked by user
+
+worktree /home/user/.qioqio/worktrees/qioqio-harness/detached-wt
+HEAD 3333333333333333333333333333333333333333
+detached
+prunable gitdir file points to non-existent location
+";
+    let entries = parse_worktree_list_porcelain(porcelain);
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].is_main);
+    assert_eq!(entries[0].branch.as_deref(), Some("main"));
+    assert!(!entries[0].is_detached);
+
+    assert!(!entries[1].is_main);
+    assert_eq!(entries[1].branch.as_deref(), Some("feat/switcher"));
+    assert!(entries[1].is_locked);
+    assert!(!entries[1].prunable);
+
+    assert!(!entries[2].is_main);
+    assert_eq!(entries[2].branch, None);
+    assert!(entries[2].is_detached);
+    assert!(entries[2].prunable);
+
+    let root = Path::new("/tmp/qioqio-wt-root");
+    let repo = Path::new("/data/git/qioqio-harness");
+    let canonical = compute_canonical_worktree_path(root, repo, "qioqio/feat/my branch!");
+    assert_eq!(
+        canonical,
+        PathBuf::from("/tmp/qioqio-wt-root/qioqio-harness/qioqio-feat-my-branch")
+    );
+}
+
+#[test]
+fn validates_branch_names_creates_branch_and_lists_real_worktrees() {
+    assert!(validate_git_branch_name("feat/worktree-switcher").is_ok());
+    assert!(validate_git_branch_name("").is_err());
+    assert!(validate_git_branch_name("-bad").is_err());
+    assert!(validate_git_branch_name("bad name").is_err());
+    assert!(validate_git_branch_name("bad..ref").is_err());
+    assert!(validate_git_branch_name("bad.lock").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("demo-repo");
+    let wt_root = dir.path().join("wt-root");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@qioqio.local"]);
+    run(&["config", "user.name", "QioQio Test"]);
+    std::fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "init"]);
+
+    // Create & checkout a new branch directly
+    git_create_and_checkout_branch(&repo, "feat/quick-branch").expect("checkout -b");
+    assert_eq!(
+        detect_git_branch(&repo).as_deref(),
+        Some("feat/quick-branch")
+    );
+    git_checkout_branch(&repo, "main").expect("back to main");
+
+    // Add an external worktree under wt_root (outside repo)
+    let wt_path = compute_canonical_worktree_path(&wt_root, &repo, "qioqio/wt-1");
+    git_worktree_add(&repo, "qioqio/wt-1", &wt_path).expect("worktree add");
+    assert!(wt_path.is_dir());
+    assert!(!wt_path.starts_with(&repo), "worktree must live outside repo");
+
+    // Discover worktrees from both main repo and linked worktree
+    let list_from_main = git_list_worktrees(&repo);
+    assert_eq!(list_from_main.len(), 2);
+    assert!(list_from_main[0].is_main);
+    assert_eq!(list_from_main[0].branch.as_deref(), Some("main"));
+    assert!(!list_from_main[1].is_main);
+    assert_eq!(list_from_main[1].branch.as_deref(), Some("qioqio/wt-1"));
+    assert!(paths_refer_to_same_dir(&list_from_main[1].path, &wt_path));
+
+    let main_from_wt = git_main_worktree_root(&wt_path).expect("main root from wt");
+    assert!(paths_refer_to_same_dir(&main_from_wt, &repo));
+
+    // Remove and verify clean list
+    git_worktree_remove(&repo, &wt_path).expect("remove wt");
+    assert_eq!(git_list_worktrees(&repo).len(), 1);
+}

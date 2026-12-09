@@ -137,6 +137,12 @@ impl Paths {
         self.policy_dir.join("rules.json")
     }
 
+    /// 定时/周期调度任务持久化文件（`<home>/config/schedules.json`，0600）。
+    #[must_use]
+    pub fn schedules_file(&self) -> PathBuf {
+        self.policy_dir.join("schedules.json")
+    }
+
     /// Endpoint 注册表持久化文件（`<home>/config/endpoints.json`，0600）。
     #[must_use]
     pub fn endpoints_file(&self) -> PathBuf {

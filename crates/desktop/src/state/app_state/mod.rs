@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use gpui_kit::Context;
 use uuid::Uuid;
 
@@ -20,11 +20,13 @@ use crate::infra::env_check::{
     run_npm_global_install_blocking, scan_local_compliant_credentials,
 };
 use crate::infra::git::{
-    WorkspaceGitSnapshot, detect_git_branch, git_changed_files_since_ref, git_checkout_branch,
-    git_clone_repo, git_commit_staged, git_create_checkpoint, git_init_new_project,
-    git_list_branches, git_push_and_smart_pr, git_recent_commits, git_restore_checkpoint,
-    git_stage_file, git_stage_hunk, git_worktree_add, git_worktree_merge_into_base,
-    git_worktree_remove, inspect_workspace_git, list_workspace_files, resolve_existing_dir,
+    GitWorktreeInfo, WorkspaceGitSnapshot, compute_canonical_worktree_path, detect_git_branch,
+    git_changed_files_since_ref, git_checkout_branch, git_clone_repo, git_commit_staged,
+    git_create_and_checkout_branch, git_create_checkpoint, git_init_new_project,
+    git_list_branches, git_list_worktrees, git_main_worktree_root, git_push_and_smart_pr,
+    git_recent_commits, git_restore_checkpoint, git_stage_file, git_stage_hunk, git_worktree_add,
+    git_worktree_merge_into_base, git_worktree_remove, inspect_workspace_git, list_workspace_files,
+    paths_refer_to_same_dir, resolve_existing_dir, shorten_display_path, validate_git_branch_name,
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
@@ -36,7 +38,14 @@ use crate::infra::service::{
     AcpBackendStatus, AgentBackend, LocalSkillInfo, discover_local_skills, probe_local_acp_backends,
 };
 use crate::infra::syntax::SyntaxHighlighter;
-use crate::infra::terminal::EmbeddedTerminal;
+use crate::infra::terminal::{
+    EmbeddedTerminal, PtyStatus, TerminalSelection, default_shell_name, resolve_terminal_cwd,
+};
+use crate::infra::version_consistency::{
+    RuntimeConsistencyReport, probe_runtime_consistency_blocking,
+    rebuild_workspace_packages_blocking, relaunch_desktop_executable_blocking,
+    relaunch_local_qioqiod_blocking,
+};
 use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
     AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, CompactionInvokeError,
@@ -83,6 +92,300 @@ pub struct PendingOAuthFlow {
     pub state: String,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+/// Per-turn in-memory wall-clock timer and raw thinking buffer for live streaming turns.
+/// Tracks real thinking and turn latencies without requiring SQLite schema changes.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveTurnTiming {
+    pub started_at: std::time::Instant,
+    pub thinking_started_at: Option<std::time::Instant>,
+    pub thinking_ended_at: Option<std::time::Instant>,
+    pub raw_thinking_buf: String,
+}
+
+impl ActiveTurnTiming {
+    pub(crate) fn start_now() -> Self {
+        Self {
+            started_at: std::time::Instant::now(),
+            thinking_started_at: None,
+            thinking_ended_at: None,
+            raw_thinking_buf: String::new(),
+        }
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    pub(crate) fn mark_thinking_started(&mut self) {
+        if self.thinking_started_at.is_none() {
+            self.thinking_started_at = Some(std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn finish_thinking_ms(&mut self) -> u64 {
+        let end = *self
+            .thinking_ended_at
+            .get_or_insert_with(std::time::Instant::now);
+        self.thinking_started_at
+            .map_or(0, |start| end.saturating_duration_since(start).as_millis() as u64)
+    }
+
+    /// Finalizes the current thinking burst's wall-clock duration and resets the raw thinking
+    /// buffer so any subsequent thinking burst later in the same turn is timed independently.
+    pub(crate) fn finish_and_reset_thinking_ms(&mut self) -> u64 {
+        let ms = self.finish_thinking_ms();
+        self.thinking_started_at = None;
+        self.thinking_ended_at = None;
+        self.raw_thinking_buf.clear();
+        ms
+    }
+}
+
+/// Merges an incoming `WorkLogEntry` update (`tool_call_delta` -> `tool_call` -> `tool_result`)
+/// into an existing entry with the same `call_id` without losing previously captured arguments,
+/// targets, diff stats, or user expand state.
+pub(crate) fn merge_work_log_entry(existing: &mut WorkLogEntry, incoming: WorkLogEntry) {
+    // Upgrade generic/default kind when incoming carries a richer target or specific kind.
+    if !incoming.target.trim().is_empty() {
+        existing.target = incoming.target;
+        existing.kind = incoming.kind;
+    } else if existing.target.trim().is_empty() && incoming.kind != ToolKind::Mcp {
+        existing.kind = incoming.kind;
+    }
+    if !incoming.title.trim().is_empty()
+        && (existing.title.trim().is_empty()
+            || incoming.status == ToolStatus::Running
+            || existing.title.eq_ignore_ascii_case("acp_tool")
+            || existing.title.eq_ignore_ascii_case("tool"))
+    {
+        existing.title = incoming.title;
+    }
+    existing.status = incoming.status;
+    if incoming.duration_ms > 0 {
+        existing.duration_ms = incoming.duration_ms;
+    }
+    if !incoming.summary.trim().is_empty() {
+        existing.summary = incoming.summary;
+    }
+    if !incoming.detail_output.trim().is_empty() {
+        existing.detail_output = incoming.detail_output;
+    }
+    if incoming.diff_stats.is_some() {
+        existing.diff_stats = incoming.diff_stats;
+    }
+    if incoming.delegated_agent.is_some() {
+        existing.delegated_agent = incoming.delegated_agent;
+    }
+}
+
+pub(crate) fn upsert_thinking_segment(
+    segments: &mut Vec<TurnSegment>,
+    cleaned_text: String,
+    duration_ms: u64,
+) {
+    if let Some(TurnSegment::Thinking(tb)) = segments.last_mut()
+        && tb.is_active
+    {
+        tb.text = cleaned_text;
+        tb.duration_ms = duration_ms;
+        return;
+    }
+    segments.push(TurnSegment::Thinking(ThinkingBlock {
+        text: cleaned_text,
+        duration_ms,
+        expanded: true,
+        is_active: true,
+    }));
+}
+
+pub(crate) fn collapse_active_thinking(
+    thinking: &mut Option<ThinkingBlock>,
+    segments: &mut [TurnSegment],
+    duration_override_ms: Option<u64>,
+) {
+    if let Some(tb) = thinking.as_mut()
+        && tb.is_active
+    {
+        tb.is_active = false;
+        tb.expanded = false;
+        if let Some(ms) = duration_override_ms.filter(|&m| m > 0) {
+            tb.duration_ms = ms;
+        }
+    }
+    for seg in segments.iter_mut() {
+        if let TurnSegment::Thinking(tb) = seg
+            && tb.is_active
+        {
+            tb.is_active = false;
+            tb.expanded = false;
+            if let Some(ms) = duration_override_ms.filter(|&m| m > 0) {
+                tb.duration_ms = ms;
+            }
+        }
+    }
+}
+
+pub(crate) fn upsert_work_log_and_segment(
+    work_log: &mut Vec<WorkLogEntry>,
+    segments: &mut Vec<TurnSegment>,
+    entry: WorkLogEntry,
+) {
+    let entry_id = entry.id.clone();
+    if let Some(existing) = work_log.iter_mut().find(|e| e.id == entry_id) {
+        merge_work_log_entry(existing, entry);
+    } else {
+        work_log.push(entry);
+    }
+    let already_grouped = segments.iter().any(|seg| {
+        matches!(seg, TurnSegment::ToolGroup { entry_ids, .. } if entry_ids.iter().any(|id| id == &entry_id))
+    });
+    if !already_grouped {
+        if let Some(TurnSegment::ToolGroup { entry_ids, .. }) = segments.last_mut() {
+            entry_ids.push(entry_id);
+        } else {
+            let group_id = format!("grp-{}", segments.len());
+            segments.push(TurnSegment::ToolGroup {
+                id: group_id,
+                entry_ids: vec![entry_id],
+                collapsed: false,
+            });
+        }
+    }
+}
+
+pub(crate) fn append_markdown_segment(segments: &mut Vec<TurnSegment>, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if let Some(TurnSegment::Markdown { text, .. }) = segments.last_mut() {
+        text.push_str(chunk);
+    } else {
+        let seg_id = format!("md-{}", segments.len());
+        segments.push(TurnSegment::Markdown {
+            id: seg_id,
+            text: chunk.to_owned(),
+        });
+    }
+}
+
+pub(crate) fn collapse_finished_tool_groups(
+    work_log: &[WorkLogEntry],
+    work_log_collapsed: &mut bool,
+    segments: &mut [TurnSegment],
+) {
+    if !work_log.is_empty() && work_log.iter().all(|e| e.status != ToolStatus::Running) {
+        *work_log_collapsed = true;
+    }
+    for seg in segments.iter_mut() {
+        if let TurnSegment::ToolGroup {
+            entry_ids,
+            collapsed,
+            ..
+        } = seg
+        {
+            let all_done = entry_ids.iter().all(|eid| {
+                work_log
+                    .iter()
+                    .find(|e| e.id == *eid)
+                    .is_none_or(|e| e.status != ToolStatus::Running)
+            });
+            if all_done {
+                *collapsed = true;
+            }
+        }
+    }
+}
+
+pub(crate) fn finalize_turn_segments(
+    thinking: &mut Option<ThinkingBlock>,
+    work_log: &mut [WorkLogEntry],
+    work_log_collapsed: &mut bool,
+    segments: &mut Vec<TurnSegment>,
+) {
+    if let Some(tb) = thinking.as_mut() {
+        let cleaned = sanitize_thinking_text(&tb.text).to_owned();
+        if cleaned.is_empty() {
+            *thinking = None;
+        } else {
+            tb.text = cleaned;
+            if tb.is_active {
+                tb.is_active = false;
+                tb.expanded = false;
+            }
+        }
+    }
+    for entry in work_log.iter_mut() {
+        if entry.status == ToolStatus::Running {
+            entry.status = ToolStatus::Success;
+        }
+    }
+    if !work_log.is_empty() {
+        *work_log_collapsed = true;
+    }
+    segments.retain_mut(|seg| match seg {
+        TurnSegment::Thinking(tb) => {
+            let cleaned = sanitize_thinking_text(&tb.text).to_owned();
+            if cleaned.is_empty() {
+                false
+            } else {
+                tb.text = cleaned;
+                if tb.is_active {
+                    tb.is_active = false;
+                    tb.expanded = false;
+                }
+                true
+            }
+        }
+        TurnSegment::ToolGroup { collapsed, .. } => {
+            *collapsed = true;
+            true
+        }
+        TurnSegment::Markdown { text, .. } => !text.is_empty(),
+    });
+}
+
+const THINKING_HEARTBEAT_PREFIXES: &[&str] = &[
+    "正在思考...",
+    "正在思考…",
+    "思考中...",
+    "思考中…",
+    "Thinking...",
+    "Thinking…",
+];
+
+/// Strips transient status-heartbeat prefixes emitted by ACP adapters (such as ZCode's
+/// `"正在思考..."`) from reasoning text while preserving genuine reasoning content verbatim.
+#[must_use]
+pub fn sanitize_thinking_text(raw: &str) -> &str {
+    let mut cur = raw.trim_start();
+    loop {
+        let mut stripped = false;
+        for prefix in THINKING_HEARTBEAT_PREFIXES {
+            if let Some(rest) = cur.strip_prefix(prefix) {
+                cur = rest.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    cur
+}
+
+pub(crate) fn is_partial_thinking_heartbeat(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && THINKING_HEARTBEAT_PREFIXES
+            .iter()
+            .any(|prefix| prefix.starts_with(trimmed))
+}
+
+pub(crate) fn local_hhmm_now() -> String {
+    Local::now().format("%H:%M").to_string()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -170,6 +473,7 @@ pub enum PrimaryMode {
     Resources,
     Integrations,
     Settings,
+    CallTrace,
 }
 
 impl PrimaryMode {
@@ -183,6 +487,7 @@ impl PrimaryMode {
             Self::Resources => t(locale, UiText::ModeResources),
             Self::Integrations => t(locale, UiText::ModeIntegrations),
             Self::Settings => t(locale, UiText::ModeSettings),
+            Self::CallTrace => crate::i18n::tr(locale, "Call Trace", "调用轨迹"),
         }
     }
 }
@@ -236,10 +541,10 @@ impl IntegrationsTab {
         match (self, locale) {
             (Self::Agents, _) => t(locale, UiText::TabExternalAgents),
             (Self::Capabilities, _) => t(locale, UiText::TabSkillsMcp),
-            (Self::Browser, Locale::ZhCn) => "浏览器扩展",
-            (Self::Browser, Locale::EnUs) => "Browser Extension",
-            (Self::Endpoints, Locale::ZhCn) => "端点与绕过",
-            (Self::Endpoints, Locale::EnUs) => "Endpoints & Bypass",
+            (Self::Browser, Locale::ZhCn) => "浏览器",
+            (Self::Browser, Locale::EnUs) => "Browser",
+            (Self::Endpoints, Locale::ZhCn) => "端点",
+            (Self::Endpoints, Locale::EnUs) => "Endpoints",
         }
     }
 }
@@ -249,21 +554,25 @@ pub enum SettingsTab {
     #[default]
     General,
     Environment,
+    Modules,
     Appearance,
     Models,
     Gateway,
     GitWorktrees,
     StorageToml,
+    About,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Environment,
+        Self::Modules,
         Self::Gateway,
         Self::Models,
         Self::GitWorktrees,
         Self::StorageToml,
+        Self::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -272,16 +581,20 @@ impl SettingsTab {
 
     pub fn label_for(self, locale: Locale) -> &'static str {
         match (self, locale) {
-            (Self::General | Self::Appearance, _) => t(locale, UiText::SettingsGeneralTitle),
+            (Self::General | Self::Appearance, _) => t(locale, UiText::TabGeneral),
             (Self::Environment, _) => t(locale, UiText::TabEnvironment),
-            (Self::Gateway, Locale::ZhCn) => "安全与审批",
-            (Self::Gateway, Locale::EnUs) => "Security & Approvals",
-            (Self::Models, Locale::ZhCn) => "网络与服务",
-            (Self::Models, Locale::EnUs) => "Network & Service",
-            (Self::GitWorktrees, Locale::ZhCn) => "项目与 Worktree",
-            (Self::GitWorktrees, Locale::EnUs) => "Projects & Worktrees",
-            (Self::StorageToml, Locale::ZhCn) => "诊断与高级",
-            (Self::StorageToml, Locale::EnUs) => "Diagnostics & Advanced",
+            (Self::Modules, Locale::ZhCn) => "模块",
+            (Self::Modules, Locale::EnUs) => "Modules",
+            (Self::Gateway, Locale::ZhCn) => "安全",
+            (Self::Gateway, Locale::EnUs) => "Security",
+            (Self::Models, Locale::ZhCn) => "网络",
+            (Self::Models, Locale::EnUs) => "Network",
+            (Self::GitWorktrees, Locale::ZhCn) => "工作区",
+            (Self::GitWorktrees, Locale::EnUs) => "Workspace",
+            (Self::StorageToml, Locale::ZhCn) => "高级",
+            (Self::StorageToml, Locale::EnUs) => "Advanced",
+            (Self::About, Locale::ZhCn) => "关于",
+            (Self::About, Locale::EnUs) => "About",
         }
     }
 }
@@ -446,6 +759,21 @@ pub fn supported_reasoning_efforts(
     None
 }
 
+impl Drop for DesktopStore {
+    fn drop(&mut self) {
+        for term in &mut self.terminals {
+            term.stop_pty();
+        }
+    }
+}
+
+/// Active attachment preview lightbox target (from pending composer chips or sent timeline bubbles).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentPreviewTarget {
+    pub chip: ContextChip,
+    pub removable_composer_chip_id: Option<String>,
+}
+
 /// Pure, headless-testable desktop application store containing all workspace data,
 /// UI layout toggles, mock simulator controls, and infrastructure handles.
 pub struct DesktopStore {
@@ -464,11 +792,25 @@ pub struct DesktopStore {
     pub timelines: HashMap<ThreadId, Vec<TimelineItem>>,
     pub diffs: HashMap<ThreadId, Vec<DiffFile>>,
     pub queued_messages: HashMap<ThreadId, Vec<QueuedMessage>>,
+    pub thread_tasks: HashMap<ThreadId, Vec<ThreadTaskItem>>,
+    pub thread_milestones: HashMap<ThreadId, Vec<ThreadMilestone>>,
+    pub scheduled_tasks: Vec<ScheduledTask>,
+    pub schedule_recent_runs: Vec<ScheduleRunRecord>,
+    pub summary_expand: SummaryPanelExpandState,
+    pub summary_prev_mode: SummaryPanelMode,
+    pub summary_anim_generation: u64,
+    pub schedule_modal_open: bool,
+    pub schedule_draft: ScheduleDraftState,
+    pub desktop_client_id: String,
     pub composer_chips: Vec<ContextChip>,
 
-    // Terminal drawer tabs (real alacritty_terminal instances)
+    // Terminal drawer tabs (real alacritty_terminal + rightkit-pty instances)
     pub terminals: Vec<EmbeddedTerminal>,
     pub active_terminal_idx: usize,
+    pub terminal_output_seq: u64,
+    pub terminal_auto_scroll: bool,
+    pub terminal_selection: Option<TerminalSelection>,
+    pub terminal_tab_counter: usize,
 
     // Chrome & Panel state
     pub primary_mode: PrimaryMode,
@@ -481,8 +823,10 @@ pub struct DesktopStore {
     pub dev_mock_mode: bool,
     pub sidebar_view_mode: SidebarViewMode,
     pub sidebar_project_filter: Option<ProjectId>,
+    pub expanded_project_lists: std::collections::HashSet<ProjectId>,
     pub pinned_group_open: bool,
     pub recent_group_open: bool,
+    pub archived_group_open: bool,
     pub sidebar_search: String,
     pub sidebar_filter: SidebarFilter,
     pub settled_shelf_open: bool,
@@ -503,8 +847,23 @@ pub struct DesktopStore {
     pub model_picker_focus_index: Option<usize>,
     pub command_palette_open: bool,
     pub command_palette_query: String,
+    pub command_palette_selected: usize,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub settings_search_query: String,
+    pub modules_scope: ModuleScope,
+    pub modules_selected_project_id: Option<ProjectId>,
+    pub modules_selected_thread_id: Option<ThreadId>,
+    pub modules_filter: ModuleFilter,
+    pub modules_only_overridden: bool,
+    pub modules_search_query: String,
+    pub modules_expanded_id: Option<String>,
+    pub modules_active_popover: Option<ModulesPopover>,
+    pub modules_popup_target: Option<ModulesPopupTarget>,
+    pub modules_popup_only_overridden: bool,
+    pub modules_last_profile_sync: Option<Result<PathBuf, String>>,
+    pub trace_inspector: Option<TraceInspectorState>,
+    pub settings_code_preview_lang: &'static str,
     pub git_modal_open: bool,
     pub onboarding_open: bool,
     pub onboarding_agents_expanded: bool,
@@ -520,6 +879,10 @@ pub struct DesktopStore {
     pub font_inventory_generation: u64,
     pub composer_popup: Option<ComposerPopupKind>,
     pub composer_popup_query: String,
+    pub composer_popup_selected: usize,
+    pub composer_popup_token_range: Option<std::ops::Range<usize>>,
+    pub active_context_menu: Option<crate::ui::context_menu::ActiveContextMenu>,
+    pub attachment_preview: Option<AttachmentPreviewTarget>,
     pub provider_search_query: String,
     pub workspace_files: Vec<String>,
     pub file_tree_search: String,
@@ -530,6 +893,13 @@ pub struct DesktopStore {
     pub diff_filter: String,
     pub local_skills: Vec<LocalSkillInfo>,
     pub git_branches: Vec<String>,
+    pub git_worktrees: Vec<GitWorktreeInfo>,
+    pub branch_switcher_open: bool,
+    pub branch_switcher_query: String,
+    pub branch_create_mode: bool,
+    pub project_switcher_open: bool,
+    pub env_switcher_open: bool,
+    pub worktree_op_in_flight: bool,
     pub recent_git_commits: Vec<(String, String)>,
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
@@ -565,6 +935,8 @@ pub struct DesktopStore {
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
     pub active_live_turn: Option<LiveTurnHandle>,
+    /// In-memory wall-clock timers + raw thinking buffers keyed by active `turn_id`.
+    pub(crate) active_turn_timings: HashMap<String, ActiveTurnTiming>,
     pub compaction_in_flight: Option<ThreadId>,
     /// Compaction timeline cards that succeeded in runtime/daemon but failed SQLite persistence.
     /// Held so subsequent standalone `StatusUpdate` / `Welcome` frames cannot persist usage
@@ -596,6 +968,9 @@ pub struct DesktopStore {
     pub detected_local_credentials: Vec<DetectedLocalCredential>,
     pub scanning_local_credentials: bool,
     pub importing_credential_id: Option<String>,
+    pub(crate) live_providers_loaded: bool,
+    pub(crate) auto_sync_in_flight: bool,
+    pub(crate) auto_synced_credential_ids: std::collections::HashSet<String>,
     pub provider_confirm_remove_id: Option<String>,
     pub provider_test_results: HashMap<String, qioqio_contract::api::ProviderTestResult>,
     pub live_subscriptions: Vec<qioqio_contract::api::SubscriptionAccount>,
@@ -630,6 +1005,15 @@ pub struct DesktopStore {
     pub env_check_running: bool,
     pub env_fix_busy_id: Option<String>,
     pub high_risk_confirm_id: Option<String>,
+    pub runtime_consistency: Option<RuntimeConsistencyReport>,
+    pub runtime_consistency_checking: bool,
+    pub runtime_consistency_repairing: bool,
+    pub runtime_consistency_silent_upgrading: bool,
+    pub runtime_consistency_auto_attempted_sig: Option<String>,
+    pub runtime_consistency_last_error: Option<String>,
+    pub runtime_consistency_dismissed_sig: Option<String>,
+    pub runtime_consistency_details_open: bool,
+    pub resolved_harness_bin_override: Option<std::path::PathBuf>,
 }
 
 
@@ -645,6 +1029,18 @@ pub struct NativeHarnessRoute {
     pub extra_env: Vec<(String, String)>,
 }
 
+/// Resolved execution target for an ACP agent (`Claude Code`, `Codex`, `ZCode`, `Pi`, `Antigravity`).
+///
+/// When a non-Antigravity ACP agent selects a model belonging to the unified `qioqiod` Gateway
+/// pool (rather than its own native ACP model list), `extra_env` points the ACP child at
+/// loopback `qioqiod` `/v1` proxy so any agent can run any non-Antigravity model.
+/// Antigravity (`AcpAntigravity`) ALWAYS keeps `extra_env` empty (official `agy acp` only).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcpHarnessRoute {
+    pub model_id: Option<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
 
 
 /// GPUI reactive entity wrapping [`DesktopStore`] and driving Tokio async mock tasks.
@@ -654,12 +1050,25 @@ pub struct AppState {
 
 
 mod bootstrap;
+mod call_trace;
 mod composer_and_handoff;
 mod gateway_control;
 mod git_and_files;
+mod modules;
 mod oauth_and_env;
 mod presets;
+mod summary_and_schedule;
 mod threads;
+
+pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
+pub use composer_and_handoff::{
+    SpawnSlashArgs, build_spawn_subagent_prompt, parse_spawn_slash_args,
+};
+pub use modules::{ModulesPopover, ModulesPopupTarget};
+pub use summary_and_schedule::{
+    ScheduleDraftState, ScheduleScope, ScheduleTriggerKind, SummaryPanelExpandState,
+    SummaryQuickAddTarget, SummarySectionKind, local_tz_offset_secs,
+};
 
 #[cfg(test)]
 mod tests;

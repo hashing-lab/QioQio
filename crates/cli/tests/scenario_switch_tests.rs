@@ -376,3 +376,277 @@ async fn user_locked_or_downgrade_scenario_switch_requires_hitl_approval() {
 
     let _ = ui.action_tx.send(UiAction::Quit);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn minimal_profile_with_desktop_m11_overlay_exposes_and_executes_spawn_subagent() {
+    let ws = TempDir::new("desktop_default_subagent");
+    let overlay_path = ws.path().join("desktop-modules-overlay.toml");
+    std::fs::write(
+        &overlay_path,
+        "[plugins.enabled]\n\"$append\" = [\"m11_multi_agent_orchestrator\"]\n",
+    )
+    .expect("write desktop default overlay");
+
+    let mock_path = write_mock(
+        ws.path(),
+        "subagent_mock.json",
+        json!({
+            "schema_version": 1,
+            "turns": [
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "sub-call-1",
+                                "name": "spawn_subagent",
+                                "arguments": {
+                                    "task": "Check workspace status",
+                                    "roster_role": "explorer",
+                                    "strategy": "static_search",
+                                    "max_steps": 2
+                                }
+                            }
+                        ],
+                        "usage": {"input_tokens": 90, "output_tokens": 25, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+                        "finish_reason": "tool_calls"
+                    }
+                },
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "Subagent static check passed.",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 60, "output_tokens": 12, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+                        "finish_reason": "stop"
+                    }
+                },
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "Delegation finished cleanly.",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 140, "output_tokens": 16, "cached_tokens": 60, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+                        "finish_reason": "stop"
+                    }
+                }
+            ]
+        }),
+    );
+
+    let session_dir = ws.path().join("sess");
+    let run_args = qioqio_cli::commands::RunArgs {
+        profile: "minimal".to_owned(),
+        model_profile: None,
+        profile_overlays: vec![overlay_path.clone()],
+        profiles_dir: None,
+        prompt: "Delegate a read-only check to a subagent".to_owned(),
+        positional_prompt: None,
+        steering: Vec::new(),
+        follow_ups: Vec::new(),
+        workdir: ws.path().to_path_buf(),
+        mock_script: Some(mock_path),
+        disable_scaffolds: false,
+        session_dir: Some(session_dir.clone()),
+        model: None,
+        provider: None,
+        sandbox: Some("local".to_owned()),
+        no_sandbox: false,
+        topology: None,
+        max_steps: None,
+        max_tokens: None,
+        max_wall_secs: None,
+        set_overrides: Vec::new(),
+        unset_overrides: Vec::new(),
+        json: false,
+        progress: false,
+        no_progress: true,
+        untrusted_repo: false,
+        add_dirs: Vec::new(),
+    };
+    let outcome = qioqio_cli::wiring::exec_run(run_args)
+        .await
+        .expect("exec_run with desktop M11 overlay");
+    assert!(outcome.final_output.contains("Delegation finished cleanly."));
+
+    let raw = std::fs::read_to_string(session_dir.join("events.jsonl")).expect("read events.jsonl");
+    let events: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse event"))
+        .collect();
+
+    let model_req = events
+        .iter()
+        .find(|ev| {
+            ev.pointer("/payload/type").and_then(serde_json::Value::as_str)
+                == Some("model_request")
+        })
+        .expect("model_request recorded");
+    let visible: Vec<&str> = model_req
+        .pointer("/payload/visible_tools")
+        .and_then(serde_json::Value::as_array)
+        .expect("visible_tools array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        visible.contains(&"spawn_subagent"),
+        "Desktop M11 overlay over minimal must expose spawn_subagent: {visible:?}"
+    );
+
+    let sub_result = events
+        .iter()
+        .find(|ev| {
+            ev.pointer("/payload/type").and_then(serde_json::Value::as_str) == Some("tool_result")
+                && ev
+                    .pointer("/payload/tool_name")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("spawn_subagent")
+        })
+        .expect("spawn_subagent tool_result recorded");
+    assert_eq!(
+        sub_result
+            .pointer("/payload/output/is_error")
+            .and_then(serde_json::Value::as_bool),
+        Some(false),
+        "spawn_subagent must succeed without visible_tools policy block: {sub_result}"
+    );
+    let content = sub_result
+        .pointer("/payload/output/content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    assert!(
+        content.contains("Subagent static check passed."),
+        "unexpected subagent content: {content}"
+    );
+
+    // Verify custom explicit visible_tools restriction is still strictly respected even when M11 is enabled.
+    let mut custom = load_scenario_profile("minimal");
+    custom.plugins.enabled.push("m11_multi_agent_orchestrator".to_owned());
+    custom
+        .roles
+        .entry("worker".to_owned())
+        .or_default()
+        .visible_tools = Some(vec!["read".to_owned()]);
+    let custom_visible = qioqio_cli::policy::effective_role_visible_tools(&custom, "worker")
+        .expect("custom mask present");
+    assert_eq!(custom_visible.len(), 1);
+    assert!(custom_visible.contains("read"));
+    assert!(!custom_visible.contains("spawn_subagent"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_slash_spawn_executes_subagent_via_m11_and_guards_minimal_without_m11() {
+    use qioqio_cli::interactive::slash::{SlashOutcome, execute_slash_command};
+
+    assert_eq!(
+        parse_slash_command("/spawn --role explorer inspect readme").unwrap(),
+        Some(SlashCommand::Spawn(
+            "--role explorer inspect readme".to_owned()
+        ))
+    );
+    assert!(parse_slash_command("/spawn").is_err());
+
+    let ws = TempDir::new("cli_slash_spawn");
+    let mock = write_mock(
+        ws.path(),
+        "spawn_direct.json",
+        json!({
+            "schema_version": 1,
+            "turns": [
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "Explorer subagent found src/main.rs:10.",
+                        "tool_calls": [],
+                        "usage": {"input_tokens": 55, "output_tokens": 14, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+                        "finish_reason": "stop"
+                    }
+                }
+            ]
+        }),
+    );
+
+    // 1. On software-dev (M11 mounted), `/spawn` directly executes an isolated subagent via M11.
+    let (ctrl, _ev_rx, _hitl_rx) = InteractiveSessionController::spawn_with_options(
+        ControllerConfig {
+            profile: load_scenario_profile("software-dev"),
+            workdir: ws.path().to_path_buf(),
+            session_dir: Some(ws.path().join("sess_dev")),
+            resume: None,
+            initial_prompt: None,
+            mock_script: Some(mock),
+            run_stop_without_writes: false,
+            locale: qioqio_cli::i18n::Locale::EnUs,
+            qioqio_home: Some(ws.path().join("home_dev")),
+        },
+        ControllerSpawnOptions {
+            user_aux: Some(UserAuxConfig::default()),
+            explicit_profile: true,
+            ..ControllerSpawnOptions::default()
+        },
+    )
+    .await
+    .expect("spawn software-dev controller");
+
+    let SlashOutcome::Output(out) = execute_slash_command(
+        SlashCommand::Spawn("--role explorer --steps 2 inspect readme".to_owned()),
+        &ctrl,
+    )
+    .await
+    .expect("/spawn succeeds on software-dev") else {
+        panic!("expected Output from /spawn");
+    };
+    assert!(out.contains("explorer"), "expected role in output: {out}");
+    assert!(
+        out.contains("Explorer subagent found src/main.rs:10."),
+        "expected subagent summary in output: {out}"
+    );
+    assert!(
+        out.contains("src/main.rs:10"),
+        "expected citation ref in output: {out}"
+    );
+
+    // 2. On minimal (without M11), `/spawn` fails cleanly with actionable guidance.
+    let (min_ctrl, _ev2, _hitl2) = InteractiveSessionController::spawn_with_options(
+        ControllerConfig {
+            profile: load_scenario_profile("minimal"),
+            workdir: ws.path().to_path_buf(),
+            session_dir: Some(ws.path().join("sess_min")),
+            resume: None,
+            initial_prompt: None,
+            mock_script: None,
+            run_stop_without_writes: false,
+            locale: qioqio_cli::i18n::Locale::EnUs,
+            qioqio_home: Some(ws.path().join("home_min")),
+        },
+        ControllerSpawnOptions {
+            user_aux: Some(UserAuxConfig::default()),
+            explicit_profile: false,
+            ..ControllerSpawnOptions::default()
+        },
+    )
+    .await
+    .expect("spawn minimal controller");
+
+    let err = execute_slash_command(
+        SlashCommand::Spawn("inspect readme".to_owned()),
+        &min_ctrl,
+    )
+    .await
+    .expect_err("/spawn on minimal without M11 must fail cleanly");
+    assert!(
+        err.to_string().contains("/plugins enable m11"),
+        "expected actionable guidance, got: {err}"
+    );
+}

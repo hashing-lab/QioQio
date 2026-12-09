@@ -5,6 +5,8 @@ pub mod store_jsonl;
 pub mod store_sqlite;
 pub mod tools;
 pub mod tools_ledger;
+pub mod tools_plan;
+pub mod tools_schedule;
 pub mod types;
 
 #[cfg(test)]
@@ -30,6 +32,8 @@ use crate::m07_deterministic_verifier::VerifierCommand;
 
 pub use dag_html::export_dag_html;
 pub use deliverables::{build_blackboard_snapshot, load_deliverables};
+pub use tools_plan::{TASK_PLAN_BLACKBOARD_KEY, UpdatePlanTool};
+pub use tools_schedule::ScheduleTool;
 pub use ledger::{
     VerifiedEvidenceSnapshot, check_attempt_gate, load_attempts, verify_evidence_event,
 };

@@ -238,6 +238,8 @@ async fn spawn_controller_with_role_llms(
             .with_project_memory(workspace_root.clone(), Arc::clone(&shared_untrusted)),
     );
     let mut extra_guards: Vec<Arc<PrefixStabilityGuard>> = Vec::new();
+    let llm_trace =
+        crate::policy::LlmTraceSink::for_session_dir(&session_dir, Some(&session_redactor));
     let reviewer_llm = if mock_script.is_some() || !is_offline_env() {
         build_llm_for_role_with_guard(&profile, "reviewer", mock_script.as_ref())
             .ok()
@@ -245,7 +247,12 @@ async fn spawn_controller_with_role_llms(
                 if let Some(guard) = g {
                     extra_guards.push(guard);
                 }
-                Arc::new(RubricNormalizingLlm::new(p)) as Arc<dyn LlmProvider>
+                let traced = crate::policy::TracingLlmProvider::wrap(
+                    p,
+                    "reviewer",
+                    Arc::clone(&llm_trace),
+                );
+                Arc::new(RubricNormalizingLlm::new(traced)) as Arc<dyn LlmProvider>
             })
     } else {
         None
@@ -267,6 +274,7 @@ async fn spawn_controller_with_role_llms(
         false,
         config.run_stop_without_writes,
         Some(Arc::clone(&persistent_sandbox) as Arc<dyn HarnessPlugin>),
+        Some(&llm_trace),
     )?;
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
@@ -348,6 +356,7 @@ async fn spawn_controller_with_role_llms(
         &hitl,
         mock_script.as_ref(),
         &mut role_llms,
+        Some(&llm_trace),
     )?;
     shared_compaction_supported.store(
         role_executors
@@ -514,6 +523,7 @@ async fn spawn_controller_with_role_llms(
         consecutive_policy_failures: 0,
         policy_streak_target: None,
         secret_redactor: session_redactor,
+        llm_trace,
         persist_user_config: !cfg!(test) || explicit_home,
         user_aux,
         active_scope: SettingScope::Session,

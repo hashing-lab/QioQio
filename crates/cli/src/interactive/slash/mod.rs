@@ -66,6 +66,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/approve", usage: "/approve", description: "Approve core:plan and unlock write execution", desc_key: TextKey::CmdApprove },
     SlashCommandSpec { name: "/focus", usage: "/focus <agent_id|main>", description: "Focus Swarm HUD stream on <agent_id> or main", desc_key: TextKey::CmdFocus },
     SlashCommandSpec { name: "/kill", usage: "/kill <agent_id>", description: "Abort a stuck subagent branch by <agent_id>", desc_key: TextKey::CmdKill },
+    SlashCommandSpec { name: "/spawn", usage: "/spawn [--role <role>] [--exec] [--executor <target>] [--steps <1..=12>] <task>", description: "Spawn a context-isolated subagent for a focused subtask", desc_key: TextKey::CmdSpawn },
     SlashCommandSpec { name: "/team", usage: "/team <dev-squad|audit-wolfpack|ctf-strike>", description: "Switch multi-agent team preset (dev-squad | audit-wolfpack | ctf-strike)", desc_key: TextKey::CmdTeam },
     SlashCommandSpec { name: "/retest", usage: "/retest [id]", description: "Re-run verification or targeted retest [id]", desc_key: TextKey::CmdRetest },
     SlashCommandSpec { name: "/graph", usage: "/graph", description: "Render active multi-agent execution topology graph", desc_key: TextKey::CmdGraph },
@@ -159,6 +160,9 @@ pub enum SlashCommand {
     Undo,
     Focus(Option<String>),
     Kill(String),
+    /// `/spawn [--role <role>] [--exec] [--executor <target>] [--steps <1..=12>] <task>`:
+    /// spawn a context-isolated subagent directly via M11.
+    Spawn(String),
     Team(Option<String>),
     Retest(Option<String>),
     Graph,
@@ -543,6 +547,17 @@ pub fn parse_slash_command_localized(
             [_, id] => Ok(Some(SlashCommand::Kill((*id).to_owned()))),
             _ => Err(tr(locale, TextKey::KillUsage).to_owned()),
         },
+        "/spawn" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            if tail.is_empty() || matches!(tail, "--help" | "-h") {
+                Err(tr(locale, TextKey::SpawnUsage).to_owned())
+            } else {
+                Ok(Some(SlashCommand::Spawn(tail.to_owned())))
+            }
+        }
         "/team" => match parts.as_slice() {
             [_] => Ok(Some(SlashCommand::Team(None))),
             [_, preset] => Ok(Some(SlashCommand::Team(Some((*preset).to_owned())))),

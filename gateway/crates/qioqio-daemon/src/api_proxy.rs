@@ -23,6 +23,10 @@ use qioqio_policy::providers::ProviderMeta;
 use serde_json::{Value, json};
 
 use crate::adapters::claude_oauth::CLAUDE_OAUTH_BETA_HEADER;
+use crate::api_proxy_translate::{
+    anthropic_messages_to_openai_chat, convert_openai_chat_response_to_anthropic,
+    convert_openai_chat_to_responses, is_forbidden_antigravity_id, responses_to_openai_chat,
+};
 use crate::providers::scrub_secrets;
 use crate::subscriptions::ScopedSubscriptionCredentialReader;
 use crate::supervisor::DaemonRuntime;
@@ -179,32 +183,33 @@ fn model_looks_gemini(model: &str) -> bool {
     m.starts_with("gemini")
 }
 
+enum ProxyResolveError {
+    Forbidden(String),
+    Unavailable(String),
+}
+
+impl ProxyResolveError {
+    fn into_response(self, cors: Option<Vec<(&'static str, String)>>) -> Response<ProxyBoxBody> {
+        match self {
+            Self::Forbidden(msg) => {
+                openai_error_response(StatusCode::FORBIDDEN, &msg, "permission_error", cors)
+            }
+            Self::Unavailable(msg) => openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &msg,
+                "configuration_error",
+                cors,
+            ),
+        }
+    }
+}
+
 fn resolve_proxy_target(
     rt: &Arc<DaemonRuntime>,
     headers: &HeaderMap,
     raw_model: &str,
     prefer_anthropic: bool,
-) -> Result<ProxyTarget, String> {
-    let now = unix_secs();
-    let subs: Vec<SubscriptionAccount> = rt
-        .subscriptions
-        .list(now)
-        .into_iter()
-        .filter(is_subscription_usable)
-        .collect();
-
-    let providers: Vec<ProviderMeta> = rt
-        .plane
-        .providers()
-        .map(|reg| {
-            reg.list()
-                .into_iter()
-                .filter(|p| p.enabled && (p.local || reg.key_stored(&p.id)))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-
+) -> Result<ProxyTarget, ProxyResolveError> {
     let header_account = headers
         .get("x-qioqio-account")
         .and_then(|v| v.to_str().ok())
@@ -215,6 +220,46 @@ fn resolve_proxy_target(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if is_forbidden_antigravity_id(raw_model)
+        || header_account.is_some_and(is_forbidden_antigravity_id)
+        || header_provider.is_some_and(is_forbidden_antigravity_id)
+    {
+        return Err(ProxyResolveError::Forbidden(
+            "Antigravity reverse-proxy is prohibited; use official `agy acp` directly.".to_string(),
+        ));
+    }
+
+    let now = unix_secs();
+    let subs: Vec<SubscriptionAccount> = rt
+        .subscriptions
+        .list(now)
+        .into_iter()
+        .filter(|s| {
+            is_subscription_usable(s)
+                && !is_forbidden_antigravity_id(&s.id)
+                && !is_forbidden_antigravity_id(&s.adapter_id)
+                && !is_forbidden_antigravity_id(&s.provider_id)
+        })
+        .collect();
+
+    let providers: Vec<ProviderMeta> = rt
+        .plane
+        .providers()
+        .map(|reg| {
+            reg.list()
+                .into_iter()
+                .filter(|p| {
+                    p.enabled
+                        && (p.local || reg.key_stored(&p.id))
+                        && !is_forbidden_antigravity_id(&p.id)
+                        && !is_forbidden_antigravity_id(&p.name)
+                        && !is_forbidden_antigravity_id(&p.base_url)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
 
     let (prefix_hint, model_clean) = strip_explicit_prefix(raw_model, &subs, &providers);
     let effective_model = if model_clean.is_empty() {
@@ -231,9 +276,9 @@ fn resolve_proxy_target(
                 effective_model,
             });
         }
-        return Err(format!(
+        return Err(ProxyResolveError::Unavailable(format!(
             "requested X-QioQio-Account '{acc_id}' is not connected or enabled"
-        ));
+        )));
     }
     if let Some(prov_id) = header_provider {
         if let Some(meta) = providers.iter().find(|p| p.id == prov_id) {
@@ -242,9 +287,9 @@ fn resolve_proxy_target(
                 effective_model,
             });
         }
-        return Err(format!(
+        return Err(ProxyResolveError::Unavailable(format!(
             "requested X-QioQio-Provider '{prov_id}' is not configured or has no key"
-        ));
+        )));
     }
 
     // 2. Explicit model prefix (`codex/...`, `claude-oauth/...`, `sub:<id>/...`, `<provider>/<model>`)
@@ -397,7 +442,10 @@ fn resolve_proxy_target(
         });
     }
 
-    Err("no active OAuth subscription or configured provider with API key found in qioqiod; add one in Providers & Accounts".to_string())
+    Err(ProxyResolveError::Unavailable(
+        "no active OAuth subscription or configured provider with API key found in qioqiod; add one in Providers & Accounts"
+            .to_string(),
+    ))
 }
 
 /// Entry point called by `control.rs` for `/v1/*` requests (after Host & auth validation).
@@ -481,7 +529,10 @@ fn handle_list_models(
     };
 
     for sub in rt.subscriptions.list(now) {
-        if !is_subscription_usable(&sub) {
+        if !is_subscription_usable(&sub)
+            || is_forbidden_antigravity_id(&sub.id)
+            || is_forbidden_antigravity_id(&sub.adapter_id)
+        {
             continue;
         }
         let owner = format!("subscription:{}", sub.adapter_id);
@@ -517,7 +568,11 @@ fn handle_list_models(
 
     if let Some(reg) = rt.plane.providers() {
         for p in reg.list() {
-            if !p.enabled || (!p.local && !reg.key_stored(&p.id)) {
+            if !p.enabled
+                || (!p.local && !reg.key_stored(&p.id))
+                || is_forbidden_antigravity_id(&p.id)
+                || is_forbidden_antigravity_id(&p.name)
+            {
                 continue;
             }
             let owner = format!("provider:{}", p.id);
@@ -576,14 +631,7 @@ async fn handle_chat_completions(
 
     let target = match resolve_proxy_target(rt, headers, &raw_model, false) {
         Ok(t) => t,
-        Err(msg) => {
-            return openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &msg,
-                "configuration_error",
-                cors,
-            );
-        }
+        Err(err) => return err.into_response(cors),
     };
 
     match target {
@@ -725,17 +773,11 @@ async fn handle_responses(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let client_wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let target = match resolve_proxy_target(rt, headers, &raw_model, false) {
         Ok(t) => t,
-        Err(msg) => {
-            return openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &msg,
-                "configuration_error",
-                cors,
-            );
-        }
+        Err(err) => return err.into_response(cors),
     };
 
     match target {
@@ -755,8 +797,34 @@ async fn handle_responses(
                 }
             };
             let secret_refs: Vec<&str> = tokens.secret_slices();
+            if acc.adapter_id == "claude_oauth" {
+                let chat_body = responses_to_openai_chat(&body, &effective_model);
+                let base = acc
+                    .adapter_config
+                    .get("apiBaseUrl")
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE.to_string());
+                let chat_resp = forward_chat_via_anthropic_messages(
+                    &base,
+                    AnthropicAuth::OAuthBearer(&tokens.access_token),
+                    &secret_refs,
+                    &effective_model,
+                    &chat_body,
+                    false,
+                    None,
+                )
+                .await;
+                return convert_openai_chat_to_responses(
+                    chat_resp,
+                    &effective_model,
+                    client_wants_stream,
+                    cors,
+                )
+                .await;
+            }
             if let Some(obj) = body.as_object_mut() {
-                obj.insert("model".to_string(), Value::String(effective_model));
+                obj.insert("model".to_string(), Value::String(effective_model.clone()));
                 if acc.adapter_id == "openai_chatgpt" {
                     obj.insert("store".to_string(), Value::Bool(false));
                 }
@@ -800,19 +868,45 @@ async fn handle_responses(
                 let base = acc
                     .adapter_config
                     .get("apiBaseUrl")
+                    .or(tokens.session_api_base.as_ref())
                     .map(|s| s.trim().trim_end_matches('/').to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_string());
-                let url = join_openai_path(&base, "/responses");
-                forward_raw_openai_json(
-                    &url,
-                    Some(&format!("Bearer {}", tokens.access_token)),
-                    &[],
-                    &secret_refs,
-                    &body,
-                    cors,
-                )
-                .await
+                let bearer = tokens
+                    .session_token
+                    .as_deref()
+                    .unwrap_or(&tokens.access_token);
+                if acc.adapter_id == "openai_siwc" {
+                    let url = join_openai_path(&base, "/responses");
+                    forward_raw_openai_json(
+                        &url,
+                        Some(&format!("Bearer {bearer}")),
+                        &[],
+                        &secret_refs,
+                        &body,
+                        cors,
+                    )
+                    .await
+                } else {
+                    let chat_body = responses_to_openai_chat(&body, &effective_model);
+                    let url = join_openai_path(&base, "/chat/completions");
+                    let chat_resp = forward_raw_openai_json(
+                        &url,
+                        Some(&format!("Bearer {bearer}")),
+                        &[],
+                        &secret_refs,
+                        &chat_body,
+                        None,
+                    )
+                    .await;
+                    convert_openai_chat_to_responses(
+                        chat_resp,
+                        &effective_model,
+                        client_wants_stream,
+                        cors,
+                    )
+                    .await
+                }
             }
         }
         ProxyTarget::Provider {
@@ -825,12 +919,59 @@ async fn handle_responses(
                 load_provider_raw_key(rt, &meta.id).ok().flatten()
             };
             let secret_refs: Vec<&str> = raw_key.as_deref().into_iter().collect();
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("model".to_string(), Value::String(effective_model));
+            if meta.protocol == ProviderProtocol::Anthropic {
+                let Some(key) = raw_key.as_deref() else {
+                    return openai_error_response(
+                        StatusCode::UNAUTHORIZED,
+                        &format!("Anthropic provider '{}' has no API key", meta.id),
+                        "authentication_error",
+                        cors,
+                    );
+                };
+                let chat_body = responses_to_openai_chat(&body, &effective_model);
+                let chat_resp = forward_chat_via_anthropic_messages(
+                    meta.base_url.trim_end_matches('/'),
+                    AnthropicAuth::ApiKey(key),
+                    &secret_refs,
+                    &effective_model,
+                    &chat_body,
+                    false,
+                    None,
+                )
+                .await;
+                return convert_openai_chat_to_responses(
+                    chat_resp,
+                    &effective_model,
+                    client_wants_stream,
+                    cors,
+                )
+                .await;
             }
-            let url = join_openai_path(&meta.base_url, "/responses");
-            let auth = raw_key.as_deref().map(|k| format!("Bearer {k}"));
-            forward_raw_openai_json(&url, auth.as_deref(), &[], &secret_refs, &body, cors).await
+            let native_responses = meta.protocol == ProviderProtocol::OpenaiResponses
+                || meta.base_url.to_ascii_lowercase().contains("api.openai.com");
+            if native_responses {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("model".to_string(), Value::String(effective_model));
+                }
+                let url = join_openai_path(&meta.base_url, "/responses");
+                let auth = raw_key.as_deref().map(|k| format!("Bearer {k}"));
+                forward_raw_openai_json(&url, auth.as_deref(), &[], &secret_refs, &body, cors)
+                    .await
+            } else {
+                let chat_body = responses_to_openai_chat(&body, &effective_model);
+                let url = join_openai_path(&meta.base_url, "/chat/completions");
+                let auth = raw_key.as_deref().map(|k| format!("Bearer {k}"));
+                let chat_resp =
+                    forward_raw_openai_json(&url, auth.as_deref(), &[], &secret_refs, &chat_body, None)
+                        .await;
+                convert_openai_chat_to_responses(
+                    chat_resp,
+                    &effective_model,
+                    client_wants_stream,
+                    cors,
+                )
+                .await
+            }
         }
     }
 }
@@ -846,17 +987,11 @@ async fn handle_anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let client_wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let target = match resolve_proxy_target(rt, headers, &raw_model, true) {
         Ok(t) => t,
-        Err(msg) => {
-            return openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &msg,
-                "configuration_error",
-                cors,
-            );
-        }
+        Err(err) => return err.into_response(cors),
     };
 
     let incoming_ver = headers
@@ -911,8 +1046,7 @@ async fn handle_anthropic_messages(
                     cors,
                 )
                 .await
-            } else {
-                // Translate Anthropic Messages -> OpenAI Chat -> Codex Responses / OpenAI
+            } else if acc.adapter_id == "openai_chatgpt" {
                 let openai_body = anthropic_messages_to_openai_chat(&body, &effective_model);
                 let resp = forward_chat_via_codex_responses(
                     &acc,
@@ -924,7 +1058,43 @@ async fn handle_anthropic_messages(
                     None,
                 )
                 .await;
-                convert_openai_chat_response_to_anthropic(resp, &effective_model, cors).await
+                convert_openai_chat_response_to_anthropic(
+                    resp,
+                    &effective_model,
+                    client_wants_stream,
+                    cors,
+                )
+                .await
+            } else {
+                let openai_body = anthropic_messages_to_openai_chat(&body, &effective_model);
+                let base = acc
+                    .adapter_config
+                    .get("apiBaseUrl")
+                    .or(tokens.session_api_base.as_ref())
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_string());
+                let bearer = tokens
+                    .session_token
+                    .as_deref()
+                    .unwrap_or(&tokens.access_token);
+                let url = join_openai_path(&base, "/chat/completions");
+                let resp = forward_raw_openai_json(
+                    &url,
+                    Some(&format!("Bearer {bearer}")),
+                    &[],
+                    &secret_refs,
+                    &openai_body,
+                    None,
+                )
+                .await;
+                convert_openai_chat_response_to_anthropic(
+                    resp,
+                    &effective_model,
+                    client_wants_stream,
+                    cors,
+                )
+                .await
             }
         }
         ProxyTarget::Provider {
@@ -948,14 +1118,19 @@ async fn handle_anthropic_messages(
                 }
                 forward_raw_openai_json(&url, None, &extra, &secret_refs, &body, cors).await
             } else {
-                // Translate Anthropic Messages -> OpenAI-compat provider -> Anthropic Messages
                 let openai_body = anthropic_messages_to_openai_chat(&body, &effective_model);
                 let url = join_openai_path(&meta.base_url, "/chat/completions");
                 let auth = raw_key.as_deref().map(|k| format!("Bearer {k}"));
                 let resp =
                     forward_raw_openai_json(&url, auth.as_deref(), &[], &secret_refs, &openai_body, None)
                         .await;
-                convert_openai_chat_response_to_anthropic(resp, &effective_model, cors).await
+                convert_openai_chat_response_to_anthropic(
+                    resp,
+                    &effective_model,
+                    client_wants_stream,
+                    cors,
+                )
+                .await
             }
         }
     }
@@ -964,7 +1139,11 @@ async fn handle_anthropic_messages(
 fn join_openai_path(base_url: &str, suffix: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     let suf = suffix.trim_start_matches('/');
-    if base.ends_with("/v1") || base.contains("/v1/") || base.ends_with("/v4") || base.ends_with("/v3") {
+    let seg = base.rsplit('/').next().unwrap_or("");
+    let mut chars = seg.chars();
+    let ends_versioned = matches!(chars.next(), Some('v' | 'V'))
+        && chars.next().is_some_and(|c| c.is_ascii_digit());
+    if ends_versioned || base.contains("/v1/") {
         format!("{base}/{suf}")
     } else {
         format!("{base}/v1/{suf}")
@@ -1065,6 +1244,28 @@ fn chat_completions_to_codex_responses_payload(body: &Value, effective_model: &s
                             "role": "assistant",
                             "content": [{ "type": "output_text", "text": text }],
                         }));
+                    }
+                    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let call_id = tc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("call_0");
+                            if let Some(func) = tc.get("function")
+                                && let Some(name) = func.get("name").and_then(Value::as_str)
+                            {
+                                let args = func
+                                    .get("arguments")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("{}");
+                                input_items.push(json!({
+                                    "type": "function_call",
+                                    "call_id": call_id,
+                                    "name": name,
+                                    "arguments": args,
+                                }));
+                            }
+                        }
                     }
                 }
                 "tool" => {
@@ -1216,6 +1417,8 @@ async fn forward_chat_via_codex_responses(
     let parsed = parse_codex_responses_sse(&String::from_utf8_lossy(&raw_bytes));
     let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = unix_secs_u64();
+    let has_tool_calls = !parsed.tool_calls.is_empty();
+    let finish_reason = if has_tool_calls { "tool_calls" } else { "stop" };
 
     if client_wants_stream {
         let mut sse = String::new();
@@ -1248,6 +1451,30 @@ async fn forward_chat_via_codex_responses(
             });
             sse.push_str(&format!("data: {chunk}\n\n"));
         }
+        for (idx, (call_id, name, args)) in parsed.tool_calls.iter().enumerate() {
+            let chunk = json!({
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": effective_model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": args,
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null,
+                }],
+            });
+            sse.push_str(&format!("data: {chunk}\n\n"));
+        }
         let finish_chunk = json!({
             "id": completion_id,
             "object": "chat.completion.chunk",
@@ -1256,7 +1483,7 @@ async fn forward_chat_via_codex_responses(
             "choices": [{
                 "index": 0,
                 "delta": {},
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }],
         });
         sse.push_str(&format!("data: {finish_chunk}\n\n"));
@@ -1273,6 +1500,29 @@ async fn forward_chat_via_codex_responses(
         }
         builder.body(full_body(Bytes::from(sse))).unwrap()
     } else {
+        let mut message = json!({
+            "role": "assistant",
+            "content": parsed.full_text,
+        });
+        if has_tool_calls
+            && let Some(obj) = message.as_object_mut()
+        {
+            let mapped: Vec<Value> = parsed
+                .tool_calls
+                .into_iter()
+                .map(|(call_id, name, args)| {
+                    json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args,
+                        }
+                    })
+                })
+                .collect();
+            obj.insert("tool_calls".to_string(), Value::Array(mapped));
+        }
         let resp_json = json!({
             "id": completion_id,
             "object": "chat.completion",
@@ -1280,11 +1530,8 @@ async fn forward_chat_via_codex_responses(
             "model": effective_model,
             "choices": [{
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": parsed.full_text,
-                },
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": finish_reason,
             }],
             "usage": {
                 "prompt_tokens": parsed.input_tokens,
@@ -1299,6 +1546,7 @@ async fn forward_chat_via_codex_responses(
 struct ParsedCodexSse {
     deltas: Vec<String>,
     full_text: String,
+    tool_calls: Vec<(String, String, String)>,
     input_tokens: u64,
     output_tokens: u64,
 }
@@ -1306,13 +1554,39 @@ struct ParsedCodexSse {
 fn parse_codex_responses_sse(raw: &str) -> ParsedCodexSse {
     let mut deltas = Vec::new();
     let mut full_text = String::new();
+    let mut tool_calls: Vec<(String, String, String)> = Vec::new();
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
+
+    let push_tool_call = |list: &mut Vec<(String, String, String)>, item: &Value| {
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            return;
+        }
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            return;
+        };
+        let call_id = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("call_0")
+            .to_string();
+        let args = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}")
+            .to_string();
+        if !list.iter().any(|(id, _, _)| id == &call_id) {
+            list.push((call_id, name.to_string(), args));
+        }
+    };
 
     // Also handle non-SSE JSON response if a custom backend returned JSON directly
     if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
         if let Some(output) = val.get("output").and_then(Value::as_array) {
             for item in output {
+                push_tool_call(&mut tool_calls, item);
                 if let Some(content) = item.get("content").and_then(Value::as_array) {
                     for part in content {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
@@ -1330,6 +1604,7 @@ fn parse_codex_responses_sse(raw: &str) -> ParsedCodexSse {
         return ParsedCodexSse {
             deltas,
             full_text,
+            tool_calls,
             input_tokens,
             output_tokens,
         };
@@ -1351,16 +1626,21 @@ fn parse_codex_responses_sse(raw: &str) -> ParsedCodexSse {
         {
             deltas.push(d.to_string());
             full_text.push_str(d);
+        } else if typ == "response.output_item.done"
+            && let Some(item) = evt.get("item")
+        {
+            push_tool_call(&mut tool_calls, item);
         } else if typ == "response.completed" {
             if let Some(usage) = evt.pointer("/response/usage") {
                 input_tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                 output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
             }
-            if full_text.is_empty()
-                && let Some(output) = evt.pointer("/response/output").and_then(Value::as_array)
-            {
+            if let Some(output) = evt.pointer("/response/output").and_then(Value::as_array) {
                 for item in output {
-                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                    push_tool_call(&mut tool_calls, item);
+                    if full_text.is_empty()
+                        && let Some(content) = item.get("content").and_then(Value::as_array)
+                    {
                         for part in content {
                             if let Some(t) = part.get("text").and_then(Value::as_str) {
                                 deltas.push(t.to_string());
@@ -1376,6 +1656,7 @@ fn parse_codex_responses_sse(raw: &str) -> ParsedCodexSse {
     ParsedCodexSse {
         deltas,
         full_text,
+        tool_calls,
         input_tokens,
         output_tokens,
     }
@@ -1401,13 +1682,61 @@ async fn forward_chat_via_anthropic_messages(
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
             let text = extract_text_content(m.get("content"));
-            if role == "system" || role == "developer" {
-                if !text.is_empty() {
-                    system_parts.push(text);
+            match role {
+                "system" | "developer" => {
+                    if !text.is_empty() {
+                        system_parts.push(text);
+                    }
                 }
-            } else {
-                let mapped_role = if role == "assistant" { "assistant" } else { "user" };
-                messages_out.push(json!({ "role": mapped_role, "content": text }));
+                "tool" => {
+                    let call_id = m
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_0");
+                    messages_out.push(json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": call_id,
+                            "content": text,
+                        }]
+                    }));
+                }
+                "assistant" => {
+                    if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array)
+                        && !tcs.is_empty()
+                    {
+                        let mut blocks = Vec::new();
+                        if !text.is_empty() {
+                            blocks.push(json!({ "type": "text", "text": text }));
+                        }
+                        for tc in tcs {
+                            let id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0");
+                            if let Some(func) = tc.get("function")
+                                && let Some(name) = func.get("name").and_then(Value::as_str)
+                            {
+                                let args_str = func
+                                    .get("arguments")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("{}");
+                                let input_val = serde_json::from_str::<Value>(args_str)
+                                    .unwrap_or_else(|_| json!({}));
+                                blocks.push(json!({
+                                    "type": "tool_use",
+                                    "id": id,
+                                    "name": name,
+                                    "input": input_val,
+                                }));
+                            }
+                        }
+                        messages_out.push(json!({ "role": "assistant", "content": blocks }));
+                    } else {
+                        messages_out.push(json!({ "role": "assistant", "content": text }));
+                    }
+                }
+                _ => {
+                    messages_out.push(json!({ "role": "user", "content": text }));
+                }
             }
         }
     }
@@ -1424,10 +1753,32 @@ async fn forward_chat_via_anthropic_messages(
         "messages": messages_out,
         "stream": false,
     });
-    if !system_parts.is_empty()
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("system".to_string(), Value::String(system_parts.join("\n\n")));
+    if let Some(obj) = payload.as_object_mut() {
+        if !system_parts.is_empty() {
+            obj.insert("system".to_string(), Value::String(system_parts.join("\n\n")));
+        }
+        if let Some(tools) = chat_body.get("tools").and_then(Value::as_array) {
+            let mapped: Vec<Value> = tools
+                .iter()
+                .filter_map(|t| {
+                    let f = t.get("function")?;
+                    let name = f.get("name")?.as_str()?;
+                    let desc = f.get("description").and_then(Value::as_str).unwrap_or("");
+                    let schema = f
+                        .get("parameters")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type":"object","properties":{}}));
+                    Some(json!({
+                        "name": name,
+                        "description": desc,
+                        "input_schema": schema,
+                    }))
+                })
+                .collect();
+            if !mapped.is_empty() {
+                obj.insert("tools".to_string(), Value::Array(mapped));
+            }
+        }
     }
 
     let url = join_anthropic_messages_url(base_url);
@@ -1470,16 +1821,35 @@ async fn forward_chat_via_anthropic_messages(
     }
 
     let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let text = val
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default();
+    let mut text_parts = Vec::new();
+    let mut tool_calls: Vec<(String, String, String)> = Vec::new();
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        for b in arr {
+            match b.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    if let Some(name) = b.get("name").and_then(Value::as_str) {
+                        let id = b
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("call_0")
+                            .to_string();
+                        let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                        let args = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_string());
+                        tool_calls.push((id, name.to_string(), args));
+                    }
+                }
+                _ => {
+                    if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        text_parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let text = text_parts.join("");
+    let has_tool_calls = !tool_calls.is_empty();
+    let finish_reason = if has_tool_calls { "tool_calls" } else { "stop" };
     let input_tokens = val
         .pointer("/usage/input_tokens")
         .and_then(Value::as_u64)
@@ -1496,6 +1866,7 @@ async fn forward_chat_via_anthropic_messages(
     let created = unix_secs_u64();
 
     if client_wants_stream {
+        let mut sse = String::new();
         let chunk1 = json!({
             "id": completion_id,
             "object": "chat.completion.chunk",
@@ -1507,6 +1878,28 @@ async fn forward_chat_via_anthropic_messages(
                 "finish_reason": Value::Null,
             }],
         });
+        sse.push_str(&format!("data: {chunk1}\n\n"));
+        for (idx, (id, name, args)) in tool_calls.iter().enumerate() {
+            let tc_chunk = json!({
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": effective_model,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": args }
+                        }]
+                    },
+                    "finish_reason": Value::Null,
+                }],
+            });
+            sse.push_str(&format!("data: {tc_chunk}\n\n"));
+        }
         let chunk2 = json!({
             "id": completion_id,
             "object": "chat.completion.chunk",
@@ -1515,10 +1908,10 @@ async fn forward_chat_via_anthropic_messages(
             "choices": [{
                 "index": 0,
                 "delta": {},
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }],
         });
-        let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+        sse.push_str(&format!("data: {chunk2}\n\ndata: [DONE]\n\n"));
         let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "text/event-stream")
@@ -1530,6 +1923,25 @@ async fn forward_chat_via_anthropic_messages(
         }
         builder.body(full_body(Bytes::from(sse))).unwrap()
     } else {
+        let mut message = json!({
+            "role": "assistant",
+            "content": text,
+        });
+        if has_tool_calls
+            && let Some(obj) = message.as_object_mut()
+        {
+            let mapped: Vec<Value> = tool_calls
+                .into_iter()
+                .map(|(id, name, args)| {
+                    json!({
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    })
+                })
+                .collect();
+            obj.insert("tool_calls".to_string(), Value::Array(mapped));
+        }
         let resp_json = json!({
             "id": completion_id,
             "object": "chat.completion",
@@ -1537,11 +1949,8 @@ async fn forward_chat_via_anthropic_messages(
             "model": effective_model,
             "choices": [{
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": text,
-                },
-                "finish_reason": "stop",
+                "message": message,
+                "finish_reason": finish_reason,
             }],
             "usage": {
                 "prompt_tokens": input_tokens,
@@ -1551,82 +1960,6 @@ async fn forward_chat_via_anthropic_messages(
         });
         json_raw_response(StatusCode::OK, resp_json, cors)
     }
-}
-
-fn anthropic_messages_to_openai_chat(body: &Value, effective_model: &str) -> Value {
-    let mut messages = Vec::new();
-    if let Some(sys) = body.get("system") {
-        let sys_text = extract_text_content(Some(sys));
-        if !sys_text.is_empty() {
-            messages.push(json!({ "role": "system", "content": sys_text }));
-        }
-    }
-    if let Some(arr) = body.get("messages").and_then(Value::as_array) {
-        for m in arr {
-            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-            let text = extract_text_content(m.get("content"));
-            messages.push(json!({ "role": role, "content": text }));
-        }
-    }
-    json!({
-        "model": effective_model,
-        "messages": messages,
-        "max_tokens": body.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096),
-        "stream": false,
-    })
-}
-
-async fn convert_openai_chat_response_to_anthropic(
-    resp: Response<ProxyBoxBody>,
-    effective_model: &str,
-    cors: Option<Vec<(&'static str, String)>>,
-) -> Response<ProxyBoxBody> {
-    let status = resp.status();
-    let collected = resp
-        .into_body()
-        .collect()
-        .await
-        .map(http_body_util::Collected::to_bytes)
-        .unwrap_or_default();
-    if !status.is_success() {
-        return openai_error_response(
-            status,
-            &String::from_utf8_lossy(&collected),
-            "upstream_error",
-            cors,
-        );
-    }
-    let val: Value = serde_json::from_slice(&collected).unwrap_or(Value::Null);
-    let text = val
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let input_tokens = val
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = val
-        .pointer("/usage/completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-    json_raw_response(
-        StatusCode::OK,
-        json!({
-            "id": msg_id,
-            "type": "message",
-            "role": "assistant",
-            "model": effective_model,
-            "content": [{ "type": "text", "text": text }],
-            "stop_reason": "end_turn",
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-            }
-        }),
-        cors,
-    )
 }
 
 #[cfg(test)]
@@ -1777,5 +2110,126 @@ mod tests {
         let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
         let json2: Value = serde_json::from_slice(&body2).unwrap();
         assert_eq!(json2["choices"][0]["message"]["content"], "CLAUDE_PROXY_OK");
+    }
+
+    #[tokio::test]
+    async fn translates_anthropic_sse_and_responses_sse_with_tool_calls_and_blocks_antigravity() {
+        assert!(is_forbidden_antigravity_id("antigravity/gemini-2.5-pro"));
+        assert!(is_forbidden_antigravity_id("agy-oauth"));
+        assert!(!is_forbidden_antigravity_id("glm-5.3-flash"));
+
+        // 1. Anthropic /v1/messages (with tools + tool_use + tool_result) -> OpenAI Chat -> Anthropic SSE
+        let anth_req = json!({
+            "model": "glm-5.3-flash",
+            "system": "Be concise.",
+            "stream": true,
+            "tools": [{
+                "name": "read_file",
+                "description": "Read a file",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }],
+            "messages": [
+                {"role": "user", "content": "Read Cargo.toml"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "Cargo.toml"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "[workspace]"}
+                ]}
+            ]
+        });
+        let chat_req = anthropic_messages_to_openai_chat(&anth_req, "glm-5.3-flash");
+        assert_eq!(chat_req["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(chat_req["messages"][2]["tool_calls"][0]["id"], "toolu_1");
+        assert_eq!(chat_req["messages"][3]["role"], "tool");
+        assert_eq!(chat_req["messages"][3]["tool_call_id"], "toolu_1");
+
+        let mock_openai_resp = json_raw_response(
+            StatusCode::OK,
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "Checking file",
+                        "tool_calls": [{
+                            "id": "call_abc",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"README.md\"}" }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+            }),
+            None,
+        );
+        let sse_resp =
+            convert_openai_chat_response_to_anthropic(mock_openai_resp, "glm-5.3-flash", true, None)
+                .await;
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let sse_text = String::from_utf8_lossy(
+            &sse_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .to_string();
+        assert!(sse_text.contains("event: message_start"));
+        assert!(sse_text.contains("\"type\":\"tool_use\""));
+        assert!(sse_text.contains("\"type\":\"input_json_delta\""));
+        assert!(sse_text.contains("\"stop_reason\":\"tool_use\""));
+
+        // 2. OpenAI /v1/responses -> OpenAI Chat -> Responses SSE with function_call
+        let resp_req = json!({
+            "model": "claude-sonnet-4-6",
+            "instructions": "Use tools carefully.",
+            "stream": true,
+            "tools": [{
+                "type": "function",
+                "name": "bash",
+                "description": "Run shell",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+            }],
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ls"}]},
+                {"type": "function_call", "call_id": "fc_1", "name": "bash", "arguments": "{\"cmd\":\"ls\"}"},
+                {"type": "function_call_output", "call_id": "fc_1", "output": "Cargo.toml"}
+            ]
+        });
+        let chat_from_resp = responses_to_openai_chat(&resp_req, "claude-sonnet-4-6");
+        assert_eq!(chat_from_resp["messages"][0]["role"], "system");
+        assert_eq!(chat_from_resp["messages"][2]["tool_calls"][0]["id"], "fc_1");
+        assert_eq!(chat_from_resp["messages"][3]["role"], "tool");
+        assert_eq!(chat_from_resp["tools"][0]["function"]["name"], "bash");
+
+        let mock_chat_resp = json_raw_response(
+            StatusCode::OK,
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "Done",
+                        "tool_calls": [{
+                            "id": "call_99",
+                            "type": "function",
+                            "function": { "name": "bash", "arguments": "{\"cmd\":\"pwd\"}" }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": { "prompt_tokens": 15, "completion_tokens": 9 }
+            }),
+            None,
+        );
+        let responses_sse =
+            convert_openai_chat_to_responses(mock_chat_resp, "claude-sonnet-4-6", true, None).await;
+        assert_eq!(responses_sse.status(), StatusCode::OK);
+        let resp_sse_text = String::from_utf8_lossy(
+            &responses_sse.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .to_string();
+        assert!(resp_sse_text.contains("event: response.created"));
+        assert!(resp_sse_text.contains("event: response.output_text.delta"));
+        assert!(resp_sse_text.contains("event: response.function_call_arguments.done"));
+        assert!(resp_sse_text.contains("event: response.completed"));
     }
 }

@@ -1,3 +1,4 @@
+use super::thread_context_menu::{build_thread_context_menu, open_thread_copy_menu};
 use super::*;
 
 pub(super) fn format_sidebar_age(last_activity_ms: i64, raw: &str, locale: Locale) -> SharedString {
@@ -91,26 +92,31 @@ pub(super) fn render_orca_thread_row(
     project: Option<&Project>,
     is_active: bool,
     show_project_subtitle: bool,
+    indented: bool,
     prefix: &str,
+    timeline_scroll_y: f32,
     density: UiDensity,
     locale: Locale,
     palette: &T3Palette,
 ) -> impl IntoElement {
     let tid = thread.id.clone();
     let tid_mid = thread.id.clone();
-    let tid_open = thread.id.clone();
-    let tid_pin = thread.id.clone();
-    let tid_del = thread.id.clone();
-    let tid_stop = thread.id.clone();
+    let tid_ctx = thread.id.clone();
+    let tid_archive_btn = thread.id.clone();
     let tid_more_stop = thread.id.clone();
     let tid_more_pin = thread.id.clone();
+    let tid_more_modules = thread.id.clone();
+    let tid_more_trace = thread.id.clone();
+    let tid_more_archive = thread.id.clone();
     let tid_more_del = thread.id.clone();
+    let session_mod_overrides = thread.module_overrides.len();
     let title_copy = thread.title.clone();
-    let title_more_copy = thread.title.clone();
     let is_pinned = thread.pinned;
+    let is_archived = thread.archived;
     let is_working = thread.status.is_active_work();
     let st_sel = app_state.clone();
     let st_mid = app_state.clone();
+    let st_archive_btn = app_state.clone();
     let st_ctx = app_state.clone();
     let st_more = app_state.clone();
 
@@ -138,21 +144,22 @@ pub(super) fn render_orca_thread_row(
     let prefix_owned = prefix.to_string();
 
     let base_row_h = match (density, show_project_subtitle) {
-        (UiDensity::Comfortable, true) => 46.0,
+        (UiDensity::Comfortable, true) => 44.0,
         (UiDensity::Compact, true) => 38.0,
-        (UiDensity::Comfortable, false) => 36.0,
-        (UiDensity::Compact, false) => 32.0,
+        (UiDensity::Comfortable, false) => 32.0,
+        (UiDensity::Compact, false) => 28.0,
     };
     let row_scale = 1.0 + (palette.ui_scale - (16.0 / 14.0)).max(0.0) * 0.95;
     let row_h = (base_row_h * row_scale).round();
+    let age_slot_w = (30.0 * palette.ui_scale).round().max(30.0);
+    let right_slot_w = (22.0 + 4.0 + age_slot_w).max(54.0);
 
-    let more_popover = Popover::new(ElementId::Name(
+    let more_popover = FloatingPopover::new(ElementId::Name(
         format!("wb-more-pop-{prefix}-{}", thread.id).into(),
     ))
-    .anchor(Anchor::BottomRight)
+    .placement(Placement::Bottom)
+    .align(Align::End)
     .offset(px(4.0))
-    .p_0()
-    .overflow_hidden()
     .trigger(
         icon_button(
             ElementId::Name(format!("wb-more-{prefix}-{}", thread.id).into()),
@@ -160,8 +167,8 @@ pub(super) fn render_orca_thread_row(
             ControlSize::Compact,
             palette,
         )
-        .w(px(24.0))
-        .h(px(24.0))
+        .w(px(22.0))
+        .h(px(22.0))
         .bg(if is_active {
             palette.bg_row_active
         } else {
@@ -170,160 +177,290 @@ pub(super) fn render_orca_thread_row(
     )
     .content(move |_, _, cx| {
         let pop = cx.entity();
+        let pop_mod = pop.clone();
+        let pop_trace = pop.clone();
         let pop_stop = pop.clone();
+        let pop_arch = pop.clone();
         let pop_copy = pop.clone();
         let pop_del = pop.clone();
         let st_p = st_more.clone();
+        let st_m = st_more.clone();
+        let st_t = st_more.clone();
         let st_s = st_more.clone();
+        let st_a = st_more.clone();
         let st_c = st_more.clone();
         let st_d = st_more.clone();
         let id_p = tid_more_pin.clone();
+        let id_m = tid_more_modules.clone();
+        let id_t = tid_more_trace.clone();
         let id_s = tid_more_stop.clone();
+        let id_a = tid_more_archive.clone();
         let id_c = tid_more_del.clone();
         let id_d = tid_more_del.clone();
-        let cp_title = title_more_copy.clone();
+        let anim_id = ElementId::Name(format!("anim-wb-more-{prefix_owned}-{id_p}").into());
 
-        v_flex()
-            .w(px(176.0))
-            .bg(pal_more.bg_surface_elevated)
-            .p_1()
-            .gap_0p5()
-            .child(
-                h_flex()
-                    .id(ElementId::Name(format!("wb-act-pin-{id_p}").into()))
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .rounded_md()
-                    .hover(|s| s.bg(pal_more.bg_row_hover))
-                    .on_click(move |_, window, cx| {
-                        let id = id_p.clone();
-                        st_p.update(cx, |s, cx| {
-                            s.store.toggle_pin_thread(&id);
-                            cx.notify();
-                        });
-                        pop.update(cx, |p, cx| p.dismiss(window, cx));
-                    })
-                    .child(
-                        Icon::new(LucideIcon::Pin)
-                            .size(pal_more.icon(13.5))
-                            .text_color(pal_more.text_secondary),
-                    )
-                    .child(
-                        div()
-                            .text_size(pal_more.fonts.xs)
-                            .text_color(pal_more.text_primary)
-                            .child(if is_pinned {
-                                tr(locale, "Unpin thread", "取消置顶")
-                            } else {
-                                tr(locale, "Pin thread", "置顶对话")
-                            }),
-                    )
-                    .test_support(),
-            )
-            .when(is_working, |col| {
-                col.child(
-                    h_flex()
-                        .id(ElementId::Name(format!("wb-act-stop-{id_s}").into()))
-                        .cursor_pointer()
-                        .px_2()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .rounded_md()
-                        .hover(|s| s.bg(pal_more.bg_row_hover))
-                        .on_click(move |_, window, cx| {
-                            let id = id_s.clone();
-                            st_s.update(cx, |s, cx| {
-                                s.store.stop_thread(&id);
-                                cx.notify();
-                            });
-                            pop_stop.update(cx, |p, cx| p.dismiss(window, cx));
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Pause)
-                                .size(pal_more.icon(13.5))
-                                .text_color(pal_more.text_secondary),
+        motion::animate_popover(
+            style_floating_bubble(
+                v_flex()
+                    .min_w(px(140.0))
+                    .p(px(FLOATING_BUBBLE_PADDING))
+                    .gap(px(2.0))
+                    .when(!is_archived, |col| {
+                        col.child(
+                            h_flex()
+                                .id(ElementId::Name(format!("wb-act-pin-{id_p}").into()))
+                                .cursor_pointer()
+                                .min_h(pal_more.controls.compact_h)
+                                .px(px(9.0))
+                                .py(px(4.5))
+                                .gap(px(9.0))
+                                .items_center()
+                                .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                                .hover(|s| s.bg(pal_more.bg_row_hover))
+                                .active(|s| s.bg(pal_more.bg_row_active))
+                                .on_click(move |_, window, cx| {
+                                    let id = id_p.clone();
+                                    st_p.update(cx, |s, cx| {
+                                        s.store.toggle_pin_thread(&id);
+                                        cx.notify();
+                                    });
+                                    pop.update(cx, |p, cx| p.dismiss(window, cx));
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Pin)
+                                        .size(pal_more.icon(14.0))
+                                        .text_color(pal_more.text_secondary),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(pal_more.fonts.xs)
+                                        .text_color(pal_more.text_primary)
+                                        .child(if is_pinned {
+                                            tr(locale, "Unpin", "取消置顶")
+                                        } else {
+                                            tr(locale, "Pin", "置顶")
+                                        }),
+                                )
+                                .test_support(),
                         )
-                        .child(
-                            div()
-                                .text_size(pal_more.fonts.xs)
-                                .text_color(pal_more.text_primary)
-                                .child(tr(locale, "Stop run", "停止运行")),
-                        ),
-                )
-            })
-            .child(
-                h_flex()
-                    .id(ElementId::Name(
-                        format!("wb-more-copy-{prefix_owned}-{id_c}").into(),
-                    ))
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .rounded_md()
-                    .hover(|s| s.bg(pal_more.bg_row_hover))
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(cp_title.clone()));
-                        st_c.update(cx, |s, cx| {
-                            s.store.push_toast(
-                                ToastLevel::Info,
-                                tr(locale, "Copied thread title", "已复制对话标题"),
-                                None,
-                            );
-                            cx.notify();
-                        });
-                        pop_copy.update(cx, |p, cx| p.dismiss(window, cx));
+                    })
+                    .when(is_working, |col| {
+                        col.child(
+                            h_flex()
+                                .id(ElementId::Name(format!("wb-act-stop-{id_s}").into()))
+                                .cursor_pointer()
+                                .min_h(pal_more.controls.compact_h)
+                                .px(px(9.0))
+                                .py(px(4.5))
+                                .gap(px(9.0))
+                                .items_center()
+                                .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                                .hover(|s| s.bg(pal_more.bg_row_hover))
+                                .active(|s| s.bg(pal_more.bg_row_active))
+                                .on_click(move |_, window, cx| {
+                                    let id = id_s.clone();
+                                    st_s.update(cx, |s, cx| {
+                                        s.store.stop_thread(&id);
+                                        cx.notify();
+                                    });
+                                    pop_stop.update(cx, |p, cx| p.dismiss(window, cx));
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Pause)
+                                        .size(pal_more.icon(14.0))
+                                        .text_color(pal_more.text_secondary),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(pal_more.fonts.xs)
+                                        .text_color(pal_more.text_primary)
+                                        .child(tr(locale, "Stop", "停止")),
+                                ),
+                        )
                     })
                     .child(
-                        Icon::new(LucideIcon::Copy)
-                            .size(pal_more.icon(13.5))
-                            .text_color(pal_more.text_secondary),
+                        h_flex()
+                            .id(ElementId::Name(format!("wb-act-modules-{id_m}").into()))
+                            .cursor_pointer()
+                            .min_h(pal_more.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .gap(px(9.0))
+                            .items_center()
+                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .active(|s| s.bg(pal_more.bg_row_active))
+                            .on_click(move |_, window, cx| {
+                                let id = id_m.clone();
+                                st_m.update(cx, |s, cx| {
+                                    s.store.open_modules_popup_for_session(id);
+                                    cx.notify();
+                                });
+                                pop_mod.update(cx, |p, cx| p.dismiss(window, cx));
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Blocks)
+                                    .size(pal_more.icon(14.0))
+                                    .text_color(pal_more.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal_more.fonts.xs)
+                                    .text_color(pal_more.text_primary)
+                                    .child(match (locale, session_mod_overrides) {
+                                        (Locale::ZhCn, 0) => "模块配置…".to_owned(),
+                                        (Locale::ZhCn, n) => format!("模块配置 ({n})…"),
+                                        (Locale::EnUs, 0) => "Modules…".to_owned(),
+                                        (Locale::EnUs, n) => format!("Modules ({n})…"),
+                                    }),
+                            )
+                            .test_support(),
                     )
                     .child(
-                        div()
-                            .text_size(pal_more.fonts.xs)
-                            .text_color(pal_more.text_primary)
-                            .child(tr(locale, "Copy title", "复制标题")),
-                    ),
-            )
-            .child(div().my_0p5().h(px(1.0)).bg(pal_more.border_subtle))
-            .child(
-                h_flex()
-                    .id(ElementId::Name(
-                        format!("wb-more-del-{prefix_owned}-{id_d}").into(),
-                    ))
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .rounded_md()
-                    .hover(|s| s.bg(pal_more.danger_soft))
-                    .on_click(move |_, window, cx| {
-                        let id = id_d.clone();
-                        st_d.update(cx, |s, cx| {
-                            s.store.delete_thread(&id);
-                            cx.notify();
-                        });
-                        pop_del.update(cx, |p, cx| p.dismiss(window, cx));
-                    })
-                    .child(
-                        Icon::new(LucideIcon::Trash)
-                            .size(pal_more.icon(13.5))
-                            .text_color(pal_more.danger),
+                        h_flex()
+                            .id(ElementId::Name(format!("wb-act-trace-{id_t}").into()))
+                            .cursor_pointer()
+                            .min_h(pal_more.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .gap(px(9.0))
+                            .items_center()
+                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .active(|s| s.bg(pal_more.bg_row_active))
+                            .on_click(move |_, window, cx| {
+                                let id = id_t.clone();
+                                st_t.update(cx, |s, cx| {
+                                    s.store.open_call_trace_for_thread(id, timeline_scroll_y);
+                                    cx.notify();
+                                });
+                                pop_trace.update(cx, |p, cx| p.dismiss(window, cx));
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Activity)
+                                    .size(pal_more.icon(14.0))
+                                    .text_color(pal_more.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal_more.fonts.xs)
+                                    .text_color(pal_more.text_primary)
+                                    .child(tr(locale, "View call trace", "查看调用轨迹")),
+                            )
+                            .test_support(),
                     )
                     .child(
-                        div()
-                            .text_size(pal_more.fonts.xs)
-                            .text_color(pal_more.danger)
-                            .child(tr(locale, "Delete thread", "删除对话")),
+                        h_flex()
+                            .id(ElementId::Name(format!("wb-act-archive-{id_a}").into()))
+                            .cursor_pointer()
+                            .min_h(pal_more.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .gap(px(9.0))
+                            .items_center()
+                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .active(|s| s.bg(pal_more.bg_row_active))
+                            .on_click(move |_, window, cx| {
+                                let id = id_a.clone();
+                                st_a.update(cx, |s, cx| {
+                                    s.store.toggle_archive_thread(&id);
+                                    cx.notify();
+                                });
+                                pop_arch.update(cx, |p, cx| p.dismiss(window, cx));
+                            })
+                            .child(
+                                Icon::new(if is_archived {
+                                    LucideIcon::ArchiveRestore
+                                } else {
+                                    LucideIcon::Archive
+                                })
+                                .size(pal_more.icon(14.0))
+                                .text_color(pal_more.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal_more.fonts.xs)
+                                    .text_color(pal_more.text_primary)
+                                    .child(if is_archived {
+                                        tr(locale, "Unarchive", "取消归档")
+                                    } else {
+                                        tr(locale, "Archive", "归档")
+                                    }),
+                            )
+                            .test_support(),
+                    )
+                    .child(
+                        h_flex()
+                            .id(ElementId::Name(
+                                format!("wb-more-copy-{prefix_owned}-{id_c}").into(),
+                            ))
+                            .cursor_pointer()
+                            .min_h(pal_more.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .gap(px(9.0))
+                            .items_center()
+                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .active(|s| s.bg(pal_more.bg_row_active))
+                            .on_click(move |_, window, cx| {
+                                let pos = window.mouse_position();
+                                pop_copy.update(cx, |p, cx| p.dismiss(window, cx));
+                                open_thread_copy_menu(&st_c, &id_c, pos, locale, window, cx);
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Copy)
+                                    .size(pal_more.icon(14.0))
+                                    .text_color(pal_more.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(pal_more.fonts.xs)
+                                    .text_color(pal_more.text_primary)
+                                    .child(tr(locale, "Copy…", "复制…")),
+                            ),
+                    )
+                    .child(bubble_divider(&pal_more))
+                    .child(
+                        h_flex()
+                            .id(ElementId::Name(
+                                format!("wb-more-del-{prefix_owned}-{id_d}").into(),
+                            ))
+                            .cursor_pointer()
+                            .min_h(pal_more.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .gap(px(9.0))
+                            .items_center()
+                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(pal_more.danger_soft))
+                            .active(|s| s.bg(pal_more.danger.opacity(0.20)))
+                            .on_click(move |_, window, cx| {
+                                let id = id_d.clone();
+                                st_d.update(cx, |s, cx| {
+                                    s.store.delete_thread(&id);
+                                    cx.notify();
+                                });
+                                pop_del.update(cx, |p, cx| p.dismiss(window, cx));
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Trash)
+                                    .size(pal_more.icon(14.0))
+                                    .text_color(pal_more.danger),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal_more.fonts.xs)
+                                    .text_color(pal_more.danger)
+                                    .child(tr(locale, "Delete", "删除")),
+                            ),
                     ),
-            )
+                &pal_more,
+            ),
+            anim_id,
+        )
     });
 
     h_flex()
@@ -334,11 +471,18 @@ pub(super) fn render_orca_thread_row(
         .min_w_0()
         .h(px(row_h))
         .overflow_hidden()
-        .px(px(8.0))
-        .py(px(5.0))
+        .pl(if indented { px(28.0) } else { px(8.0) })
+        .pr(px(8.0))
+        .py(px(4.0))
         .gap_1p5()
         .items_center()
-        .rounded(px(6.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(if is_active {
+            palette.border_subtle
+        } else {
+            gpui_kit::transparent_black()
+        })
         .bg(if is_active {
             palette.bg_row_active
         } else {
@@ -385,6 +529,8 @@ pub(super) fn render_orca_thread_row(
                         })
                         .text_color(if is_active {
                             palette.text_primary
+                        } else if is_archived {
+                            palette.text_muted
                         } else {
                             palette.text_secondary
                         })
@@ -405,58 +551,84 @@ pub(super) fn render_orca_thread_row(
                     )
                 }),
         )
+        // Right scaled slot: rest shows [Agent Icon (with orbital+breathing animation when running)] + [Status/Age],
+        // hover swaps cleanly in-place to [Quick Archive/Restore] + [···] with zero title layout jitter or `...` age clipping.
         .child(
-            h_flex()
+            div()
+                .relative()
+                .w(px(right_slot_w))
+                .h(px(24.0))
                 .flex_shrink_0()
+                .flex()
                 .items_center()
-                .gap(px(4.0))
+                .justify_end()
                 .child(
-                    div()
-                        .id(ElementId::Name(format!("wb-agent-{prefix}-{}", thread.id).into()))
-                        .w(px(15.0))
-                        .h(px(16.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(if is_active { 1.0 } else { 0.80 })
-                        .group_hover(row_group.clone(), |s| {
-                            s.opacity(if is_active { 1.0 } else { 0.96 })
-                        })
-                        .child(render_agent_runtime_icon(
-                            agent_backend,
-                            px(14.5),
-                            palette,
-                        ))
-                        .test_support(),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .w(palette.icon(28.0))
-                        .h(px(24.0))
-                        .flex_shrink_0()
-                        .flex()
+                    h_flex()
+                        .w_full()
                         .items_center()
                         .justify_end()
-                        .overflow_hidden()
+                        .gap(px(4.0))
+                        .opacity(1.0)
+                        .group_hover(row_group.clone(), |s| s.opacity(0.0))
                         .child(
                             div()
+                                .id(ElementId::Name(
+                                    format!("wb-agent-{prefix}-{}", thread.id).into(),
+                                ))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(if is_active || is_working {
+                                    1.0
+                                } else if is_archived {
+                                    0.62
+                                } else {
+                                    0.84
+                                })
+                                .child(crate::ui::brand_icons::render_agent_runtime_icon_with_activity(
+                                    agent_backend,
+                                    thread.status,
+                                    px(14.5),
+                                    if is_active {
+                                        palette.bg_row_active
+                                    } else {
+                                        palette.bg_sidebar
+                                    },
+                                    palette,
+                                ))
+                                .test_support(),
+                        )
+                        .child(
+                            div()
+                                .w(px(age_slot_w))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .opacity(1.0)
-                                .group_hover(row_group.clone(), |s| s.opacity(0.0))
                                 .child(match (dot_kind, dot_color) {
-                                    (Some(kind), Some(color)) => div()
+                                    (Some(SessionDotKind::Running | SessionDotKind::Waiting), Some(color)) => div()
                                         .id(ElementId::Name(
                                             format!("wb-status-{prefix}-{}", thread.id).into(),
                                         ))
-                                        .pr(px(2.0))
+                                        .pr(px(4.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(motion::render_session_status_dot(kind, color))
+                                        .child(div().size(px(6.5)).rounded_full().bg(color))
+                                        .test_support()
+                                        .into_any_element(),
+                                    (Some(SessionDotKind::Error), Some(color)) => div()
+                                        .id(ElementId::Name(
+                                            format!("wb-status-{prefix}-{}", thread.id).into(),
+                                        ))
+                                        .pr(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(div().size(px(7.0)).rounded_full().bg(color))
                                         .test_support()
                                         .into_any_element(),
                                     _ => div()
@@ -471,97 +643,73 @@ pub(super) fn render_orca_thread_row(
                                         .test_support()
                                         .into_any_element(),
                                 }),
-                        )
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .absolute()
+                        .inset_0()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(2.0))
+                        .opacity(0.0)
+                        .group_hover(row_group, |s| s.opacity(1.0))
                         .child(
                             div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .opacity(0.0)
-                                .group_hover(row_group, |s| s.opacity(1.0))
-                                .child(more_popover),
-                        ),
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    icon_button(
+                                        ElementId::Name(
+                                            format!("wb-archive-{prefix}-{}", thread.id).into(),
+                                        ),
+                                        if is_archived {
+                                            LucideIcon::ArchiveRestore
+                                        } else {
+                                            LucideIcon::Archive
+                                        },
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .bg(if is_active {
+                                        palette.bg_row_active
+                                    } else {
+                                        palette.bg_row_hover
+                                    })
+                                    .tooltip(if is_archived {
+                                        tr(locale, "Unarchive", "取消归档")
+                                    } else {
+                                        tr(locale, "Archive", "归档")
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let id = tid_archive_btn.clone();
+                                        st_archive_btn.update(cx, |s, cx| {
+                                            s.store.toggle_archive_thread(&id);
+                                            cx.notify();
+                                        });
+                                    }),
+                                ),
+                        )
+                        .child(more_popover),
                 ),
         )
         .test_support()
-        .context_menu(move |menu, _, _| {
-            let st_open = st_ctx.clone();
-            let st_stop = st_ctx.clone();
-            let st_pin = st_ctx.clone();
-            let st_copy = st_ctx.clone();
-            let st_del = st_ctx.clone();
-            let id_open = tid_open.clone();
-            let id_stop = tid_stop.clone();
-            let id_pin = tid_pin.clone();
-            let id_del = tid_del.clone();
-            let copy_title = title_copy.clone();
-            menu.item(
-                PopupMenuItem::new(tr(locale, "Open thread", "打开对话"))
-                    .icon(Icon::new(LucideIcon::MessageSquare))
-                    .on_click(move |_, _, cx| {
-                        let id = id_open.clone();
-                        st_open.update(cx, |s, cx| {
-                            s.store.select_thread(&id);
-                            cx.notify();
-                        });
-                    }),
-            )
-            .when(is_working, |m| {
-                m.item(
-                    PopupMenuItem::new(tr(locale, "Stop run", "停止运行"))
-                        .icon(Icon::new(LucideIcon::Pause))
-                        .on_click(move |_, _, cx| {
-                            let id = id_stop.clone();
-                            st_stop.update(cx, |s, cx| {
-                                s.store.stop_thread(&id);
-                                cx.notify();
-                            });
-                        }),
-                )
-            })
-            .item(
-                PopupMenuItem::new(if is_pinned {
-                    tr(locale, "Unpin thread", "取消置顶")
-                } else {
-                    tr(locale, "Pin thread", "置顶对话")
-                })
-                .icon(Icon::new(LucideIcon::Pin))
-                .on_click(move |_, _, cx| {
-                    let id = id_pin.clone();
-                    st_pin.update(cx, |s, cx| {
-                        s.store.toggle_pin_thread(&id);
-                        cx.notify();
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new(tr(locale, "Copy title", "复制标题"))
-                    .icon(Icon::new(LucideIcon::Copy))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_title.clone()));
-                        st_copy.update(cx, |s, cx| {
-                            s.store.push_toast(
-                                ToastLevel::Info,
-                                tr(locale, "Copied thread title", "已复制对话标题"),
-                                None,
-                            );
-                            cx.notify();
-                        });
-                    }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new(tr(locale, "Delete thread", "删除对话"))
-                    .icon(Icon::new(LucideIcon::Trash))
-                    .on_click(move |_, _, cx| {
-                        let id = id_del.clone();
-                        st_del.update(cx, |s, cx| {
-                            s.store.delete_thread(&id);
-                            cx.notify();
-                        });
-                    }),
-            )
+        .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            let menu = build_thread_context_menu(
+                &st_ctx,
+                tid_ctx.clone(),
+                is_working,
+                is_pinned,
+                is_archived,
+                session_mod_overrides,
+                timeline_scroll_y,
+                locale,
+                cx,
+            );
+            open_context_menu(&st_ctx, ev.position, menu, window, cx);
         })
 }

@@ -172,12 +172,43 @@ pub fn read_control_token() -> Option<String> {
     None
 }
 
-/// Auto-discovers a live local `qioqiod` Control API endpoint when a `0600` token file exists.
+/// Returns `true` when a local `qioqiod` listener is actively accepting TCP connections on `127.0.0.1:<port>`.
+#[must_use]
+pub fn is_local_gateway_reachable(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok()
+}
+
+/// Auto-discovers a **live** local `qioqiod` Control API endpoint by pairing each candidate
+/// state directory's `0600` `control-api-token` with its control port and verifying loopback TCP reachability.
 #[must_use]
 pub fn discover_local_gateway_endpoint() -> Option<GatewayEndpointConfig> {
-    let token = read_control_token()?;
-    let port = resolve_control_port();
-    Some(GatewayEndpointConfig::loopback(port, Some(token)))
+    let env_port = std::env::var("QIOQIO_CONTROL_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|&p| p >= 1024);
+    let fallback_port = resolve_control_port();
+    for dir in runtime_state_dirs() {
+        let token_path = dir.join("control-api-token");
+        let Ok(raw_token) = std::fs::read_to_string(&token_path) else {
+            continue;
+        };
+        let token = raw_token.trim().to_string();
+        if token.is_empty() {
+            continue;
+        }
+        let port = env_port
+            .or_else(|| {
+                std::fs::read_to_string(dir.join("runtime-ports.json"))
+                    .ok()
+                    .and_then(|text| parse_runtime_control_port(&text))
+            })
+            .unwrap_or(fallback_port);
+        if is_local_gateway_reachable(port) {
+            return Some(GatewayEndpointConfig::loopback(port, Some(token)));
+        }
+    }
+    None
 }
 
 #[must_use]
@@ -473,8 +504,181 @@ pub fn find_qioqiod_bin() -> Option<PathBuf> {
     None
 }
 
+/// Parses the `pid <u32>` line recorded inside `daemon.lock`.
+#[must_use]
+pub fn parse_daemon_lock_pid(lock_text: &str) -> Option<u32> {
+    for line in lock_text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("pid")
+            && let Some(raw) = parts.next()
+            && let Ok(pid) = raw.parse::<u32>()
+            && pid > 1
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// Detects a zombie `qioqiod` lock holder inside `state_dir`:
+/// returns `Some((pid, control_port))` ONLY when ALL strict safety invariants hold:
+/// 1. `daemon.lock` records a valid PID `> 1` distinct from the current process;
+/// 2. `daemon-state.json` records the exact same `pid` AND `phase == "stopped"`;
+/// 3. The control port is NOT accepting loopback TCP connections.
+#[must_use]
+pub fn detect_stopped_zombie_pid(state_dir: &Path) -> Option<(u32, u16)> {
+    let lock_text = std::fs::read_to_string(state_dir.join("daemon.lock")).ok()?;
+    let lock_pid = parse_daemon_lock_pid(&lock_text)?;
+    if lock_pid == std::process::id() {
+        return None;
+    }
+    let state_text = std::fs::read_to_string(state_dir.join("daemon-state.json")).ok()?;
+    let state: serde_json::Value = serde_json::from_str(&state_text).ok()?;
+    let state_pid = state.get("pid").and_then(serde_json::Value::as_u64)?;
+    if state_pid != u64::from(lock_pid) {
+        return None;
+    }
+    let phase = state
+        .get("phase")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !phase.eq_ignore_ascii_case("stopped") {
+        return None;
+    }
+    let control_port = state
+        .get("ports")
+        .and_then(|p| p.get("control"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p >= 1024)
+        .or_else(|| {
+            std::fs::read_to_string(state_dir.join("runtime-ports.json"))
+                .ok()
+                .and_then(|t| parse_runtime_control_port(&t))
+        })
+        .unwrap_or(18082);
+    if is_local_gateway_reachable(control_port) {
+        return None;
+    }
+    Some((lock_pid, control_port))
+}
+
+#[cfg(unix)]
+fn is_qioqiod_process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        if let Ok(comm) = std::fs::read_to_string(proc_dir.join("comm"))
+            && comm.trim().eq_ignore_ascii_case("qioqiod")
+        {
+            return true;
+        }
+        if let Ok(exe) = std::fs::read_link(proc_dir.join("exe")) {
+            let s = exe.to_string_lossy();
+            let clean = s.strip_suffix(" (deleted)").unwrap_or(&s);
+            if Path::new(clean)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("qioqiod"))
+            {
+                return true;
+            }
+        }
+        if let Ok(cmdline) = std::fs::read(proc_dir.join("cmdline")) {
+            let first = cmdline
+                .split(|&b| b == 0)
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if Path::new(&first)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("qioqiod"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm=,args="])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let line = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        line.contains("qioqiod")
+    }
+}
+
+#[cfg(unix)]
+fn terminate_stopped_zombie_qioqiod(pid: u32) -> bool {
+    if !is_qioqiod_process_alive(pid) {
+        return false;
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !is_qioqiod_process_alive(pid) {
+            return true;
+        }
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !is_qioqiod_process_alive(pid) {
+            return true;
+        }
+    }
+    !is_qioqiod_process_alive(pid)
+}
+
+#[cfg(not(unix))]
+fn terminate_stopped_zombie_qioqiod(_pid: u32) -> bool {
+    false
+}
+
+/// Safely reclaims any legacy/zombie `qioqiod` process that already transitioned to
+/// `phase == "stopped"` with a dead Control API port yet failed to release `daemon.lock`.
+fn reclaim_stopped_zombie_qioqiod() -> Vec<u32> {
+    let mut reclaimed = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in runtime_state_dirs() {
+        let Some((pid, port)) = detect_stopped_zombie_pid(&dir) else {
+            continue;
+        };
+        if !seen.insert(pid) {
+            continue;
+        }
+        if terminate_stopped_zombie_qioqiod(pid) {
+            tracing::warn!(
+                pid,
+                port,
+                state_dir = %dir.display(),
+                "reclaimed stopped zombie qioqiod holding daemon.lock"
+            );
+            reclaimed.push(pid);
+        }
+    }
+    reclaimed
+}
+
 /// Ensures a local unified `qioqiod` daemon is running: reuses an already-discoverable instance,
-/// or spawns `qioqiod serve --mode unified` detached with logs in `$QIOQIO_HOME/logs/qioqiod.log`.
+/// safely reclaims any zombie `phase=stopped` lock-holder, or spawns `qioqiod serve --mode unified`
+/// detached with logs in `$QIOQIO_HOME/logs/qioqiod.log`.
 #[must_use]
 pub fn start_local_qioqiod_blocking() -> DaemonRestartResult {
     if let Some(ep) = discover_local_gateway_endpoint() {
@@ -484,6 +688,8 @@ pub fn start_local_qioqiod_blocking() -> DaemonRestartResult {
             detail: format!("Connected to running qioqiod at {}", ep.base_url),
         };
     }
+
+    let reclaimed_pids = reclaim_stopped_zombie_qioqiod();
 
     let Some(bin) = find_qioqiod_bin() else {
         return DaemonRestartResult {
@@ -504,7 +710,8 @@ pub fn start_local_qioqiod_blocking() -> DaemonRestartResult {
         .ok();
 
     let mut cmd = std::process::Command::new(&bin);
-    cmd.args(["serve", "--mode", "unified"])
+    cmd.env("PATH", crate::state::live_turn::enriched_gui_path())
+        .args(["serve", "--mode", "unified"])
         .stdin(std::process::Stdio::null());
     if let Some(f) = log_file {
         if let Ok(f_err) = f.try_clone() {
@@ -519,28 +726,73 @@ pub fn start_local_qioqiod_blocking() -> DaemonRestartResult {
             .stderr(std::process::Stdio::null());
     }
 
+    let reclaimed_note = if reclaimed_pids.is_empty() {
+        String::new()
+    } else {
+        let pids_str = reclaimed_pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("; reclaimed stopped zombie pid {pids_str}")
+    };
+
     match cmd.spawn() {
-        Ok(child) => {
+        Ok(mut child) => {
             let pid = child.id();
-            for _ in 0..25 {
+            for _ in 0..35 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 if let Some(ep) = discover_local_gateway_endpoint() {
                     return DaemonRestartResult {
                         ok: true,
                         method: "spawned_unified".to_string(),
                         detail: format!(
-                            "Started qioqiod (pid {pid}) at {} (log: {})",
+                            "Started qioqiod (pid {pid}) at {}{reclaimed_note} (log: {})",
                             ep.base_url,
                             log_path.display()
                         ),
                     };
                 }
+                if let Ok(Some(status)) = child.try_wait() {
+                    // Another instance may have raced and bound the port right as this child exited.
+                    if let Some(ep) = discover_local_gateway_endpoint() {
+                        return DaemonRestartResult {
+                            ok: true,
+                            method: "already_running".to_string(),
+                            detail: format!("Connected to running qioqiod at {}", ep.base_url),
+                        };
+                    }
+                    let tail = std::fs::read_to_string(&log_path)
+                        .ok()
+                        .and_then(|s| {
+                            s.lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| l.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    return DaemonRestartResult {
+                        ok: false,
+                        method: "exited_early".to_string(),
+                        detail: if tail.is_empty() {
+                            format!(
+                                "qioqiod (pid {pid}) exited with {status} (log: {})",
+                                log_path.display()
+                            )
+                        } else {
+                            format!(
+                                "qioqiod (pid {pid}) exited with {status}: {tail} (log: {})",
+                                log_path.display()
+                            )
+                        },
+                    };
+                }
             }
             DaemonRestartResult {
-                ok: true,
-                method: "spawned_pending".to_string(),
+                ok: false,
+                method: "spawn_timeout".to_string(),
                 detail: format!(
-                    "Spawned qioqiod (pid {pid}); check {} if endpoint does not appear shortly.",
+                    "Spawned qioqiod (pid {pid}) but loopback Control API did not become reachable within 3.5s (log: {}).",
                     log_path.display()
                 ),
             }
@@ -993,5 +1245,58 @@ mod tests {
             .expect("fallback dir name skill");
         assert!(second.description.is_empty());
         assert_eq!(second.source_label, ".qioqio");
+    }
+
+    #[test]
+    fn detect_stopped_zombie_pid_enforces_strict_phase_pid_and_port_invariants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Use a high unused port so loopback TCP connect returns refused.
+        let dead_port = 59_876u16;
+        let fake_pid = 999_999u32;
+
+        // 1. Matching PID + phase=stopped + unreachable port -> detected
+        std::fs::write(
+            dir.path().join("daemon.lock"),
+            format!("pid {fake_pid}\nstart_time 1796572641.000\nexe /tmp/qioqiod\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("daemon-state.json"),
+            format!(r#"{{"pid":{fake_pid},"phase":"stopped","ports":{{"control":{dead_port}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_stopped_zombie_pid(dir.path()),
+            Some((fake_pid, dead_port))
+        );
+
+        // 2. Non-stopped phase (active/starting) -> strictly refused
+        std::fs::write(
+            dir.path().join("daemon-state.json"),
+            format!(r#"{{"pid":{fake_pid},"phase":"active","ports":{{"control":{dead_port}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(detect_stopped_zombie_pid(dir.path()), None);
+
+        // 3. Mismatched PID between daemon.lock and daemon-state.json -> strictly refused
+        std::fs::write(
+            dir.path().join("daemon-state.json"),
+            format!(
+                r#"{{"pid":{},"phase":"stopped","ports":{{"control":{dead_port}}}}}"#,
+                fake_pid + 1
+            ),
+        )
+        .unwrap();
+        assert_eq!(detect_stopped_zombie_pid(dir.path()), None);
+
+        // 4. Current process PID -> strictly refused
+        let self_pid = std::process::id();
+        std::fs::write(dir.path().join("daemon.lock"), format!("pid {self_pid}\n")).unwrap();
+        std::fs::write(
+            dir.path().join("daemon-state.json"),
+            format!(r#"{{"pid":{self_pid},"phase":"stopped","ports":{{"control":{dead_port}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(detect_stopped_zombie_pid(dir.path()), None);
     }
 }

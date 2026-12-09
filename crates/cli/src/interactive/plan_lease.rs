@@ -153,7 +153,15 @@ impl HarnessPlugin for PlanModePlugin {
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
-        if self.is_active() && is_plan_excluded_tool(&call.name) {
+        let blocks_schedule_write = call.name == "schedule"
+            && !matches!(
+                call.arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim),
+                Some("list")
+            );
+        if self.is_active() && (is_plan_excluded_tool(&call.name) || blocks_schedule_write) {
             let reason = format!(
                 "tool '{}' is blocked in Plan Mode (read-only) until /approve",
                 call.name

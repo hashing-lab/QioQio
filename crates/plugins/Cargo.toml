@@ -9,12 +9,14 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+qioqio-contract = { workspace = true }
 qioqio-core = { workspace = true }
 qioqio-llm = { workspace = true }
 qioqio-sandbox = { workspace = true }
 qioqio-tools = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+fs2 = { workspace = true }
 globset = { workspace = true }
 regex = { workspace = true }
 rusqlite = { workspace = true }
@@ -25,4 +27,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 yaml_serde = { workspace = true }

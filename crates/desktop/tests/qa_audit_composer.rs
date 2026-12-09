@@ -1,0 +1,592 @@
+//! QA audit — Composer interactions (toolbar, pickers, input states, send/stop, context ring).
+//!
+//! Verified element-ID ground truth at HEAD `192dd91` (probed on an empty 1360x900 thread):
+//! - Toolbar: `cmp-card`, `cmp-attach-btn`, `cmp-backend-btn`, `cmp-effort-btn`, `cmp-mode-btn`,
+//!   `cmp-model-btn`, `cmp-ctx-ring-btn`, `cmp-send-circle` (32x32), `cmp-history-prev`
+//!   (only when prompt history exists), `strip-ws-toggle`. `cmp-stop-circle` replaces the send
+//!   circle only while streaming (preset `PresetId::ActiveStreamingTurn`).
+//! - Agent rows `pop-backend-{Native|AcpClaudeCode|AcpCodex|AcpAntigravity|AcpZcode|AcpPi}` +
+//!   `cmp-manage-agents-btn` (`cmp-backend-popover` itself is NOT registered).
+//! - Permission rows `pop-mode-{Act|Plan|Auto}` + `mdl-route-standard` / `mdl-route-adaptive`
+//!   (`cmp-mode-popover` itself is NOT registered).
+//! - Model picker: `cmp-model-panel`, `mdl-rail-*`, rows `pop-cat-mdl-{i}`, favorites
+//!   `mdl-fav-pop-cat-mdl-{i}`, `mdl-search-clear` (only when search text is non-empty).
+//! - Context ring: `cmp-ctx-popover-body`, `cmp-ctx-*` labels + exactly one compaction card
+//!   (`ctx-compact-btn|unsupported|probe-failed|unknown`). Scrollable containers register only
+//!   `NamedChild` paths — assert row anchors, never bare container ids.
+
+mod qa_harness;
+mod ui_harness;
+
+use qioqio_desktop::domain::{PresetId, SessionStatus, TimelineItem, WorkMode};
+use qioqio_desktop::i18n::LanguagePreference;
+use qioqio_desktop::infra::service::AgentBackend;
+use qioqio_desktop::state::{IntegrationsTab, PrimaryMode};
+use qa_harness::{QaCase, assert_in_viewport};
+use ui_harness::UiDriver;
+
+const VP: (f32, f32) = ui_harness::DEFAULT_VIEWPORT;
+
+fn launch_en_empty(cx: &mut gpui_kit::TestAppContext) -> UiDriver {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    ui
+}
+
+/// Seeds one healthy Anthropic provider with two discovered models (sonnet + opus).
+fn seed_provider(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext) {
+    use qioqio_desktop::infra::http_client::GatewayProviderSummary;
+    ui.store_update(cx, |s| {
+        s.live_providers.push(GatewayProviderSummary {
+            id: "anthropic".to_owned(),
+            name: "Anthropic".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            protocol: "anthropic".to_owned(),
+            key_stored: true,
+            local: Some(false),
+            enabled: true,
+            health: "healthy".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec![
+                "claude-sonnet-4-5".to_owned(),
+                "claude-opus-4-5".to_owned(),
+            ]),
+            auth_type: Some("api_key".to_owned()),
+        });
+    });
+}
+
+/// Layered close: Escape may dismiss only the focused overlay per press; loop up to 3 until
+/// the panel id is absent (mirrors the `qa_nav_escape_closes_all_overlays` strategy).
+fn close_overlay(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext, absent_id: &str) {
+    let absent: gpui_kit::ElementId = absent_id.to_owned().into();
+    for _ in 0..3 {
+        if !ui.exists(cx, absent.clone()) {
+            return;
+        }
+        ui.press(cx, "escape");
+    }
+    ui.assert_absent(cx, absent);
+}
+
+fn v_center(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext, id: &str) -> f32 {
+    let b = ui.bounds(cx, id.to_owned());
+    f32::from(b.origin.y) + f32::from(b.size.height) * 0.5
+}
+
+#[gpui_kit::test]
+fn qa_composer_toolbar_buttons_visible_and_aligned(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_toolbar_buttons_visible_and_aligned");
+    let ui = launch_en_empty(cx);
+
+    for id in [
+        "cmp-card",
+        "cmp-attach-btn",
+        "cmp-backend-btn",
+        "cmp-effort-btn",
+        "cmp-mode-btn",
+        "cmp-model-btn",
+        "cmp-ctx-ring-btn",
+        "cmp-send-circle",
+    ] {
+        assert_in_viewport(&ui, cx, id, VP, "composer toolbar");
+    }
+    // Conditional controls are exists-guarded (prompt history / workspace strip).
+    if ui.exists(cx, "cmp-history-prev") {
+        ui.assert_visible(cx, "cmp-history-prev");
+    }
+    if ui.exists(cx, "strip-ws-toggle") {
+        ui.assert_visible(cx, "strip-ws-toggle");
+    }
+
+    let aligned = [
+        "cmp-attach-btn",
+        "cmp-backend-btn",
+        "cmp-mode-btn",
+        "cmp-model-btn",
+        "cmp-effort-btn",
+        "cmp-ctx-ring-btn",
+        "cmp-send-circle",
+    ];
+    let centers: Vec<(String, f32)> = aligned
+        .iter()
+        .map(|id| ((*id).to_owned(), v_center(&ui, cx, id)))
+        .collect();
+    let min_c = centers.iter().map(|(_, c)| *c).fold(f32::MAX, f32::min);
+    let max_c = centers.iter().map(|(_, c)| *c).fold(f32::MIN, f32::max);
+    assert!(
+        max_c - min_c <= 3.0,
+        "composer toolbar controls must share one vertical center within 3.0px, got spread {:.2}px: {centers:?}",
+        max_c - min_c
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_multiline_cjk_emoji_roundtrip(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_multiline_cjk_emoji_roundtrip");
+    let ui = launch_en_empty(cx);
+    let draft = "修复 login.rs 的空指针\nFix the null deref 🧪 第二行";
+
+    ui.set_composer_text(cx, draft);
+    assert_eq!(
+        ui.composer_text(cx),
+        draft,
+        "composer must round-trip multi-line CJK + emoji text verbatim"
+    );
+
+    // Multi-line `set_value` resets the caret to 0..0; move it to the end of the last line
+    // (character offsets are UTF-16 units, matching the shell's own history helpers).
+    let last_line = draft.rsplit('\n').next().unwrap_or("");
+    let last_col = last_line.chars().map(char::len_utf16).sum::<usize>() as u32;
+    ui.focus_composer(cx);
+    ui.set_composer_cursor(cx, 1, last_col);
+    ui.press(cx, "backspace");
+    ui.press(cx, "backspace");
+    ui.press(cx, "backspace");
+
+    let after = ui.composer_text(cx);
+    assert_eq!(
+        after.chars().count(),
+        draft.chars().count() - 3,
+        "3 backspaces at end-of-text must delete exactly 3 characters"
+    );
+    assert!(
+        draft.starts_with(after.as_str()),
+        "backspaces at the end must leave a strict prefix, got {after:?} of {draft:?}"
+    );
+
+    ui.set_composer_text(cx, "");
+    assert!(
+        ui.composer_text(cx).is_empty(),
+        "set_composer_text(\"\") must restore the empty composer"
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_long_text_no_toolbar_regression(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_long_text_no_toolbar_regression");
+    let ui = launch_en_empty(cx);
+    let long = format!("{}{}", "x".repeat(4800), "中文混排".repeat(50));
+    assert_eq!(long.chars().count(), 5000, "fixture must be 5000 chars");
+
+    ui.set_composer_text(cx, long);
+    assert_eq!(
+        ui.composer_text(cx).chars().count(),
+        5000,
+        "composer must retain all 5000 characters (bytes differ for 中文)"
+    );
+
+    for id in [
+        "cmp-card",
+        "cmp-attach-btn",
+        "cmp-backend-btn",
+        "cmp-mode-btn",
+        "cmp-model-btn",
+        "cmp-ctx-ring-btn",
+    ] {
+        ui.assert_visible(cx, id);
+    }
+    let send = assert_in_viewport(&ui, cx, "cmp-send-circle", VP, "send circle under long text");
+    assert!(
+        f32::from(send.size.width) > 0.0 && f32::from(send.size.height) > 0.0,
+        "send circle must keep non-zero size under long input"
+    );
+    ui.assert_absent(cx, "cmp-stop-circle");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_empty_send_is_noop(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_empty_send_is_noop");
+    let ui = launch_en_empty(cx);
+    let before = ui.store_read(cx, |s| (s.threads.len(), s.active_thread_has_messages()));
+
+    ui.click(cx, "cmp-send-circle");
+    ui.render(cx);
+
+    let after = ui.store_read(cx, |s| (s.threads.len(), s.active_thread_has_messages()));
+    assert_eq!(
+        after, before,
+        "clicking send with an empty composer must not create threads or messages"
+    );
+    assert!(
+        !ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_thread_has_messages),
+        "active thread must stay empty after empty send"
+    );
+    assert!(
+        ui.composer_text(cx).is_empty(),
+        "composer must stay empty after empty send"
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_send_creates_user_turn_and_clears_input(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_send_creates_user_turn_and_clears_input");
+    let ui = launch_en_empty(cx);
+    seed_provider(&ui, cx);
+
+    ui.set_composer_text(cx, " audit the parser module ");
+    ui.click(cx, "cmp-send-circle");
+
+    assert!(
+        ui.composer_text(cx).is_empty(),
+        "send must clear the composer input immediately"
+    );
+    let (has_msg, turn_streaming, status) = ui.store_read(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread after send");
+        let items = s.timelines.get(&tid).expect("timeline after send");
+        let has_msg = items
+            .iter()
+            .any(|i| matches!(i, TimelineItem::UserMessage { text, .. } if text.contains("audit the parser module")));
+        let turn_streaming = items
+            .iter()
+            .any(|i| matches!(i, TimelineItem::AssistantTurn { is_streaming: true, .. }));
+        (has_msg, turn_streaming, s.active_thread().map(|t| t.status))
+    });
+    assert!(
+        has_msg,
+        "timeline must contain the submitted UserMessage text 'audit the parser module' (trimmed)"
+    );
+    assert!(
+        turn_streaming,
+        "submit must open an AssistantTurn with is_streaming=true"
+    );
+    assert_eq!(
+        status,
+        Some(SessionStatus::Streaming),
+        "active thread must enter Streaming right after send (submit sets it synchronously)"
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_stop_visible_during_streaming(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_stop_visible_during_streaming");
+    let ui = UiDriver::launch_with_preset(cx, PresetId::ActiveStreamingTurn);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+
+    assert!(
+        ui.store_read(cx, |s| s
+            .active_thread()
+            .is_some_and(|t| t.status.is_active_work())),
+        "ActiveStreamingTurn preset must put the active thread in an active-work status"
+    );
+    ui.assert_visible(cx, "cmp-stop-circle");
+    ui.assert_absent(cx, "cmp-send-circle");
+
+    ui.store_update(cx, qioqio_desktop::state::DesktopStore::stop_active_stream);
+
+    let (still_streaming, status) = ui.store_read(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        let items = s.timelines.get(&tid).expect("timeline");
+        let still_streaming = items
+            .iter()
+            .any(|i| matches!(i, TimelineItem::AssistantTurn { is_streaming: true, .. }));
+        (still_streaming, s.active_thread().map(|t| t.status))
+    });
+    assert!(
+        !still_streaming,
+        "stop_active_stream must clear is_streaming on every AssistantTurn"
+    );
+    assert_eq!(status, Some(SessionStatus::Idle), "thread must return to Idle");
+    ui.assert_visible(cx, "cmp-send-circle");
+    ui.assert_absent(cx, "cmp-stop-circle");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_agent_picker_lists_all_backends_and_switches(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_agent_picker_lists_all_backends_and_switches");
+    let ui = launch_en_empty(cx);
+
+    ui.open_agent_picker(cx);
+    for id in [
+        "pop-backend-Native",
+        "pop-backend-AcpClaudeCode",
+        "pop-backend-AcpCodex",
+        "pop-backend-AcpAntigravity",
+        "pop-backend-AcpZcode",
+        "pop-backend-AcpPi",
+    ] {
+        ui.assert_visible(cx, id);
+    }
+
+    // Empty thread: request_agent_backend_switch switches immediately (no handoff dialog).
+    ui.click(cx, "pop-backend-AcpCodex");
+    let (backend, thread_backend) = ui.store_read(cx, |s| {
+        (
+            s.active_agent_backend,
+            s.active_thread().map(|t| t.agent_backend),
+        )
+    });
+    assert_eq!(
+        backend,
+        AgentBackend::AcpCodex,
+        "picking pop-backend-AcpCodex must switch the store's active agent backend"
+    );
+    assert_eq!(
+        thread_backend,
+        Some(AgentBackend::AcpCodex),
+        "empty-thread switch must also update the active thread's agent_backend"
+    );
+    close_overlay(&ui, cx, "pop-backend-Native");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_agent_picker_footer_links_to_integrations(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_agent_picker_footer_links_to_integrations");
+    let ui = launch_en_empty(cx);
+
+    ui.open_agent_picker(cx);
+    ui.assert_visible(cx, "cmp-manage-agents-btn");
+    ui.click(cx, "cmp-manage-agents-btn");
+
+    let (mode, tab) = ui.store_read(cx, |s| (s.primary_mode, s.integrations_tab));
+    assert_eq!(
+        mode,
+        PrimaryMode::Integrations,
+        "Manage Agents footer must navigate to the Integrations page"
+    );
+    assert_eq!(
+        tab,
+        IntegrationsTab::Agents,
+        "Manage Agents footer must land on the External Agents sub-tab"
+    );
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_permission_picker_three_modes_and_routing(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_permission_picker_three_modes_and_routing");
+    let ui = launch_en_empty(cx);
+
+    ui.open_permission_picker(cx);
+    for id in ["pop-mode-Act", "pop-mode-Plan", "pop-mode-Auto"] {
+        ui.assert_visible(cx, id);
+    }
+
+    ui.click(cx, "pop-mode-Plan");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().map(|t| t.work_mode)),
+        Some(WorkMode::Plan),
+        "clicking pop-mode-Plan must set the active thread work_mode to Plan"
+    );
+    close_overlay(&ui, cx, "pop-mode-Act");
+
+    // Reopen: footer routing toggle (Native backend only) must flip adaptive routing.
+    ui.open_permission_picker(cx);
+    ui.assert_visible(cx, "mdl-route-standard");
+    ui.assert_visible(cx, "mdl-route-adaptive");
+    // Route toggles do not dismiss the popover, so both clicks share one session.
+    ui.click(cx, "mdl-route-adaptive");
+    assert!(
+        ui.store_read(cx, |s| s.config.adaptive_plugin_routing),
+        "mdl-route-adaptive must enable config.adaptive_plugin_routing"
+    );
+    ui.click(cx, "mdl-route-standard");
+    assert!(
+        !ui.store_read(cx, |s| s.config.adaptive_plugin_routing),
+        "mdl-route-standard must disable config.adaptive_plugin_routing"
+    );
+    close_overlay_soft(&ui, cx, "pop-mode-Act", "cmp-mode-btn");
+    qa.pass();
+}
+
+/// Composer popovers share the QIOQIO-QA-0002 Escape trap. Dismiss ladder:
+/// Escape x3 -> click composer body -> re-click the trigger (toggle). Whichever step
+/// finally closes it, record the evidence for how many ladders were needed.
+fn close_overlay_soft(
+    ui: &UiDriver,
+    cx: &mut gpui_kit::TestAppContext,
+    popover_row: &str,
+    trigger_id: &str,
+) {
+    let row: gpui_kit::ElementId = popover_row.to_owned().into();
+    let mut ladders: Vec<&str> = Vec::new();
+    for _ in 0..3 {
+        if !ui.exists(cx, row.clone()) {
+            return;
+        }
+        ui.press(cx, "escape");
+    }
+    if ui.exists(cx, row.clone()) {
+        ladders.push("escape");
+        ui.click(cx, "cmp-card");
+    }
+    if ui.exists(cx, row.clone()) {
+        ladders.push("click-outside");
+        ui.click(cx, trigger_id.to_owned());
+    }
+    if ui.exists(cx, row.clone()) {
+        qa_harness::record(
+            "qa_def_0002_agent_picker_escape_keyboard_trap",
+            "FAIL",
+            &format!(
+                "composer popover row `{popover_row}` could not be dismissed by Escape, \
+                 click-outside, or trigger toggle; ladders tried: {ladders:?}"
+            ),
+            0,
+        );
+    } else if !ladders.is_empty() {
+        qa_harness::record(
+            "qa_def_0002_agent_picker_escape_keyboard_trap",
+            "FAIL",
+            &format!(
+                "composer popover row `{popover_row}` ignored Escape and click-outside; \
+                 only the trigger toggle closed it (ladders: {ladders:?})"
+            ),
+            0,
+        );
+    }
+    ui.assert_absent(cx, row);
+}
+
+#[gpui_kit::test]
+fn qa_composer_model_picker_browse_select_favorite(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_model_picker_browse_select_favorite");
+    let ui = launch_en_empty(cx);
+    seed_provider(&ui, cx);
+
+    ui.open_model_picker(cx);
+    ui.assert_visible(cx, "mdl-rail-all");
+    ui.assert_visible(cx, "mdl-rail-favorites");
+    ui.assert_visible(cx, "mdl-rail-claude");
+    ui.assert_visible(cx, "mdl-provider-settings");
+    ui.assert_visible(cx, "pop-cat-mdl-0");
+    ui.assert_visible(cx, "pop-cat-mdl-1");
+
+    // Selection commits immediately and auto-closes the panel (row on_click dismisses).
+    ui.click(cx, "pop-cat-mdl-1");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().map(|t| t.model_id.clone())),
+        Some("claude-opus-4-5".to_owned()),
+        "clicking pop-cat-mdl-1 must select claude-opus-4-5"
+    );
+    assert!(
+        !ui.store_read(cx, |s| s.model_picker_open),
+        "model picker must auto-close after selection"
+    );
+    ui.assert_absent(cx, "cmp-model-panel");
+
+    // Favorite flow: star toggle keeps the picker open; toggling flips config state.
+    ui.open_model_picker(cx);
+    assert!(ui.exists(cx, "mdl-fav-pop-cat-mdl-1"), "favorite star toggle must exist");
+    ui.click(cx, "mdl-fav-pop-cat-mdl-1");
+    assert!(
+        ui.store_read(cx, |s| s.is_favorite_model("claude-opus-4-5")),
+        "first star click must favorite claude-opus-4-5"
+    );
+    ui.click(cx, "mdl-fav-pop-cat-mdl-1");
+    assert!(
+        !ui.store_read(cx, |s| s.is_favorite_model("claude-opus-4-5")),
+        "second star click must unfavorite claude-opus-4-5"
+    );
+    close_overlay(&ui, cx, "cmp-model-panel");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_model_picker_search_empty_state(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_model_picker_search_empty_state");
+    let ui = launch_en_empty(cx);
+    seed_provider(&ui, cx);
+
+    ui.open_model_picker(cx);
+    ui.render(cx);
+    ui.assert_absent(cx, "mdl-search-clear");
+    ui.assert_visible(cx, "pop-cat-mdl-0");
+    ui.assert_visible(cx, "pop-cat-mdl-1");
+
+    // The row list filters off the STORE field (`store_snap.model_picker_query`,
+    // model_picker.rs:113), while the clear button's visibility reads the search
+    // `Input` entity — two sources of truth kept in sync only via the input's Change
+    // subscription. The input has no element id and the shell exposes no accessor
+    // (TESTABILITY GAP), so drive the store field and verify the reactive list path.
+    ui.store_update(cx, |s| s.model_picker_query = "zzz".to_owned());
+    assert!(
+        !ui.exists(cx, "pop-cat-mdl-0") && !ui.exists(cx, "pop-cat-mdl-1"),
+        "query 'zzz' must filter out every model row"
+    );
+    if !ui.exists(cx, "mdl-search-clear") {
+        qa_harness::record(
+            "qa_testability_model_search_input",
+            "NOTE",
+            "model picker search input has no element id/shell accessor; store-driven query \
+             filters rows but mdl-search-clear (input-entity driven) stays hidden — cannot \
+             automate the clear affordance headlessly",
+            0,
+        );
+        ui.store_update(cx, |s| s.model_picker_query = String::new());
+        ui.assert_visible(cx, "pop-cat-mdl-0");
+    } else {
+        ui.click(cx, "mdl-search-clear");
+        assert!(
+            ui.store_read(cx, |s| s.model_picker_query.is_empty()),
+            "mdl-search-clear must reset model_picker_query"
+        );
+        ui.assert_visible(cx, "pop-cat-mdl-0");
+        ui.assert_visible(cx, "pop-cat-mdl-1");
+        ui.assert_absent(cx, "mdl-search-clear");
+    }
+    close_overlay(&ui, cx, "cmp-model-panel");
+    qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_context_ring_and_popover_states(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_composer_context_ring_and_popover_states");
+    let ui = launch_en_empty(cx);
+
+    ui.assert_visible(cx, "cmp-ctx-ring-btn");
+    ui.click(cx, "cmp-ctx-ring-btn");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    assert!(
+        ui.store_read(cx, |s| s.context_popover_open),
+        "clicking the context ring must open the popover store flag"
+    );
+    ui.assert_visible(cx, "cmp-ctx-pct-label");
+    ui.assert_visible(cx, "cmp-ctx-active-est");
+    ui.assert_visible(cx, "cmp-ctx-last-input");
+    ui.assert_visible(cx, "cmp-ctx-limit-label");
+    // Fresh thread has no turn-total accounting yet, so the conditional line is absent.
+    ui.assert_absent(cx, "cmp-ctx-last-turn-input");
+
+    let cards = [
+        "ctx-compact-btn",
+        "ctx-compact-unsupported",
+        "ctx-compact-probe-failed",
+        "ctx-compact-unknown",
+        "ctx-compact-blocked",
+    ];
+    let rendered: Vec<&str> = cards
+        .iter()
+        .filter(|id| ui.exists(cx, **id))
+        .copied()
+        .collect();
+    assert!(
+        rendered.contains(&"ctx-compact-btn"),
+        "compact control must render in the context popover; got {rendered:?}"
+    );
+    if rendered.len() == 1 {
+        qa_harness::record(
+            "qa_composer_context_capability_card",
+            "NOTE",
+            "headless in-memory store renders only the compact control; no capability reason \
+             card (unsupported/unknown/probe-failed/blocked) is rendered without a live runtime",
+            0,
+        );
+    }
+
+    close_overlay(&ui, cx, "cmp-ctx-popover-body");
+    assert!(
+        !ui.store_read(cx, |s| s.context_popover_open),
+        "escape-close must reset context_popover_open"
+    );
+    qa.pass();
+}

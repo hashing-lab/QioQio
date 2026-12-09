@@ -334,7 +334,7 @@ impl T3Palette {
             bg_row_active: rgb(0x263748).into(),
             bg_code: code_theme.bg,
             bg_code_inline: rgb(0x272D37).into(),
-            bg_terminal: rgb(0x111419).into(),
+            bg_terminal: rgb(0x12151A).into(),
             border: rgb(0x3D424B).into(),
             border_subtle: rgb(0x2B3037).into(),
             border_focus: rgb(0x78B4E5).into(),
@@ -389,7 +389,7 @@ impl T3Palette {
             bg_row_active: rgb(0xE3EDF5).into(),
             bg_code: code_theme.bg,
             bg_code_inline: rgb(0xF0EBE4).into(),
-            bg_terminal: rgb(0x15181D).into(),
+            bg_terminal: rgb(0xF6F2EB).into(),
             border: rgb(0xDCD3C9).into(),
             border_subtle: rgb(0xE9E2D9).into(),
             border_focus: rgb(0x326DA0).into(),
@@ -443,7 +443,7 @@ impl T3Palette {
             bg_row_active: rgb(0xE7E8EA).into(),
             bg_code: code_theme.bg,
             bg_code_inline: rgb(0xF3F4F5).into(),
-            bg_terminal: rgb(0x101112).into(),
+            bg_terminal: rgb(0xF8F9FA).into(),
             border: rgb(0xDADCE0).into(),
             border_subtle: rgb(0xEAEAEA).into(),
             border_focus: rgb(0x26282C).into(),
@@ -497,7 +497,7 @@ impl T3Palette {
             bg_row_active: rgb(0x26272A).into(),
             bg_code: code_theme.bg,
             bg_code_inline: rgb(0x1D1E22).into(),
-            bg_terminal: rgb(0x101112).into(),
+            bg_terminal: rgb(0x0E0F11).into(),
             border: rgb(0x353638).into(),
             border_subtle: rgb(0x242527).into(),
             border_focus: rgb(0xE4E5E8).into(),
@@ -565,21 +565,103 @@ impl T3Palette {
         self.code_theme.color(scope)
     }
 
-    pub fn terminal_fg(&self, color: TerminalColor) -> Hsla {
+    fn terminal_color_raw(&self, color: TerminalColor) -> Hsla {
         match color {
-            TerminalColor::DefaultFg => rgb(0xe4e4ec).into(),
+            TerminalColor::DefaultFg => self.text_primary,
             TerminalColor::DefaultBg => self.bg_terminal,
             TerminalColor::Rgb(r, g, b) => {
                 let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
                 rgb(hex).into()
             }
-            TerminalColor::Ansi(idx) => ansi_index_color(idx),
+            TerminalColor::Ansi(idx) => rgb(ansi_index_rgb_for_theme(idx, self.is_dark)).into(),
         }
+    }
+
+    pub fn terminal_fg(&self, color: TerminalColor) -> Hsla {
+        self.terminal_color_raw(color)
+    }
+
+    /// Resolves `(fg, optional_bg)` for a terminal cell span, preserving Powerline pill
+    /// backgrounds & separator triangles while ensuring un-backgrounded text remains crisp on Light/Cream.
+    #[must_use]
+    pub fn terminal_cell_colors(
+        &self,
+        fg: TerminalColor,
+        bg: TerminalColor,
+        is_powerline: bool,
+    ) -> (Hsla, Option<Hsla>) {
+        let bg_opt = (bg != TerminalColor::DefaultBg).then(|| self.terminal_color_raw(bg));
+        if let Some(bg_hsla) = bg_opt {
+            let fg_hsla = if fg == TerminalColor::DefaultFg {
+                if bg_hsla.l < 0.55 {
+                    rgb(0xF8FAFC).into()
+                } else {
+                    self.text_primary
+                }
+            } else {
+                self.terminal_color_raw(fg)
+            };
+            return (fg_hsla, Some(bg_hsla));
+        }
+
+        if !self.is_dark && !is_powerline {
+            let fg_hsla = match fg {
+                TerminalColor::DefaultFg | TerminalColor::Ansi(15) => self.text_primary,
+                TerminalColor::Ansi(7) => rgb(0x374151).into(),
+                TerminalColor::Ansi(idx @ 248..=255) => {
+                    let inv = 232 + (255 - idx);
+                    rgb(ansi_index_rgb(inv)).into()
+                }
+                TerminalColor::Ansi(idx @ 16..=231) => {
+                    let mut c: Hsla = rgb(ansi_index_rgb(idx)).into();
+                    if c.l > 0.72 {
+                        c.l = 0.42;
+                    }
+                    c
+                }
+                TerminalColor::Rgb(r, g, b) => {
+                    let mut c = self.terminal_color_raw(TerminalColor::Rgb(r, g, b));
+                    if c.l > 0.72 {
+                        c.l = 0.42;
+                    }
+                    c
+                }
+                other => self.terminal_color_raw(other),
+            };
+            return (fg_hsla, None);
+        }
+
+        (self.terminal_color_raw(fg), None)
     }
 }
 
-fn ansi_index_color(idx: u8) -> Hsla {
-    let hex = match idx {
+fn ansi_index_rgb_for_theme(idx: u8, is_dark: bool) -> u32 {
+    if is_dark || idx >= 16 {
+        return ansi_index_rgb(idx);
+    }
+    match idx {
+        0 => 0x24292e,
+        1 => 0xdc2626,
+        2 => 0x16a34a,
+        3 => 0xca8a04,
+        4 => 0x2563eb,
+        5 => 0x9333ea,
+        6 => 0x0891b2,
+        7 => 0xe5e7eb,
+        8 => 0x6b7280,
+        9 => 0xef4444,
+        10 => 0x22c55e,
+        11 => 0xeab308,
+        12 => 0x3b82f6,
+        13 => 0xa855f7,
+        14 => 0x06b6d4,
+        15 => 0xf3f4f6,
+        _ => ansi_index_rgb(idx),
+    }
+}
+
+fn ansi_index_rgb(idx: u8) -> u32 {
+    match idx {
         0 => 0x18181b,
         1 => 0xf87171,
         2 => 0x4ade80,
@@ -596,9 +678,24 @@ fn ansi_index_color(idx: u8) -> Hsla {
         13 => 0xd8b4fe,
         14 => 0x67e8f9,
         15 => 0xffffff,
-        _ => 0xd4d4d8,
-    };
-    rgb(hex).into()
+        16..=231 => {
+            const LEVELS: [u32; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
+            let n = (idx - 16) as usize;
+            let r = LEVELS[n / 36];
+            let g = LEVELS[(n / 6) % 6];
+            let b = LEVELS[n % 6];
+            (r << 16) | (g << 8) | b
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) as u32 * 10;
+            (v << 16) | (v << 8) | v
+        }
+    }
+}
+
+#[cfg(test)]
+fn ansi_index_color(idx: u8) -> Hsla {
+    rgb(ansi_index_rgb(idx)).into()
 }
 
 /// Updates `gpui-kit`'s global `Theme` font sizes to match the configured UI font size.
@@ -871,6 +968,61 @@ mod tests {
             assert_eq!(p.session_dot_color(SessionStatus::Error), Some(p.danger));
             assert_eq!(p.session_dot_color(SessionStatus::Idle), None);
             assert_eq!(p.session_dot_color(SessionStatus::Completed), None);
+        }
+    }
+
+    #[test]
+    fn xterm_256_color_palette_maps_cube_and_grayscale_distinctly() {
+        assert_eq!(ansi_index_rgb(0), 0x18181b);
+        assert_eq!(ansi_index_rgb(15), 0xffffff);
+        assert_eq!(ansi_index_rgb(16), 0x000000);
+        assert_eq!(ansi_index_rgb(21), 0x0000ff);
+        assert_eq!(ansi_index_rgb(31), 0x0087af);
+        assert_eq!(ansi_index_rgb(196), 0xff0000);
+        assert_eq!(ansi_index_rgb(231), 0xffffff);
+        assert_eq!(ansi_index_rgb(232), 0x080808);
+        assert_eq!(ansi_index_rgb(238), 0x444444);
+        assert_eq!(ansi_index_rgb(254), 0xe4e4e4);
+        assert_eq!(ansi_index_rgb(255), 0xeeeeee);
+        assert_ne!(ansi_index_color(31), ansi_index_color(254));
+    }
+
+    #[test]
+    fn terminal_theme_colors_adapt_to_light_cream_and_dark_palettes() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::QioQioCream] {
+            let p = T3Palette::for_resolved(theme);
+            assert!(p.bg_terminal.l > 0.90, "{theme:?} terminal bg must be light");
+            let (default_fg, bg) =
+                p.terminal_cell_colors(TerminalColor::DefaultFg, TerminalColor::DefaultBg, false);
+            assert!(bg.is_none());
+            assert!(default_fg.l < 0.25, "{theme:?} default fg must be dark");
+
+            let (bright_on_default, _) =
+                p.terminal_cell_colors(TerminalColor::Ansi(15), TerminalColor::DefaultBg, false);
+            assert!(bright_on_default.l < 0.35);
+
+            let (gray_on_default, _) =
+                p.terminal_cell_colors(TerminalColor::Ansi(254), TerminalColor::DefaultBg, false);
+            assert!(gray_on_default.l < 0.35);
+
+            // Colored Powerlevel10k pill keeps explicit colored bg and high-contrast light fg
+            let (pill_fg, pill_bg) =
+                p.terminal_cell_colors(TerminalColor::Ansi(254), TerminalColor::Ansi(31), false);
+            assert!(pill_bg.is_some());
+            assert!(pill_fg.l > 0.80);
+
+            // Powerline separator glyph preserves exact color without darkening
+            let (sep_fg, _) =
+                p.terminal_cell_colors(TerminalColor::Ansi(3), TerminalColor::DefaultBg, true);
+            assert_eq!(sep_fg, p.terminal_fg(TerminalColor::Ansi(3)));
+        }
+
+        for theme in [ResolvedTheme::Night, ResolvedTheme::QioQioMidnight] {
+            let p = T3Palette::for_resolved(theme);
+            assert!(p.bg_terminal.l < 0.15, "{theme:?} terminal bg must be dark");
+            let (default_fg, _) =
+                p.terminal_cell_colors(TerminalColor::DefaultFg, TerminalColor::DefaultBg, false);
+            assert!(default_fg.l > 0.85, "{theme:?} default fg must be light");
         }
     }
 }

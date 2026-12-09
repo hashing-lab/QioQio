@@ -65,6 +65,7 @@ pub fn render_resources_view(
                 .child(
                     v_flex()
                         .w_full()
+                        .min_w_0()
                         .max_w(px(940.0))
                         .mx_auto()
                         .pb_16()
@@ -117,7 +118,11 @@ pub fn render_resources_view(
                                                     .child(
                                                         div()
                                                             .w(px(280.0))
-                                                            .child(Input::new(&dry_in).small()),
+                                                            .child(with_input_edit_context_menu(
+                                                                Input::new(&dry_in).small(),
+                                                                &dry_in,
+                                                                app_state,
+                                                            )),
                                                     )
                                                     .child(
                                                         action_button(
@@ -279,86 +284,84 @@ pub fn render_resources_view(
                                                             });
                                                         }),
                                                     )
-                                                    .context_menu(move |menu, _, _| {
+                                                    .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                                                        cx.stop_propagation();
                                                         let st_t = st_ctx.clone();
                                                         let st_c = st_ctx.clone();
                                                         let st_d = st_ctx.clone();
                                                         let id_t = rid_ctx.clone();
                                                         let id_c = rid_ctx.clone();
                                                         let id_d = rid_ctx.clone();
-                                                        let mut m = menu
-                                                            .item(
-                                                                PopupMenuItem::new(if enabled {
-                                                                    tr(
-                                                                        locale,
-                                                                        "Disable rule",
-                                                                        "停用规则",
-                                                                    )
-                                                                } else {
-                                                                    tr(
-                                                                        locale,
-                                                                        "Enable rule",
-                                                                        "启用规则",
-                                                                    )
-                                                                })
-                                                                .disabled(is_default)
-                                                                .on_click(move |_, _, cx| {
-                                                                    let id = id_t.clone();
-                                                                    st_t.update(cx, |s, cx| {
-                                                                        s.toggle_gateway_rule(
-                                                                            id, !enabled, cx,
+                                                        let menu = ContextMenuBuilder::new(format!(
+                                                            "gw-rule-{id_t}"
+                                                        ))
+                                                        .item_full(
+                                                            "rule-toggle",
+                                                            if enabled {
+                                                                tr(locale, "Disable", "停用")
+                                                            } else {
+                                                                tr(locale, "Enable", "启用")
+                                                            },
+                                                            Some(LucideIcon::Check),
+                                                            None,
+                                                            ContextMenuTone::Default,
+                                                            is_default,
+                                                            false,
+                                                            move |_, cx| {
+                                                                let id = id_t.clone();
+                                                                st_t.update(cx, |s, cx| {
+                                                                    s.toggle_gateway_rule(
+                                                                        id, !enabled, cx,
+                                                                    );
+                                                                });
+                                                            },
+                                                        )
+                                                        .item(
+                                                            "rule-copy-id",
+                                                            tr(locale, "Copy ID", "复制 ID"),
+                                                            Some(LucideIcon::Copy),
+                                                            move |_, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        id_c.clone(),
+                                                                    ),
+                                                                );
+                                                                st_c.update(cx, |s, cx| {
+                                                                    s.store.push_toast(
+                                                                        ToastLevel::Info,
+                                                                        tr(
+                                                                            locale,
+                                                                            "Copied rule ID",
+                                                                            "已复制规则 ID",
+                                                                        ),
+                                                                        None,
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            },
+                                                        )
+                                                        .when(!is_default, |m| {
+                                                            m.separator().danger_item(
+                                                                "rule-delete",
+                                                                tr(locale, "Delete", "删除"),
+                                                                Some(LucideIcon::Trash),
+                                                                move |_, cx| {
+                                                                    let id = id_d.clone();
+                                                                    st_d.update(cx, |s, cx| {
+                                                                        s.delete_gateway_rule(
+                                                                            id, cx,
                                                                         );
                                                                     });
-                                                                }),
+                                                                },
                                                             )
-                                                            .item(
-                                                                PopupMenuItem::new(tr(
-                                                                    locale,
-                                                                    "Copy rule ID",
-                                                                    "复制规则 ID",
-                                                                ))
-                                                                    .icon(Icon::new(LucideIcon::Copy))
-                                                                    .on_click(move |_, _, cx| {
-                                                                        cx.write_to_clipboard(
-                                                                            ClipboardItem::new_string(
-                                                                                id_c.clone(),
-                                                                            ),
-                                                                        );
-                                                                        st_c.update(cx, |s, cx| {
-                                                                            s.store.push_toast(
-                                                                                ToastLevel::Info,
-                                                                                tr(
-                                                                                    locale,
-                                                                                    "Copied rule ID",
-                                                                                    "已复制规则 ID",
-                                                                                ),
-                                                                                None,
-                                                                            );
-                                                                            cx.notify();
-                                                                        });
-                                                                    }),
-                                                            );
-                                                        if !is_default {
-                                                            m = m.separator().item(
-                                                                PopupMenuItem::new(tr(
-                                                                    locale,
-                                                                    "Delete rule",
-                                                                    "删除规则",
-                                                                ))
-                                                                    .icon(Icon::new(
-                                                                        LucideIcon::Trash,
-                                                                    ))
-                                                                    .on_click(move |_, _, cx| {
-                                                                        let id = id_d.clone();
-                                                                        st_d.update(cx, |s, cx| {
-                                                                            s.delete_gateway_rule(
-                                                                                id, cx,
-                                                                            );
-                                                                        });
-                                                                    }),
-                                                            );
-                                                        }
-                                                        m
+                                                        });
+                                                        open_context_menu(
+                                                            &st_ctx,
+                                                            ev.position,
+                                                            menu,
+                                                            window,
+                                                            cx,
+                                                        );
                                                     })
                                             })),
                                     )

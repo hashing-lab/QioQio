@@ -21,6 +21,7 @@ pub(super) fn render_providers_tab(
     let name_in = inputs.provider_name.clone();
     let url_in = inputs.provider_url.clone();
     let add_key_in = inputs.add_provider_key.clone();
+    let test_model_in = inputs.provider_test_model.clone();
     let prov_search_in = inputs.provider_search.clone();
     let prov_search_query = store.provider_search_query.trim().to_ascii_lowercase();
 
@@ -35,6 +36,7 @@ pub(super) fn render_providers_tab(
     let tpl_name_in = name_in.clone();
     let tpl_url_in = url_in.clone();
     let tpl_key_in = add_key_in.clone();
+    let tpl_model_in = test_model_in.clone();
     let existing_ready_ids: std::collections::HashSet<String> =
         live_providers
             .iter()
@@ -152,6 +154,9 @@ pub(super) fn render_providers_tab(
                                     tpl_key_in.update(cx, |i, cx| {
                                         i.set_value("", window, cx);
                                     });
+                                    tpl_model_in.update(cx, |i, cx| {
+                                        i.set_value(tpl.default_test_model, window, cx);
+                                    });
                                     st_toggle_add.update(cx, |s, cx| {
                                         s.store.add_provider_open = true;
                                         s.store.editing_provider_id = None;
@@ -181,24 +186,37 @@ pub(super) fn render_providers_tab(
                     .items_center()
                     .justify_between()
                     .rounded_xl()
-                    .bg(palette.bg_surface)
+                    .bg(palette.accent_soft.opacity(0.45))
                     .border_1()
-                    .border_color(palette.border_subtle)
+                    .border_color(palette.accent.opacity(0.28))
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_2p5()
                             .items_center()
                             .min_w_0()
                             .flex_1()
                             .child(
-                                Icon::new(LucideIcon::Sparkles)
-                                    .size(palette.icon(14.0))
-                                    .text_color(palette.accent),
+                                div()
+                                    .size(px(26.0))
+                                    .flex_shrink_0()
+                                    .rounded_lg()
+                                    .bg(palette.bg_surface)
+                                    .border_1()
+                                    .border_color(palette.accent.opacity(0.25))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(LucideIcon::Sparkles)
+                                            .size(palette.icon(13.5))
+                                            .text_color(palette.accent),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_size(palette.fonts.xs)
-                                    .text_color(palette.text_secondary)
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
                                     .truncate()
                                     .child(format!(
                                         "{} ({unimported_count})",
@@ -225,34 +243,55 @@ pub(super) fn render_providers_tab(
             )
         })
         .children(live_err.map(|err| {
-            div()
-                .text_size(palette.fonts.xs)
-                .text_color(palette.danger)
-                .child(err)
+            h_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .rounded_xl()
+                .bg(palette.danger_soft)
+                .border_1()
+                .border_color(palette.danger.opacity(0.3))
+                .child(
+                    Icon::new(LucideIcon::CircleAlert)
+                        .size(palette.icon(13.5))
+                        .text_color(palette.danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.danger)
+                        .child(err),
+                )
         }))
-        // Flat bottom-bordered Search Bar + Filtered Provider List
+        // Recessed Rounded Search Bar + Framed Provider Surface Card
         .child(
             h_flex()
                 .w_full()
+                .h(px(36.0))
                 .items_center()
-                .gap_2p5()
-                .py_2()
-                .border_b_1()
+                .gap_2()
+                .px_3()
+                .rounded_xl()
+                .bg(palette.bg_sidebar)
+                .border_1()
                 .border_color(palette.border_subtle)
                 .child(
                     Icon::new(LucideIcon::Search)
-                        .size(palette.icon(14.5))
+                        .size(palette.icon(14.0))
                         .text_color(palette.text_muted),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            Input::new(&prov_search_in)
-                                .small()
-                                .appearance(false),
-                        ),
+                        .child(with_input_edit_context_menu(
+                            Input::new(&prov_search_in).small().appearance(false),
+                            &prov_search_in,
+                            app_state,
+                        )),
                 ),
         )
         .child({
@@ -265,18 +304,27 @@ pub(super) fn render_providers_tab(
                         || p.protocol.to_ascii_lowercase().contains(&prov_search_query)
                 })
                 .collect();
+            let total_rows = filtered_providers.len();
 
             v_flex()
+                .w_full()
+                .rounded_xl()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .overflow_hidden()
                 .when(filtered_providers.is_empty(), |this| {
                     this.child(
                         div()
-                            .py_6()
+                            .py_8()
+                            .text_center()
                             .text_size(palette.fonts.sm)
                             .text_color(palette.text_muted)
                             .child(t(locale, UiText::ProvidersEmptyHint)),
                     )
                 })
-                .children(filtered_providers.into_iter().map(|prov| {
+                .children(filtered_providers.into_iter().enumerate().map(|(row_idx, prov)| {
+                    let is_last = row_idx + 1 == total_rows;
                     let pid = prov.id.clone();
                     let pid_test = prov.id.clone();
                     let prov_for_edit = prov.clone();
@@ -290,16 +338,20 @@ pub(super) fn render_providers_tab(
                     let edit_name_in = name_in.clone();
                     let edit_url_in = url_in.clone();
                     let edit_key_in = add_key_in.clone();
-                    let (dot_color, status_text) = if !prov.enabled {
+                    let edit_model_in = test_model_in.clone();
+                    let (dot_color, pill_bg, pill_fg, status_text) = if !prov.enabled {
                         (
+                            palette.text_muted,
+                            palette.bg_sidebar,
                             palette.text_muted,
                             tr(locale, "Disabled", "已停用").to_owned(),
                         )
                     } else if prov.health.eq_ignore_ascii_case("down") {
                         (
                             palette.danger,
-                            tr(locale, "Unreachable", "不可达")
-                                .to_owned(),
+                            palette.danger_soft,
+                            palette.danger,
+                            tr(locale, "Unreachable", "不可达").to_owned(),
                         )
                     } else if prov.key_stored {
                         let latency = prov
@@ -308,42 +360,38 @@ pub(super) fn render_providers_tab(
                             .unwrap_or_default();
                         (
                             palette.success,
+                            palette.success_soft,
+                            palette.success,
                             match locale {
-                                Locale::ZhCn => {
-                                    format!("密钥链就绪{latency}")
-                                }
-                                Locale::EnUs => {
-                                    format!("Keychain ready{latency}")
-                                }
+                                Locale::ZhCn => format!("密钥链就绪{latency}"),
+                                Locale::EnUs => format!("Keychain ready{latency}"),
                             },
                         )
                     } else if prov.is_local() {
                         (
                             palette.success,
-                            tr(
-                                locale,
-                                "Local · No key needed",
-                                "本地服务 · 无需密钥",
-                            )
-                            .to_owned(),
+                            palette.success_soft,
+                            palette.success,
+                            tr(locale, "Local · Ready", "本地服务 · 就绪").to_owned(),
                         )
                     } else {
                         (
                             palette.warning,
-                            tr(locale, "API key needed", "需要 API 密钥")
-                                .to_owned(),
+                            palette.warning_soft,
+                            palette.warning,
+                            tr(locale, "API key needed", "需要 API 密钥").to_owned(),
                         )
                     };
 
                     h_flex()
                         .id(ElementId::Name(format!("res-prov-row-{}", prov.id).into()))
                         .cursor_pointer()
-                        .px_2p5()
+                        .pl_2p5()
+                        .pr_3()
                         .py_3()
                         .gap_3()
                         .items_center()
                         .justify_between()
-                        .rounded_md()
                         .bg(if is_selected {
                             palette.bg_row_active
                         } else {
@@ -353,11 +401,12 @@ pub(super) fn render_providers_tab(
                             if is_selected {
                                 s
                             } else {
-                                s.bg(palette.bg_row_hover)
+                                s.bg(palette.bg_row_hover.opacity(0.72))
                             }
                         })
-                        .border_b_1()
-                        .border_color(palette.border_subtle)
+                        .when(!is_last, |row| {
+                            row.border_b_1().border_color(palette.border_subtle)
+                        })
                         .on_click(move |_, _, cx| {
                             let id = pid.clone();
                             st_sel.update(cx, |s, cx| {
@@ -368,10 +417,22 @@ pub(super) fn render_providers_tab(
                         })
                         .child(
                             h_flex()
-                                .gap_3()
+                                .gap_2p5()
                                 .items_center()
                                 .flex_1()
                                 .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(3.0))
+                                        .h(px(22.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if is_selected {
+                                            palette.accent
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        }),
+                                )
                                 .child(provider_monogram_badge(prov, palette))
                                 .child(
                                     v_flex()
@@ -380,7 +441,11 @@ pub(super) fn render_providers_tab(
                                         .child(
                                             div()
                                                 .text_size(palette.fs(13.5))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .font_weight(if is_selected {
+                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                })
                                                 .text_color(palette.text_primary)
                                                 .truncate()
                                                 .child(prov.display_name().to_owned()),
@@ -404,103 +469,133 @@ pub(super) fn render_providers_tab(
                                 .items_center()
                                 .flex_shrink_0()
                                 .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py(px(2.5))
                                         .rounded_full()
-                                        .bg(dot_color),
+                                        .bg(pill_bg)
+                                        .child(
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.micro)
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(pill_fg)
+                                                .child(status_text),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_secondary)
-                                        .child(status_text),
+                                        .w(px(1.0))
+                                        .h(px(14.0))
+                                        .bg(palette.border_subtle),
                                 )
                                 .child(
-                                    action_button(
-                                        ElementId::Name(
-                                            format!("res-prov-test-{}", prov.id).into(),
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .child(
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!("res-prov-test-{}", prov.id).into(),
+                                                ),
+                                                t(locale, UiText::ProvidersTest),
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                let id = pid_test.clone();
+                                                st_test_row.update(cx, |s, cx| {
+                                                    s.test_gateway_provider(id, false, cx);
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!("res-prov-edit-{}", prov.id).into(),
+                                                ),
+                                                t(locale, UiText::ProvidersEdit),
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                let p = prov_for_edit.clone();
+                                                edit_name_in.update(cx, |i, cx| {
+                                                    i.set_value(p.display_name(), window, cx);
+                                                });
+                                                edit_url_in.update(cx, |i, cx| {
+                                                    i.set_value(&p.base_url, window, cx);
+                                                });
+                                                edit_key_in.update(cx, |i, cx| {
+                                                    i.set_value("", window, cx);
+                                                });
+                                                let initial_model = p
+                                                    .discovered_models
+                                                    .as_ref()
+                                                    .and_then(|ms| {
+                                                        ms.iter()
+                                                            .find(|m| !m.trim().is_empty())
+                                                            .cloned()
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        crate::ui::provider_modal::default_test_model_for_provider(
+                                                            &p.id,
+                                                            &p.protocol,
+                                                            &p.base_url,
+                                                        )
+                                                        .to_owned()
+                                                    });
+                                                edit_model_in.update(cx, |i, cx| {
+                                                    i.set_value(initial_model, window, cx);
+                                                });
+                                                st_edit_row.update(cx, |s, cx| {
+                                                    s.store.editing_provider_id =
+                                                        Some(p.id.clone());
+                                                    s.store.provider_modal_tab = if p.is_local() {
+                                                        ProviderModalTab::LocalServer
+                                                    } else {
+                                                        ProviderModalTab::ApiKey
+                                                    };
+                                                    s.store.add_provider_protocol =
+                                                        p.protocol.clone();
+                                                    s.store.add_provider_error = None;
+                                                    s.store.provider_modal_test_result = None;
+                                                    s.store.add_provider_open = true;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                ElementId::Name(
+                                                    format!("res-prov-del-{}", prov.id).into(),
+                                                ),
+                                                LucideIcon::Trash,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .tooltip(t(locale, UiText::ProvidersDelete))
+                                            .on_click(move |_, _, cx| {
+                                                let id = pid_del.clone();
+                                                let name = pname_del.clone();
+                                                st_del_row.update(cx, |s, cx| {
+                                                    s.store.delete_confirm_modal = Some(
+                                                        DeleteConfirmTarget::Provider { id, name },
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }),
                                         ),
-                                        t(locale, UiText::ProvidersTest),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        let id = pid_test.clone();
-                                        st_test_row.update(cx, |s, cx| {
-                                            s.test_gateway_provider(id, false, cx);
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    action_button(
-                                        ElementId::Name(
-                                            format!("res-prov-edit-{}", prov.id).into(),
-                                        ),
-                                        t(locale, UiText::ProvidersEdit),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .on_click(move |_, window, cx| {
-                                        let p = prov_for_edit.clone();
-                                        edit_name_in.update(cx, |i, cx| {
-                                            i.set_value(p.display_name(), window, cx);
-                                        });
-                                        edit_url_in.update(cx, |i, cx| {
-                                            i.set_value(&p.base_url, window, cx);
-                                        });
-                                        edit_key_in.update(cx, |i, cx| {
-                                            i.set_value("", window, cx);
-                                        });
-                                        st_edit_row.update(cx, |s, cx| {
-                                            s.store.editing_provider_id =
-                                                Some(p.id.clone());
-                                            s.store.provider_modal_tab =
-                                                if p.is_local() {
-                                                    ProviderModalTab::LocalServer
-                                                } else {
-                                                    ProviderModalTab::ApiKey
-                                                };
-                                            s.store.add_provider_protocol =
-                                                p.protocol.clone();
-                                            s.store.add_provider_error = None;
-                                            s.store.provider_modal_test_result =
-                                                None;
-                                            s.store.add_provider_open = true;
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    icon_button(
-                                        ElementId::Name(
-                                            format!("res-prov-del-{}", prov.id).into(),
-                                        ),
-                                        LucideIcon::Trash,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .tooltip(t(locale, UiText::ProvidersDelete))
-                                    .on_click(move |_, _, cx| {
-                                        let id = pid_del.clone();
-                                        let name = pname_del.clone();
-                                        st_del_row.update(cx, |s, cx| {
-                                            s.store.delete_confirm_modal = Some(
-                                                DeleteConfirmTarget::Provider {
-                                                    id,
-                                                    name,
-                                                },
-                                            );
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    Icon::new(LucideIcon::ChevronRight)
-                                        .size(palette.icon(13.0))
-                                        .text_color(palette.text_muted),
                                 ),
                         )
                 }))

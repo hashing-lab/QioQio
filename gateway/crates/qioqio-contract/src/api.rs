@@ -117,6 +117,12 @@ pub struct DaemonBuildInfo {
     pub build_profile: String,
     pub build_timestamp: u64,
     pub api_revision: u32,
+    /// Deterministic scoped source-tree fingerprint (16-hex SHA-256) independent of SemVer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
+    /// SHA-256 hex digest of the running executable captured once at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3751,7 +3757,7 @@ impl<'de> Deserialize<'de> for True {
     }
 }
 
-/// `POST /api/providers/{id}/test` 响应（真实端口探测 + 可选模型列表发现，绝不回显密钥）。
+/// `POST /api/providers/{id}/test` 响应（真实连通性/Ping 探测 + 可选模型列表发现，绝不回显密钥）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderTestResult {
@@ -3764,6 +3770,16 @@ pub struct ProviderTestResult {
     pub checked_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
 }
 
 /// 未知进程（契约 §3.3；UI types.ts 同形）。

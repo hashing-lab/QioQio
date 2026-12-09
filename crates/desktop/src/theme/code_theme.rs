@@ -296,16 +296,25 @@ pub struct CodeThemePalette {
     pub border: Hsla,
     pub fg: Hsla,
     pub line_number: Hsla,
+    pub indent_guide: Hsla,
+    pub bracket_colors: [Hsla; 4],
     pub plain: Hsla,
     pub keyword: Hsla,
     pub ty: Hsla,
     pub function: Hsla,
     pub string: Hsla,
+    pub escape: Hsla,
     pub number: Hsla,
+    pub boolean: Hsla,
+    pub null_literal: Hsla,
     pub comment: Hsla,
     pub operator: Hsla,
+    pub punctuation: Hsla,
     pub property: Hsla,
     pub r#macro: Hsla,
+    pub tag: Hsla,
+    pub diff_added: Hsla,
+    pub diff_removed: Hsla,
 }
 
 impl CodeThemePalette {
@@ -317,12 +326,24 @@ impl CodeThemePalette {
             TokenScope::Type => self.ty,
             TokenScope::Function => self.function,
             TokenScope::String => self.string,
+            TokenScope::Escape => self.escape,
             TokenScope::Number => self.number,
+            TokenScope::Boolean => self.boolean,
+            TokenScope::Null => self.null_literal,
             TokenScope::Comment => self.comment,
             TokenScope::Operator => self.operator,
+            TokenScope::Punctuation => self.punctuation,
             TokenScope::Property => self.property,
             TokenScope::Macro => self.r#macro,
+            TokenScope::Tag => self.tag,
+            TokenScope::DiffAdded => self.diff_added,
+            TokenScope::DiffRemoved => self.diff_removed,
         }
+    }
+
+    #[must_use]
+    pub fn bracket_color(&self, depth: usize) -> Hsla {
+        self.bracket_colors[depth % self.bracket_colors.len()]
     }
 }
 
@@ -569,6 +590,23 @@ fn parse_tm_theme(id: CodeThemeId) -> CodeThemePalette {
     );
     let string_rgb = pick(&["string.quoted", "string"], fg_rgb);
     let number_rgb = pick(&["constant.numeric", "constant.language"], string_rgb);
+    let boolean_rgb = pick(
+        &[
+            "constant.language.boolean",
+            "constant.language.json",
+            "constant.language",
+        ],
+        number_rgb,
+    );
+    let null_rgb = pick(
+        &[
+            "constant.language.null",
+            "constant.language.undefined",
+            "constant.language.json",
+            "constant.language",
+        ],
+        keyword_rgb,
+    );
     let comment_rgb = pick(
         &["comment", "punctuation.definition.comment"],
         line_num_rgb,
@@ -577,15 +615,51 @@ fn parse_tm_theme(id: CodeThemeId) -> CodeThemePalette {
         &["keyword.operator", "punctuation.accessor", "punctuation"],
         keyword_rgb,
     );
-    let property_rgb = pick(
+    let punctuation_rgb = best_token_color(
+        &parsed.token_colors,
         &[
-            "variable.other.property",
-            "entity.other.attribute-name",
-            "support.type.property-name",
-            "meta.object-literal.key",
+            "punctuation.separator.dictionary.key-value.json",
+            "punctuation.separator.key-value",
+            "punctuation.separator",
+            "punctuation.definition.dictionary",
+            "punctuation",
         ],
-        function_rgb,
-    );
+    )
+    .filter(|&c| c != bg_rgb && c != string_rgb)
+    .map(|c| {
+        // Keep structural chrome subtly quieter than main identifiers while legible.
+        if c == fg_rgb || c == plain_rgb {
+            blend_rgb(bg_rgb, fg_rgb, if is_dark { 0.56 } else { 0.54 })
+        } else {
+            c
+        }
+    })
+    .unwrap_or_else(|| blend_rgb(bg_rgb, fg_rgb, if is_dark { 0.56 } else { 0.54 }));
+
+    let property_rgb = {
+        let candidate = pick(
+            &[
+                "support.type.property-name.json",
+                "support.type.property-name",
+                "meta.object-literal.key",
+                "variable.other.property",
+                "entity.other.attribute-name",
+            ],
+            function_rgb,
+        );
+        // Guarantee JSON keys remain visually distinct from string values across all 14 themes.
+        if candidate == string_rgb {
+            if function_rgb != string_rgb {
+                function_rgb
+            } else if keyword_rgb != string_rgb {
+                keyword_rgb
+            } else {
+                type_rgb
+            }
+        } else {
+            candidate
+        }
+    };
     let macro_rgb = pick(
         &[
             "entity.name.function.macro",
@@ -596,6 +670,76 @@ fn parse_tm_theme(id: CodeThemeId) -> CodeThemePalette {
         ],
         type_rgb,
     );
+    let escape_rgb = {
+        let candidate = pick(
+            &[
+                "constant.character.escape",
+                "constant.character",
+                "string.regexp",
+            ],
+            operator_rgb,
+        );
+        if candidate == string_rgb {
+            if macro_rgb != string_rgb {
+                macro_rgb
+            } else {
+                keyword_rgb
+            }
+        } else {
+            candidate
+        }
+    };
+    let tag_rgb = pick(
+        &[
+            "entity.name.tag",
+            "entity.name.section",
+            "markup.heading",
+            "support.type.property-name.table",
+        ],
+        keyword_rgb,
+    );
+    let diff_added_rgb = pick(
+        &["markup.inserted.diff", "markup.inserted", "string.quoted"],
+        if is_dark {
+            (134, 214, 146, 255)
+        } else {
+            (26, 127, 55, 255)
+        },
+    );
+    let diff_removed_rgb = pick(
+        &["markup.deleted.diff", "markup.deleted", "invalid.deprecated"],
+        if is_dark {
+            (238, 118, 128, 255)
+        } else {
+            (196, 54, 68, 255)
+        },
+    );
+
+    let indent_guide_rgb = parsed
+        .colors
+        .get("editorIndentGuide.background1")
+        .or_else(|| parsed.colors.get("editorIndentGuide.background"))
+        .and_then(|s| parse_hex_color(s))
+        .filter(|&c| c != bg_rgb && c.3 > 20)
+        .unwrap_or_else(|| blend_rgb(bg_rgb, fg_rgb, if is_dark { 0.14 } else { 0.12 }));
+
+    let bracket_defaults = [property_rgb, keyword_rgb, function_rgb, number_rgb];
+    let bracket_keys = [
+        "editorBracketHighlight.foreground1",
+        "editorBracketHighlight.foreground2",
+        "editorBracketHighlight.foreground3",
+        "editorBracketHighlight.foreground4",
+    ];
+    let mut bracket_colors = [rgba_tuple_to_hsla(punctuation_rgb); 4];
+    for (idx, (key, fallback)) in bracket_keys.iter().zip(bracket_defaults).enumerate() {
+        let rgb = parsed
+            .colors
+            .get(*key)
+            .and_then(|s| parse_hex_color(s))
+            .filter(|&c| c != bg_rgb && c.3 > 40)
+            .unwrap_or(fallback);
+        bracket_colors[idx] = rgba_tuple_to_hsla(rgb);
+    }
 
     CodeThemePalette {
         id,
@@ -605,16 +749,25 @@ fn parse_tm_theme(id: CodeThemeId) -> CodeThemePalette {
         border: rgba_tuple_to_hsla(border_rgb),
         fg: rgba_tuple_to_hsla(fg_rgb),
         line_number: rgba_tuple_to_hsla(line_num_rgb),
+        indent_guide: rgba_tuple_to_hsla(indent_guide_rgb),
+        bracket_colors,
         plain: rgba_tuple_to_hsla(plain_rgb),
         keyword: rgba_tuple_to_hsla(keyword_rgb),
         ty: rgba_tuple_to_hsla(type_rgb),
         function: rgba_tuple_to_hsla(function_rgb),
         string: rgba_tuple_to_hsla(string_rgb),
+        escape: rgba_tuple_to_hsla(escape_rgb),
         number: rgba_tuple_to_hsla(number_rgb),
+        boolean: rgba_tuple_to_hsla(boolean_rgb),
+        null_literal: rgba_tuple_to_hsla(null_rgb),
         comment: rgba_tuple_to_hsla(comment_rgb),
         operator: rgba_tuple_to_hsla(operator_rgb),
+        punctuation: rgba_tuple_to_hsla(punctuation_rgb),
         property: rgba_tuple_to_hsla(property_rgb),
         r#macro: rgba_tuple_to_hsla(macro_rgb),
+        tag: rgba_tuple_to_hsla(tag_rgb),
+        diff_added: rgba_tuple_to_hsla(diff_added_rgb),
+        diff_removed: rgba_tuple_to_hsla(diff_removed_rgb),
     }
 }
 
@@ -650,6 +803,41 @@ mod tests {
             assert_ne!(
                 p.string, p.keyword,
                 "string matches keyword for {}",
+                id.display_name()
+            );
+            assert_ne!(
+                p.property, p.string,
+                "JSON property key must stay distinct from string value for {}",
+                id.display_name()
+            );
+            assert_ne!(
+                p.boolean, p.bg,
+                "boolean matches bg for {}",
+                id.display_name()
+            );
+            assert_ne!(
+                p.null_literal, p.bg,
+                "null matches bg for {}",
+                id.display_name()
+            );
+            assert_ne!(
+                p.punctuation, p.bg,
+                "punctuation matches bg for {}",
+                id.display_name()
+            );
+            assert_ne!(
+                p.escape, p.bg,
+                "escape matches bg for {}",
+                id.display_name()
+            );
+            assert_ne!(
+                p.escape, p.string,
+                "escape sequence should contrast against string literal for {}",
+                id.display_name()
+            );
+            assert_ne!(
+                p.tag, p.bg,
+                "tag matches bg for {}",
                 id.display_name()
             );
         }

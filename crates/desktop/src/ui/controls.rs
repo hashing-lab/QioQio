@@ -4,9 +4,9 @@ use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, App, BoxShadow, ElementId, FocusHandle, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px, rgba,
 };
 
 use crate::theme::{CodeThemePalette, T3Palette};
@@ -231,7 +231,7 @@ pub fn select_menu_row(
         .py_1()
         .gap_2()
         .items_center()
-        .rounded(pal.controls.radius_sm)
+        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
         .bg(if selected {
             pal.bg_row_active
         } else {
@@ -586,5 +586,73 @@ pub fn code_theme_mini_swatch(theme_pal: CodeThemePalette, border_color: Hsla) -
                 .child(div().w(px(7.0)).h(px(2.0)).rounded_full().bg(theme_pal.ty))
                 .child(div().w(px(5.0)).h(px(2.0)).rounded_full().bg(theme_pal.number)),
         )
+        .into_any_element()
+}
+
+/// Concentric floating bubble outer radius (`12px = 5px padding + 7px row radius`).
+pub const FLOATING_BUBBLE_RADIUS: f32 = 12.0;
+/// Outer container padding for unified floating bubbles & context menus (`5px`).
+pub const FLOATING_BUBBLE_PADDING: f32 = 5.0;
+/// Concentric interactive row radius inside floating bubbles & context menus (`7px`).
+pub const FLOATING_BUBBLE_ROW_RADIUS: f32 = 7.0;
+
+/// Calibrated 1px border color for elevated floating bubbles (subtle bright rim on dark themes,
+/// clean hairline border on Light / Cream themes).
+#[must_use]
+pub fn floating_bubble_border(palette: &T3Palette) -> Hsla {
+    if palette.is_dark {
+        rgba(0xFFFF_FF1A).into()
+    } else {
+        palette.border
+    }
+}
+
+/// Calibrated dual-layer GPUI elevation shadow for floating bubbles & context menus.
+///
+/// GPUI's box-shadow blur radius is Gaussian sigma (`CSS blur / 2`), so tight radii (`9px`/`2.5px`)
+/// produce a crisp ambient lift without muddy gray haze.
+#[must_use]
+pub fn floating_bubble_shadow(palette: &T3Palette) -> Vec<BoxShadow> {
+    if palette.is_dark {
+        vec![
+            BoxShadow::new(px(0.0), px(8.0), hsla(0.0, 0.0, 0.0, 0.42))
+                .blur_radius(px(10.0))
+                .spread_radius(px(-2.0)),
+            BoxShadow::new(px(0.0), px(2.0), hsla(0.0, 0.0, 0.0, 0.26))
+                .blur_radius(px(3.0))
+                .spread_radius(px(-1.0)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.0), px(8.0), hsla(0.0, 0.0, 0.0, 0.08))
+                .blur_radius(px(9.0))
+                .spread_radius(px(-2.0)),
+            BoxShadow::new(px(0.0), px(2.0), hsla(0.0, 0.0, 0.0, 0.06))
+                .blur_radius(px(2.5))
+                .spread_radius(px(-1.0)),
+        ]
+    }
+}
+
+/// Applies the unified QioQio floating bubble container surface (`12px` radius, elevated surface,
+/// crisp 1px rim, calibrated dual-layer shadow).
+#[must_use]
+pub fn style_floating_bubble<E: gpui_kit::Styled>(el: E, palette: &T3Palette) -> E {
+    el.rounded(px(FLOATING_BUBBLE_RADIUS))
+        .bg(palette.bg_surface_elevated)
+        .border_1()
+        .border_color(floating_bubble_border(palette))
+        .shadow(floating_bubble_shadow(palette))
+}
+
+/// Refined 1px inset hairline divider for floating menus and popover bubbles.
+#[must_use]
+pub fn bubble_divider(palette: &T3Palette) -> AnyElement {
+    div()
+        .w_auto()
+        .h(px(1.0))
+        .mx_2()
+        .my_1()
+        .bg(palette.border_subtle)
         .into_any_element()
 }

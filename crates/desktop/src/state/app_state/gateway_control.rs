@@ -104,6 +104,7 @@ impl AppState {
                             }
                             this.store.live_providers = list;
                             this.store.live_providers_error = None;
+                            this.store.live_providers_loaded = true;
                         }
                         Err(err) => {
                             this.store.live_providers_error = Some(err.to_string());
@@ -128,6 +129,7 @@ impl AppState {
                     if let Ok(page) = requests_res {
                         this.store.live_recent_requests = page.requests;
                     }
+                    this.maybe_auto_sync_detected_credentials(cx);
                     cx.notify();
                 });
             }
@@ -731,6 +733,7 @@ impl AppState {
                         this.refresh_gateway_providers(cx);
                         this.refresh_gateway_control(cx);
                         this.refresh_gateway_integrations(cx);
+                        this.refresh_schedules_from_daemon(cx);
                     }
                     this.store.refresh_discovered_sessions();
                     if !silent {
@@ -752,7 +755,282 @@ impl AppState {
                     } else {
                         tracing::warn!(detail = %res.detail, "auto-start qioqiod skipped; using local --resume harness fallback");
                     }
+                    if !this.store.config.use_in_memory_db {
+                        this.check_runtime_consistency(cx);
+                    }
                     cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Probes build identity consistency across Desktop (`qioqio-desktop`), CLI (`qioqio-harness`),
+    /// and Daemon (`qioqiod`) off the UI thread using source fingerprints & binary SHA-256 hashes.
+    ///
+    /// When only `CLI` / `Daemon` are out of date and an automatic local repair path exists,
+    /// triggers a silent background upgrade first and only surfaces the simplified fallback modal
+    /// if the silent upgrade fails.
+    pub fn check_runtime_consistency(&mut self, cx: &mut Context<Self>) {
+        self.check_runtime_consistency_inner(true, cx);
+    }
+
+    fn check_runtime_consistency_inner(
+        &mut self,
+        allow_silent_auto_upgrade: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.runtime_consistency_checking {
+            return;
+        }
+        self.store.runtime_consistency_checking = true;
+        cx.notify();
+        let rt = self.store.runtime.clone();
+        let endpoint = self.store.http_client.gateway_config();
+        let cli_override = self.store.resolved_harness_bin_override.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let report = probe_runtime_consistency_blocking(endpoint, cli_override);
+            let _ = tx.send(report);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(report) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.runtime_consistency_checking = false;
+                    let sig = report.mismatch_signature();
+                    if !report.has_mismatch() {
+                        this.store.runtime_consistency_dismissed_sig = None;
+                        this.store.runtime_consistency_details_open = false;
+                        this.store.runtime_consistency_auto_attempted_sig = None;
+                        this.store.runtime_consistency_last_error = None;
+                        this.store.runtime_consistency_silent_upgrading = false;
+                        this.store.runtime_consistency = Some(report);
+                        cx.notify();
+                        return;
+                    }
+                    if this.store.runtime_consistency_dismissed_sig.as_deref()
+                        != Some(sig.as_str())
+                    {
+                        this.store.runtime_consistency_dismissed_sig = None;
+                    }
+                    if this
+                        .store
+                        .runtime_consistency_auto_attempted_sig
+                        .as_deref()
+                        != Some(sig.as_str())
+                    {
+                        this.store.runtime_consistency_last_error = None;
+                    }
+                    let should_auto_upgrade = allow_silent_auto_upgrade
+                        && !this.store.config.use_in_memory_db
+                        && !this.store.runtime_consistency_repairing
+                        && report.can_silent_auto_upgrade()
+                        && this
+                            .store
+                            .runtime_consistency_auto_attempted_sig
+                            .as_deref()
+                            != Some(sig.as_str());
+                    this.store.runtime_consistency = Some(report);
+                    if should_auto_upgrade {
+                        this.store.runtime_consistency_auto_attempted_sig = Some(sig);
+                        this.store.runtime_consistency_last_error = None;
+                        this.repair_and_relaunch_runtime_consistency_inner(true, cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Dismisses the current runtime version-consistency modal until the mismatch state changes.
+    pub fn dismiss_runtime_consistency_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref rep) = self.store.runtime_consistency {
+            self.store.runtime_consistency_dismissed_sig = Some(rep.mismatch_signature());
+        }
+        self.store.runtime_consistency_details_open = false;
+        cx.notify();
+    }
+
+    /// Executes user-triggered consistency repair & relaunch from the fallback modal or Settings.
+    pub fn repair_and_relaunch_runtime_consistency(&mut self, cx: &mut Context<Self>) {
+        self.store.runtime_consistency_last_error = None;
+        self.repair_and_relaunch_runtime_consistency_inner(false, cx);
+    }
+
+    /// Executes consistency repair & relaunch (`silent = true` runs quietly in the background
+    /// without opening a modal or pushing a toast on success; failures populate
+    /// `runtime_consistency_last_error` so the simplified fallback modal appears).
+    fn repair_and_relaunch_runtime_consistency_inner(
+        &mut self,
+        silent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.runtime_consistency_repairing {
+            return;
+        }
+        let Some(report) = self.store.runtime_consistency.clone() else {
+            self.check_runtime_consistency(cx);
+            return;
+        };
+        let locale = self.store.active_locale();
+
+        if let Some(matching_cli) = report.matching_cli_switch_path() {
+            self.store.resolved_harness_bin_override = Some(matching_cli);
+        }
+
+        let pkgs = report.workspace_packages_to_rebuild();
+        let workspace_root = report.workspace_root.clone();
+        let needs_daemon_relaunch = report.needs_daemon_relaunch();
+        let daemon_bin_hint = report
+            .daemon
+            .suggested_binary_path
+            .clone()
+            .or_else(|| report.daemon.binary_path.clone());
+        let daemon_pid = report.daemon.running_pid;
+        let desktop_relaunch_path = if silent {
+            None
+        } else {
+            report.desktop_relaunch_path()
+        };
+        let existing_ep = self.store.http_client.gateway_config();
+        let release = crate::infra::version_consistency::DESKTOP_BUILD_PROFILE == "release";
+
+        if pkgs.is_empty()
+            && !needs_daemon_relaunch
+            && desktop_relaunch_path.is_none()
+            && report.matching_cli_switch_path().is_some()
+        {
+            if !silent {
+                self.store.push_toast(
+                    ToastLevel::Success,
+                    crate::i18n::tr(
+                        locale,
+                        "Switched to matching qioqio-harness binary",
+                        "已切换至匹配的 qioqio-harness 版本",
+                    ),
+                    None,
+                );
+            }
+            self.check_runtime_consistency_inner(false, cx);
+            return;
+        }
+
+        self.store.runtime_consistency_repairing = true;
+        self.store.runtime_consistency_silent_upgrading = silent;
+        cx.notify();
+
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let mut notes: Vec<String> = Vec::new();
+            if !pkgs.is_empty()
+                && let Some(ref ws) = workspace_root
+            {
+                match rebuild_workspace_packages_blocking(ws, &pkgs, release) {
+                    Ok(msg) => notes.push(msg),
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            }
+
+            if needs_daemon_relaunch {
+                let target_daemon = daemon_bin_hint
+                    .filter(|p| p.is_file())
+                    .or_else(crate::infra::service::find_qioqiod_bin);
+                let Some(target_daemon) = target_daemon else {
+                    let _ = tx.send(Err("Could not locate qioqiod binary to relaunch.".to_owned()));
+                    return;
+                };
+                match relaunch_local_qioqiod_blocking(
+                    &target_daemon,
+                    existing_ep.as_ref(),
+                    daemon_pid,
+                ) {
+                    Ok(msg) => notes.push(msg),
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            }
+
+            let mut relaunched_desktop = false;
+            if let Some(ref desk_bin) = desktop_relaunch_path {
+                if let Err(err) = relaunch_desktop_executable_blocking(desk_bin) {
+                    let _ = tx.send(Err(err));
+                    return;
+                }
+                relaunched_desktop = true;
+                notes.push(format!("Relaunching {}", desk_bin.display()));
+            }
+
+            let new_ep = crate::infra::service::discover_local_gateway_endpoint();
+            let _ = tx.send(Ok((notes.join(" · "), new_ep, relaunched_desktop)));
+        });
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(res) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.runtime_consistency_repairing = false;
+                    this.store.runtime_consistency_silent_upgrading = false;
+                    let loc = this.store.active_locale();
+                    match res {
+                        Ok((detail, new_ep, relaunched_desktop)) => {
+                            this.store.runtime_consistency_last_error = None;
+                            if let Some(ep) = new_ep {
+                                this.store.http_client.configure_gateway(Some(ep));
+                                this.refresh_gateway_providers(cx);
+                                this.refresh_gateway_control(cx);
+                                this.refresh_gateway_integrations(cx);
+                            }
+                            if relaunched_desktop {
+                                cx.quit();
+                                return;
+                            }
+                            if !silent {
+                                this.store.push_toast(
+                                    ToastLevel::Success,
+                                    crate::i18n::tr(
+                                        loc,
+                                        "Runtime components synchronized",
+                                        "组件已更新",
+                                    ),
+                                    (!detail.is_empty()).then_some(detail),
+                                );
+                            }
+                            // Re-verify once without re-triggering an auto-upgrade loop.
+                            this.check_runtime_consistency_inner(false, cx);
+                        }
+                        Err(err) => {
+                            let summary = err
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or(&err)
+                                .trim()
+                                .to_owned();
+                            this.store.runtime_consistency_last_error = Some(summary);
+                            this.store.runtime_consistency_dismissed_sig = None;
+                            if !silent {
+                                this.store.push_toast(
+                                    ToastLevel::Error,
+                                    crate::i18n::tr(
+                                        loc,
+                                        "Component update failed",
+                                        "组件更新失败",
+                                    ),
+                                    Some(err),
+                                );
+                            }
+                            cx.notify();
+                        }
+                    }
                 });
             }
         })
@@ -1076,8 +1354,46 @@ impl AppState {
         self.create_gateway_provider_with_key(req, None, false, cx);
     }
 
+    /// Ensures `client` points at a live local `qioqiod` Control API endpoint, auto-discovering
+    /// or starting `qioqiod` when disconnected or when `force_reconnect` is requested after a
+    /// transport/stale-token failure.
+    pub(super) async fn ensure_gateway_ready(
+        client: &AgentHttpClient,
+        force_reconnect: bool,
+    ) -> Result<(), String> {
+        if !force_reconnect && client.gateway_config().is_some() {
+            return Ok(());
+        }
+        let outcome = tokio::task::spawn_blocking(|| {
+            if let Some(ep) = crate::infra::service::discover_local_gateway_endpoint() {
+                return Ok(ep);
+            }
+            let res = crate::infra::service::start_local_qioqiod_blocking();
+            if let Some(ep) = crate::infra::service::discover_local_gateway_endpoint() {
+                Ok(ep)
+            } else {
+                Err(format!("Local qioqiod gateway unavailable: {}", res.detail))
+            }
+        })
+        .await
+        .map_err(|e| format!("Gateway discovery task failed: {e}"))?;
+        match outcome {
+            Ok(ep) => {
+                client.configure_gateway(Some(ep));
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn should_retry_gateway_transport(err_chain: &str) -> bool {
+        !err_chain.contains("returned HTTP 400")
+            && !err_chain.contains("returned HTTP 409")
+            && !err_chain.contains("returned HTTP 422")
+    }
+
     /// One-step provider creation:
-    /// 1. Auto-discovers or launches local `qioqiod` if disconnected.
+    /// 1. Auto-discovers or launches local `qioqiod` if disconnected (and recovers once if stale).
     /// 2. Creates the provider via `POST /api/providers`.
     /// 3. If `api_key` is provided, immediately stores it in OS Keychain via `PUT /api/providers/{id}/key`.
     /// 4. Automatically runs a connectivity test when a key (or local provider) is present.
@@ -1103,30 +1419,24 @@ impl AppState {
             .filter(|k| !k.is_empty());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
-            if client.gateway_config().is_none() {
-                let discovered = tokio::task::spawn_blocking(|| {
-                    crate::infra::service::discover_local_gateway_endpoint().or_else(|| {
-                        let res = crate::infra::service::start_local_qioqiod_blocking();
-                        if res.ok {
-                            crate::infra::service::discover_local_gateway_endpoint()
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(ep) = discovered {
-                    client.configure_gateway(Some(ep));
-                }
+            if let Err(err) = Self::ensure_gateway_ready(&client, false).await {
+                let _ = tx.send(Err(err));
+                return;
             }
 
-            let create_res = client.create_provider(&req).await;
+            let mut create_res = client.create_provider(&req).await;
+            if let Err(ref first_err) = create_res {
+                let first_chain = format!("{first_err:#}");
+                if Self::should_retry_gateway_transport(&first_chain)
+                    && Self::ensure_gateway_ready(&client, true).await.is_ok()
+                {
+                    create_res = client.create_provider(&req).await;
+                }
+            }
             let created_or_exists = match create_res {
                 Ok(_) => Ok(()),
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = format!("{err:#}");
                     // If importing a key for an already-registered provider, proceed to save key cleanly.
                     if clean_key.is_some()
                         && (msg.to_ascii_lowercase().contains("already exists")
@@ -1147,11 +1457,18 @@ impl AppState {
             if let Some(ref key) = clean_key {
                 if let Err(err) = client.put_provider_key(&provider_id, key).await {
                     let _ = tx.send(Err(format!(
-                        "Provider created, but saving API key to OS Keychain failed: {err}"
+                        "Provider created, but saving API key to OS Keychain failed: {err:#}"
                     )));
                     return;
                 }
                 key_saved = true;
+            }
+            if let Some(ref models) = req.discovered_models
+                && !models.is_empty()
+            {
+                let _ = client
+                    .patch_provider_discovered_models(&provider_id, models)
+                    .await;
             }
 
             let test_res = if key_saved || is_local {
@@ -1238,14 +1555,29 @@ impl AppState {
             .filter(|k| !k.is_empty());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
-            if let Err(err) = client.update_provider_metadata(&pid_bg, &req).await {
-                let _ = tx.send(Err(err.to_string()));
+            if let Err(err) = Self::ensure_gateway_ready(&client, false).await {
+                let _ = tx.send(Err(err));
+                return;
+            }
+            let mut update_res = client.update_provider_metadata(&pid_bg, &req).await;
+            if let Err(ref first_err) = update_res {
+                let first_chain = format!("{first_err:#}");
+                if Self::should_retry_gateway_transport(&first_chain)
+                    && Self::ensure_gateway_ready(&client, true).await.is_ok()
+                {
+                    update_res = client.update_provider_metadata(&pid_bg, &req).await;
+                }
+            }
+            if let Err(err) = update_res {
+                let _ = tx.send(Err(format!("{err:#}")));
                 return;
             }
             if let Some(ref key) = clean_key
                 && let Err(err) = client.put_provider_key(&pid_bg, key).await
             {
-                let _ = tx.send(Err(format!("Metadata saved, but Keychain update failed: {err}")));
+                let _ = tx.send(Err(format!(
+                    "Metadata saved, but Keychain update failed: {err:#}"
+                )));
                 return;
             }
             let test_res = client.test_provider(&pid_bg, None).await.ok();

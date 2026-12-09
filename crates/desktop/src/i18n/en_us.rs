@@ -14,18 +14,18 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::ModeIntegrations => "Integrations",
             UiText::ModeSettings => "Settings",
 
-            UiText::TabProviders => "Providers & Accounts",
-            UiText::TabModelsRouting => "Models & Routing",
-            UiText::TabUsageCost => "Usage & Cost",
+            UiText::TabProviders => "Providers",
+            UiText::TabModelsRouting => "Routing",
+            UiText::TabUsageCost => "Usage",
 
-            UiText::TabExternalAgents => "External Agents",
-            UiText::TabSkillsMcp => "Skills & MCP",
-            UiText::TabRemoteExtensions => "Remote & Extensions",
+            UiText::TabExternalAgents => "Agents",
+            UiText::TabSkillsMcp => "Skills",
+            UiText::TabRemoteExtensions => "Remote",
 
             UiText::TabGeneral => "General",
-            UiText::TabEnvironment => "Environment & Check",
-            UiText::TabSecurityAudit => "Security & Audit",
-            UiText::TabSystemProxy => "System & Proxy",
+            UiText::TabEnvironment => "Environment",
+            UiText::TabSecurityAudit => "Security",
+            UiText::TabSystemProxy => "Proxy",
 
             UiText::SidebarThreads => "Threads",
             UiText::SidebarProjects => "Projects",
@@ -54,8 +54,8 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::HeroQuickMockLabel => "Quick Mock Scenarios",
             UiText::ScrollToBottom => "Jump to latest",
 
-            UiText::SidebarNavProviders => "Providers & Models",
-            UiText::SidebarNavAgents => "Agents & Skills",
+            UiText::SidebarNavProviders => "Models",
+            UiText::SidebarNavAgents => "Extensions",
             UiText::BackToWorkspace => "Back to Workspace",
             UiText::StatusGwOnline => "GW",
             UiText::StatusGwOffline => "GW offline",

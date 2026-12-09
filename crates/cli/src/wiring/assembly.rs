@@ -40,7 +40,7 @@ use qioqio_tools::{
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
     ActivePluginContexts, AuditedRgBridgeTool, ConditionalCleanCriticPlugin, DeferredToolWrapper,
-    HarnessIntrospectionPlugin, HarnessStatusTool, HarnessTelemetryCollector,
+    HarnessIntrospectionPlugin, HarnessStatusTool, HarnessTelemetryCollector, LlmTraceSink,
     PolicyGuardedCodeModeTool, RuntimePolicyPlugin, ScenarioSwitchController,
     ScriptAwareScaffoldsPlugin, SecretRedactor, SwitchScenarioTool, ToolSearchBridgeTool,
     collect_workspace_env_secrets,
@@ -115,6 +115,7 @@ pub(crate) fn assemble_plugins_and_tools(
         teardown_on_exit,
         run_stop_without_writes,
         sandbox_plugin_override,
+        None,
     )?;
     Ok((assembled.plugins, assembled.tool_registry))
 }
@@ -136,6 +137,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     teardown_on_exit: bool,
     run_stop_without_writes: bool,
     mut sandbox_plugin_override: Option<Arc<dyn HarnessPlugin>>,
+    llm_trace: Option<&Arc<LlmTraceSink>>,
 ) -> Result<AssembledPlugins> {
     let enabled_ids = profile.plugins.effective_enabled();
     let effective_max_stop_retries = if enabled_ids
@@ -163,6 +165,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(BashPtyTool::new()))?;
     let mux_manager = Arc::new(MuxSessionManager::new(MuxConfig::default(), workspace_root)?);
     reg.register_builtin(Arc::new(MuxSessionTool::new(mux_manager)))?;
+    reg.register_builtin(Arc::new(
+        qioqio_plugins::m04_state_blackboard::UpdatePlanTool::new(Arc::clone(&blackboard)),
+    ))?;
+    reg.register_builtin(Arc::new(
+        qioqio_plugins::m04_state_blackboard::ScheduleTool::new(),
+    ))?;
 
     let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
     let active_contexts: ActivePluginContexts = Arc::new(RwLock::new(BTreeMap::new()));
@@ -502,6 +510,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     Arc::clone(&rate_limit_tracker),
                     Arc::clone(&shared_reg),
                     mock_script,
+                    llm_trace,
                 );
                 let plugin = Arc::new(
                     MultiAgentOrchestratorPlugin::new(

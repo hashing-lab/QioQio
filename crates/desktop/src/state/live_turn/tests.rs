@@ -79,6 +79,37 @@ fn parses_stream_json_reasoning_text_tool_and_final_result() {
         matches!(tool, LiveTurnEvent::ToolUpdate { entry, .. } if entry.title == "read" && entry.kind == ToolKind::Read)
     );
 
+    let full_call = parse_stream_json_line(
+        r#"{"type":"tool_call","call_id":"c2","name":"bash","arguments":{"command":"date","_acp_title":"Run date","_acp_kind":"execute"}}"#,
+        "t1",
+        "turn1",
+    )
+    .expect("tool_call");
+    assert!(matches!(
+        full_call,
+        LiveTurnEvent::ToolUpdate { entry, .. }
+            if entry.id == "c2"
+                && entry.kind == ToolKind::Bash
+                && entry.title == "Run date"
+                && entry.target == "date"
+                && entry.status == ToolStatus::Running
+    ));
+
+    let res = parse_stream_json_line(
+        r#"{"type":"tool_result","call_id":"c2","name":"bash","is_error":false,"duration_ms":24,"output":"Tue Dec 8 18:31:18 CST 2026"}"#,
+        "t1",
+        "turn1",
+    )
+    .expect("tool_result");
+    assert!(matches!(
+        res,
+        LiveTurnEvent::ToolUpdate { entry, .. }
+            if entry.id == "c2"
+                && entry.status == ToolStatus::Success
+                && entry.duration_ms == 24
+                && entry.detail_output == "Tue Dec 8 18:31:18 CST 2026"
+    ));
+
     let done = parse_stream_json_line(
         r#"{"type":"final_result","result":{"final_response":"ALL DONE","total_input_tokens":50,"total_output_tokens":12}}"#,
         "t1",
@@ -232,13 +263,141 @@ fn build_enriched_gui_path_places_nvm_before_local_bin() {
         "nvm ({nvm_idx1}) must precede ~/.local/bin ({local_idx1}) in {parts1:?}"
     );
 
-    // Case 2: minimal GUI PATH without ~/.local/bin -> nvm is pushed before ~/.local/bin
+    // Case 2: minimal GUI PATH without ~/.local/bin -> nvm is placed before /usr/bin and ~/.local/bin
     let path2 = build_enriched_gui_path(None, Some("/usr/bin:/bin"), Some(home));
     let parts2: Vec<PathBuf> = std::env::split_paths(&path2).collect();
     let nvm_idx2 = parts2.iter().position(|p| *p == nvm_bin).expect("nvm in path2");
     let local_idx2 = parts2.iter().position(|p| *p == local_bin).expect("local in path2");
+    let usr_bin_idx2 = parts2
+        .iter()
+        .position(|p| p.as_path() == Path::new("/usr/bin"))
+        .expect("/usr/bin in path2");
     assert!(
-        nvm_idx2 < local_idx2,
-        "nvm ({nvm_idx2}) must precede ~/.local/bin ({local_idx2}) in {parts2:?}"
+        nvm_idx2 < usr_bin_idx2 && nvm_idx2 < local_idx2,
+        "nvm ({nvm_idx2}) must precede /usr/bin ({usr_bin_idx2}) and ~/.local/bin ({local_idx2}) in {parts2:?}"
     );
+
+    // Case 3: inherited PATH already has BOTH ~/.local/bin and nvm, with ~/.local/bin first -> reordered
+    let inherited_shadowed = format!("{}:{}:/usr/bin", local_bin.display(), nvm_bin.display());
+    let path3 = build_enriched_gui_path(None, Some(&inherited_shadowed), Some(home));
+    let parts3: Vec<PathBuf> = std::env::split_paths(&path3).collect();
+    let nvm_idx3 = parts3.iter().position(|p| *p == nvm_bin).expect("nvm in path3");
+    let local_idx3 = parts3.iter().position(|p| *p == local_bin).expect("local in path3");
+    assert!(
+        nvm_idx3 < local_idx3,
+        "nvm ({nvm_idx3}) must be reordered before ~/.local/bin ({local_idx3}) in {parts3:?}"
+    );
+
+    // Case 4: inherited PATH has /usr/local/bin:/usr/bin:/bin (no ~/.local/bin, no .nvm) -> nvm ahead of /usr/local/bin
+    let path4 = build_enriched_gui_path(None, Some("/usr/local/bin:/usr/bin:/bin"), Some(home));
+    let parts4: Vec<PathBuf> = std::env::split_paths(&path4).collect();
+    let nvm_idx4 = parts4.iter().position(|p| *p == nvm_bin).expect("nvm in path4");
+    let usr_local_idx4 = parts4
+        .iter()
+        .position(|p| p.as_path() == Path::new("/usr/local/bin"))
+        .expect("/usr/local/bin in path4");
+    assert!(
+        nvm_idx4 < usr_local_idx4,
+        "nvm ({nvm_idx4}) must precede /usr/local/bin ({usr_local_idx4}) in {parts4:?}"
+    );
+
+    // Case 5a: exe_dir == ~/.local/bin with .nvm in existing PATH -> nvm promoted ahead of ~/.local/bin
+    let path5a = build_enriched_gui_path(
+        Some(local_bin.clone()),
+        Some(&format!("{}:/usr/bin", nvm_bin.display())),
+        Some(home),
+    );
+    let parts5a: Vec<PathBuf> = std::env::split_paths(&path5a).collect();
+    let nvm_idx5a = parts5a.iter().position(|p| *p == nvm_bin).expect("nvm in path5a");
+    let local_idx5a = parts5a.iter().position(|p| *p == local_bin).expect("local in path5a");
+    assert!(
+        nvm_idx5a < local_idx5a,
+        "nvm ({nvm_idx5a}) must precede exe_dir ~/.local/bin ({local_idx5a}) in {parts5a:?}"
+    );
+
+    // Case 5b: exe_dir == /app/Contents/MacOS -> stays at index 0 ahead of nvm, nvm ahead of /usr/local/bin
+    let app_dir = PathBuf::from("/app/Contents/MacOS");
+    let path5b = build_enriched_gui_path(
+        Some(app_dir.clone()),
+        Some("/usr/local/bin:/usr/bin"),
+        Some(home),
+    );
+    let parts5b: Vec<PathBuf> = std::env::split_paths(&path5b).collect();
+    assert_eq!(parts5b.first(), Some(&app_dir));
+    let nvm_idx5b = parts5b.iter().position(|p| *p == nvm_bin).expect("nvm in path5b");
+    let usr_local_idx5b = parts5b
+        .iter()
+        .position(|p| p.as_path() == Path::new("/usr/local/bin"))
+        .expect("/usr/local/bin in path5b");
+    assert!(
+        nvm_idx5b > 0 && nvm_idx5b < usr_local_idx5b,
+        "app_dir must stay at 0 and nvm ({nvm_idx5b}) precede /usr/local/bin ({usr_local_idx5b}) in {parts5b:?}"
+    );
+}
+
+#[test]
+fn stream_json_subagent_call_and_result_extract_role_task_and_summary() {
+    let call_line = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "sub-1",
+        "name": "spawn_subagent",
+        "arguments": {
+            "task": "Inspect auth middleware for expiry handling",
+            "roster_role": "hunter",
+            "strategy": "static_search",
+            "executor": "native"
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry, .. }) =
+        parse_stream_json_line(&call_line, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for spawn_subagent call");
+    };
+    assert_eq!(entry.kind, ToolKind::SubAgent);
+    assert_eq!(
+        entry.target,
+        "hunter: Inspect auth middleware for expiry handling"
+    );
+
+    let result_line = serde_json::json!({
+        "type": "tool_result",
+        "call_id": "sub-1",
+        "name": "spawn_subagent",
+        "is_error": false,
+        "duration_ms": 420,
+        "output": serde_json::json!({
+            "summary": "Found missing clock skew check in src/auth.rs:42\nDetails follow.",
+            "evidence_event_ids": ["ev-1"],
+            "file_line_refs": ["src/auth.rs:42"],
+            "used_steps": 2,
+            "used_tokens": 512,
+            "serialized_due_to_429": false,
+            "aborted": false
+        }).to_string()
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: res, .. }) =
+        parse_stream_json_line(&result_line, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for spawn_subagent result");
+    };
+    assert_eq!(res.kind, ToolKind::SubAgent);
+    assert_eq!(res.status, ToolStatus::Success);
+    assert_eq!(res.summary, "Found missing clock skew check in src/auth.rs:42");
+
+    let team_call = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "team-1",
+        "name": "orchestrate_team",
+        "arguments": { "goal": "Audit API endpoints" }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: team, .. }) =
+        parse_stream_json_line(&team_call, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for orchestrate_team");
+    };
+    assert_eq!(team.kind, ToolKind::SubAgent);
+    assert_eq!(team.target, "Audit API endpoints");
 }

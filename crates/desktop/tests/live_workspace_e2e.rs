@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -32,15 +33,100 @@ fn init_temp_git_repo() -> tempfile::TempDir {
     dir
 }
 
-fn find_workspace_harness_bin() -> Option<PathBuf> {
-    let mut exe = std::env::current_exe().ok()?;
-    // target/debug/deps/<test-bin> -> target/debug/qioqio-harness
-    exe.pop();
-    if exe.ends_with("deps") {
-        exe.pop();
+fn newest_rs_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut latest = None;
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(sub) = newest_rs_mtime(&path) {
+                latest = Some(latest.map_or(sub, |cur: std::time::SystemTime| cur.max(sub)));
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+        {
+            latest = Some(latest.map_or(modified, |cur: std::time::SystemTime| cur.max(modified)));
+        }
     }
-    let bin = exe.join("qioqio-harness");
-    bin.is_file().then_some(bin)
+    latest
+}
+
+fn warn_if_harness_stale(bin: &Path) {
+    let Ok(bin_meta) = fs::metadata(bin) else {
+        return;
+    };
+    let Ok(bin_mtime) = bin_meta.modified() else {
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src_mtime = ["crates/cli/src", "crates/daemon/src", "crates/core/src"]
+        .into_iter()
+        .filter_map(|rel| newest_rs_mtime(&root.join(rel)))
+        .max();
+    if let Some(src_t) = src_mtime
+        && src_t > bin_mtime
+    {
+        eprintln!(
+            "[live_workspace_e2e] WARNING: {} is older than workspace sources; rebuild with `cargo build --locked -p qioqio-cli --bin qioqio-harness`",
+            bin.display()
+        );
+    }
+}
+
+fn find_workspace_harness_bin() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("QIOQIO_HARNESS_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(6) {
+            let candidate = dir.join("qioqio-harness");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let workspace_target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for profile in ["debug", "release"] {
+        let candidate = workspace_target.join(profile).join("qioqio-harness");
+        if candidate.is_file() {
+            let mtime = fs::metadata(&candidate)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, candidate));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn require_workspace_harness_bin() -> Option<PathBuf> {
+    if let Some(bin) = find_workspace_harness_bin() {
+        let canonical = fs::canonicalize(&bin).unwrap_or(bin);
+        warn_if_harness_stale(&canonical);
+        eprintln!(
+            "[live_workspace_e2e] using qioqio-harness binary: {}",
+            canonical.display()
+        );
+        return Some(canonical);
+    }
+    let strict = std::env::var_os("CI").is_some()
+        || std::env::var("QIOQIO_REQUIRE_REAL_HARNESS_E2E")
+            .ok()
+            .is_some_and(|v| v != "0" && !v.is_empty());
+    assert!(
+        !strict,
+        "qioqio-harness binary is REQUIRED in CI / formal verification (QIOQIO_REQUIRE_REAL_HARNESS_E2E=1); build `cargo build --locked -p qioqio-cli --bin qioqio-harness` or set QIOQIO_HARNESS_BIN"
+    );
+    eprintln!("[live_workspace_e2e] SKIPPED (dev-only): qioqio-harness binary not built yet");
+    None
 }
 
 #[test]
@@ -72,8 +158,13 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
     // 2. Execute real shell command in EmbeddedTerminal that modifies app.rs
     let term = &mut store.terminals[store.active_terminal_idx];
     assert!(
-        term.plain_text_snapshot().contains("live shell"),
-        "terminal should enter live shell mode for real directory"
+        term.plain_text_snapshot().trim().is_empty(),
+        "terminal should start clean without a synthetic banner"
+    );
+    assert_eq!(
+        std::path::Path::new(&term.cwd).canonicalize().ok(),
+        repo.path().canonicalize().ok(),
+        "terminal cwd should match opened real repository"
     );
     let mut shell_rx = term
         .spawn_real_command(
@@ -97,8 +188,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
     assert_eq!(store.active_diffs()[0].added, 1);
 
     // 3. Spawn real `qioqio-harness chat --print --output-format stream-json` subprocess
-    let Some(harness_bin) = find_workspace_harness_bin() else {
-        // When `qioqio-cli` has not been built yet in an isolated test run, skip subprocess check.
+    let Some(harness_bin) = require_workspace_harness_bin() else {
         return;
     };
 
@@ -162,6 +252,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
             effort: None,
             executor: None,
             session_dir: None,
+            profile_overlays: Vec::new(),
             mock_script: Some(mock_script_path),
             adaptive_plugins: false,
             extra_env: Vec::new(),

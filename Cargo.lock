@@ -7077,12 +7077,14 @@ dependencies = [
  "qioqio-daemon",
  "qioqio-gateway-daemon",
  "qioqio-platform",
+ "qioqio-profiles",
  "qioqiod",
  "reqwest",
  "rightkit-pty",
  "rusqlite",
  "serde",
  "serde_json",
+ "syntect",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7237,7 +7239,9 @@ version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "fs2",
  "globset",
+ "qioqio-contract",
  "qioqio-core",
  "qioqio-llm",
  "qioqio-sandbox",
@@ -7251,6 +7255,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "yaml_serde",
 ]
 
