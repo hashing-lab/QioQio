@@ -4151,6 +4151,41 @@ fn ui_queue_tray_send_now_and_restore_to_composer(cx: &mut gpui_kit::TestAppCont
 }
 
 #[gpui_kit::test]
+fn ui_queue_restore_preserves_draft_while_browsing_history(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::QueuedMessage;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.seed_completed_turn(cx, "Previously sent prompt", "First reply");
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        s.queued_messages.insert(
+            tid,
+            vec![QueuedMessage {
+                id: "history-restore".to_owned(),
+                text: "Queued follow-up".to_owned(),
+                created_at: "20:45".to_owned(),
+                chips: Vec::new(),
+            }],
+        );
+    });
+    ui.set_composer_text(cx, "Original draft");
+    ui.focus_composer(cx);
+    ui.press(cx, "up");
+    assert_eq!(ui.composer_text(cx), "Previously sent prompt");
+
+    ui.click(cx, "q-rm-history-restore");
+    ui.assert_absent(cx, "cmp-queue-tray");
+    assert_eq!(ui.composer_text(cx), "Queued follow-up\nOriginal draft");
+
+    // Past navigation must not replace the restored draft on the next Down.
+    ui.press(cx, "down");
+    assert_eq!(ui.composer_text(cx), "Queued follow-up\nOriginal draft");
+    // Returning to the composer focuses the real input, with the cursor at the end.
+    ui.press(cx, "x");
+    assert_eq!(ui.composer_text(cx), "Queued follow-up\nOriginal draftx");
+}
+
+#[gpui_kit::test]
 fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
     use qioqio_desktop::infra::version_consistency::{
         ComponentConsistencyStatus, ComponentIdentityCheck, RuntimeComponent,

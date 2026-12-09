@@ -289,24 +289,24 @@ pub(super) fn render_queue_tray(
                                     .accessibility_label(restore_label)
                                     .tooltip(restore_label)
                                     .on_click(move |_, window, cx| {
-                                        let id = qid_restore.clone();
-                                        let taken = st_restore.update(cx, |s, cx| {
-                                            let item = s.store.take_queued_message(&id);
-                                            if let Some(ref qm) = item {
-                                                s.store.restore_queued_chips(qm.chips.clone());
-                                            }
+                                        let restored = st_restore.update(cx, |s, cx| {
+                                            let qm = s.store.take_queued_message(&qid_restore)?;
+                                            // While browsing history, the textarea is showing a
+                                            // previous submission rather than the unsent draft.
+                                            let draft = s.store.prompt_history_draft.take();
+                                            s.store.reset_prompt_history_navigation();
+                                            s.store.dismiss_composer_popup();
+                                            s.store.restore_queued_chips(qm.chips);
                                             cx.notify();
-                                            item
+                                            Some((qm.text, draft))
                                         });
-                                        if let Some(qm) = taken {
-                                            let current =
-                                                inp_restore.read(cx).value().to_string();
-                                            let merged =
-                                                merge_restored_prompt(&current, &qm.text);
+                                        if let Some((text, draft)) = restored {
+                                            let current = draft.unwrap_or_else(|| {
+                                                inp_restore.read(cx).value().to_string()
+                                            });
+                                            let merged = merge_restored_prompt(&current, &text);
                                             inp_restore.update(cx, |inp, cx| {
-                                                set_textarea_history_end(
-                                                    inp, merged, window, cx,
-                                                );
+                                                set_textarea_history_end(inp, merged, window, cx);
                                                 inp.focus_handle(cx).focus(window, cx);
                                             });
                                         }
