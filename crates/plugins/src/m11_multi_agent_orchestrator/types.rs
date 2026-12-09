@@ -12,6 +12,7 @@ use qioqio_tools::{SubagentOutcome, SubagentRequest};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::frontier_pump::FrontierPumpConfig;
 use crate::m04_state_blackboard::{DeliverableRecord, StateBlackboardPlugin};
 use crate::m07_deterministic_verifier::VerifierCommand;
 use crate::m08_clean_critic::{DevilsAdvocateVerifier, FalsificationReport};
@@ -199,6 +200,8 @@ pub struct OrchestratorRuntimeOptions {
     pub rate_limit_serialize_threshold: u32,
     pub default_hypothesis_timeout_secs: u64,
     pub expose_spawn_subagent_tool: bool,
+    pub enable_frontier_pump: bool,
+    pub frontier_pump_config: FrontierPumpConfig,
     pub native_runtime: Option<NativeSubagentRuntime>,
     pub acp_delegate: Option<Arc<dyn AcpSubagentDelegate>>,
     pub devils_advocate: Option<Arc<dyn DevilsAdvocateVerifier>>,
@@ -217,6 +220,8 @@ impl Default for OrchestratorRuntimeOptions {
             rate_limit_serialize_threshold: 1,
             default_hypothesis_timeout_secs: 120,
             expose_spawn_subagent_tool: false,
+            enable_frontier_pump: false,
+            frontier_pump_config: FrontierPumpConfig::default(),
             native_runtime: None,
             acp_delegate: None,
             devils_advocate: None,
@@ -252,6 +257,17 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_expose_spawn_subagent_tool(mut self, expose: bool) -> Self {
         self.expose_spawn_subagent_tool = expose;
+        self
+    }
+
+    pub fn with_frontier_pump(mut self, enabled: bool) -> Self {
+        self.enable_frontier_pump = enabled;
+        self
+    }
+
+    pub fn with_frontier_pump_config(mut self, config: FrontierPumpConfig) -> Self {
+        self.enable_frontier_pump = true;
+        self.frontier_pump_config = config;
         self
     }
 

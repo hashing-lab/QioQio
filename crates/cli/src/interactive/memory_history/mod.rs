@@ -57,7 +57,7 @@ pub fn is_untrusted_mode(
     untrusted_flag
         || read_only_rootfs
         || env_untrusted
-        || matches!(scenario_id.trim(), "code-audit" | "pentest-ctf")
+        || matches!(scenario_id.trim(), "code-audit" | "cyber" | "pentest-ctf")
 }
 
 /// Appends a single-line entry to `<workdir>/.qioqio/MEMORY.md`, rejecting overflows > `1500` chars

@@ -85,9 +85,9 @@ pub fn build_team_picker_items(current_scenario: &str) -> Vec<PaletteItem> {
         ),
         (
             "ctf-strike",
-            "pentest-ctf",
-            "Authorized CTF/pentest strike team: recon + exploiter (auto flag short-circuit)",
-            "授权渗透/CTF 突击队：recon + exploiter（捕获旗标即刻验证短路）",
+            "cyber",
+            "Authorized cyber / pentest / CTF strike team: recon + exploiter (auto flag short-circuit)",
+            "授权安全/渗透/CTF 突击队：recon + exploiter（捕获旗标即刻验证短路）",
         ),
     ]
     .into_iter()
@@ -148,13 +148,14 @@ pub fn build_mode_picker_items(
                 || (matches!(current_mode, InteractionMode::Normal) && current_scenario == "code-audit"),
         ),
         (
-            "pentest-ctf",
-            "Preset: pentest-ctf (untrusted)",
-            "场景预设: pentest-ctf (授权渗透/CTF)",
-            "Switch scenario preset to sandboxed pentest-ctf",
-            "将场景切换为隔离沙箱 pentest-ctf 渗透模式",
-            matches!(current_mode, InteractionMode::Scenario(s) if s == "pentest-ctf")
-                || (matches!(current_mode, InteractionMode::Normal) && current_scenario == "pentest-ctf"),
+            "cyber",
+            "Preset: cyber (untrusted)",
+            "场景预设: cyber (授权安全/渗透/CTF)",
+            "Switch scenario preset to sandboxed cyber security mode",
+            "将场景切换为隔离沙箱 cyber 安全/渗透模式",
+            matches!(current_mode, InteractionMode::Scenario(s) if s == "cyber" || s == "pentest-ctf")
+                || (matches!(current_mode, InteractionMode::Normal)
+                    && matches!(current_scenario, "cyber" | "pentest-ctf")),
         ),
         (
             "general-collab-proposal",

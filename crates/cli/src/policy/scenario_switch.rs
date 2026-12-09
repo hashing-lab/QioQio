@@ -19,7 +19,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use qioqio_core::{CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use qioqio_plugins::m10_safety_guard::{ApprovalRequest, HitlApprover};
-use qioqio_profiles::{CANONICAL_SCENARIOS, ProfileConfig};
+use qioqio_profiles::{CANONICAL_SCENARIOS, ProfileConfig, normalize_scenario_name};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -53,24 +53,24 @@ pub struct ScenarioSwitchOutcome {
     pub guidelines: &'static str,
 }
 
-/// Restriction rank used to detect sandbox/isolation downgrades (e.g. `pentest-ctf` -> `minimal`).
+/// Restriction rank used to detect sandbox/isolation downgrades (e.g. `cyber` -> `minimal`).
 pub fn scenario_restriction_rank(scenario: &str) -> u8 {
-    match scenario.trim() {
+    match normalize_scenario_name(scenario).as_str() {
         "minimal" => 0,
         "software-dev" | "general-collab-proposal" => 1,
         "code-audit" => 2,
-        "pentest-ctf" => 3,
+        "cyber" => 3,
         _ => 1,
     }
 }
 
 /// Compact HUD short tag displayed next to the work mode badge for non-minimal scenarios.
 pub fn scenario_short_badge(scenario: &str) -> Option<&'static str> {
-    match scenario.trim() {
+    match normalize_scenario_name(scenario).as_str() {
         "minimal" => None,
         "software-dev" => Some("[dev]"),
         "code-audit" => Some("[audit]"),
-        "pentest-ctf" => Some("[ctf]"),
+        "cyber" => Some("[cyber]"),
         "general-collab-proposal" => Some("[collab]"),
         _ => None,
     }
@@ -79,9 +79,9 @@ pub fn scenario_short_badge(scenario: &str) -> Option<&'static str> {
 /// Scenario-specific behavioral guidelines injected via the dynamic `switch_scenario`
 /// tool output (never written to `static_system_prefix`).
 pub fn scenario_guidelines(scenario: &str) -> &'static str {
-    match scenario.trim() {
+    match normalize_scenario_name(scenario).as_str() {
         "minimal" => {
-            "Minimal triage mode active: answer everyday Q&A concisely using core read/search tools. Call switch_scenario if the user enters coding, security auditing, pentesting, or multi-party design."
+            "Minimal triage mode active: answer everyday Q&A concisely using core read/search tools. Call switch_scenario if the user enters coding, security auditing, authorized cyber/pentest/CTF work, or multi-party design."
         }
         "software-dev" => {
             "Software development mode active (M01/M04/M07/M11 enabled, full dev tools unlocked): inspect before editing, make minimal verified diffs, and run deterministic build/test verification before completing."
@@ -89,8 +89,8 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
         "code-audit" => {
             "Read-only code & security audit mode active (file writes/mutating commands blocked, M04 blackboard findings enabled): cite exact file:line evidence, trace concrete exploit paths, and avoid unverified speculation."
         }
-        "pentest-ctf" => {
-            "Authorized pentest/CTF mode active (strict sandbox & scoped target network whitelist, M04 blackboard enabled): stay strictly within authorized target scope, record hypotheses/PoCs systematically, and never exfiltrate unrelated secrets."
+        "cyber" => {
+            "Authorized cyber security / pentest / CTF mode active (strict sandbox & scoped target network whitelist, M04 FrontierMatrix & M11 FrontierPump enabled): stay strictly within authorized target scope, drive systematic coverage via pump_frontier_wave, record verified facts/PoCs with evidence_event_id, and never exfiltrate unrelated secrets."
         }
         "general-collab-proposal" => {
             "Collaborative proposal & architecture design mode active (Plan read-only mode linked, multi-round critique enabled): explore distinct alternatives, surface concrete trade-offs, preserve minority dissent, and synthesize an actionable proposal."
@@ -164,7 +164,8 @@ impl ScenarioSwitchController {
         reason: &str,
         by_user: bool,
     ) -> Result<ScenarioSwitchOutcome, String> {
-        let target = target.trim();
+        let target_owned = normalize_scenario_name(target);
+        let target = target_owned.as_str();
         if !CANONICAL_SCENARIOS.contains(&target) {
             return Err(format!(
                 "unknown scenario '{target}'; expected one of: {}",
@@ -246,7 +247,7 @@ impl ScenarioSwitchController {
             plan_active = false;
         }
 
-        let sandbox_mode = if profile.sandbox.read_only_rootfs || target == "pentest-ctf" {
+        let sandbox_mode = if profile.sandbox.read_only_rootfs || target == "cyber" {
             "strict"
         } else {
             "guard"
@@ -340,7 +341,7 @@ impl Tool for SwitchScenarioTool {
 
         ToolSpec::new(
             "switch_scenario",
-            "Hot-switches the active harness scenario (modules, visible tool mask, sandbox/safety policy) without breaking KV-cache prefix stability. Use from 'minimal' when the user starts software development, code/security auditing, pentest/CTF, or collaborative proposal design.",
+            "Hot-switches the active harness scenario (modules, visible tool mask, sandbox/safety policy) without breaking KV-cache prefix stability. Use from 'minimal' when the user starts software development, code/security auditing, authorized cyber/pentest/CTF work, or collaborative proposal design.",
             schema,
         )
         .with_read_only(true)
@@ -352,11 +353,13 @@ impl Tool for SwitchScenarioTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let target = args
+        let raw_target = args
             .get("scenario")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
+        let target_owned = normalize_scenario_name(raw_target);
+        let target = target_owned.as_str();
         let reason = args
             .get("reason")
             .and_then(Value::as_str)
@@ -366,7 +369,7 @@ impl Tool for SwitchScenarioTool {
 
         if !CANONICAL_SCENARIOS.contains(&target) {
             return Ok(ToolOutput::err(format!(
-                "invalid scenario '{target}': expected one of {}",
+                "invalid scenario '{raw_target}': expected one of {}",
                 CANONICAL_SCENARIOS.join(", ")
             )));
         }

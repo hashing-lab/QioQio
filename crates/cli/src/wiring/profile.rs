@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use qioqio_core::{ExecutorKindTag, SandboxKind};
 use qioqio_profiles::{
     CliOverrides, FiveLayerSources, LoadedProfile, ProfileConfig, ProfileLoader, ProfileSource,
-    QioqioHome, TopologyKind,
+    QioqioHome, TopologyKind, canonical_scenario_alias,
 };
 
 use crate::commands::RunArgs;
@@ -35,7 +35,8 @@ pub fn resolve_profiles_dir(explicit: Option<&Path>) -> PathBuf {
 
 pub(crate) fn resolve_builtin_skills_dir() -> Option<PathBuf> {
     let has_builtin = |dir: &Path| {
-        dir.join("smart-contract-audit/SKILL.md").is_file()
+        dir.join("cyber/SKILL.md").is_file()
+            || dir.join("smart-contract-audit/SKILL.md").is_file()
             || dir.join("ctf-pentest/SKILL.md").is_file()
     };
     if let Some(env_dir) = std::env::var_os("QIOQIO_SKILLS_DIR").filter(|s| !s.is_empty()) {
@@ -75,6 +76,14 @@ fn resolve_named_profile_path(
     let direct = Path::new(trimmed);
     if direct.is_file() {
         return Ok(direct.to_path_buf());
+    }
+    if subdir == "scenarios"
+        && let Some(canonical) = canonical_scenario_alias(trimmed)
+    {
+        let canonical_candidate = profiles_dir.join(subdir).join(format!("{canonical}.toml"));
+        if canonical_candidate.is_file() {
+            return Ok(canonical_candidate);
+        }
     }
     let filename = if trimmed.ends_with(".toml") {
         trimmed.to_owned()

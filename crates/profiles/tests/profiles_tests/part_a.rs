@@ -431,7 +431,7 @@ fn recommender_deterministic_covers_all_four_scenarios_bilingually() {
                 target_scope_provided: Some(true),
                 ..Default::default()
             },
-            "pentest-ctf",
+            "cyber",
             SandboxKind::Docker,
             SafetyLevel::Strict,
         ),
@@ -441,7 +441,7 @@ fn recommender_deterministic_covers_all_four_scenarios_bilingually() {
                 target_scope_provided: Some(true),
                 ..Default::default()
             },
-            "pentest-ctf",
+            "cyber",
             SandboxKind::Docker,
             SafetyLevel::Strict,
         ),
@@ -672,27 +672,50 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
         }
     }
 
-    // 4. Verify specific scenario invariants using named loader.
-    let pentest = ProfileLoader::from_profiles_dir(
+    // 4. Verify specific scenario invariants using named loader (including cyber & legacy alias).
+    let cyber = ProfileLoader::from_profiles_dir(
         &profiles_dir,
         Some("claude"),
-        Some("pentest-ctf"),
+        Some("cyber"),
         None,
     )
     .unwrap();
-    assert_eq!(pentest.sandbox.kind, SandboxKind::Docker);
-    assert!(pentest.sandbox.network_allowed);
-    assert!(pentest.sandbox.forbid_docker_sock);
-    assert!(pentest.safety.fail_closed);
-    assert_eq!(pentest.safety.network_mode, NetworkPolicy::ScopedWhitelist);
-    assert!(!pentest.safety.allowed_cidrs.is_empty());
-    assert!(!pentest.safety.allowed_domains.is_empty());
+    assert_eq!(cyber.scenario.id, "cyber");
+    assert_eq!(cyber.sandbox.kind, SandboxKind::Docker);
+    assert!(cyber.sandbox.network_allowed);
+    assert!(cyber.sandbox.forbid_docker_sock);
+    assert!(cyber.safety.fail_closed);
+    assert_eq!(cyber.safety.network_mode, NetworkPolicy::ScopedWhitelist);
+    assert!(!cyber.safety.allowed_cidrs.is_empty());
+    assert!(!cyber.safety.allowed_domains.is_empty());
     assert_eq!(
-        pentest.plugins.config.m04_state_blackboard.backend,
+        cyber.plugins.config.m04_state_blackboard.backend,
         BlackboardBackend::SqliteWal
     );
-    assert!(pentest.acp_templates.contains_key("claude_code"));
-    assert!(pentest.acp_templates.contains_key("pi_agent"));
+    assert!(cyber.plugins.config.m04_state_blackboard.enable_frontier_matrix);
+    assert!(cyber.plugins.config.m04_state_blackboard.enable_lease_invalidation);
+    assert!(cyber.plugins.config.m02_progressive_skills.quarantine_workspace_skills);
+    assert_eq!(
+        cyber.plugins.config.m02_progressive_skills.force_enable,
+        vec!["cyber".to_owned()]
+    );
+    assert!(cyber.plugins.config.m07_deterministic_verifier.enforce_frontier_completeness);
+    assert!(cyber.plugins.config.m11_multi_agent_orchestrator.enable_frontier_pump);
+    assert!(cyber.plugins.config.m13_output_compressor.enable_http_dom_strip);
+    assert!(cyber.acp_templates.contains_key("claude_code"));
+    assert!(cyber.acp_templates.contains_key("pi_agent"));
+
+    for alias in ["pentest-ctf", "ctf", "pentest"] {
+        let aliased = ProfileLoader::from_profiles_dir(
+            &profiles_dir,
+            Some("claude"),
+            Some(alias),
+            None,
+        )
+        .unwrap();
+        assert_eq!(aliased.scenario.id, "cyber", "alias '{alias}' must resolve to cyber");
+        assert_eq!(aliased.sandbox.kind, SandboxKind::Docker);
+    }
 
     let proposal = ProfileLoader::from_profiles_dir(
         &profiles_dir,

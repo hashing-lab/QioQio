@@ -1,9 +1,9 @@
 schema_version = 1
-profile_name = "pentest-ctf"
-description = "Authorized pentest/CTF scenario with fail-closed scoped-whitelist target network, Docker isolation, M04 SQLite WAL blackboard, and M07 PoC verifier"
+profile_name = "cyber"
+description = "Unified authorized cybersecurity, pentest, CTF, and vulnerability verification scenario with deterministic FrontierMatrix control, stateless FrontierPump waves, HTML anti-labyrinth stripping, and full-coverage stop gating"
 
 [scenario]
-id = "pentest-ctf"
+id = "cyber"
 topology = "blackboard_swarm"
 default_role = "planner"
 verification_required = true
@@ -64,24 +64,32 @@ max_stop_retries = 3
 enabled = [
   "m01_exact_search",
   "m02_progressive_skills",
-  "m03_deferred_tools",
   "m04_state_blackboard",
   "m05_context_hygiene",
   "m06_sandbox_isolation",
   "m07_deterministic_verifier",
-  "m08_clean_critic",
   "m09_model_router",
   "m10_safety_guard",
   "m11_multi_agent_orchestrator",
-  "m12_temporary_scaffolds",
   "m13_output_compressor",
 ]
+
+[plugins.config.m02_progressive_skills]
+skills_dirs = ["skills"]
+agents_md_paths = ["AGENTS.md", "docs/AGENTS.md"]
+max_inline_skill_bytes = 16384
+force_enable = ["cyber"]
+quarantine_workspace_skills = true
 
 [plugins.config.m04_state_blackboard]
 backend = "sqlite_wal"
 top_k = 32
 default_lease_secs = 120
 auto_project_layers = ["core", "working"]
+enable_frontier_matrix = true
+circuit_breaker_strikes = 3
+enable_lease_invalidation = true
+isomorphic_damping_threshold = 5
 
 [plugins.config.m07_deterministic_verifier]
 post_tool_commands = []
@@ -89,6 +97,8 @@ stop_verify_commands = ["pytest -q tests/poc_verify.py"]
 max_stop_retries = 3
 fail_on_missing_verifier = false
 poc_replay_command = "python3 tests/poc_verify.py"
+enforce_frontier_completeness = true
+target_flags = 0
 
 [plugins.config.m10_safety_guard]
 fail_closed = true
@@ -102,3 +112,17 @@ adaptive_escalation = true
 max_debate_rounds = 2
 max_concurrent_workers = 4
 allow_mixed_acp_native = true
+enable_frontier_pump = true
+frontier_pump_concurrency = 3
+frontier_pump_max_steps = 6
+
+[plugins.config.m13_output_compressor]
+enable_dehydrator = true
+enable_rtk_bridge = false
+enable_fingerprint_dedup = true
+terse_worker_mode = false
+slot_clock_enabled = true
+enable_http_dom_strip = true
+min_compress_bytes = 128
+min_spill_bytes = 4096
+spill_dir = ".qioqio/spills"

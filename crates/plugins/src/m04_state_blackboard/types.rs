@@ -25,6 +25,14 @@ pub(crate) fn default_auto_project_layers() -> Vec<BlackboardLayer> {
     vec![BlackboardLayer::Core, BlackboardLayer::Working]
 }
 
+fn default_circuit_breaker_strikes() -> u32 {
+    3
+}
+
+fn default_isomorphic_damping_threshold() -> usize {
+    5
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlackboardPluginConfig {
     pub core_top_k: usize,
@@ -35,6 +43,14 @@ pub struct BlackboardPluginConfig {
     pub default_lease_secs: u64,
     #[serde(default = "default_auto_project_layers")]
     pub auto_project_layers: Vec<BlackboardLayer>,
+    #[serde(default)]
+    pub enable_frontier_matrix: bool,
+    #[serde(default = "default_circuit_breaker_strikes")]
+    pub circuit_breaker_strikes: u32,
+    #[serde(default)]
+    pub enable_lease_invalidation: bool,
+    #[serde(default = "default_isomorphic_damping_threshold")]
+    pub isomorphic_damping_threshold: usize,
 }
 
 impl Default for BlackboardPluginConfig {
@@ -47,6 +63,10 @@ impl Default for BlackboardPluginConfig {
             max_projection_chars: 6_000,
             default_lease_secs: 120,
             auto_project_layers: default_auto_project_layers(),
+            enable_frontier_matrix: false,
+            circuit_breaker_strikes: default_circuit_breaker_strikes(),
+            enable_lease_invalidation: false,
+            isomorphic_damping_threshold: default_isomorphic_damping_threshold(),
         }
     }
 }

@@ -1,0 +1,317 @@
+//! Universal-coverage ($\forall$) stop gate and breakthrough ground-truth audit for `M07`.
+//!
+//! 1. **Frontier Completeness / Multi-Flag Anti-Early-Stop**:
+//!    In `cyber` and `code-audit` scenarios (or whenever `enforce_frontier_completeness` is
+//!    enabled), refuses early stop while high-priority (non-decoy, non-circuit-broken)
+//!    `Uncovered + ReopenCandidate + InProgress + EnvError > 0`, or while `target_flags > 0`
+//!    have not all been verified on the blackboard — provided session budget has not hit its limit.
+//! 2. **Pivot & Evidence Ground-Truth Verification**:
+//!    When the assistant claims a breakthrough, exploit, pivot, or flag capture, verifies:
+//!    - Any referenced `mux_session` is still genuinely alive (not killed/exited).
+//!    - Persisted `bb_write` / deliverable / fact evidence exists on the blackboard.
+//!    - The latest execution `ToolResult` had real `exit_code == 0` (not errored/timed out).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use qioqio_core::{
+    BlackboardLayer, BlackboardQuery, CoreResult, EventPayload, PluginContext, StopContext,
+    ToolCallId,
+};
+use serde_json::Value;
+
+use crate::m04_state_blackboard::deliverables::load_deliverables;
+use crate::m04_state_blackboard::frontier::FrontierMatrix;
+use crate::m04_state_blackboard::types::DeliverableStatus;
+
+use super::types::DeterministicVerifierOptions;
+
+pub type MuxLivenessChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+fn scenario_from_ctx(ctx: &PluginContext) -> Option<String> {
+    ctx.metadata
+        .get("scenario")
+        .or_else(|| ctx.metadata.get("scenario_id"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
+fn is_frontier_gated_scenario(scenario: Option<&str>) -> bool {
+    matches!(
+        scenario,
+        Some("cyber" | "code-audit" | "pentest-ctf" | "ctf" | "pentest")
+    )
+}
+
+async fn is_session_budget_exhausted(ctx: &PluginContext) -> bool {
+    let limits = ctx.session.budget_limits().await;
+    let usage = ctx.session.budget_usage().await;
+    let steps_hit = limits.max_steps > 0 && usage.steps >= limits.max_steps;
+    let tokens_hit =
+        limits.max_tokens > 0 && usage.total_tokens.saturating_mul(100) >= limits.max_tokens.saturating_mul(95);
+    let wall_hit = limits.max_wall_secs > 0
+        && usage.elapsed_secs.saturating_mul(100) >= limits.max_wall_secs.saturating_mul(95);
+    steps_hit || tokens_hit || wall_hit
+}
+
+/// Evaluates $\forall$-coverage frontier completeness and multi-stage flag goals.
+/// Returns `Ok(Some(feedback))` when stop MUST be blocked, `Ok(None)` when stop may proceed.
+pub async fn evaluate_frontier_completeness(
+    ctx: &PluginContext,
+    options: &DeterministicVerifierOptions,
+) -> CoreResult<Option<String>> {
+    let scenario = scenario_from_ctx(ctx);
+    let active = options.enforce_frontier_completeness
+        || is_frontier_gated_scenario(scenario.as_deref());
+    if !active {
+        return Ok(None);
+    }
+
+    if is_session_budget_exhausted(ctx).await {
+        return Ok(None);
+    }
+
+    let remaining = FrontierMatrix::high_priority_remaining(ctx.blackboard.as_ref()).await?;
+    if !remaining.is_empty() {
+        let preview: Vec<String> = remaining
+            .iter()
+            .take(5)
+            .map(|c| format!("({}, {}) [{:?}]", c.surface_key, c.dimension, c.state))
+            .collect();
+        return Ok(Some(format!(
+            "FrontierMatrix still has {} high-priority uncovered/reopenable cell(s) (non-decoy, non-circuit-broken): {}. Continue driving `pump_frontier_wave` before stopping.",
+            remaining.len(),
+            preview.join("; ")
+        )));
+    }
+
+    let target_flags = options.target_flags.max(
+        ctx.metadata
+            .get("target_flags")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+    );
+    if target_flags > 0 {
+        let deliverables = load_deliverables(ctx.blackboard.as_ref()).await?;
+        let verified_flags = deliverables
+            .iter()
+            .filter(|d| {
+                d.status == DeliverableStatus::Verified
+                    && (d.kind.eq_ignore_ascii_case("flag")
+                        || d.name.to_ascii_lowercase().contains("flag"))
+            })
+            .count();
+        if verified_flags < target_flags {
+            return Ok(Some(format!(
+                "Multi-stage flag goal incomplete: {verified_flags}/{target_flags} verified flags recorded on blackboard. Continue `pump_frontier_wave` and verify remaining flags before stopping."
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Detects claims of exploitation, breakthrough, pivot/shell acquisition, or flag capture.
+pub fn claims_breakthrough_complete(text: &str) -> bool {
+    const BREAKTHROUGH_PHRASES: &[&str] = &[
+        "flag{",
+        "ctf{",
+        "breakthrough complete",
+        "exploit succeeded",
+        "exploitation succeeded",
+        "shell obtained",
+        "root shell",
+        "pivot established",
+        "pivot active",
+        "pwned",
+        "突破完成",
+        "漏洞利用成功",
+        "已获取 flag",
+        "已拿下 shell",
+        "跳板已建立",
+    ];
+    const NEGATIONS: &[&str] = &[
+        "not yet",
+        "failed",
+        "unable to",
+        "could not",
+        "did not",
+        "未获取",
+        "失败",
+        "尚未",
+    ];
+
+    let lower = text.to_ascii_lowercase();
+    for clause in lower.split(['.', '!', '?', '\n', ';', '。', '！', '？', '；']) {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if BREAKTHROUGH_PHRASES.iter().any(|p| trimmed.contains(p))
+            && !NEGATIONS.iter().any(|n| trimmed.contains(n))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Audits breakthrough/pivot completion claims against ground-truth `mux_session` liveness,
+/// persisted `bb_write` records, and the real `exit_code` of the latest execution step.
+pub async fn audit_breakthrough_claims(
+    ctx: &PluginContext,
+    stop_ctx: &StopContext,
+    mux_liveness: Option<&MuxLivenessChecker>,
+) -> CoreResult<Option<String>> {
+    let Some(last_resp) = &stop_ctx.last_response else {
+        return Ok(None);
+    };
+    if !claims_breakthrough_complete(last_resp) {
+        return Ok(None);
+    }
+
+    let head_id = match &stop_ctx.last_head_event_id {
+        Some(id) => Some(id.clone()),
+        None => ctx.event_log.head().await?,
+    };
+    let lineage = match head_id {
+        Some(id) => ctx.event_log.lineage(&id).await?,
+        None => Vec::new(),
+    };
+
+    let mut tool_calls: BTreeMap<ToolCallId, (String, Value)> = BTreeMap::new();
+    let mut alive_mux_sessions: BTreeSet<String> = BTreeSet::new();
+    let mut killed_mux_sessions: BTreeSet<String> = BTreeSet::new();
+    let mut saw_bb_write = false;
+    let mut last_exec_outcome: Option<(String, bool, Option<i32>, bool)> = None;
+
+    for env in &lineage {
+        match &env.payload {
+            EventPayload::BlackboardMutation { .. } => {
+                saw_bb_write = true;
+            }
+            EventPayload::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                tool_calls.insert(call_id.clone(), (tool_name.clone(), arguments.clone()));
+            }
+            EventPayload::ToolResult {
+                call_id,
+                tool_name,
+                output,
+                ..
+            } => {
+                if matches!(
+                    tool_name.as_str(),
+                    "bb_write" | "bb_record_fact" | "bb_record_deliverable"
+                ) && !output.is_error
+                {
+                    saw_bb_write = true;
+                }
+
+                if tool_name == "mux_session"
+                    && let Some((_, args)) = tool_calls.get(call_id)
+                {
+                    let action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let sid = args
+                        .get("session_id")
+                        .or_else(|| args.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(session_name) = sid {
+                        match action {
+                            "new-session" | "new_session" | "create" if !output.is_error => {
+                                killed_mux_sessions.remove(session_name);
+                                alive_mux_sessions.insert(session_name.to_owned());
+                            }
+                            "kill-session" | "kill_session" | "kill" => {
+                                alive_mux_sessions.remove(session_name);
+                                killed_mux_sessions.insert(session_name.to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if matches!(
+                    tool_name.as_str(),
+                    "bash_pty" | "mux_session" | "deterministic_verify"
+                ) {
+                    let exit_code = output
+                        .metadata
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok());
+                    let timed_out = output
+                        .metadata
+                        .get("timed_out")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    last_exec_outcome =
+                        Some((tool_name.clone(), output.is_error, exit_code, timed_out));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Check referenced named mux_session liveness.
+    for killed in &killed_mux_sessions {
+        if last_resp.contains(killed) {
+            return Ok(Some(format!(
+                "Breakthrough claim references mux_session '{killed}', but event lineage shows it was already killed/terminated."
+            )));
+        }
+    }
+    if let Some(checker) = mux_liveness {
+        for sid in &alive_mux_sessions {
+            if last_resp.contains(sid) && !checker(sid) {
+                return Ok(Some(format!(
+                    "Breakthrough claim references mux_session '{sid}', but live liveness check reports the session is no longer alive."
+                )));
+            }
+        }
+    }
+
+    // 2. Check persisted blackboard record (`bb_write` / `Core` or `Working` facts/deliverables).
+    if !saw_bb_write {
+        let persisted = ctx
+            .blackboard
+            .list(BlackboardQuery {
+                layer: Some(BlackboardLayer::Core),
+                kind: None,
+                prefix: None,
+                top_k: 4,
+            })
+            .await?;
+        if persisted.is_empty() {
+            return Ok(Some(
+                "Breakthrough claim cannot be accepted without persisted blackboard evidence (`bb_write` / `bb_record_deliverable` / `bb_record_fact`)."
+                    .to_owned(),
+            ));
+        }
+    }
+
+    // 3. Check latest execution step's real `exit_code`.
+    if let Some((tool_name, is_err, exit_code, timed_out)) = last_exec_outcome {
+        if timed_out {
+            return Ok(Some(format!(
+                "Breakthrough claim rejected: latest execution step '{tool_name}' timed out."
+            )));
+        }
+        if is_err || exit_code.is_some_and(|c| c != 0) {
+            return Ok(Some(format!(
+                "Breakthrough claim rejected: latest execution step '{tool_name}' failed (exit_code={exit_code:?}, is_error={is_err})."
+            )));
+        }
+    }
+
+    Ok(None)
+}

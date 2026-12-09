@@ -2,9 +2,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use qioqio_core::{Durability, HarnessPlugin, PluginMetadata, Tool};
+use qioqio_core::{
+    CoreResult, Durability, HarnessPlugin, PluginContext, PluginMetadata, Tool, ToolCallNext,
+    ToolCallSpec, ToolContext, ToolOutput,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use super::surface_seed::{DEFAULT_SEED_MAX_FILES, SeedCodeSurfacesTool, seed_code_surfaces};
 use super::tools::{AstGrepTool, AuditedRgTool};
 
 pub const PLUGIN_ID: &str = "m01_exact_search";
@@ -19,6 +24,8 @@ pub struct ExactSearchConfig {
     pub ast_grep_binary: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub enable_ast_grep: bool,
+    #[serde(default)]
+    pub enable_surface_seed: bool,
     pub default_max_results: usize,
     pub timeout_ms: u64,
     pub allow_outside_workdir: bool,
@@ -30,6 +37,7 @@ impl Default for ExactSearchConfig {
             rg_binary: PathBuf::from("rg"),
             ast_grep_binary: None,
             enable_ast_grep: true,
+            enable_surface_seed: false,
             default_max_results: 100,
             timeout_ms: 15_000,
             allow_outside_workdir: false,
@@ -82,6 +90,40 @@ impl HarnessPlugin for ExactSearchPlugin {
                 config: self.config.clone(),
             }));
         }
+        if self.config.enable_surface_seed {
+            tools.push(Arc::new(SeedCodeSurfacesTool));
+        }
         tools
+    }
+
+    async fn wrap_tool_call<'a>(
+        &self,
+        ctx: &PluginContext,
+        tool_ctx: &ToolContext,
+        call: ToolCallSpec,
+        next: ToolCallNext<'a>,
+    ) -> CoreResult<ToolOutput> {
+        if call.name != "seed_code_surfaces" {
+            return next.call(call).await;
+        }
+        let sub = call
+            .arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let root = match sub {
+            Some(rel) => tool_ctx.work_dir.join(rel),
+            None => tool_ctx.work_dir.clone(),
+        };
+        let max_files = call
+            .arguments
+            .get("max_files")
+            .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(DEFAULT_SEED_MAX_FILES))
+            .unwrap_or(DEFAULT_SEED_MAX_FILES);
+        let report =
+            seed_code_surfaces(ctx.blackboard.as_ref(), &root, max_files, &ctx.agent_id).await?;
+        Ok(ToolOutput::ok(serde_json::to_string_pretty(&report)?))
     }
 }

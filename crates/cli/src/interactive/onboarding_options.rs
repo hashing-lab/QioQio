@@ -164,7 +164,7 @@ pub fn options_for_step(session: &OnboardingSession) -> Vec<SetupOption> {
             for (id, desc_en, desc_zh) in [
                 ("software-dev", "Software engineering & verification", "软件开发与确定性验证"),
                 ("code-audit", "Read-only code & security audit", "只读代码与安全审计"),
-                ("pentest-ctf", "Sandboxed authorized pentest / CTF", "沙箱隔离授权渗透 / CTF"),
+                ("cyber", "Sandboxed authorized cyber / pentest / CTF", "沙箱隔离授权安全 / 渗透 / CTF"),
                 ("general-collab-proposal", "Multi-agent debate & proposal", "多 Agent 协同辩论与方案"),
             ] {
                 let lbl = match session.locale {

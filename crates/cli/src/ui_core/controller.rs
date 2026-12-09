@@ -273,6 +273,12 @@ impl BridgeState {
         self.snapshot.mcp_server_count = snap.tools_and_mcp.mcp_servers.len();
         self.snapshot.loaded_skills_count = snap.skills.loaded_count;
         self.snapshot.active_modules_count = snap.modules.enabled.len();
+        self.snapshot.frontier_progress = snap
+            .modules
+            .frontier_progress
+            .as_ref()
+            .filter(|f| f.total > 0)
+            .map(|f| (f.covered, f.total));
         self.snapshot.rules_count =
             count_project_rule_files(self.controller.workdir(), snap.context.project_rules_tokens);
         self.snapshot.session_elapsed_secs = self.session_started.elapsed().as_secs();
@@ -607,6 +613,7 @@ impl BridgeState {
                 self.snapshot.tool_activity.clear();
                 self.snapshot.subagent_activity.clear();
                 self.snapshot.todo_progress = None;
+                self.snapshot.frontier_progress = None;
                 self.snapshot.has_foldable_output = false;
                 self.session_started = Instant::now();
                 self.snapshot.session_elapsed_secs = 0;

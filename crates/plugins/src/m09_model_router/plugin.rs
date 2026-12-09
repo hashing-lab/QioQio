@@ -41,6 +41,9 @@ pub struct ModelRouterConfig {
     pub base_cooldown_ms: u64,
     pub max_cooldown_ms: u64,
     pub preserve_explicit_effort: bool,
+    /// Optional lightweight high-throughput model used for stateless `FrontierPump` probes.
+    #[serde(default)]
+    pub probe_fast_model: Option<String>,
 }
 
 impl Default for ModelRouterConfig {
@@ -86,6 +89,7 @@ impl Default for ModelRouterConfig {
             base_cooldown_ms: 5_000,
             max_cooldown_ms: 60_000,
             preserve_explicit_effort: false,
+            probe_fast_model: None,
         }
     }
 }
@@ -158,6 +162,15 @@ fn resolve_stage(ctx: &PluginContext, model_ctx: &ModelHookContext<'_>) -> Workf
     }
 
     let role_l = model_ctx.role.to_lowercase();
+    if matches!(role_l.as_str(), "frontier_probe" | "probe")
+        || ctx
+            .metadata
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "fast" | "flash"))
+    {
+        return WorkflowStage::Execute;
+    }
     if matches!(
         role_l.as_str(),
         "planner" | "architect" | "plan" | "strategist"
@@ -246,21 +259,35 @@ impl HarnessPlugin for ModelRouterPlugin {
             })
             .unwrap_or(WorkflowStage::Execute);
 
-        let default_effort = match stage {
-            WorkflowStage::Plan | WorkflowStage::Verify => ReasoningEffort::High,
-            WorkflowStage::Execute => self.config.execute_effort,
+        let is_fast_probe = ctx
+            .metadata
+            .get("tier")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "fast" | "flash"));
+
+        let default_effort = if is_fast_probe {
+            ReasoningEffort::Low
+        } else {
+            match stage {
+                WorkflowStage::Plan | WorkflowStage::Verify => ReasoningEffort::High,
+                WorkflowStage::Execute => self.config.execute_effort,
+            }
         };
 
         let route = self.config.routes.get(&stage);
-        let stage_effort = match (stage, route) {
-            (WorkflowStage::Execute, Some(r))
-                if r.reasoning_effort == ReasoningEffort::Medium
-                    && self.config.execute_effort != ReasoningEffort::Medium =>
-            {
-                self.config.execute_effort
+        let stage_effort = if is_fast_probe {
+            ReasoningEffort::Low
+        } else {
+            match (stage, route) {
+                (WorkflowStage::Execute, Some(r))
+                    if r.reasoning_effort == ReasoningEffort::Medium
+                        && self.config.execute_effort != ReasoningEffort::Medium =>
+                {
+                    self.config.execute_effort
+                }
+                (_, Some(r)) => r.reasoning_effort,
+                (_, None) => default_effort,
             }
-            (_, Some(r)) => r.reasoning_effort,
-            (_, None) => default_effort,
         };
 
         if !self.config.preserve_explicit_effort || req.reasoning_effort.is_none() {
@@ -281,9 +308,19 @@ impl HarnessPlugin for ModelRouterPlugin {
 
         // Build deduplicated ordered candidate list
         let mut candidates = Vec::new();
-        let primary = route
-            .and_then(|r| r.model.clone())
-            .unwrap_or_else(|| req.model.clone());
+        let primary = if is_fast_probe
+            && let Some(fast_model) = self
+                .config
+                .probe_fast_model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+        {
+            fast_model.to_owned()
+        } else {
+            route
+                .and_then(|r| r.model.clone())
+                .unwrap_or_else(|| req.model.clone())
+        };
         if !primary.is_empty() {
             candidates.push(primary);
         }

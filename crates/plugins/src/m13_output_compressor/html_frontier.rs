@@ -1,0 +1,609 @@
+//! Passive HTTP/HTML dehydration, route discovery, and anti-labyrinth decoy filtering
+//! for `M13` (`enable_http_dom_strip`).
+//!
+//! Responsibilities:
+//! - Strip repetitive `<head>` metadata, inline `<svg>`, `<style>`, and large bundled
+//!   `<script>` blocks while keeping status code, key security/navigation headers,
+//!   `<form>` actions, extracted API routes, and core business text.
+//! - Automatically extract routes/URLs and upsert them into `M04::FrontierMatrix`.
+//! - Anti-Labyrinth: paths that appear ONLY inside HTML comments, `<head>` non-rendering
+//!   links (`alternate`/`next`/`prev`/`prefetch`/`canonical`), or hidden DOM nodes
+//!   (`display:none`, `visibility:hidden`, `hidden`) with ZERO references in visible body
+//!   or scripts are annotated `[LOW_TRUST_DECOY_CANDIDATE]` and pushed to `DECOY_FLOOR (0.05)`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use qioqio_core::{AgentId, BlackboardStore, CoreResult, fnv1a_hex};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::m04_state_blackboard::frontier::{
+    DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, derive_path_prefix,
+};
+
+pub const LOW_TRUST_DECOY_TAG: &str = "[LOW_TRUST_DECOY_CANDIDATE]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceSourceKind {
+    HeaderLocation,
+    FormAction,
+    AnchorHref,
+    ScriptApiRoute,
+    HtmlComment,
+    HeadAlternateLink,
+    HiddenDomNode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredSurface {
+    pub surface_key: String,
+    pub raw_path: String,
+    pub dimensions: Vec<String>,
+    pub is_decoy_candidate: bool,
+    pub source_kind: SurfaceSourceKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpHtmlDehydration {
+    pub dehydrated_text: String,
+    pub status_code: Option<u16>,
+    pub key_headers: Vec<(String, String)>,
+    pub discovered_surfaces: Vec<DiscoveredSurface>,
+    pub skeleton_hash: String,
+    pub request_path_prefix: Option<String>,
+}
+
+const KEY_HEADER_NAMES: &[&str] = &[
+    "content-type",
+    "location",
+    "set-cookie",
+    "www-authenticate",
+    "server",
+    "x-powered-by",
+    "access-control-allow-origin",
+    "access-control-allow-credentials",
+    "content-security-policy",
+    "x-frame-options",
+    "x-ratelimit-remaining",
+];
+
+fn re_status_line() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^HTTP/\d(?:\.\d)?\s+(\d{3})\b").expect("status re"))
+}
+
+fn re_svg() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<svg\b[^>]*>.*?</svg>").expect("svg re"))
+}
+
+fn re_style() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<style\b[^>]*>.*?</style>").expect("style re"))
+}
+
+fn re_script() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<script\b[^>]*>(.*?)</script>").expect("script re"))
+}
+
+fn re_comment() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<!--(.*?)-->").expect("comment re"))
+}
+
+fn re_head() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<head\b[^>]*>(.*?)</head>").expect("head re"))
+}
+
+fn re_title() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").expect("title re"))
+}
+
+fn re_link_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<link\b([^>]*)>").expect("link re"))
+}
+
+fn re_hidden_block() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<([a-z0-9]+)\b[^>]*(?:style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["']|\bhidden(?:\s*=\s*["']?[^"'\s>]+["']?)?)[^>]*>(.*?)</[a-z0-9]+>"#,
+        )
+        .expect("hidden block re")
+    })
+}
+
+fn re_form_block() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form>").expect("form re"))
+}
+
+fn re_anchor_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<a\b([^>]*)>").expect("anchor re"))
+}
+
+fn re_input_name() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)<(?:input|select|textarea)\b[^>]*\bname\s*=\s*["']([^"']+)["']"#)
+            .expect("input re")
+    })
+}
+
+fn re_attr_href() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bhref\s*=\s*["']([^"']+)["']"#).expect("href re"))
+}
+
+fn re_attr_action() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\baction\s*=\s*["']([^"']+)["']"#).expect("action re"))
+}
+
+fn re_attr_method() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bmethod\s*=\s*["']([^"']+)["']"#).expect("method re"))
+}
+
+fn re_attr_rel() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\brel\s*=\s*["']([^"']+)["']"#).expect("rel re"))
+}
+
+fn re_script_api() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"["'](/(?:api|v[0-9]+|graphql|admin|auth|internal|rpc|upload|export|users?)[A-Za-z0-9_./:?=&%-]*)["']"#)
+            .expect("script api re")
+    })
+}
+
+fn re_fetch_call() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:fetch|axios\.(?:get|post|put|delete|patch))\s*\(\s*["'](/[A-Za-z0-9_./:?=&%-]+)["']"#)
+            .expect("fetch re")
+    })
+}
+
+fn re_path_in_text() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:https?://[^\s<>'"]+|/[a-z0-9][a-z0-9_./?&=%-]*)"#).expect("path re")
+    })
+}
+
+fn re_html_tags() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<(/?[a-z][a-z0-9]*)\b[^>]*>").expect("tag re"))
+}
+
+fn re_command_url() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"https?://[^\s'"]+"#).expect("cmd url re"))
+}
+
+/// Returns `true` when `raw` looks like an HTTP response or HTML payload.
+pub fn looks_like_http_or_html(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if re_status_line().is_match(trimmed) {
+        return true;
+    }
+    let lower = trimmed.chars().take(1024).collect::<String>().to_ascii_lowercase();
+    lower.contains("<!doctype html")
+        || lower.contains("<html")
+        || (lower.contains("<head") && lower.contains("<body"))
+        || lower.contains("<form ")
+        || lower.contains("<svg")
+}
+
+fn normalize_route_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("javascript:")
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with("data:")
+    {
+        return None;
+    }
+    let path_part = if let Some(after_scheme) = trimmed.split("://").nth(1) {
+        let Some((_, rest)) = after_scheme.split_once('/') else {
+            return None;
+        };
+        format!("/{rest}")
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        return None;
+    };
+    let clean = path_part.split('#').next().unwrap_or(&path_part).trim();
+    if clean.len() < 2 || clean.starts_with("//") {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    let static_exts = [
+        ".css", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".svg",
+        ".map",
+    ];
+    if static_exts
+        .iter()
+        .any(|ext| lower.split('?').next().unwrap_or(&lower).ends_with(ext))
+    {
+        return None;
+    }
+    Some(clean.to_owned())
+}
+
+fn split_http_headers_and_body(raw: &str) -> (Option<u16>, Vec<(String, String)>, &str) {
+    let trimmed = raw.trim_start();
+    let Some(caps) = re_status_line().captures(trimmed) else {
+        return (None, Vec::new(), raw);
+    };
+    let status = caps.get(1).and_then(|m| m.as_str().parse::<u16>().ok());
+    let split_pos = trimmed
+        .find("\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| trimmed.find("\n\n").map(|i| (i, 2)));
+    let (header_block, body) = match split_pos {
+        Some((idx, sep)) => (&trimmed[..idx], &trimmed[idx + sep..]),
+        None => (trimmed, ""),
+    };
+    let mut headers = Vec::new();
+    for line in header_block.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let n = name.trim().to_ascii_lowercase();
+            if KEY_HEADER_NAMES.contains(&n.as_str()) {
+                headers.push((name.trim().to_owned(), val.trim().to_owned()));
+            }
+        }
+    }
+    (status, headers, body)
+}
+
+fn extract_tag_skeleton_hash(status: Option<u16>, html_body: &str) -> String {
+    let mut seq = String::new();
+    if let Some(code) = status {
+        seq.push_str(&format!("{code}:"));
+    }
+    for cap in re_html_tags().captures_iter(html_body).take(128) {
+        if let Some(tag) = cap.get(1) {
+            seq.push_str(&tag.as_str().to_ascii_lowercase());
+            seq.push(';');
+        }
+    }
+    fnv1a_hex(seq.as_bytes())
+}
+
+/// Dehydrates an HTTP/HTML tool response, extracts routes/forms, and flags hidden/head-only
+/// decoy candidates with `[LOW_TRUST_DECOY_CANDIDATE]`.
+pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDehydration {
+    let (status_code, key_headers, body_raw) = split_http_headers_and_body(raw);
+
+    let mut trusted_routes: BTreeMap<String, (String, SurfaceSourceKind, Vec<String>)> =
+        BTreeMap::new();
+    let mut suspicious_routes: BTreeMap<String, SurfaceSourceKind> = BTreeMap::new();
+
+    // 1. Header `Location` routes are trusted.
+    for (k, v) in &key_headers {
+        if k.eq_ignore_ascii_case("location")
+            && let Some(path) = normalize_route_path(v)
+        {
+            trusted_routes.entry(path.clone()).or_insert_with(|| {
+                (
+                    format!("GET {path}"),
+                    SurfaceSourceKind::HeaderLocation,
+                    vec!["auth:unauth".to_owned(), "auth:role_a".to_owned()],
+                )
+            });
+        }
+    }
+
+    // 2. Scan `<script>` blocks for API routes BEFORE stripping script bodies.
+    for cap in re_script().captures_iter(body_raw) {
+        if let Some(script_body) = cap.get(1) {
+            for m in re_fetch_call()
+                .captures_iter(script_body.as_str())
+                .chain(re_script_api().captures_iter(script_body.as_str()))
+            {
+                if let Some(raw_p) = m.get(1)
+                    && let Some(path) = normalize_route_path(raw_p.as_str())
+                {
+                    trusted_routes.entry(path.clone()).or_insert_with(|| {
+                        (
+                            format!("API {path}"),
+                            SurfaceSourceKind::ScriptApiRoute,
+                            vec![
+                                "auth:unauth".to_owned(),
+                                "auth:role_a".to_owned(),
+                                "injection".to_owned(),
+                            ],
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Scan HTML comments for suspicious paths, then remove comments.
+    for cap in re_comment().captures_iter(body_raw) {
+        if let Some(comment_body) = cap.get(1) {
+            for m in re_path_in_text().find_iter(comment_body.as_str()) {
+                if let Some(path) = normalize_route_path(m.as_str()) {
+                    suspicious_routes
+                        .entry(path)
+                        .or_insert(SurfaceSourceKind::HtmlComment);
+                }
+            }
+        }
+    }
+    let no_comments = re_comment().replace_all(body_raw, " ");
+
+    // 4. Scan `<head>` non-rendering `<link>` tags (alternate/next/prev/prefetch/canonical) & title.
+    let mut title_text: Option<String> = None;
+    for cap in re_head().captures_iter(&no_comments) {
+        if let Some(head_body) = cap.get(1) {
+            let hb = head_body.as_str();
+            if title_text.is_none()
+                && let Some(tc) = re_title().captures(hb)
+                && let Some(t) = tc.get(1)
+            {
+                let cleaned = t.as_str().split_whitespace().collect::<Vec<_>>().join(" ");
+                if !cleaned.is_empty() {
+                    title_text = Some(cleaned);
+                }
+            }
+            for lcap in re_link_tag().captures_iter(hb) {
+                let attrs = lcap.get(1).map(|m| m.as_str()).unwrap_or("");
+                let rel = re_attr_rel()
+                    .captures(attrs)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_non_render_link = rel.contains("alternate")
+                    || rel.contains("next")
+                    || rel.contains("prev")
+                    || rel.contains("prefetch")
+                    || rel.contains("canonical")
+                    || rel.contains("prerender");
+                if is_non_render_link
+                    && let Some(hcap) = re_attr_href().captures(attrs)
+                    && let Some(href) = hcap.get(1)
+                    && let Some(path) = normalize_route_path(href.as_str())
+                {
+                    suspicious_routes
+                        .entry(path)
+                        .or_insert(SurfaceSourceKind::HeadAlternateLink);
+                }
+            }
+        }
+    }
+    let no_head = re_head().replace_all(&no_comments, " ");
+
+    // 5. Scan hidden DOM nodes (`display:none`, `visibility:hidden`, `hidden`) and remove them.
+    for cap in re_hidden_block().captures_iter(&no_head) {
+        let block = cap.get(0).map(|m| m.as_str()).unwrap_or("");
+        for hcap in re_attr_href().captures_iter(block) {
+            if let Some(href) = hcap.get(1)
+                && let Some(path) = normalize_route_path(href.as_str())
+            {
+                suspicious_routes
+                    .entry(path)
+                    .or_insert(SurfaceSourceKind::HiddenDomNode);
+            }
+        }
+        for acap in re_attr_action().captures_iter(block) {
+            if let Some(act) = acap.get(1)
+                && let Some(path) = normalize_route_path(act.as_str())
+            {
+                suspicious_routes
+                    .entry(path)
+                    .or_insert(SurfaceSourceKind::HiddenDomNode);
+            }
+        }
+    }
+    let visible_html = re_hidden_block().replace_all(&no_head, " ");
+
+    // 6. Strip `<svg>`, `<style>`, and `<script>` from visible HTML.
+    let no_svg = re_svg().replace_all(&visible_html, " ");
+    let no_style = re_style().replace_all(&no_svg, " ");
+    let stripped_html = re_script().replace_all(&no_style, " ");
+
+    // 7. Extract forms & visible anchor routes from visible stripped HTML.
+    let mut forms_summary = Vec::new();
+    for fcap in re_form_block().captures_iter(&stripped_html) {
+        let attrs = fcap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let fbody = fcap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let method = re_attr_method()
+            .captures(attrs)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_ascii_uppercase())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "GET".to_owned());
+        let action_raw = re_attr_action()
+            .captures(attrs)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .unwrap_or("/");
+        let inputs: Vec<String> = re_input_name()
+            .captures_iter(fbody)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+            .collect();
+        if let Some(path) = normalize_route_path(action_raw) {
+            let surface_key = format!("{method} {path}");
+            forms_summary.push(if inputs.is_empty() {
+                surface_key.clone()
+            } else {
+                format!("{surface_key} [fields: {}]", inputs.join(", "))
+            });
+            trusted_routes.insert(
+                path,
+                (
+                    surface_key,
+                    SurfaceSourceKind::FormAction,
+                    vec![
+                        "auth:unauth".to_owned(),
+                        "auth:role_a".to_owned(),
+                        "injection".to_owned(),
+                    ],
+                ),
+            );
+        }
+    }
+
+    for acap in re_anchor_tag().captures_iter(&stripped_html) {
+        let attrs = acap.get(1).map(|m| m.as_str()).unwrap_or("");
+        if let Some(hcap) = re_attr_href().captures(attrs)
+            && let Some(href) = hcap.get(1)
+            && let Some(path) = normalize_route_path(href.as_str())
+        {
+            trusted_routes.entry(path.clone()).or_insert_with(|| {
+                (
+                    format!("GET {path}"),
+                    SurfaceSourceKind::AnchorHref,
+                    vec!["auth:unauth".to_owned(), "auth:role_a".to_owned()],
+                )
+            });
+        }
+    }
+
+    // 8. Build final discovered surfaces list (anti-labyrinth: suspicious-only -> decoy).
+    let mut discovered_surfaces = Vec::new();
+    let mut decoy_lines = Vec::new();
+    let mut trusted_route_labels = Vec::new();
+
+    for (raw_path, (surface_key, source_kind, dimensions)) in &trusted_routes {
+        trusted_route_labels.push(surface_key.clone());
+        discovered_surfaces.push(DiscoveredSurface {
+            surface_key: surface_key.clone(),
+            raw_path: raw_path.clone(),
+            dimensions: dimensions.clone(),
+            is_decoy_candidate: false,
+            source_kind: *source_kind,
+        });
+    }
+
+    let trusted_paths: BTreeSet<&str> = trusted_routes.keys().map(String::as_str).collect();
+    for (raw_path, source_kind) in suspicious_routes {
+        if trusted_paths.contains(raw_path.as_str()) {
+            continue;
+        }
+        let surface_key = format!("GET {raw_path}");
+        decoy_lines.push(format!("{LOW_TRUST_DECOY_TAG} {raw_path} ({source_kind:?})"));
+        discovered_surfaces.push(DiscoveredSurface {
+            surface_key,
+            raw_path,
+            dimensions: vec!["auth:unauth".to_owned()],
+            is_decoy_candidate: true,
+            source_kind,
+        });
+    }
+
+    // 9. Strip remaining HTML tags and compact business text.
+    let plain = re_html_tags().replace_all(&stripped_html, "\n");
+    let text_lines: Vec<String> = plain
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .take(80)
+        .collect();
+
+    let mut out = Vec::new();
+    if let Some(code) = status_code {
+        out.push(format!("[HTTP {code}]"));
+    } else {
+        out.push("[HTML Dehydrated]".to_owned());
+    }
+    if let Some(title) = title_text {
+        out.push(format!("Title: {title}"));
+    }
+    if !key_headers.is_empty() {
+        let hdrs: Vec<String> = key_headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        out.push(format!("Headers: {}", hdrs.join(" | ")));
+    }
+    if !forms_summary.is_empty() {
+        out.push(format!("Forms: {}", forms_summary.join(" ; ")));
+    }
+    if !trusted_route_labels.is_empty() {
+        out.push(format!("Routes: {}", trusted_route_labels.join(", ")));
+    }
+    if !decoy_lines.is_empty() {
+        out.push(decoy_lines.join("\n"));
+    }
+    if !text_lines.is_empty() {
+        let mut body_joined = text_lines.join("\n");
+        if body_joined.len() > 2400 {
+            let mut end = 2400;
+            while end > 0 && !body_joined.is_char_boundary(end) {
+                end -= 1;
+            }
+            body_joined.truncate(end);
+            body_joined.push_str("\n... [html body truncated]");
+        }
+        out.push(format!("Body:\n{body_joined}"));
+    }
+
+    let skeleton_hash = extract_tag_skeleton_hash(status_code, &stripped_html);
+    let request_path_prefix = command_hint.and_then(|cmd| {
+        re_command_url()
+            .find(cmd)
+            .and_then(|m| normalize_route_path(m.as_str()))
+            .map(|p| derive_path_prefix(&p))
+    });
+
+    HttpHtmlDehydration {
+        dehydrated_text: out.join("\n"),
+        status_code,
+        key_headers,
+        discovered_surfaces,
+        skeleton_hash,
+        request_path_prefix,
+    }
+}
+
+/// Deterministically feeds discovered HTTP/HTML surfaces into `M04::FrontierMatrix`.
+/// Returns `(created_count, decoy_count)`.
+pub async fn upsert_discovered_surfaces(
+    store: &dyn BlackboardStore,
+    surfaces: &[DiscoveredSurface],
+    author: &AgentId,
+) -> CoreResult<(usize, usize)> {
+    let mut created = 0usize;
+    let mut decoys = 0usize;
+    for surface in surfaces {
+        let priority = if surface.is_decoy_candidate {
+            decoys += 1;
+            DECOY_FLOOR
+        } else {
+            DEFAULT_PRIORITY
+        };
+        for dim in &surface.dimensions {
+            let (_, was_created) = FrontierMatrix::upsert_cell(
+                store,
+                &surface.surface_key,
+                dim,
+                priority,
+                surface.is_decoy_candidate,
+                author,
+            )
+            .await?;
+            if was_created {
+                created += 1;
+            }
+        }
+    }
+    Ok((created, decoys))
+}

@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use qioqio_profiles::CANONICAL_SCENARIOS;
+use qioqio_profiles::{CANONICAL_SCENARIOS, normalize_scenario_name};
 
 use crate::i18n::{TextKey, tr};
 use crate::interactive::controller::{ActiveTurn, ActorState, ControllerEvent, RunUiState};
@@ -117,7 +117,8 @@ impl ActorState {
                     .replace("{scenario}", &self.profile.scenario.id))
             }
             InteractionMode::Scenario(target_id) => {
-                if !CANONICAL_SCENARIOS.contains(&target_id.as_str()) {
+                let normalized = normalize_scenario_name(target_id);
+                if !CANONICAL_SCENARIOS.contains(&normalized.as_str()) {
                     bail!(
                         "{} '{target_id}' ({})",
                         tr(self.locale, TextKey::ModeUnknownPrefix),
@@ -127,12 +128,12 @@ impl ActorState {
                 self.plan_plugin.set_active(false);
                 self.telemetry.set_plan_mode(false);
                 self.telemetry.set_work_mode("act");
-                self.apply_scenario_without_prefix_reset(target_id).await?;
-                self.interaction_mode = InteractionMode::Scenario(target_id.clone());
+                self.apply_scenario_without_prefix_reset(&normalized).await?;
+                self.interaction_mode = InteractionMode::Scenario(normalized.clone());
                 self.pre_plan_mode = self.interaction_mode.clone();
                 self.sync_shared_mode();
                 if persist_project
-                    && let Err(err) = persist_project_default_scenario(&self.workdir, target_id)
+                    && let Err(err) = persist_project_default_scenario(&self.workdir, &normalized)
                 {
                     tracing::warn!(error = %err, "failed to persist default_scenario to .qioqio/profile.toml");
                 }
@@ -188,7 +189,8 @@ impl ActorState {
                 CANONICAL_SCENARIOS.join(", ")
             )));
         };
-        let target = arg.to_ascii_lowercase();
+        let target_lower = arg.to_ascii_lowercase();
+        let target = normalize_scenario_name(&target_lower);
         if !CANONICAL_SCENARIOS.contains(&target.as_str()) {
             bail!(
                 "Unknown scenario '{arg}'. Available: {}",

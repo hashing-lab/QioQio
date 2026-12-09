@@ -49,7 +49,7 @@ impl TeamPreset {
         match self {
             Self::DevSquad => "software-dev",
             Self::AuditWolfpack => "code-audit",
-            Self::CtfStrike => "pentest-ctf",
+            Self::CtfStrike => "cyber",
         }
     }
 

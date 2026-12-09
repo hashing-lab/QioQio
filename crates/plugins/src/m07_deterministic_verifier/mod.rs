@@ -1,4 +1,5 @@
 pub mod anti_hallucination;
+pub mod frontier_gate;
 pub mod runner;
 pub mod types;
 
@@ -19,6 +20,10 @@ use crate::m10_safety_guard::HitlApprover;
 pub use anti_hallucination::{
     VerificationEvidence, audit_stop_lineage, claims_verification_pass, is_verification_command,
 };
+pub use frontier_gate::{
+    MuxLivenessChecker, audit_breakthrough_claims, claims_breakthrough_complete,
+    evaluate_frontier_completeness,
+};
 pub use runner::{
     first_permission_denial_line, is_sandbox_permission_denial, run_commands_report,
     run_commands_report_with_hitl, run_verifier_command, run_verifier_command_unsandboxed,
@@ -34,6 +39,7 @@ pub struct DeterministicVerifierPlugin {
     config: DeterministicVerifierConfig,
     options: DeterministicVerifierOptions,
     hitl: Option<Arc<dyn HitlApprover>>,
+    mux_liveness: Option<MuxLivenessChecker>,
     writes_observed: Mutex<HashSet<(SessionId, AgentId)>>,
 }
 
@@ -43,15 +49,21 @@ impl DeterministicVerifierPlugin {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
                 name: "deterministic_verifier".to_owned(),
-                version: "0.2.0".to_owned(),
+                version: "0.3.0".to_owned(),
                 durability: Durability::Substrate,
-                description: "PostToolUse lightweight syntax/lint checks, bounded on_stop deterministic checklist verification, and anti-hallucination lineage audit.".to_owned(),
+                description: "PostToolUse lightweight syntax/lint checks, bounded on_stop deterministic checklist verification, FrontierMatrix universal-coverage gate, and breakthrough ground-truth audit.".to_owned(),
             },
             config,
             options: DeterministicVerifierOptions::default(),
             hitl: None,
+            mux_liveness: None,
             writes_observed: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_mux_liveness_checker(mut self, checker: MuxLivenessChecker) -> Self {
+        self.mux_liveness = Some(checker);
+        self
     }
 
     pub fn with_hitl(mut self, hitl: Arc<dyn HitlApprover>) -> Self {
@@ -317,6 +329,49 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
             return Ok(HookDecision::Retry {
                 feedback: format!(
                     "[DeterministicVerifier] Anti-hallucination audit rejected stop: {reason}"
+                ),
+            });
+        }
+
+        if let Some(reason) = evaluate_frontier_completeness(ctx, &self.options).await? {
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    ctx.executor_kind.clone(),
+                    EventPayload::VerificationResult {
+                        verifier: "m07_frontier_gate".to_owned(),
+                        passed: false,
+                        summary: reason.clone(),
+                        diagnostics: vec![reason.clone()],
+                    },
+                ))
+                .await?;
+            return Ok(HookDecision::Retry {
+                feedback: format!("[DeterministicVerifier] Frontier gate blocked early stop: {reason}"),
+            });
+        }
+
+        if self.options.enforce_breakthrough_audit
+            && let Some(reason) =
+                audit_breakthrough_claims(ctx, stop_ctx, self.mux_liveness.as_ref()).await?
+        {
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    ctx.executor_kind.clone(),
+                    EventPayload::VerificationResult {
+                        verifier: "m07_breakthrough_audit".to_owned(),
+                        passed: false,
+                        summary: reason.clone(),
+                        diagnostics: vec![reason.clone()],
+                    },
+                ))
+                .await?;
+            return Ok(HookDecision::Retry {
+                feedback: format!(
+                    "[DeterministicVerifier] Breakthrough ground-truth audit rejected stop: {reason}"
                 ),
             });
         }

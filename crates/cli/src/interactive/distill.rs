@@ -336,6 +336,10 @@ pub fn build_distilled_skill_md(
         triggers,
         appendices: BTreeMap::new(),
         pinned: false,
+        unlock_tools: Vec::new(),
+        forbid_cmd_regex: Vec::new(),
+        on_stop_check: Vec::new(),
+        iron_rules: Vec::new(),
     };
     let yaml_raw = yaml_serde::to_string(&fm)?;
     let yaml_clean = yaml_raw

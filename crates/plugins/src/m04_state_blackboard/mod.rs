@@ -1,5 +1,7 @@
 pub mod dag_html;
 pub mod deliverables;
+pub mod frontier;
+pub mod governance;
 pub mod ledger;
 pub mod store_jsonl;
 pub mod store_sqlite;
@@ -14,15 +16,17 @@ mod tests;
 #[cfg(test)]
 mod tests_plugin;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, BlackboardEntry, BlackboardLayer, BlackboardOp, BlackboardQuery, BlackboardStore,
-    ChatMessage, CoreError, CoreResult, Durability, EventEnvelope, EventLog, EventPayload,
-    HarnessPlugin, HookDecision, ModelHookContext, PluginContext, PluginMetadata, SandboxHandle,
-    SandboxProvider, Tool, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    AgentId, AgentRunOutcome, BlackboardEntry, BlackboardLayer, BlackboardOp, BlackboardQuery,
+    BlackboardStore, ChatMessage, CoreError, CoreResult, Durability, EventEnvelope, EventLog,
+    EventPayload, HarnessPlugin, HookDecision, ModelHookContext, PluginContext, PluginMetadata,
+    Role, SandboxHandle, SandboxProvider, SessionId, Tool, ToolCallNext, ToolCallSpec, ToolContext,
+    ToolOutput,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -32,6 +36,19 @@ use crate::m07_deterministic_verifier::VerifierCommand;
 
 pub use dag_html::export_dag_html;
 pub use deliverables::{build_blackboard_snapshot, load_deliverables};
+pub use frontier::{
+    DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_PRIORITY, FRONTIER_CELL_PREFIX,
+    FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix, FrontierSummary,
+    FrontierUpdateKind, FrontierUpdateResult, derive_path_prefix, frontier_cell_key,
+    is_credential_or_pivot_fact, load_frontier_summary,
+};
+pub use governance::{
+    ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,
+    ISOMORPHIC_DAMPING_THRESHOLD, PREFIX_DAMPING_KEY_PREFIX, PrefixDampingRecord,
+    asset_lease_storage_key, format_synthesis_footer, invalidate_assets_from_tool_output,
+    is_entry_stale, load_active_assets, load_prefix_damping_map, mark_asset_stale,
+    observe_prefix_response, prefix_damping_storage_key, register_asset_lease, supersede_entries,
+};
 pub use tools_plan::{TASK_PLAN_BLACKBOARD_KEY, UpdatePlanTool};
 pub use tools_schedule::ScheduleTool;
 pub use ledger::{
@@ -70,6 +87,8 @@ pub struct StateBlackboardPlugin {
     ledger_options: BlackboardLedgerOptions,
     ledger_mutex: Arc<AsyncMutex<()>>,
     cancel_listeners: Arc<StdMutex<CancelListeners>>,
+    wave_verified_facts: Arc<StdMutex<HashMap<SessionId, usize>>>,
+    pending_synthesis_footer: Arc<StdMutex<HashMap<SessionId, usize>>>,
 }
 
 impl StateBlackboardPlugin {
@@ -78,16 +97,49 @@ impl StateBlackboardPlugin {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
                 name: "state_blackboard".to_owned(),
-                version: "0.2.0".to_owned(),
+                version: "0.3.0".to_owned(),
                 durability: Durability::Substrate,
-                description: "Tiered Core/Working/Archive blackboard projection, JsonlGitStore & SqliteWalStore backends, 3-grade evidence ledger, causal DAG & Record-Before-Report.".to_owned(),
+                description: "Tiered Core/Working/Archive blackboard projection, 2-D FrontierMatrix, 3-strike circuit breaker, lease invalidation, causal DAG & Record-Before-Report.".to_owned(),
             },
             config,
             fallback_store,
             ledger_options: BlackboardLedgerOptions::default(),
             ledger_mutex: Arc::new(AsyncMutex::new(())),
             cancel_listeners: Arc::new(StdMutex::new(CancelListeners::default())),
+            wave_verified_facts: Arc::new(StdMutex::new(HashMap::new())),
+            pending_synthesis_footer: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    pub fn record_verified_fact_signal(&self, session_id: &SessionId, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.wave_verified_facts.lock() {
+            *guard.entry(session_id.clone()).or_insert(0) += delta;
+        }
+    }
+
+    pub fn pending_synthesis_fact_count(&self, session_id: &SessionId) -> usize {
+        self.pending_synthesis_footer
+            .lock()
+            .ok()
+            .and_then(|g| g.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    pub async fn record_frontier_result(
+        &self,
+        store: &dyn BlackboardStore,
+        event_log: Option<&dyn EventLog>,
+        update: FrontierCellUpdate,
+    ) -> CoreResult<FrontierUpdateResult> {
+        let strikes = self.config.circuit_breaker_strikes.max(1);
+        FrontierMatrix::record_cell_result(store, event_log, update, strikes).await
+    }
+
+    pub async fn frontier_summary(&self, store: &dyn BlackboardStore) -> CoreResult<FrontierSummary> {
+        FrontierMatrix::summary(store).await
     }
 
     pub fn with_ledger_options(mut self, options: BlackboardLedgerOptions) -> Self {
@@ -355,7 +407,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
             .auto_project_layers
             .contains(&BlackboardLayer::Archive);
 
-        let core = if project_core && self.config.core_top_k > 0 {
+        let mut core = if project_core && self.config.core_top_k > 0 {
             ctx.blackboard
                 .list(BlackboardQuery {
                     layer: Some(BlackboardLayer::Core),
@@ -367,8 +419,9 @@ impl HarnessPlugin for StateBlackboardPlugin {
         } else {
             Vec::new()
         };
+        core.retain(|e| !is_entry_stale(e));
 
-        let working = if project_working && self.config.working_top_k > 0 {
+        let mut working = if project_working && self.config.working_top_k > 0 {
             ctx.blackboard
                 .list(BlackboardQuery {
                     layer: Some(BlackboardLayer::Working),
@@ -380,6 +433,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
         } else {
             Vec::new()
         };
+        working.retain(|e| !is_entry_stale(e));
 
         let archive = if project_archive && self.config.archive_top_k > 0 {
             ctx.blackboard
@@ -402,7 +456,18 @@ impl HarnessPlugin for StateBlackboardPlugin {
             Vec::new()
         };
 
+        let pending_facts = self
+            .pending_synthesis_footer
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&ctx.session_id))
+            .unwrap_or(0);
+
         if core.is_empty() && working.is_empty() && archive.is_empty() && intents.is_empty() {
+            if pending_facts > 0 {
+                let footer = format_synthesis_footer(pending_facts);
+                attach_dynamic_tail(model_ctx.messages, &footer);
+            }
             return Ok(HookDecision::Continue);
         }
 
@@ -439,6 +504,10 @@ impl HarnessPlugin for StateBlackboardPlugin {
 
         let rendered = truncate_chars_safe(&blocks.join("\n\n"), self.config.max_projection_chars);
         model_ctx.messages.insert(0, ChatMessage::system(rendered));
+        if pending_facts > 0 {
+            let footer = format_synthesis_footer(pending_facts);
+            attach_dynamic_tail(model_ctx.messages, &footer);
+        }
         Ok(HookDecision::Continue)
     }
 
@@ -453,6 +522,11 @@ impl HarnessPlugin for StateBlackboardPlugin {
             "bb_read" => exec_bb_read(ctx.blackboard.as_ref(), &call.arguments).await,
             "bb_list" => exec_bb_list(ctx.blackboard.as_ref(), &call.arguments).await,
             "bb_write" => {
+                let is_fact_write = call
+                    .arguments
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.eq_ignore_ascii_case("fact"));
                 let (out, mutation) = exec_bb_write_with_ledger(
                     ctx.blackboard.as_ref(),
                     ctx.event_log.as_ref(),
@@ -463,6 +537,9 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 )
                 .await?;
                 if let Some((key, layer)) = mutation {
+                    if is_fact_write && !out.is_error {
+                        self.record_verified_fact_signal(&ctx.session_id, 1);
+                    }
                     emit_bb_mutation(ctx, BlackboardOp::Write, key, layer).await?;
                 }
                 Ok(out)
@@ -546,6 +623,22 @@ impl HarnessPlugin for StateBlackboardPlugin {
                             .collect()
                     })
                     .unwrap_or_default();
+                let supersedes: Vec<String> = call
+                    .arguments
+                    .get("supersedes")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let evidence_ev_id = call
+                    .arguments
+                    .get("evidence_event_id")
+                    .and_then(Value::as_str);
+                let cred_or_pivot = is_credential_or_pivot_fact(key, &value);
                 let res = self
                     .record_fact(
                         ctx.blackboard.as_ref(),
@@ -556,6 +649,27 @@ impl HarnessPlugin for StateBlackboardPlugin {
                         ctx.agent_id.clone(),
                     )
                     .await?;
+                if !supersedes.is_empty() {
+                    let _ = supersede_entries(
+                        ctx.blackboard.as_ref(),
+                        &supersedes,
+                        key,
+                        evidence_ev_id,
+                        &ctx.agent_id,
+                    )
+                    .await?;
+                }
+                if self.ledger_options.reopen_scoped_on_new_fact {
+                    let _ = FrontierMatrix::reopen_on_verified_fact(
+                        ctx.blackboard.as_ref(),
+                        key,
+                        target,
+                        cred_or_pivot,
+                        &ctx.agent_id,
+                    )
+                    .await?;
+                }
+                self.record_verified_fact_signal(&ctx.session_id, 1);
                 emit_bb_mutation(
                     ctx,
                     BlackboardOp::Write,
@@ -592,7 +706,71 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 let board = build_blackboard_snapshot(ctx.blackboard.as_ref()).await?;
                 Ok(ToolOutput::ok(export_dag_html(&board)))
             }
-            _ => next.call(call).await,
+            _ => {
+                let cmd_hint = call
+                    .arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut out = next.call(call).await?;
+                if self.config.enable_lease_invalidation {
+                    let stale = invalidate_assets_from_tool_output(
+                        ctx.blackboard.as_ref(),
+                        &cmd_hint,
+                        &out.content,
+                        None,
+                        &ctx.agent_id,
+                    )
+                    .await?;
+                    if !stale.is_empty() {
+                        out.metadata
+                            .insert("m04_invalidated_assets".to_owned(), json!(stale));
+                    }
+                }
+                Ok(out)
+            }
         }
+    }
+
+    async fn after_agent(
+        &self,
+        ctx: &PluginContext,
+        outcome: &mut AgentRunOutcome,
+    ) -> CoreResult<()> {
+        let wave_facts = self
+            .wave_verified_facts
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&ctx.session_id))
+            .unwrap_or(0);
+        if wave_facts > 0 {
+            if let Ok(mut pending) = self.pending_synthesis_footer.lock() {
+                *pending.entry(ctx.session_id.clone()).or_insert(0) += wave_facts;
+            }
+            let note = format_synthesis_footer(wave_facts);
+            if !outcome.final_output.contains(&note) {
+                if !outcome.final_output.is_empty() {
+                    outcome.final_output.push('\n');
+                }
+                outcome.final_output.push_str(&note);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn attach_dynamic_tail(messages: &mut Vec<ChatMessage>, tail: &str) {
+    if let Some(last) = messages.last_mut()
+        && matches!(last.role, Role::User | Role::Tool)
+    {
+        if !last.content.contains(tail) {
+            if !last.content.is_empty() {
+                last.content.push('\n');
+            }
+            last.content.push_str(tail);
+        }
+    } else {
+        messages.push(ChatMessage::user(tail.to_owned()));
     }
 }

@@ -1,5 +1,6 @@
 pub mod dehydrator;
 pub mod fingerprint;
+pub mod html_frontier;
 pub mod rtk_bridge;
 pub mod types;
 
@@ -15,10 +16,17 @@ use qioqio_core::{
 };
 use serde_json::{Value, json};
 
+use crate::m04_state_blackboard::governance::{
+    ISOMORPHIC_DAMPING_THRESHOLD, observe_prefix_response,
+};
 use crate::storage_quota::{enforce_local_storage_quota, enforce_spills_dir_quota};
 
 pub use dehydrator::{dehydrate_command_output, detect_command_kind};
 pub use fingerprint::FingerprintTracker;
+pub use html_frontier::{
+    DiscoveredSurface, HttpHtmlDehydration, LOW_TRUST_DECOY_TAG, SurfaceSourceKind,
+    dehydrate_http_html, looks_like_http_or_html, upsert_discovered_surfaces,
+};
 pub use rtk_bridge::HostRtkBridge;
 pub use types::{
     CommandKind, OutputCompressorConfig, PLUGIN_ID, RtkBridge, RtkRewriteRequest, SlotClockConfig,
@@ -252,7 +260,43 @@ impl HarnessPlugin for OutputCompressorPlugin {
             tool_name.clone()
         };
 
-        let mut body = if raw_len >= self.config.min_compress_bytes {
+        let mut html_stripped = false;
+        let mut body = if self.config.enable_http_dom_strip && looks_like_http_or_html(&raw_content)
+        {
+            let res = dehydrate_http_html(
+                &raw_content,
+                (!command.is_empty()).then_some(command.as_str()),
+            );
+            let (created_cells, decoy_count) = upsert_discovered_surfaces(
+                ctx.blackboard.as_ref(),
+                &res.discovered_surfaces,
+                &ctx.agent_id,
+            )
+            .await?;
+            if let Some(prefix) = &res.request_path_prefix {
+                let produced_new = created_cells > 0;
+                let _ = observe_prefix_response(
+                    ctx.blackboard.as_ref(),
+                    prefix,
+                    &res.skeleton_hash,
+                    produced_new,
+                    ISOMORPHIC_DAMPING_THRESHOLD,
+                    &ctx.agent_id,
+                )
+                .await;
+            }
+            out.metadata.insert("m13_html_stripped".to_owned(), json!(true));
+            out.metadata
+                .insert("m13_surfaces_discovered".to_owned(), json!(res.discovered_surfaces.len()));
+            out.metadata
+                .insert("m13_frontier_cells_created".to_owned(), json!(created_cells));
+            out.metadata
+                .insert("m13_decoy_candidates".to_owned(), json!(decoy_count));
+            out.metadata
+                .insert("m13_skeleton_hash".to_owned(), json!(res.skeleton_hash));
+            html_stripped = true;
+            res.dehydrated_text
+        } else if raw_len >= self.config.min_compress_bytes {
             let kind = detect_command_kind(&command);
             let rtk_out = if self.config.enable_rtk_bridge
                 && let Some(bridge) = &self.rtk_bridge
@@ -324,7 +368,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
             body.push_str(&pointer);
         }
 
-        if body.len() < raw_len || out.metadata.contains_key("m13_dedup") {
+        if html_stripped || body.len() < raw_len || out.metadata.contains_key("m13_dedup") {
             let saved = u64::try_from(raw_len.saturating_sub(body.len())).unwrap_or(0);
             self.saved_bytes.fetch_add(saved, Ordering::Relaxed);
             self.compressed_calls.fetch_add(1, Ordering::Relaxed);

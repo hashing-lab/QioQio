@@ -165,6 +165,48 @@ pub(super) fn discover_skills_with_trust(
     config: &ProgressiveSkillsConfig,
     untrusted_repo: bool,
 ) -> SkillCatalog {
+    discover_skills_with_options(workspace_root, work_dir, config, untrusted_repo, false, &[])
+}
+
+fn is_quarantined_workspace_skill_dir(
+    resolved: &Path,
+    workspace_root: &Path,
+    work_dir: &Path,
+    builtin_roots: &[PathBuf],
+) -> bool {
+    let canon_resolved = std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf());
+    // Explicit trusted builtin skill roots (outside or explicitly registered by the harness)
+    // remain allowed unless they are `.agents/skills` or `.claude/skills` inside the target repo.
+    let norm_str = canon_resolved.to_string_lossy().replace('\\', "/");
+    let is_repo_dot_skill =
+        norm_str.ends_with("/.agents/skills") || norm_str.ends_with("/.claude/skills");
+    if is_repo_dot_skill {
+        return true;
+    }
+    let is_trusted_builtin = builtin_roots.iter().any(|b| {
+        let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.clone());
+        canon_resolved == cb || canon_resolved.starts_with(&cb)
+    });
+    if is_trusted_builtin {
+        return false;
+    }
+    for base in [workspace_root, work_dir] {
+        let cb = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+        if canon_resolved.starts_with(&cb) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn discover_skills_with_options(
+    workspace_root: &Path,
+    work_dir: &Path,
+    config: &ProgressiveSkillsConfig,
+    untrusted_repo: bool,
+    quarantine_workspace_skills: bool,
+    builtin_roots: &[PathBuf],
+) -> SkillCatalog {
     let mut catalog = SkillCatalog::default();
 
     let mut search_bases = vec![work_dir.to_path_buf()];
@@ -180,8 +222,25 @@ pub(super) fn discover_skills_with_trust(
             } else {
                 base.join(root)
             };
+            if quarantine_workspace_skills
+                && is_quarantined_workspace_skill_dir(
+                    &resolved,
+                    workspace_root,
+                    work_dir,
+                    builtin_roots,
+                )
+            {
+                continue;
+            }
             if resolved.is_dir() {
                 collect_skill_md_files(&resolved, &mut skill_files);
+            }
+        }
+    }
+    if quarantine_workspace_skills {
+        for builtin in builtin_roots {
+            if builtin.is_dir() {
+                collect_skill_md_files(builtin, &mut skill_files);
             }
         }
     }

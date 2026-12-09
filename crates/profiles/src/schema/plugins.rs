@@ -93,6 +93,22 @@ impl Default for M01ExactSearchConfig {
     }
 }
 
+fn default_circuit_breaker_strikes() -> u32 {
+    3
+}
+
+fn default_isomorphic_damping_threshold() -> usize {
+    5
+}
+
+fn default_frontier_pump_concurrency() -> usize {
+    3
+}
+
+fn default_frontier_pump_max_steps() -> usize {
+    6
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct M02ProgressiveSkillsConfig {
@@ -101,6 +117,10 @@ pub struct M02ProgressiveSkillsConfig {
     #[serde(default)]
     pub agents_md_paths: Vec<String>,
     pub max_inline_skill_bytes: usize,
+    #[serde(default)]
+    pub force_enable: Vec<String>,
+    #[serde(default)]
+    pub quarantine_workspace_skills: bool,
 }
 
 impl Default for M02ProgressiveSkillsConfig {
@@ -109,6 +129,8 @@ impl Default for M02ProgressiveSkillsConfig {
             skills_dirs: vec!["skills".to_owned(), ".agents/skills".to_owned()],
             agents_md_paths: vec!["AGENTS.md".to_owned(), "docs/AGENTS.md".to_owned()],
             max_inline_skill_bytes: 16_384,
+            force_enable: Vec::new(),
+            quarantine_workspace_skills: false,
         }
     }
 }
@@ -139,6 +161,14 @@ pub struct M04StateBlackboardConfig {
     pub default_lease_secs: u64,
     #[serde(default)]
     pub auto_project_layers: Vec<String>,
+    #[serde(default)]
+    pub enable_frontier_matrix: bool,
+    #[serde(default = "default_circuit_breaker_strikes")]
+    pub circuit_breaker_strikes: u32,
+    #[serde(default)]
+    pub enable_lease_invalidation: bool,
+    #[serde(default = "default_isomorphic_damping_threshold")]
+    pub isomorphic_damping_threshold: usize,
 }
 
 impl Default for M04StateBlackboardConfig {
@@ -148,6 +178,10 @@ impl Default for M04StateBlackboardConfig {
             top_k: 32,
             default_lease_secs: 120,
             auto_project_layers: vec!["core".to_owned(), "working".to_owned()],
+            enable_frontier_matrix: false,
+            circuit_breaker_strikes: default_circuit_breaker_strikes(),
+            enable_lease_invalidation: false,
+            isomorphic_damping_threshold: default_isomorphic_damping_threshold(),
         }
     }
 }
@@ -208,6 +242,10 @@ pub struct M07DeterministicVerifierConfig {
     pub fail_on_missing_verifier: bool,
     #[serde(default)]
     pub poc_replay_command: Option<String>,
+    #[serde(default)]
+    pub enforce_frontier_completeness: bool,
+    #[serde(default)]
+    pub target_flags: usize,
 }
 
 impl Default for M07DeterministicVerifierConfig {
@@ -218,6 +256,8 @@ impl Default for M07DeterministicVerifierConfig {
             max_stop_retries: 3,
             fail_on_missing_verifier: false,
             poc_replay_command: None,
+            enforce_frontier_completeness: false,
+            target_flags: 0,
         }
     }
 }
@@ -291,6 +331,12 @@ pub struct M11MultiAgentOrchestratorConfig {
     pub max_debate_rounds: usize,
     pub max_concurrent_workers: usize,
     pub allow_mixed_acp_native: bool,
+    #[serde(default)]
+    pub enable_frontier_pump: bool,
+    #[serde(default = "default_frontier_pump_concurrency")]
+    pub frontier_pump_concurrency: usize,
+    #[serde(default = "default_frontier_pump_max_steps")]
+    pub frontier_pump_max_steps: usize,
 }
 
 impl Default for M11MultiAgentOrchestratorConfig {
@@ -301,6 +347,9 @@ impl Default for M11MultiAgentOrchestratorConfig {
             max_debate_rounds: 2,
             max_concurrent_workers: 4,
             allow_mixed_acp_native: true,
+            enable_frontier_pump: false,
+            frontier_pump_concurrency: default_frontier_pump_concurrency(),
+            frontier_pump_max_steps: default_frontier_pump_max_steps(),
         }
     }
 }
@@ -340,6 +389,7 @@ pub struct M13OutputCompressorConfig {
     pub enable_fingerprint_dedup: bool,
     pub terse_worker_mode: bool,
     pub slot_clock_enabled: bool,
+    pub enable_http_dom_strip: bool,
     pub min_compress_bytes: usize,
     pub min_spill_bytes: usize,
     pub spill_dir: String,
@@ -353,6 +403,7 @@ impl Default for M13OutputCompressorConfig {
             enable_fingerprint_dedup: true,
             terse_worker_mode: false,
             slot_clock_enabled: true,
+            enable_http_dom_strip: false,
             min_compress_bytes: 128,
             min_spill_bytes: 4096,
             spill_dir: ".qioqio/spills".to_owned(),

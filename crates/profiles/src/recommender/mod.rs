@@ -21,9 +21,33 @@ pub const CANONICAL_SCENARIOS: &[&str] = &[
     "minimal",
     "software-dev",
     "code-audit",
-    "pentest-ctf",
+    "cyber",
     "general-collab-proposal",
 ];
+
+/// Resolves legacy or shorthand scenario aliases (`"pentest-ctf"`, `"ctf"`, `"pentest"`)
+/// onto their canonical scenario identifier (`"cyber"`).
+pub fn canonical_scenario_alias(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some("minimal"),
+        "software-dev" | "dev" => Some("software-dev"),
+        "code-audit" | "audit" => Some("code-audit"),
+        "cyber" | "pentest-ctf" | "ctf" | "pentest" => Some("cyber"),
+        "general-collab-proposal" | "collab" => Some("general-collab-proposal"),
+        _ => None,
+    }
+}
+
+/// Normalizes a scenario name, mapping backward-compatible aliases (`pentest-ctf`, `ctf`,
+/// `pentest`) onto `"cyber"` while preserving unknown custom names trimmed.
+pub fn normalize_scenario_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "cyber" | "pentest-ctf" | "ctf" | "pentest" => "cyber".to_owned(),
+        other if CANONICAL_SCENARIOS.contains(&other) => other.to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
 
 const CLASSIFIER_STATIC_SYSTEM_PREFIX: &str = "\
 You are a task diagnostic classifier for qioqio-harness.
@@ -34,7 +58,7 @@ Output ONLY a single JSON object with exact keys:
   \"breadth_parallelism\": <0.0..=1.0>,
   \"write_coupling\": <0.0..=1.0>,
   \"side_effect_risk\": <0.0..=1.0>,
-  \"scenario_profile\": \"software-dev\" | \"code-audit\" | \"pentest-ctf\" | \"general-collab-proposal\",
+  \"scenario_profile\": \"software-dev\" | \"code-audit\" | \"cyber\" | \"general-collab-proposal\",
   \"topology\": \"single\" | \"orchestrator_worker\" | \"blackboard_swarm\" | \"group_debate\",
   \"sandbox_kind\": \"local\" | \"git_worktree\" | \"docker\",
   \"safety_level\": \"standard\" | \"elevated\" | \"strict\",
@@ -130,6 +154,7 @@ impl TaskRecommender {
         let pentest_hits = count_hits(
             &combined,
             &[
+                "cyber",
                 "pentest",
                 "penetration test",
                 "ctf",
@@ -331,7 +356,7 @@ impl TaskRecommender {
         };
 
         let scenario_profile = if pentest_hits > 0 || diagnostics.side_effect_risk >= 0.75 {
-            "pentest-ctf"
+            "cyber"
         } else if audit_hits > 0
             || (is_read_only
                 && diagnostics.side_effect_risk >= 0.40
@@ -354,7 +379,7 @@ impl TaskRecommender {
             || (diagnostics.verifiability < 0.45 && diagnostics.breadth_parallelism >= 0.60)
         {
             TopologyKind::GroupDebate
-        } else if scenario_profile == "pentest-ctf"
+        } else if scenario_profile == "cyber"
             || (diagnostics.breadth_parallelism >= 0.60 && diagnostics.write_coupling < 0.50)
         {
             TopologyKind::BlackboardSwarm
@@ -364,7 +389,7 @@ impl TaskRecommender {
             TopologyKind::Single
         };
 
-        let sandbox_kind = if diagnostics.side_effect_risk >= 0.75 || scenario_profile == "pentest-ctf"
+        let sandbox_kind = if diagnostics.side_effect_risk >= 0.75 || scenario_profile == "cyber"
         {
             SandboxKind::Docker
         } else if !is_read_only
@@ -510,20 +535,19 @@ fn build_compact_classifier_prompt(input: &RecommendInput) -> String {
 }
 
 pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
-    let ids: &[&str] = match scenario_profile {
-        "pentest-ctf" => &[
+    let normalized = normalize_scenario_name(scenario_profile);
+    let ids: &[&str] = match normalized.as_str() {
+        "cyber" => &[
             "m01_exact_search",
             "m02_progressive_skills",
-            "m03_deferred_tools",
             "m04_state_blackboard",
             "m05_context_hygiene",
             "m06_sandbox_isolation",
             "m07_deterministic_verifier",
-            "m08_clean_critic",
             "m09_model_router",
             "m10_safety_guard",
             "m11_multi_agent_orchestrator",
-            "m12_temporary_scaffolds",
+            "m13_output_compressor",
         ],
         "code-audit" => &[
             "m01_exact_search",

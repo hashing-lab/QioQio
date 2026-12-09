@@ -1,3 +1,4 @@
+pub mod enforcer;
 pub mod rules;
 pub mod sha256;
 pub mod telemetry;
@@ -13,9 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin, HookDecision,
-    ModelHookContext, PluginContext, PluginMetadata, Tool, ToolCallNext, ToolCallSpec, ToolContext,
-    ToolOutput,
+    AgentRunOutcome, AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin,
+    HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionId, StopContext, Tool,
+    ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
 use qioqio_tools::mux_session::INTERACTIVE_TERMINAL_RULE;
 use qioqio_tools::rule_globs::RuleDoc;
@@ -24,6 +25,12 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::error::PluginResult;
+
+pub use enforcer::{
+    ActiveSkillContract, SessionContractStore, check_forbidden_command,
+    extract_explicit_skill_mentions, extract_iron_rules, messages_contain_forced_skill_sha,
+    propagate_iron_rules_to_subagent, strip_untrusted_user_blocks,
+};
 
 pub use rules::{
     DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, discover_skills,
@@ -64,18 +71,28 @@ pub struct M02PolicyOptions {
     pub load_dynamic_glob_rules: bool,
     pub enforce_trusted_mcp_gate: bool,
     pub inject_interactive_terminal_rule: bool,
+    #[serde(default)]
+    pub force_enable: Vec<String>,
+    #[serde(default)]
+    pub quarantine_workspace_skills: bool,
 }
 
 impl Default for M02PolicyOptions {
     fn default() -> Self {
         Self {
             untrusted_repo: false,
-            untrusted_scenarios: vec!["code-audit".to_owned(), "pentest-ctf".to_owned()],
+            untrusted_scenarios: vec![
+                "code-audit".to_owned(),
+                "cyber".to_owned(),
+                "pentest-ctf".to_owned(),
+            ],
             ecosystem_rule_budget_bytes: DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES,
             load_ecosystem_rules: true,
             load_dynamic_glob_rules: true,
             enforce_trusted_mcp_gate: true,
             inject_interactive_terminal_rule: true,
+            force_enable: Vec::new(),
+            quarantine_workspace_skills: false,
         }
     }
 }
@@ -95,6 +112,16 @@ impl M02PolicyOptions {
         self.inject_interactive_terminal_rule = enabled;
         self
     }
+
+    pub fn with_force_enable(mut self, skills: Vec<String>) -> Self {
+        self.force_enable = skills;
+        self
+    }
+
+    pub fn with_quarantine_workspace_skills(mut self, enabled: bool) -> Self {
+        self.quarantine_workspace_skills = enabled;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -111,6 +138,18 @@ pub struct SkillFrontmatter {
     /// curator and `/distill` patch mode (never modified, merged away, or archived).
     #[serde(default)]
     pub pinned: bool,
+    /// Optional tools unlocked in `visible_tool_mask` while this skill is force-enforced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlock_tools: Vec<String>,
+    /// Optional shell command regexes blocked while this skill is active.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbid_cmd_regex: Vec<String>,
+    /// Optional stop-check identifiers enforced on `on_stop`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_stop_check: Vec<String>,
+    /// Optional concise iron rules pinned into M05 and propagated to subagents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iron_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +180,7 @@ pub struct ProgressiveSkillsPlugin {
     catalog: Arc<RwLock<SkillCatalog>>,
     runtime: Arc<RwLock<M02RuntimeState>>,
     activations: Arc<SkillActivationLedger>,
+    contracts: Arc<RwLock<SessionContractStore>>,
     /// When set, `before_agent` keeps this skills snapshot instead of re-scanning, so a
     /// skill written mid-session (e.g. `/distill`) only enters the index at the next
     /// session boundary and the KV-cache prefix stays byte-stable. Rule/trust evaluation
@@ -166,6 +206,7 @@ impl ProgressiveSkillsPlugin {
             catalog: Arc::new(RwLock::new(SkillCatalog::default())),
             runtime: Arc::new(RwLock::new(M02RuntimeState::default())),
             activations: Arc::new(SkillActivationLedger::default()),
+            contracts: Arc::new(RwLock::new(SessionContractStore::default())),
             frozen_skills: Arc::new(RwLock::new(None)),
         }
     }
@@ -240,6 +281,20 @@ impl ProgressiveSkillsPlugin {
         self
     }
 
+    pub fn with_force_enable(mut self, skills: Vec<String>) -> Self {
+        self.policy_options.force_enable = skills;
+        self
+    }
+
+    pub fn with_quarantine_workspace_skills(mut self, enabled: bool) -> Self {
+        self.policy_options.quarantine_workspace_skills = enabled;
+        self
+    }
+
+    pub async fn active_contracts(&self, session_id: &SessionId) -> Vec<ActiveSkillContract> {
+        self.contracts.read().await.active_for_session(session_id)
+    }
+
     pub fn config(&self) -> &ProgressiveSkillsConfig {
         &self.config
     }
@@ -260,11 +315,14 @@ impl ProgressiveSkillsPlugin {
         work_dir: &Path,
         effective_untrusted: bool,
     ) {
-        let mut discovered = rules::discover_skills_with_trust(
+        let builtin_roots = self.activations.builtin_roots();
+        let mut discovered = rules::discover_skills_with_options(
             workspace_root,
             work_dir,
             &self.config,
             effective_untrusted,
+            self.policy_options.quarantine_workspace_skills,
+            &builtin_roots,
         );
         if let Some(frozen) = self.frozen_skills.read().await.as_ref() {
             discovered.skills = frozen.clone();
@@ -391,7 +449,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
 
     async fn before_model(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
         let guard = self.catalog.read().await;
@@ -429,13 +487,24 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             sections.push(lines.join("\n"));
         }
 
-        if sections.is_empty() {
-            return Ok(HookDecision::Continue);
+        if !sections.is_empty() {
+            model_ctx
+                .messages
+                .insert(0, ChatMessage::system(sections.join("\n\n")));
         }
 
-        model_ctx
-            .messages
-            .insert(0, ChatMessage::system(sections.join("\n\n")));
+        let mut contracts_guard = self.contracts.write().await;
+        enforcer::enforce_skills_before_model(
+            ctx,
+            &guard,
+            &self.activations,
+            &mut contracts_guard,
+            &self.policy_options.force_enable,
+            model_ctx.messages,
+            model_ctx.visible_tool_mask,
+        )
+        .await?;
+
         Ok(HookDecision::Continue)
     }
 
@@ -443,9 +512,17 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         &self,
         ctx: &PluginContext,
         tool_ctx: &ToolContext,
-        call: ToolCallSpec,
+        mut call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
+        let active_contracts = self.contracts.read().await.active_for_session(&ctx.session_id);
+        if !active_contracts.is_empty() {
+            if let Some(blocked_msg) = check_forbidden_command(&active_contracts, &call) {
+                return Ok(ToolOutput::err(blocked_msg));
+            }
+            propagate_iron_rules_to_subagent(&active_contracts, &mut call);
+        }
+
         let tool_name = call.name.clone();
         let args = call.arguments.clone();
         let mut output = next.call(call).await?;
@@ -470,5 +547,43 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             &mut output,
         );
         Ok(output)
+    }
+
+    async fn on_stop(
+        &self,
+        ctx: &PluginContext,
+        _stop_ctx: &StopContext,
+    ) -> CoreResult<HookDecision> {
+        let active_contracts = self.contracts.read().await.active_for_session(&ctx.session_id);
+        let requires_frontier_check = active_contracts.iter().any(|c| {
+            c.on_stop_check
+                .iter()
+                .any(|chk| chk.eq_ignore_ascii_case("frontier_completeness"))
+        });
+        if requires_frontier_check {
+            let remaining =
+                crate::m04_state_blackboard::frontier::FrontierMatrix::high_priority_remaining(
+                    ctx.blackboard.as_ref(),
+                )
+                .await?;
+            if !remaining.is_empty() {
+                return Ok(HookDecision::Retry {
+                    feedback: format!(
+                        "[M02 Skill Contract on_stop] Active forced skill requires frontier completeness; {} high-priority cell(s) remain uncovered.",
+                        remaining.len()
+                    ),
+                });
+            }
+        }
+        Ok(HookDecision::Continue)
+    }
+
+    async fn after_agent(
+        &self,
+        ctx: &PluginContext,
+        _outcome: &mut AgentRunOutcome,
+    ) -> CoreResult<()> {
+        self.contracts.write().await.clear_session(&ctx.session_id);
+        Ok(())
     }
 }

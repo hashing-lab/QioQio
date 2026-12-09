@@ -9,13 +9,16 @@ use qioqio_core::{
 };
 use qioqio_llm::RateLimitTracker;
 use qioqio_plugins::m01_exact_search::{ExactSearchConfig, ExactSearchPlugin};
-use qioqio_plugins::m02_progressive_skills::{ProgressiveSkillsConfig, ProgressiveSkillsPlugin};
+use qioqio_plugins::m02_progressive_skills::{
+    M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin,
+};
 use qioqio_plugins::m03_deferred_tools::{DeferredToolsConfig, DeferredToolsPlugin};
 use qioqio_plugins::m04_state_blackboard::{BlackboardPluginConfig, StateBlackboardPlugin};
 use qioqio_plugins::m05_context_hygiene::{ContextHygieneConfig, ContextHygienePlugin};
 use qioqio_plugins::m06_sandbox_isolation::SandboxIsolationPlugin;
 use qioqio_plugins::m07_deterministic_verifier::{
-    DeterministicVerifierConfig, DeterministicVerifierPlugin, VerifierCommand,
+    DeterministicVerifierConfig, DeterministicVerifierOptions, DeterministicVerifierPlugin,
+    VerifierCommand,
 };
 use qioqio_plugins::m08_clean_critic::{CleanCriticPlugin, CriticPanelMember};
 use qioqio_plugins::m09_model_router::ModelRouterPlugin;
@@ -195,7 +198,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let rate_limit_tracker = Arc::new(RateLimitTracker::new());
     let effective_untrusted = crate::interactive::mode_switch::is_untrusted_env()
         || profile.sandbox.read_only_rootfs
-        || matches!(profile.scenario.id.as_str(), "code-audit" | "pentest-ctf");
+        || matches!(
+            profile.scenario.id.as_str(),
+            "code-audit" | "cyber" | "pentest-ctf"
+        );
 
     for plugin_id in &enabled_ids {
         match plugin_id.as_str() {
@@ -207,6 +213,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         .enable_ast_grep
                         .then(|| PathBuf::from(&m01.ast_grep_binary)),
                     enable_ast_grep: m01.enable_ast_grep,
+                    enable_surface_seed: profile
+                        .plugins
+                        .config
+                        .m04_state_blackboard
+                        .enable_frontier_matrix
+                        || matches!(profile.scenario.id.as_str(), "cyber" | "code-audit"),
                     default_max_results: m01.max_results,
                     timeout_ms: 15_000,
                     allow_outside_workdir: false,
@@ -217,11 +229,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let m02 = &profile.plugins.config.m02_progressive_skills;
                 let mut skill_roots: Vec<PathBuf> =
                     m02.skills_dirs.iter().map(PathBuf::from).collect();
-                if let Some(builtin_skills) = resolve_builtin_skills_dir()
-                    && !skill_roots.contains(&builtin_skills)
+                let builtin_skills = resolve_builtin_skills_dir();
+                if let Some(ref builtin_dir) = builtin_skills
+                    && !skill_roots.contains(builtin_dir)
                 {
-                    skill_roots.push(builtin_skills);
+                    skill_roots.push(builtin_dir.clone());
                 }
+                let policy_opts = M02PolicyOptions::default()
+                    .with_untrusted_repo(effective_untrusted)
+                    .with_force_enable(m02.force_enable.clone())
+                    .with_quarantine_workspace_skills(m02.quarantine_workspace_skills);
                 let plugin = Arc::new(
                     ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
                         skill_roots,
@@ -230,8 +247,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         max_agents_md_bytes: m02.max_inline_skill_bytes,
                         max_index_skills: 64,
                     })
-                    .with_untrusted_repo(effective_untrusted),
+                    .with_policy_options(policy_opts),
                 );
+                if let Some(builtin_dir) = builtin_skills {
+                    plugin.set_builtin_skill_roots(vec![builtin_dir]);
+                }
                 progressive_skills_opt = Some(Arc::clone(&plugin));
                 pm.mount(plugin, &mut reg)?;
             }
@@ -262,6 +282,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         max_projection_chars: 12_000,
                         default_lease_secs: m04.default_lease_secs,
                         auto_project_layers,
+                        enable_frontier_matrix: m04.enable_frontier_matrix,
+                        circuit_breaker_strikes: m04.circuit_breaker_strikes,
+                        enable_lease_invalidation: m04.enable_lease_invalidation,
+                        isomorphic_damping_threshold: m04.isomorphic_damping_threshold,
                     },
                     Arc::clone(&blackboard),
                 ));
@@ -330,8 +354,15 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     run_stop_without_writes,
                     ..DeterministicVerifierConfig::default()
                 };
+                let verifier_opts = DeterministicVerifierOptions::default()
+                    .with_enforce_frontier_completeness(m07.enforce_frontier_completeness)
+                    .with_target_flags(m07.target_flags);
                 pm.mount(
-                    Arc::new(DeterministicVerifierPlugin::new(cfg).with_hitl(Arc::clone(&hitl))),
+                    Arc::new(
+                        DeterministicVerifierPlugin::new(cfg)
+                            .with_options(verifier_opts)
+                            .with_hitl(Arc::clone(&hitl)),
+                    ),
                     &mut reg,
                 )?;
             }

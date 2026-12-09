@@ -534,6 +534,15 @@ fn resolve_named_profile(profiles_dir: &Path, subdir: &str, name: &str) -> Profi
         return Ok(as_path.to_path_buf());
     }
 
+    if subdir == "scenarios" {
+        let base_stem = trimmed.strip_suffix(".toml").unwrap_or(trimmed);
+        let normalized = crate::recommender::normalize_scenario_name(base_stem);
+        let canonical_candidate = profiles_dir.join(subdir).join(format!("{normalized}.toml"));
+        if canonical_candidate.is_file() {
+            return Ok(canonical_candidate);
+        }
+    }
+
     let file_name = if trimmed.ends_with(".toml") {
         trimmed.to_owned()
     } else {

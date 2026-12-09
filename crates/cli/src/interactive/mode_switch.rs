@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use qioqio_core::SandboxKind;
 use qioqio_profiles::{
     CANONICAL_SCENARIOS, CliOverrides, NetworkPolicy, ProfileConfig, RecommendInput,
-    TaskRecommender, TopologyKind,
+    TaskRecommender, TopologyKind, normalize_scenario_name,
 };
 
 use crate::auth::store::{set_toml_subtable_value, update_toml_file};
@@ -29,8 +29,8 @@ impl InteractionMode {
             Self::PlanMode => Self::Auto,
             Self::Auto => Self::Normal,
             Self::Scenario(id) if id == "software-dev" => Self::Scenario("code-audit".to_owned()),
-            Self::Scenario(id) if id == "code-audit" => Self::Scenario("pentest-ctf".to_owned()),
-            Self::Scenario(id) if id == "pentest-ctf" => {
+            Self::Scenario(id) if id == "code-audit" => Self::Scenario("cyber".to_owned()),
+            Self::Scenario(id) if id == "cyber" || id == "pentest-ctf" => {
                 Self::Scenario("general-collab-proposal".to_owned())
             }
             Self::Scenario(_) => Self::Normal,
@@ -60,17 +60,24 @@ impl InteractionMode {
             "act" | "normal" | "default" => Some(Self::Normal),
             "plan" | "plan-mode" | "plan_mode" => Some(Self::PlanMode),
             "auto" => Some(Self::Auto),
-            s if CANONICAL_SCENARIOS.contains(&s) => Some(Self::Scenario(s.to_owned())),
-            _ => None,
+            s => {
+                let norm = normalize_scenario_name(s);
+                CANONICAL_SCENARIOS
+                    .contains(&norm.as_str())
+                    .then_some(Self::Scenario(norm))
+            }
         }
     }
 
     pub fn from_scenario_id(id: &str) -> Self {
-        let trimmed = id.trim();
-        if trimmed == "minimal" || trimmed == "software-dev" || !CANONICAL_SCENARIOS.contains(&trimmed) {
+        let norm = normalize_scenario_name(id);
+        if norm == "minimal"
+            || norm == "software-dev"
+            || !CANONICAL_SCENARIOS.contains(&norm.as_str())
+        {
             Self::Normal
         } else {
-            Self::Scenario(trimmed.to_owned())
+            Self::Scenario(norm)
         }
     }
 
@@ -125,8 +132,10 @@ pub fn is_untrusted_env() -> bool {
 }
 
 pub fn is_untrusted_profile(profile: &ProfileConfig) -> bool {
-    matches!(profile.scenario.id.as_str(), "code-audit" | "pentest-ctf")
-        || profile.sandbox.read_only_rootfs
+    matches!(
+        profile.scenario.id.as_str(),
+        "code-audit" | "cyber" | "pentest-ctf"
+    ) || profile.sandbox.read_only_rootfs
 }
 
 pub fn is_untrusted_user_aux(user_aux: &qioqio_profiles::UserAuxConfig) -> bool {
@@ -178,8 +187,9 @@ pub fn read_project_default_scenario(workdir: &Path) -> Option<String> {
         .and_then(|u| u.get("default_scenario"))
         .and_then(|v| v.as_str())?
         .trim();
-    if CANONICAL_SCENARIOS.contains(&candidate) {
-        Some(candidate.to_owned())
+    let normalized = normalize_scenario_name(candidate);
+    if CANONICAL_SCENARIOS.contains(&normalized.as_str()) {
+        Some(normalized)
     } else {
         None
     }
@@ -194,7 +204,8 @@ pub fn is_project_profile_corrupt(workdir: &Path) -> bool {
 }
 
 pub fn persist_project_default_scenario(workdir: &Path, scenario_id: &str) -> Result<()> {
-    if !CANONICAL_SCENARIOS.contains(&scenario_id) {
+    let normalized = normalize_scenario_name(scenario_id);
+    if !CANONICAL_SCENARIOS.contains(&normalized.as_str()) {
         bail!("unknown scenario preset '{scenario_id}'");
     }
     ensure_qioqio_git_excluded(workdir);
@@ -204,19 +215,20 @@ pub fn persist_project_default_scenario(workdir: &Path, scenario_id: &str) -> Re
             tbl,
             "ux",
             "default_scenario",
-            toml::Value::String(scenario_id.to_owned()),
+            toml::Value::String(normalized.clone()),
         );
     })?;
     Ok(())
 }
 
 fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
+    let scenario_id = normalize_scenario_name(scenario_id);
     let mut p = ProfileConfig {
-        profile_name: scenario_id.to_owned(),
+        profile_name: scenario_id.clone(),
         ..ProfileConfig::default()
     };
-    p.scenario.id = scenario_id.to_owned();
-    match scenario_id {
+    p.scenario.id = scenario_id.clone();
+    match scenario_id.as_str() {
         "minimal" => {
             p.scenario.topology = TopologyKind::Single;
             p.scenario.default_role = "worker".to_owned();
@@ -252,7 +264,7 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
             p.sandbox.writable_paths.clear();
             p.safety.hitl_required_actions = vec!["file_write".to_owned(), "shell_exec".to_owned()];
         }
-        "pentest-ctf" => {
+        "cyber" => {
             p.scenario.topology = TopologyKind::BlackboardSwarm;
             p.scenario.default_role = "planner".to_owned();
             p.scenario.verification_required = true;
@@ -273,6 +285,13 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
                 "exploit_exec".to_owned(),
                 "credential_use".to_owned(),
             ];
+            p.plugins.config.m02_progressive_skills.force_enable = vec!["cyber".to_owned()];
+            p.plugins.config.m02_progressive_skills.quarantine_workspace_skills = true;
+            p.plugins.config.m04_state_blackboard.enable_frontier_matrix = true;
+            p.plugins.config.m04_state_blackboard.enable_lease_invalidation = true;
+            p.plugins.config.m07_deterministic_verifier.enforce_frontier_completeness = true;
+            p.plugins.config.m11_multi_agent_orchestrator.enable_frontier_pump = true;
+            p.plugins.config.m13_output_compressor.enable_http_dom_strip = true;
         }
         "general-collab-proposal" => {
             p.scenario.topology = TopologyKind::GroupDebate;

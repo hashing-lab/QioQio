@@ -91,6 +91,8 @@ pub struct OutputCompressorConfig {
     pub enable_fingerprint_dedup: bool,
     pub terse_worker_mode: bool,
     #[serde(default)]
+    pub enable_http_dom_strip: bool,
+    #[serde(default)]
     pub storage_quota: StorageQuotaConfig,
 }
 
@@ -107,6 +109,7 @@ impl Default for OutputCompressorConfig {
             enable_rtk_bridge: false,
             enable_fingerprint_dedup: true,
             terse_worker_mode: false,
+            enable_http_dom_strip: false,
             storage_quota: StorageQuotaConfig::default(),
         }
     }
@@ -115,6 +118,11 @@ impl Default for OutputCompressorConfig {
 impl OutputCompressorConfig {
     pub fn with_terse_worker_mode(mut self, enabled: bool) -> Self {
         self.terse_worker_mode = enabled;
+        self
+    }
+
+    pub fn with_http_dom_strip(mut self, enabled: bool) -> Self {
+        self.enable_http_dom_strip = enabled;
         self
     }
 

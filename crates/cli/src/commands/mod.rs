@@ -98,7 +98,7 @@ pub struct CurateArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Scenario profile name or TOML path (e.g. minimal, software-dev, code-audit, pentest-ctf, general-collab-proposal)
+    /// Scenario profile name or TOML path (e.g. minimal, software-dev, code-audit, cyber, general-collab-proposal)
     #[arg(long, default_value = "minimal")]
     pub profile: String,
 
@@ -267,7 +267,7 @@ pub struct SetupArgs {
 
 #[derive(Debug, Args)]
 pub struct ChatArgs {
-    /// Scenario profile name or TOML path (e.g. minimal, software-dev, code-audit, pentest-ctf, general-collab-proposal)
+    /// Scenario profile name or TOML path (e.g. minimal, software-dev, code-audit, cyber, general-collab-proposal)
     #[arg(long, default_value = "minimal")]
     pub profile: String,
 

@@ -283,7 +283,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::ModeCapsulePlan => "Plan Mode (RO)",
             TextKey::ModeSwitchedFmt => "Mode switched to {mode} (scenario={scenario}).",
             TextKey::ModeActiveFmt => "Current mode: {mode} (scenario={scenario}).",
-            TextKey::ModeUsage => "usage: /mode [normal|plan|software-dev|code-audit|pentest-ctf|general-collab-proposal|next|status]",
+            TextKey::ModeUsage => "usage: /mode [normal|plan|software-dev|code-audit|cyber|general-collab-proposal|next|status]",
             TextKey::ModeUnknownPrefix => "Unknown interaction mode:",
             TextKey::ModeSavedProjectFmt => "Saved project default scenario '{scenario}' to .qioqio/profile.toml.",
             TextKey::PlanModeEnabled => "Plan Mode enabled (read-only). Write tools are masked/blocked; output will be saved to core:plan pending /approve.",

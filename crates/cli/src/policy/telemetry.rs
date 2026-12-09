@@ -83,6 +83,14 @@ pub struct ContextBreakdown {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontierHudProgress {
+    pub covered: usize,
+    pub total: usize,
+    pub uncovered_high_priority: usize,
+    pub reopen_candidates: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModulesStatus {
     pub scenario: String,
     pub available_scenarios: Vec<String>,
@@ -93,6 +101,10 @@ pub struct ModulesStatus {
     pub sandbox_backend: String,
     pub blackboard_facts_count: usize,
     pub blackboard_findings_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier_progress: Option<FrontierHudProgress>,
     pub topology: String,
     pub plan_mode: bool,
     pub work_mode: String,
@@ -253,8 +265,14 @@ pub fn format_harness_hud_tag(snap: &HarnessTelemetrySnapshot) -> String {
     } else {
         String::new()
     };
+    let frontier_attr = mods
+        .frontier_progress
+        .as_ref()
+        .filter(|fp| fp.total > 0)
+        .map(|fp| format!(" frontier=\"{}/{}\"", fp.covered, fp.total))
+        .unwrap_or_default();
     let mut out = format!(
-        "<harness_hud scenario=\"{scenario_str}\"{avail_attr} mode=\"{mode_str}\" ctx=\"{used_str}/{win_str}({pct_round}%)\" autocompact_at=\"{}%\" out_ceiling=\"{out_str}\" sandbox=\"{}\" active_modules=\"{active_mods}\" tools=\"{}\" mcp_servers=\"{}\" skills=\"{}_loaded/{}_available\" />",
+        "<harness_hud scenario=\"{scenario_str}\"{avail_attr} mode=\"{mode_str}\" ctx=\"{used_str}/{win_str}({pct_round}%)\" autocompact_at=\"{}%\" out_ceiling=\"{out_str}\" sandbox=\"{}\" active_modules=\"{active_mods}\"{frontier_attr} tools=\"{}\" mcp_servers=\"{}\" skills=\"{}_loaded/{}_available\" />",
         ctx.autocompact_trigger_pct,
         mods.sandbox_mode,
         snap.tools_and_mcp.visible_tool_count,
@@ -263,7 +281,7 @@ pub fn format_harness_hud_tag(snap: &HarnessTelemetrySnapshot) -> String {
         snap.skills.available_count,
     );
     if scenario_str == "minimal" {
-        out.push_str("\n[Minimal triage mode: answer simple questions directly without switching; once the user clearly starts coding/bugfixing (software-dev), code security auditing (code-audit), pentest/CTF (pentest-ctf), or multi-party design/proposal (general-collab-proposal), call switch_scenario immediately.]");
+        out.push_str("\n[Minimal triage mode: answer simple questions directly without switching; once the user clearly starts coding/bugfixing (software-dev), code security auditing (code-audit), authorized cyber/pentest/CTF (cyber), or multi-party design/proposal (general-collab-proposal), call switch_scenario immediately.]");
     }
     if mode_str == "plan" {
         out.push_str("\n[Plan mode: read-only planning active — file edits and side-effect execution tools are blocked; inspect/search and outline a plan.]");

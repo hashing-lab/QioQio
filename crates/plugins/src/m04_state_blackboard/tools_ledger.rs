@@ -11,6 +11,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::dag_html::export_dag_html;
 use super::deliverables::{build_blackboard_snapshot, record_deliverable_inner};
+use super::frontier::{FrontierMatrix, is_credential_or_pivot_fact};
+use super::governance::supersede_entries;
 use super::ledger::{
     FactWriteInput, record_attempt_with_options, record_fact_inner, reopen_scoped_for_target,
 };
@@ -93,14 +95,47 @@ pub(crate) async fn exec_bb_write_with_ledger(
                 .and_then(|v| v.get("target"))
                 .and_then(Value::as_str)
         });
-    if kind == BlackboardEntryKind::Fact
-        && options.reopen_scoped_on_new_fact
-        && let Some(t) = target.map(str::trim).filter(|s| !s.is_empty())
-    {
+    let supersedes: Vec<String> = args
+        .get("supersedes")
+        .or_else(|| args.get("value").and_then(|v| v.get("supersedes")))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let evidence_ev_id = args
+        .get("evidence_event_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            args.get("value")
+                .and_then(|v| v.get("evidence_event_id"))
+                .and_then(Value::as_str)
+        });
+    if !supersedes.is_empty() {
+        let invalidated =
+            supersede_entries(store, &supersedes, key, evidence_ev_id, author).await?;
+        if !invalidated.is_empty() {
+            out = out.with_metadata("superseded_stale_ids", json!(invalidated));
+        }
+    }
+    if kind == BlackboardEntryKind::Fact && options.reopen_scoped_on_new_fact {
+        let val = args.get("value").cloned().unwrap_or(Value::Null);
+        let cred_or_pivot = is_credential_or_pivot_fact(key, &val);
         let _guard = ledger_mutex.lock().await;
-        let reopened = reopen_scoped_for_target(store, t, key, author).await?;
-        if !reopened.is_empty() {
-            out = out.with_metadata("reopened_attempt_ids", json!(reopened));
+        if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            let reopened = reopen_scoped_for_target(store, t, key, author).await?;
+            if !reopened.is_empty() {
+                out = out.with_metadata("reopened_attempt_ids", json!(reopened));
+            }
+        }
+        let reopened_frontier =
+            FrontierMatrix::reopen_on_verified_fact(store, key, target, cred_or_pivot, author)
+                .await?;
+        if !reopened_frontier.is_empty() {
+            out = out.with_metadata("reopened_frontier_cells", json!(reopened_frontier));
         }
     }
     Ok((out, mutation))

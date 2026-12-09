@@ -14,6 +14,7 @@ use qioqio_core::{
 use qioqio_llm::output_ceiling::probe_start_tier;
 use qioqio_llm::{PrefixStabilityGuard, normalize_manual_max_tokens};
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
+use qioqio_plugins::m04_state_blackboard::load_frontier_summary;
 use qioqio_profiles::ProfileConfig;
 use serde_json::Value;
 
@@ -21,10 +22,10 @@ use crate::wiring::DEFAULT_STATIC_PREFIX;
 
 use super::telemetry::{
     ContextBreakdown, DEFAULT_AUTOCOMPACT_TRIGGER_PCT, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    HarnessTelemetrySnapshot, KNOWN_MODULE_IDS, McpServerTelemetry, ModulesStatus,
-    SharedActiveMasks, SkillTelemetryEntry, SkillsStatus, ToolTelemetryEntry, ToolTokenEntry,
-    ToolsMcpStatus, detect_mcp_server_name, estimate_text_tokens, estimate_tool_spec_tokens,
-    short_module_id,
+    FrontierHudProgress, HarnessTelemetrySnapshot, KNOWN_MODULE_IDS, McpServerTelemetry,
+    ModulesStatus, SharedActiveMasks, SkillTelemetryEntry, SkillsStatus, ToolTelemetryEntry,
+    ToolTokenEntry, ToolsMcpStatus, detect_mcp_server_name, estimate_text_tokens,
+    estimate_tool_spec_tokens, short_module_id,
 };
 
 /// Shared runtime telemetry collector wired across CLI, `RuntimePolicyPlugin`,
@@ -196,6 +197,25 @@ impl HarnessTelemetryCollector {
 
         let (bb_facts_count, bb_findings_count, blackboard_projection_tokens) =
             self.collect_blackboard(&enabled_set).await;
+        let frontier_summary = load_frontier_summary(self.blackboard.as_ref())
+            .await
+            .unwrap_or_default();
+        let (frontier_display, frontier_progress) = if frontier_summary.total > 0 {
+            (
+                Some(format!(
+                    "{}/{}",
+                    frontier_summary.covered, frontier_summary.total
+                )),
+                Some(FrontierHudProgress {
+                    covered: frontier_summary.covered,
+                    total: frontier_summary.total,
+                    uncovered_high_priority: frontier_summary.high_priority_remaining,
+                    reopen_candidates: frontier_summary.reopen_candidates,
+                }),
+            )
+        } else {
+            (None, None)
+        };
 
         let loaded_skills_tokens: u64 = skills_status
             .loaded
@@ -294,6 +314,8 @@ impl HarnessTelemetryCollector {
                 sandbox_backend: format!("{:?}", profile.sandbox.kind).to_ascii_lowercase(),
                 blackboard_facts_count: bb_facts_count,
                 blackboard_findings_count: bb_findings_count,
+                frontier: frontier_display,
+                frontier_progress,
                 topology: format!("{:?}", profile.scenario.topology).to_ascii_lowercase(),
                 plan_mode,
                 work_mode,

@@ -72,7 +72,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/graph", usage: "/graph", description: "Render active multi-agent execution topology graph", desc_key: TextKey::CmdGraph },
     SlashCommandSpec { name: "/detach", usage: "/detach", description: "Detach current session into background mux runner", desc_key: TextKey::CmdDetach },
     SlashCommandSpec { name: "/mode", usage: "/mode [act|plan|auto|next]", description: "Cycle or select work mode (act | plan | auto)", desc_key: TextKey::CmdMode },
-    SlashCommandSpec { name: "/scenario", usage: "/scenario [minimal|software-dev|code-audit|pentest-ctf|general-collab-proposal]", description: "Show or switch active scenario preset (locks against auto-override)", desc_key: TextKey::CmdMode },
+    SlashCommandSpec { name: "/scenario", usage: "/scenario [minimal|software-dev|code-audit|cyber|general-collab-proposal]", description: "Show or switch active scenario preset (locks against auto-override)", desc_key: TextKey::CmdMode },
     SlashCommandSpec { name: "/undo", usage: "/undo", description: "Undo Turn-0.5 auto-configured scenario preset and restore previous mode", desc_key: TextKey::CmdUndo },
     SlashCommandSpec { name: "/curate", usage: "/curate [--dry-run | --force]", description: "Curator: preview and reversibly archive rotten skills / merge redundant ones", desc_key: TextKey::CmdCurate },
     SlashCommandSpec { name: "/goal", usage: "/goal [text]", description: "Show or update the sticky top-level goal kept across compactions", desc_key: TextKey::CmdGoal },

@@ -18,8 +18,8 @@ pub use loader::{
 };
 pub use recommender::{
     CANONICAL_SCENARIOS, DEFAULT_LLM_CLASSIFIER_TIMEOUT, RecommendInput, RecommendationSource,
-    SafetyLevel, TaskDiagnostics, TaskRecommendation, TaskRecommender,
-    default_plugins_for_scenario,
+    SafetyLevel, TaskDiagnostics, TaskRecommendation, TaskRecommender, canonical_scenario_alias,
+    default_plugins_for_scenario, normalize_scenario_name,
 };
 pub use schema::{
     AcpMcpInjectionMode, AcpPermissionPolicyConfig, AcpTemplate, BlackboardBackend,

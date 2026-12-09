@@ -232,7 +232,7 @@ pub struct HudSubagentActivity {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiViewSnapshot {
     pub work_mode: WorkMode,
-    /// Active scenario ID (`minimal`, `software-dev`, `code-audit`, `pentest-ctf`, `general-collab-proposal`).
+    /// Active scenario ID (`minimal`, `software-dev`, `code-audit`, `cyber`, `general-collab-proposal`).
     pub scenario_id: String,
     pub model_id: String,
     pub provider: String,
@@ -261,6 +261,8 @@ pub struct UiViewSnapshot {
     pub subagent_activity: Vec<HudSubagentActivity>,
     /// Optional todo/task completion summary `(completed, total)`.
     pub todo_progress: Option<(usize, usize)>,
+    /// Optional active `M04::FrontierMatrix` coverage summary `(covered, total)`.
+    pub frontier_progress: Option<(usize, usize)>,
     /// True once at least one foldable `ToolCall` / `Thinking` output is cached for `Ctrl+O`.
     pub has_foldable_output: bool,
     pub turn_phase: TurnPhase,
@@ -292,6 +294,7 @@ impl Default for UiViewSnapshot {
             tool_activity: Vec::new(),
             subagent_activity: Vec::new(),
             todo_progress: None,
+            frontier_progress: None,
             has_foldable_output: false,
             turn_phase: TurnPhase::Idle,
             active_approval: None,

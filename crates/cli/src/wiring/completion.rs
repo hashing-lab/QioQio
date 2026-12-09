@@ -77,7 +77,7 @@ _qioqio_harness_completions() {{
 
     case "$prev" in
         --profile)
-            COMPREPLY=( $(compgen -W "minimal software-dev code-audit pentest-ctf general-collab-proposal" -- "$cur") )
+            COMPREPLY=( $(compgen -W "minimal software-dev code-audit cyber general-collab-proposal" -- "$cur") )
             return 0
             ;;
         --ui)
@@ -163,7 +163,7 @@ fn generate_fish() -> String {
     }
     out.push_str("complete -c qioqio-harness -n '__fish_seen_subcommand_from sessions' -a 'list rename archive unarchive delete'\n");
     out.push_str("complete -c qioqio-harness -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'\n");
-    out.push_str("complete -c qioqio-harness -l profile -xa 'minimal software-dev code-audit pentest-ctf general-collab-proposal'\n");
+    out.push_str("complete -c qioqio-harness -l profile -xa 'minimal software-dev code-audit cyber general-collab-proposal'\n");
     out.push_str("complete -c qioqio-harness -l ui -xa 'auto tui plain'\n");
     out
 }

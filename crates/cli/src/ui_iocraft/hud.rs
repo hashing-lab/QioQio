@@ -199,6 +199,11 @@ fn render_primary_row(
         (sb_full, sb_color),
         (mode_label, mode_color),
     ];
+    if let Some((covered, total)) = snapshot.frontier_progress
+        && total > 0
+    {
+        segments.push((format!("frontier: {covered}/{total}"), ACCENT_PILL));
+    }
     // When the Ctrl+O drawer is actively open, keep `^O close` high-priority so
     // the close hint stays visible even on medium-width terminals.
     if drawer_open {

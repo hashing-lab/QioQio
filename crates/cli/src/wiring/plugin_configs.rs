@@ -10,7 +10,7 @@ use qioqio_plugins::m07_deterministic_verifier::VerifierCommand;
 use qioqio_plugins::m08_clean_critic::{CleanCriticConfig, Rubric, RubricCriterion};
 use qioqio_plugins::m09_model_router::{ModelRouterConfig, StageRouteConfig, WorkflowStage};
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    NativeSubagentRuntime, OrchestratorRuntimeOptions,
+    FrontierPumpConfig, NativeSubagentRuntime, OrchestratorRuntimeOptions,
 };
 use qioqio_plugins::m13_output_compressor::{
     OutputCompressorConfig, OutputCompressorPlugin, SlotClockConfig,
@@ -180,6 +180,7 @@ pub(crate) fn build_m09_config(profile: &ProfileConfig) -> ModelRouterConfig {
             .unwrap_or(qioqio_core::ReasoningEffort::Medium)
     };
     cfg.global_fallbacks = profile.model.fallback_models.clone();
+    cfg.probe_fast_model = profile.model.classifier_model.clone();
     cfg.base_cooldown_ms = profile
         .plugins
         .config
@@ -445,6 +446,7 @@ pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorP
         enable_rtk_bridge: m13.enable_rtk_bridge,
         enable_fingerprint_dedup: m13.enable_fingerprint_dedup,
         terse_worker_mode: m13.terse_worker_mode,
+        enable_http_dom_strip: m13.enable_http_dom_strip,
         ..OutputCompressorConfig::default()
     };
     if !m13.enable_dehydrator {
@@ -475,6 +477,21 @@ pub(crate) fn build_m11_runtime_options(
         .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
         .with_expose_spawn_subagent_tool(true)
         .with_parent_session(session);
+    if m11.enable_frontier_pump {
+        let pump_cfg = FrontierPumpConfig {
+            default_concurrency: m11.frontier_pump_concurrency.max(1),
+            default_max_steps_per_probe: m11.frontier_pump_max_steps.max(1),
+            probe_model: profile.model.classifier_model.clone(),
+            circuit_breaker_strikes: profile
+                .plugins
+                .config
+                .m04_state_blackboard
+                .circuit_breaker_strikes
+                .max(1),
+            ..FrontierPumpConfig::default()
+        };
+        opts = opts.with_frontier_pump_config(pump_cfg);
+    }
     if let Some(sb) = sandbox_provider {
         opts = opts.with_sandbox_provider(sb);
     }

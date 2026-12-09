@@ -90,6 +90,16 @@ impl Default for DeterministicVerifierConfig {
 pub struct DeterministicVerifierOptions {
     pub anti_hallucination_audit: bool,
     pub require_non_empty_verification_output: bool,
+    #[serde(default)]
+    pub enforce_frontier_completeness: bool,
+    #[serde(default)]
+    pub target_flags: usize,
+    #[serde(default = "default_true_opt")]
+    pub enforce_breakthrough_audit: bool,
+}
+
+fn default_true_opt() -> bool {
+    true
 }
 
 impl Default for DeterministicVerifierOptions {
@@ -97,6 +107,9 @@ impl Default for DeterministicVerifierOptions {
         Self {
             anti_hallucination_audit: true,
             require_non_empty_verification_output: true,
+            enforce_frontier_completeness: false,
+            target_flags: 0,
+            enforce_breakthrough_audit: true,
         }
     }
 }
@@ -109,6 +122,21 @@ impl DeterministicVerifierOptions {
 
     pub fn with_require_non_empty_verification_output(mut self, require: bool) -> Self {
         self.require_non_empty_verification_output = require;
+        self
+    }
+
+    pub fn with_enforce_frontier_completeness(mut self, enabled: bool) -> Self {
+        self.enforce_frontier_completeness = enabled;
+        self
+    }
+
+    pub fn with_target_flags(mut self, target_flags: usize) -> Self {
+        self.target_flags = target_flags;
+        self
+    }
+
+    pub fn with_enforce_breakthrough_audit(mut self, enabled: bool) -> Self {
+        self.enforce_breakthrough_audit = enabled;
         self
     }
 }

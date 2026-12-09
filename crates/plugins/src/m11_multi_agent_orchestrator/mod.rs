@@ -1,4 +1,5 @@
 pub mod delegate;
+pub mod frontier_pump;
 pub mod roster_ctf;
 pub mod rosters;
 pub mod runtime;
@@ -24,6 +25,12 @@ use qioqio_tools::{SpawnSubagentTool, SubagentDelegate};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub use delegate::OrchestratorSubagentDelegate;
+pub use frontier_pump::{
+    DEFAULT_FRONTIER_PROBE_MAX_STEPS, DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
+    DEFAULT_FRONTIER_PUMP_CONCURRENCY, FrontierPump, FrontierPumpConfig, FrontierWaveResult,
+    ProbeFactInput, ProbeSliceOutcome, ProbeVerdict, PumpFrontierWaveTool, parse_probe_verdict,
+    render_probe_slice_prompt,
+};
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
     CtfVerificationOutcome, MultiAgentOrchestratorConfig, NativeSubagentRuntime,
@@ -105,6 +112,42 @@ impl MultiAgentOrchestratorPlugin {
     pub fn with_parent_session(mut self, session: Arc<dyn SessionState>) -> Self {
         self.runtime_options.parent_session = Some(session);
         self
+    }
+
+    pub fn with_frontier_pump(mut self, config: FrontierPumpConfig) -> Self {
+        self.runtime_options.enable_frontier_pump = true;
+        self.runtime_options.frontier_pump_config = config;
+        self
+    }
+
+    pub fn build_frontier_pump(&self) -> FrontierPump {
+        FrontierPump::new(
+            self.config.clone(),
+            self.runtime_options.frontier_pump_config.clone(),
+            Arc::clone(&self.executor_registry),
+            self.runtime_options.clone(),
+        )
+    }
+
+    pub async fn pump_frontier_wave(
+        &self,
+        blackboard: Arc<dyn BlackboardStore>,
+        session_id: &qioqio_core::SessionId,
+        tool_ctx: &ToolContext,
+        concurrency: Option<usize>,
+        max_steps_per_probe: Option<usize>,
+        iron_rules: &[String],
+    ) -> CoreResult<FrontierWaveResult> {
+        self.build_frontier_pump()
+            .pump_wave(
+                blackboard,
+                session_id,
+                tool_ctx,
+                concurrency,
+                max_steps_per_probe,
+                iron_rules,
+            )
+            .await
     }
 
     pub fn config(&self) -> &MultiAgentOrchestratorConfig {
@@ -208,6 +251,12 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
         if self.runtime_options.expose_spawn_subagent_tool {
             list.push(Arc::new(SpawnSubagentTool::new(self.subagent_delegate())));
         }
+        if self.runtime_options.enable_frontier_pump {
+            list.push(Arc::new(PumpFrontierWaveTool {
+                pump: self.build_frontier_pump(),
+                fallback_blackboard: Arc::clone(&self.fallback_blackboard),
+            }));
+        }
         list
     }
 
@@ -257,6 +306,30 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
+        if call.name == "pump_frontier_wave" {
+            let concurrency = call
+                .arguments
+                .get("concurrency")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let max_steps = call
+                .arguments
+                .get("max_steps_per_probe")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            let pinned = ctx.session.pinned_constraints().await;
+            let wave = self
+                .pump_frontier_wave(
+                    Arc::clone(&ctx.blackboard),
+                    &ctx.session_id,
+                    tool_ctx,
+                    concurrency,
+                    max_steps,
+                    &pinned,
+                )
+                .await?;
+            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&wave)?));
+        }
         if call.name != "orchestrate_team" {
             return next.call(call).await;
         }

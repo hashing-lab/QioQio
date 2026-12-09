@@ -5,7 +5,7 @@ use crate::schema::{KNOWN_PLUGIN_IDS, TopologyKind};
 
 use super::{
     CANONICAL_SCENARIOS, RecommendationSource, SafetyLevel, TaskDiagnostics, TaskRecommendation,
-    default_plugins_for_scenario,
+    default_plugins_for_scenario, normalize_scenario_name,
 };
 
 
@@ -98,7 +98,8 @@ pub(super) fn parse_and_validate_llm_output(
         return Err("classifier 4-D scores must be finite and within 0.0..=1.0".to_owned());
     }
 
-    if !CANONICAL_SCENARIOS.contains(&parsed.scenario_profile.as_str()) {
+    let scenario_profile = normalize_scenario_name(&parsed.scenario_profile);
+    if !CANONICAL_SCENARIOS.contains(&scenario_profile.as_str()) {
         return Err(format!(
             "unknown scenario_profile '{}' in classifier output",
             parsed.scenario_profile
@@ -116,13 +117,13 @@ pub(super) fn parse_and_validate_llm_output(
             }
             list
         }
-        _ => default_plugins_for_scenario(&parsed.scenario_profile),
+        _ => default_plugins_for_scenario(&scenario_profile),
     };
 
     let rationale = if parsed.rationale.trim().is_empty() {
         format!(
             "LLM-classified scenario={} topology={:?} sandbox={:?}",
-            parsed.scenario_profile, parsed.topology, parsed.sandbox_kind
+            scenario_profile, parsed.topology, parsed.sandbox_kind
         )
     } else {
         parsed.rationale
@@ -130,7 +131,7 @@ pub(super) fn parse_and_validate_llm_output(
 
     Ok(TaskRecommendation {
         diagnostics,
-        scenario_profile: parsed.scenario_profile,
+        scenario_profile,
         topology: parsed.topology,
         sandbox_kind: parsed.sandbox_kind,
         safety_level: parsed.safety_level,

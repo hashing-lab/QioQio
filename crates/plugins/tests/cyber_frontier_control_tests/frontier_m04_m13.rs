@@ -1,0 +1,476 @@
+//! `M04::FrontierMatrix`, 3-strike circuit breaker, isomorphic subtree damping,
+//! lease invalidation, `M13` HTML dehydration + anti-labyrinth decoy tagging,
+//! and `M01` deterministic code surface seeding tests.
+
+use std::sync::Arc;
+
+use qioqio_core::{
+    AgentId, AgentRunOutcome, BlackboardStore, BudgetLimits, ChatMessage, DefaultSessionState,
+    EventLog, ExecutorKind, HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog,
+    ModelHookContext, PluginManager, RunTermination, SessionId, SessionState, TaskId, TokenUsage,
+    ToolCallId, ToolCallNext, ToolCallSpec, ToolOutput, ToolRegistry,
+};
+use qioqio_plugins::m01_exact_search::surface_seed::seed_code_surfaces;
+use qioqio_plugins::m04_state_blackboard::{
+    AssetLeaseRecord, AssetStatus, BlackboardPluginConfig, DECOY_FLOOR, FrontierCellState,
+    FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind, ISOMORPHIC_DAMPING_FACTOR,
+    StateBlackboardPlugin, load_active_assets, observe_prefix_response, register_asset_lease,
+};
+use qioqio_plugins::m13_output_compressor::{OutputCompressorConfig, OutputCompressorPlugin};
+use serde_json::json;
+use tempfile::TempDir;
+
+use crate::{append_tool_result_event, make_asset, make_plugin_ctx, make_tool_ctx};
+
+#[tokio::test]
+async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invalidation() {
+    let ws = TempDir::new().unwrap();
+    let sid = SessionId::new();
+    let log = Arc::new(InMemoryEventLog::new());
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log) as Arc<dyn EventLog>,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let author = AgentId::from_string("main");
+
+    // 1. Seed orthogonal dimensions on the same surface.
+    FrontierMatrix::upsert_cell(bb.as_ref(), "POST /api/export", "auth:role_a", 1.0, false, &author)
+        .await
+        .unwrap();
+    FrontierMatrix::upsert_cell(bb.as_ref(), "POST /api/export", "auth:role_b", 1.0, false, &author)
+        .await
+        .unwrap();
+
+    // 2. role_a gets 403 -> ScopedTried(scope="role:user_a"); role_b MUST remain Uncovered.
+    let ev_403 = append_tool_result_event(
+        &log,
+        "bash_pty",
+        "HTTP/1.1 403 Forbidden\n{\"error\":\"insufficient role\"}",
+        false,
+    )
+    .await;
+    let upd = FrontierMatrix::record_cell_result(
+        bb.as_ref(),
+        Some(log.as_ref()),
+        FrontierCellUpdate {
+            surface_key: "POST /api/export".to_owned(),
+            dimension: "auth:role_a".to_owned(),
+            outcome: FrontierUpdateKind::ScopedTried,
+            scope: Some("role:user_a".to_owned()),
+            evidence_event_id: ev_403,
+            linked_new_facts: Vec::new(),
+            notes: Some("403 as user_a".to_owned()),
+            author: author.clone(),
+        },
+        3,
+    )
+    .await
+    .unwrap();
+    assert!(!upd.downgraded_to_env_error);
+    assert!(matches!(
+        upd.cell.state,
+        FrontierCellState::ScopedTried { ref scopes, attempts: 1, .. }
+            if scopes.contains("role:user_a")
+    ));
+
+    let role_b = FrontierMatrix::get_cell(bb.as_ref(), "POST /api/export", "auth:role_b")
+        .await
+        .unwrap()
+        .expect("role_b cell exists");
+    assert_eq!(
+        role_b.state,
+        FrontierCellState::Uncovered,
+        "marking role_a ScopedTried must never mark role_b covered"
+    );
+
+    // 3. Transport timeout/reset evidence forces EnvError instead of HardClosed.
+    let ev_timeout = append_tool_result_event(
+        &log,
+        "bash_pty",
+        "curl: (28) Operation timed out after 5000 milliseconds (ETIMEDOUT)",
+        true,
+    )
+    .await;
+    let timeout_upd = FrontierMatrix::record_cell_result(
+        bb.as_ref(),
+        Some(log.as_ref()),
+        FrontierCellUpdate {
+            surface_key: "POST /api/export".to_owned(),
+            dimension: "auth:role_b".to_owned(),
+            outcome: FrontierUpdateKind::HardClosed,
+            scope: None,
+            evidence_event_id: ev_timeout,
+            linked_new_facts: Vec::new(),
+            notes: None,
+            author: author.clone(),
+        },
+        3,
+    )
+    .await
+    .unwrap();
+    assert!(timeout_upd.downgraded_to_env_error);
+    assert!(matches!(
+        timeout_upd.cell.state,
+        FrontierCellState::EnvError { retries: 1, .. }
+    ));
+
+    // 4. Mount M04 plugin with FrontierMatrix + Lease Invalidation enabled.
+    let m04 = Arc::new(StateBlackboardPlugin::new(
+        BlackboardPluginConfig {
+            enable_frontier_matrix: true,
+            circuit_breaker_strikes: 3,
+            enable_lease_invalidation: true,
+            isomorphic_damping_threshold: 5,
+            ..BlackboardPluginConfig::default()
+        },
+        Arc::clone(&bb) as Arc<dyn BlackboardStore>,
+    ));
+    let mut reg = ToolRegistry::new();
+    let pm = PluginManager::new(3);
+    pm.mount(Arc::clone(&m04) as Arc<dyn HarnessPlugin>, &mut reg)
+        .unwrap();
+
+    // Register active JWT lease and verify 401 Unauthorized marks it Stale via wrap_tool_call.
+    let ev_login = append_tool_result_event(
+        &log,
+        "bash_pty",
+        "HTTP/1.1 200 OK\nSet-Cookie: session=tok_old_111",
+        false,
+    )
+    .await;
+    register_asset_lease(
+        bb.as_ref(),
+        make_asset(
+            "asset-jwt-old",
+            "jwt",
+            "Bearer tok_old_111",
+            "api.ctf.local",
+            AssetStatus::Active,
+            Some(ev_login.clone()),
+        ),
+        &author,
+    )
+    .await
+    .unwrap();
+    assert_eq!(load_active_assets(bb.as_ref()).await.unwrap().len(), 1);
+
+    let pctx = make_plugin_ctx(
+        ws.path(),
+        sid.clone(),
+        Arc::clone(&session),
+        Arc::clone(&log) as Arc<dyn EventLog>,
+        Arc::clone(&bb) as Arc<dyn BlackboardStore>,
+        "cyber",
+    );
+    let tctx = make_tool_ctx(ws.path(), sid.clone());
+    let call_401 = ToolCallSpec {
+        call_id: ToolCallId::from_string("c-401"),
+        name: "bash_pty".to_owned(),
+        arguments: json!({ "command": "curl -H 'Authorization: Bearer tok_old_111' http://api.ctf.local/export" }),
+        opaque_state: None,
+    };
+    let _ = m04
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            call_401,
+            ToolCallNext::new(|_| {
+                Box::pin(async {
+                    Ok(ToolOutput::ok(
+                        "HTTP/1.1 401 Unauthorized\n{\"error\":\"token expired\"}",
+                    ))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        load_active_assets(bb.as_ref()).await.unwrap().is_empty(),
+        "401 Unauthorized must atomically mark old token lease Stale"
+    );
+
+    // 5. Write a new credential Verified Fact through M04's bb_write hook (with `supersedes`) ->
+    //    auto-reopens `role_a` ScopedTried -> ReopenCandidate, and triggers cross-branch
+    //    kill-chain synthesis tail note on next turn.
+    let res = m04
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec {
+                call_id: ToolCallId::from_string("c-bbw"),
+                name: "bb_write".to_owned(),
+                arguments: json!({
+                    "key": "auth/admin_jwt",
+                    "layer": "core",
+                    "kind": "fact",
+                    "value": { "token": "Bearer tok_admin_222", "role": "admin" },
+                    "evidence_event_id": ev_login,
+                    "supersedes": ["frontier/asset/asset-jwt-old"]
+                }),
+                opaque_state: None,
+            },
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unused")) })),
+        )
+        .await
+        .unwrap();
+    assert!(!res.is_error, "bb_write failed: {}", res.content);
+
+    let role_a_after = FrontierMatrix::get_cell(bb.as_ref(), "POST /api/export", "auth:role_a")
+        .await
+        .unwrap()
+        .expect("role_a exists");
+    assert!(
+        matches!(role_a_after.state, FrontierCellState::ReopenCandidate { .. }),
+        "new credential Verified Fact must auto-reopen ScopedTried cell, got {:?}",
+        role_a_after.state
+    );
+
+    let mut outcome = AgentRunOutcome {
+        task_id: TaskId::new(),
+        agent_id: AgentId::from_string("main"),
+        executor_kind: ExecutorKind::Native,
+        final_output: "wave done".to_owned(),
+        steps: 1,
+        usage: TokenUsage::default(),
+        head_event_id: None,
+        verified: false,
+        termination: RunTermination::Completed,
+    };
+    m04.after_agent(&pctx, &mut outcome).await.unwrap();
+
+    let static_prefix = "STATIC_PREFIX_MUST_NOT_CHANGE";
+    let mut messages = vec![ChatMessage::user("next turn")];
+    let tools = reg.all_specs();
+    let mut visible_mask = None;
+    let mut model_ctx = ModelHookContext {
+        role: "planner",
+        step: 1,
+        static_system_prefix: static_prefix,
+        messages: &mut messages,
+        tools: &tools,
+        visible_tool_mask: &mut visible_mask,
+        pinned_constraints: &[],
+    };
+    m04.before_model(&pctx, &mut model_ctx).await.unwrap();
+    let joined = messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("[Blackboard +1 verified facts: 优先执行跨分支杀伤链合成检查]"),
+        "expected cross-branch synthesis footer, got: {joined}"
+    );
+    assert!(
+        !joined.contains("tok_old_111"),
+        "stale token must be excluded from active blackboard projection"
+    );
+    assert_eq!(
+        AssetStatus::Stale,
+        serde_json::from_value::<AssetLeaseRecord>(
+            bb.read("frontier/asset/asset-jwt-old")
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+        )
+        .unwrap()
+        .status
+    );
+}
+
+#[tokio::test]
+async fn m04_three_strike_circuit_breaker_isomorphic_damping_and_m13_anti_labyrinth_decoy() {
+    let ws = TempDir::new().unwrap();
+    let sid = SessionId::new();
+    let log = Arc::new(InMemoryEventLog::new());
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log) as Arc<dyn EventLog>,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let author = AgentId::from_string("main");
+
+    // 1. 3-strike circuit breaker on same (surface_key, dimension) with 0 new facts.
+    FrontierMatrix::upsert_cell(bb.as_ref(), "GET /api/search", "sqli", 1.0, false, &author)
+        .await
+        .unwrap();
+    for attempt in 1..=3 {
+        let ev = append_tool_result_event(
+            &log,
+            "bash_pty",
+            &format!("HTTP/1.1 200 OK attempt {attempt} no error"),
+            false,
+        )
+        .await;
+        let res = FrontierMatrix::record_cell_result(
+            bb.as_ref(),
+            Some(log.as_ref()),
+            FrontierCellUpdate {
+                surface_key: "GET /api/search".to_owned(),
+                dimension: "sqli".to_owned(),
+                outcome: FrontierUpdateKind::ScopedTried,
+                scope: Some(format!("payload_v{attempt}")),
+                evidence_event_id: ev,
+                linked_new_facts: Vec::new(),
+                notes: None,
+                author: author.clone(),
+            },
+            3,
+        )
+        .await
+        .unwrap();
+        if attempt < 3 {
+            assert!(!res.cell.circuit_broken);
+        } else {
+            assert!(
+                res.cell.circuit_broken,
+                "3rd consecutive fruitless strike must trip circuit breaker"
+            );
+        }
+    }
+    assert!(
+        FrontierMatrix::pop_top_k(bb.as_ref(), 3, &author)
+            .await
+            .unwrap()
+            .is_empty(),
+        "circuit-broken branch must never be dispatched again"
+    );
+
+    // 2. Isomorphic subtree damping: >= 5 identical skeleton hashes under `/maze` -> 0.1x weight.
+    FrontierMatrix::upsert_cell(bb.as_ref(), "GET /maze/room-99", "auth", 1.0, false, &author)
+        .await
+        .unwrap();
+    FrontierMatrix::upsert_cell(bb.as_ref(), "GET /real/checkout", "auth", 0.9, false, &author)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        let _ = observe_prefix_response(bb.as_ref(), "/maze", "skel-deadbeef", false, 5, &author)
+            .await
+            .unwrap();
+    }
+    let rec = observe_prefix_response(bb.as_ref(), "/maze", "skel-deadbeef", false, 5, &author)
+        .await
+        .unwrap();
+    assert!(rec.damped);
+    assert!(
+        (rec.weight_multiplier - ISOMORPHIC_DAMPING_FACTOR).abs() < 1e-6,
+        "expected 0.1x damping multiplier, got {}",
+        rec.weight_multiplier
+    );
+
+    // Pop 1 cell: `/real/checkout` (0.9) MUST beat damped `/maze/room-99` (1.0 * 0.1 = 0.1).
+    let top1 = FrontierMatrix::pop_top_k(bb.as_ref(), 1, &author)
+        .await
+        .unwrap();
+    assert_eq!(top1.len(), 1);
+    assert_eq!(top1[0].surface_key, "GET /real/checkout");
+
+    // 3. M13 passive HTTP/HTML dehydration + anti-labyrinth decoy tagging + FrontierMatrix feed.
+    let m13 = OutputCompressorPlugin::new(
+        OutputCompressorConfig::default()
+            .with_http_dom_strip(true)
+            .with_min_compress_bytes(64)
+            .with_min_spill_bytes(200),
+    );
+    let pctx = make_plugin_ctx(
+        ws.path(),
+        sid.clone(),
+        Arc::clone(&session),
+        Arc::clone(&log) as Arc<dyn EventLog>,
+        Arc::clone(&bb) as Arc<dyn BlackboardStore>,
+        "cyber",
+    );
+    let tctx = make_tool_ctx(ws.path(), sid.clone());
+    let big_bundle = "var chunk = '".to_owned() + &"x".repeat(600) + "';";
+    let html_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: sid=abc\r\nX-Powered-By: Express\r\n\r\n\
+         <html><head>\
+           <title>Portal</title>\
+           <link rel=\"alternate\" href=\"/trap/head-labyrinth-only\">\
+         </head><body>\
+           <svg viewBox=\"0 0 100 100\"><path d=\"M0 0 L100 100\"/></svg>\
+           <script>{big_bundle}</script>\
+           <!-- /trap/comment-only-bait -->\
+           <div style=\"display:none\"><a href=\"/trap/hidden-dom-only\">hidden</a></div>\
+           <h1>Merchant Billing</h1>\
+           <form method=\"POST\" action=\"/api/transfer\"><input name=\"amount\"/></form>\
+           <a href=\"/api/orders\">Orders</a>\
+         </body></html>"
+    );
+    let out = m13
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec {
+                call_id: ToolCallId::from_string("c-http"),
+                name: "bash_pty".to_owned(),
+                arguments: json!({ "command": "curl -i http://app.ctf.local/dashboard" }),
+                opaque_state: None,
+            },
+            ToolCallNext::new(move |_| {
+                let body = html_resp.clone();
+                Box::pin(async move { Ok(ToolOutput::ok(body)) })
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(out.content.contains("[HTTP 200]"), "got: {}", out.content);
+    assert!(out.content.contains("/api/transfer"));
+    assert!(out.content.contains("/api/orders"));
+    assert!(!out.content.contains("<svg"), "inline SVG must be stripped");
+    assert!(
+        !out.content.contains(&"x".repeat(200)),
+        "bundled JS blob must be stripped"
+    );
+    assert!(
+        out.content.contains("[LOW_TRUST_DECOY_CANDIDATE]"),
+        "head/comment/hidden-only traps must be annotated as LOW_TRUST_DECOY_CANDIDATE: {}",
+        out.content
+    );
+    assert!(
+        out.content.contains(".qioqio/spills"),
+        "raw HTTP response should still spill to .spills/: {}",
+        out.content
+    );
+
+    let cells = FrontierMatrix::load_all(bb.as_ref()).await.unwrap();
+    let decoy_cell = cells
+        .iter()
+        .find(|c| c.surface_key.contains("/trap/head-labyrinth-only"))
+        .expect("head alternate link upserted into FrontierMatrix");
+    assert!(decoy_cell.is_decoy_candidate);
+    assert!((decoy_cell.base_priority - DECOY_FLOOR).abs() < 1e-6);
+
+    let real_cell = cells
+        .iter()
+        .find(|c| c.surface_key.contains("/api/transfer"))
+        .expect("visible form route upserted into FrontierMatrix");
+    assert!(!real_cell.is_decoy_candidate);
+    assert!(real_cell.base_priority > decoy_cell.base_priority);
+
+    // 4. M01 deterministic code surface seeding into FrontierMatrix.
+    std::fs::write(
+        ws.path().join("Vault.sol"),
+        "contract Vault {\n  function withdraw(uint256 amount) external {\n  }\n}\n",
+    )
+    .unwrap();
+    let seed_rep = seed_code_surfaces(bb.as_ref(), ws.path(), 32, &author)
+        .await
+        .unwrap();
+    assert!(seed_rep.surfaces_discovered >= 1);
+    assert!(seed_rep.cells_created >= 1);
+    let vault_cell = FrontierMatrix::get_cell(bb.as_ref(), "Vault.sol::withdraw", "access_control")
+        .await
+        .unwrap();
+    assert!(
+        vault_cell.is_some(),
+        "seed_code_surfaces should register Vault.sol::withdraw::access_control"
+    );
+}
