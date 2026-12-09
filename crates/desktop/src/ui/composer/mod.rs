@@ -78,7 +78,6 @@ pub fn render_composer(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let chips = store.composer_chips.clone();
-    let has_chips = !chips.is_empty();
     let project_root = store.active_project().map(|p| p.root_path.clone());
     let queued = store.active_queued().to_vec();
     let compacting_active_thread = store.active_thread_id.is_some()
@@ -246,8 +245,18 @@ pub fn render_composer(
     let inp_up = composer_input.clone();
     let inp_down = composer_input.clone();
 
-    let send_bg = palette.accent;
-    let send_fg = palette.on_accent;
+    let draft = composer_input.read(cx).value();
+    let can_send = !draft.trim().is_empty() || !chips.is_empty();
+    // Slash commands can execute immediately; don't advertise them as queued messages.
+    let can_queue = can_send && !draft.trim_start().starts_with('/');
+    let queue_followup = can_queue && (is_working || compacting_active_thread);
+    let send_label = if queue_followup {
+        tr(locale, "Queue follow-up", "排队发送")
+    } else {
+        t(locale, UiText::ComposerSend)
+    };
+    let send_tip = format!("{send_label} ({})", tr(locale, "Enter", "回车"));
+    let stop_tip = t(locale, UiText::ComposerStop);
 
     let effort_support = store.active_supported_reasoning_efforts();
     let effective_effort = match &effort_support {
@@ -547,6 +556,7 @@ pub fn render_composer(
                                                 "附加文件或图片（也支持直接拖入输入框）",
                                             ))
                                             .on_click(move |_, _, cx| {
+                                                    let draft_thread = st_attach.read(cx).store.active_thread_id.clone();
                                                     let rx = cx.prompt_for_paths(PathPromptOptions {
                                                         files: true,
                                                         directories: false,
@@ -564,7 +574,7 @@ pub fn render_composer(
                                                     cx.spawn(async move |cx| match rx.await {
                                                         Ok(Ok(Some(paths))) => {
                                                             let _ = weak.update(cx, |s, cx| {
-                                                                let added = s.store.add_composer_files(&paths);
+                                                                let added = s.store.add_composer_files_for_draft(draft_thread, &paths);
                                                                 if added > 0 {
                                                                     s.store.push_toast(
                                                                         ToastLevel::Success,
@@ -614,61 +624,77 @@ pub fn render_composer(
                                         .child(model_popover)
                                         .when_some(effort_popover, gpui_kit::ParentElement::child)
                                         .child(ctx_ring_popover)
-                                        // Single primary circular button: vibrant red Stop when working, crisp Send when idle
-                                        .child(if is_working {
-                                            div()
-                                                .id("cmp-stop-circle")
-                                                .cursor_pointer()
-                                                .size(palette.controls.default_h)
-                                                .rounded_full()
-                                                .bg(palette.danger)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
+                                        .when(is_working, |row| {
+                                            row.child(
+                                                icon_button(
+                                                    "cmp-stop-circle",
+                                                    LucideIcon::Square,
+                                                    ControlSize::Default,
+                                                    palette,
+                                                )
+                                                .accessibility_label(stop_tip)
+                                                .tooltip(stop_tip)
                                                 .on_click(move |_, _, cx| {
                                                     st_stop.update(cx, |s, cx| {
                                                         s.store.stop_active_stream();
                                                         cx.notify();
                                                     });
-                                                })
-                                                .child(
-                                                    Icon::new(LucideIcon::Square)
-                                                        .size(palette.icon(11.5))
-                                                        .text_color(palette.on_accent),
+                                                }),
+                                            )
+                                        })
+                                        .when(!is_working || queue_followup, |row| {
+                                            let id = if is_working {
+                                                "cmp-queue-btn"
+                                            } else {
+                                                "cmp-send-circle"
+                                            };
+                                            let button = if is_working {
+                                                // Text makes the second action recognizable without hover.
+                                                action_button(
+                                                    id,
+                                                    tr(locale, "Queue", "排队"),
+                                                    ControlTone::Primary,
+                                                    ControlSize::Default,
+                                                    palette,
                                                 )
-                                                .test_support()
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id("cmp-send-circle")
-                                                .cursor_pointer()
-                                                .size(palette.controls.default_h)
-                                                .rounded_full()
-                                                .bg(send_bg)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_click(move |_, window, cx| {
-                                                    let raw =
-                                                        input_for_send.read(cx).value().to_string();
-                                                    if raw.trim().is_empty() && !has_chips {
-                                                        return;
-                                                    }
-                                                    input_for_send.update(cx, |inp, cx| {
-                                                        inp.set_value("", window, cx);
-                                                    });
-                                                    st_send.update(cx, |s, cx| {
-                                                        s.store.dismiss_composer_popup();
-                                                        s.submit_prompt_and_stream(raw, cx);
-                                                    });
-                                                })
-                                                .child(
-                                                    Icon::new(LucideIcon::ArrowUp)
-                                                        .size(palette.icon(16.0))
-                                                        .text_color(send_fg),
-                                                )
-                                                .test_support()
-                                                .into_any_element()
+                                            } else {
+                                                Button::new(id)
+                                                    .primary()
+                                                    .with_size(gpui_kit::component::Size::Size(
+                                                        palette.controls.default_h,
+                                                    ))
+                                                    .rounded(ButtonRounded::Size(
+                                                        palette.controls.default_h,
+                                                    ))
+                                                    .p_0()
+                                                    .icon(Icon::new(if queue_followup {
+                                                        LucideIcon::Layers
+                                                    } else {
+                                                        LucideIcon::ArrowUp
+                                                    }))
+                                            };
+                                            row.child(
+                                                button
+                                                    .disabled(!can_send)
+                                                    .accessibility_label(send_label)
+                                                    .tooltip(send_tip)
+                                                    .on_click(move |_, window, cx| {
+                                                        let raw = input_for_send.read(cx).value().to_string();
+                                                        if raw.trim().is_empty()
+                                                            && st_send.read(cx).store.composer_chips.is_empty()
+                                                        {
+                                                            return;
+                                                        }
+                                                        input_for_send.update(cx, |inp, cx| {
+                                                            inp.set_value("", window, cx);
+                                                        });
+                                                        st_send.update(cx, |s, cx| {
+                                                            s.store.clear_active_composer_draft_text();
+                                                            s.store.dismiss_composer_popup();
+                                                            s.submit_prompt_and_stream(raw, cx);
+                                                        });
+                                                    }),
+                                            )
                                         }),
                                 ),
                         ),

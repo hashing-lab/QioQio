@@ -1,9 +1,28 @@
 use super::*;
 
 impl DesktopStore {
+    /// Atomically exchanges draft attachments whenever navigation changes the target session.
+    fn switch_composer_thread(&mut self, next: Option<ThreadId>) {
+        if self.active_thread_id == next {
+            return;
+        }
+        self.diff_review_expanded = false;
+        let prev = std::mem::replace(&mut self.active_thread_id, next.clone());
+        let chips = std::mem::take(&mut self.composer_chips);
+        if !chips.is_empty()
+            && prev.as_ref().is_none_or(|id| self.threads.iter().any(|t| &t.id == id))
+        {
+            self.inactive_composer_chips.insert(prev, chips);
+        }
+        self.composer_chips = self.inactive_composer_chips.remove(&next).unwrap_or_default();
+        self.dismiss_composer_popup();
+        self.reset_prompt_history_navigation();
+        self.attachment_preview = None;
+    }
+
     pub fn select_thread(&mut self, thread_id: &str) {
         if self.threads.iter().any(|t| t.id == thread_id) {
-            self.active_thread_id = Some(thread_id.to_string());
+            self.switch_composer_thread(Some(thread_id.to_string()));
             self.primary_mode = PrimaryMode::Workspace;
             self.page_nav_stack.clear();
             if self.nav_history.get(self.nav_index).map(String::as_str) != Some(thread_id) {
@@ -81,7 +100,7 @@ impl DesktopStore {
         if let Some(ref tid) = snap.active_thread_id
             && self.threads.iter().any(|t| t.id == *tid)
         {
-            self.active_thread_id = Some(tid.clone());
+            self.switch_composer_thread(Some(tid.clone()));
             self.active_agent_backend = self.thread_agent_backend(tid);
         }
         self.model_picker_provider = snap.model_picker_provider.clone();
@@ -184,7 +203,7 @@ impl DesktopStore {
             self.nav_index -= 1;
             if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
                 self.primary_mode = PrimaryMode::Workspace;
-                self.active_thread_id = Some(id.clone());
+                self.switch_composer_thread(Some(id.clone()));
                 self.active_agent_backend = self.thread_agent_backend(&id);
                 self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
                 self.sync_terminal_cwd_to_active_project();
@@ -198,7 +217,7 @@ impl DesktopStore {
             self.nav_index += 1;
             if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
                 self.primary_mode = PrimaryMode::Workspace;
-                self.active_thread_id = Some(id.clone());
+                self.switch_composer_thread(Some(id.clone()));
                 self.active_agent_backend = self.thread_agent_backend(&id);
                 self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
                 self.sync_terminal_cwd_to_active_project();
@@ -294,6 +313,14 @@ impl DesktopStore {
             && !thread.pinned
             && !thread.archived
             && self.timelines.get(&thread.id).is_none_or(Vec::is_empty)
+            && self.composer_draft_text(Some(&thread.id)).is_empty()
+            && (if self.active_thread_id.as_deref() == Some(thread.id.as_str()) {
+                self.composer_chips.is_empty()
+            } else {
+                self.inactive_composer_chips
+                    .get(&Some(thread.id.clone()))
+                    .is_none_or(Vec::is_empty)
+            })
             && thread.diff_added == 0
             && thread.diff_removed == 0
     }
@@ -475,7 +502,7 @@ impl DesktopStore {
                         .max_by_key(|t| t.last_activity_ms)
                 })
                 .map(|t| t.id.clone());
-            self.active_thread_id = next_id;
+            self.switch_composer_thread(next_id);
             if let Some(ref nid) = self.active_thread_id {
                 self.active_agent_backend = self.thread_agent_backend(nid);
             }
@@ -555,6 +582,9 @@ impl DesktopStore {
 
     pub fn delete_thread(&mut self, thread_id: &str) {
         self.threads.retain(|t| t.id != thread_id);
+        let draft_key = Some(thread_id.to_owned());
+        self.composer_draft_text.remove(&draft_key);
+        self.inactive_composer_chips.remove(&draft_key);
         self.timelines.remove(thread_id);
         self.diffs.remove(thread_id);
         self.queued_messages.remove(thread_id);
@@ -570,12 +600,13 @@ impl DesktopStore {
         }
         let _ = self.db.delete_thread(thread_id);
         if self.active_thread_id.as_deref() == Some(thread_id) {
-            self.active_thread_id = self
+            let next_id = self
                 .threads
                 .iter()
                 .find(|t| !t.archived)
                 .or_else(|| self.threads.first())
                 .map(|t| t.id.clone());
+            self.switch_composer_thread(next_id);
             if let Some(ref next_id) = self.active_thread_id {
                 self.active_agent_backend = self.thread_agent_backend(next_id);
             }
@@ -800,7 +831,13 @@ impl DesktopStore {
             || DesktopConfig::dev_mock_enabled()
     }
 
+    pub fn toggle_terminal_drawer(&mut self) {
+        let leaving_review = std::mem::take(&mut self.diff_review_expanded);
+        self.terminal_open = leaving_review || !self.terminal_open;
+    }
+
     pub fn toggle_right_dock(&mut self, tab: RightDockTab) {
+        self.diff_review_expanded = false;
         if self.right_dock_open && self.right_dock_tab == tab {
             self.right_dock_open = false;
         } else {

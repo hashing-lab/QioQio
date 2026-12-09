@@ -7,7 +7,6 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::ToastLevel;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::AppState;
 use crate::theme::T3Palette;
@@ -26,9 +25,11 @@ pub fn render_welcome_view(
     let locale = store.active_locale();
     let expanded = store.onboarding_agents_expanded;
     let enabled_agents = store.onboarding_enabled_agents.clone();
-    let import_checked = store.onboarding_import_projects;
-    let project_count = store.projects.len().max(3);
-    let thread_count = store.threads.len().max(7);
+    let project_count = store.projects.len();
+    let thread_count = store.threads.len();
+    let claude_detected = store.local_acp_backends.iter().any(|status| {
+        status.backend == crate::infra::service::AgentBackend::AcpClaudeCode && status.installed
+    });
 
     let agent_pairs: [(&str, &str); 4] = [
         ("Antigravity", "Codex"),
@@ -39,7 +40,6 @@ pub fn render_welcome_view(
 
     let st_toggle_agents = app_state.clone();
     let st_browse_acp = app_state.clone();
-    let st_toggle_import = app_state.clone();
     let st_phone = app_state.clone();
     let st_skip = app_state.clone();
     let st_start = app_state.clone();
@@ -124,16 +124,19 @@ pub fn render_welcome_view(
                                                 .items_center()
                                                 .gap_1()
                                                 .child(
-                                                    Icon::new(LucideIcon::Check)
-                                                        .size(palette.icon(12.0))
-                                                        .text_color(palette.success),
-                                                )
-                                                .child(
                                                     div()
                                                         .text_size(palette.fonts.xs)
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(palette.success)
-                                                        .child(tr(locale, "Ready", "已就绪")),
+                                                        .text_color(if claude_detected {
+                                                            palette.success
+                                                        } else {
+                                                            palette.text_muted
+                                                        })
+                                                        .child(if claude_detected {
+                                                            tr(locale, "Installed", "已检测到")
+                                                        } else {
+                                                            tr(locale, "Not detected", "未检测到")
+                                                        }),
                                                 ),
                                         ),
                                 )
@@ -249,11 +252,11 @@ pub fn render_welcome_view(
                                 ),
                         ),
                 )
-                // Row 2: Projects import
+                // Row 2: Display existing workspaces, never promise an import we didn't run.
                 .child(
                     h_flex()
                         .w_full()
-                        .items_start()
+                        .items_center()
                         .pt_4()
                         .border_t_1()
                         .border_color(palette.border)
@@ -267,88 +270,13 @@ pub fn render_welcome_view(
                                 .child(tr(locale, "Projects", "项目")),
                         )
                         .child(
-                            h_flex()
-                                .flex_1()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    h_flex()
-                                        .id("welcome-import-check")
-                                        .cursor_pointer()
-                                        .items_start()
-                                        .gap_2p5()
-                                        .on_click(move |_, _, cx| {
-                                            st_toggle_import.update(cx, |s, cx| {
-                                                s.store.onboarding_import_projects =
-                                                    !s.store.onboarding_import_projects;
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(
-                                            div()
-                                                .mt_0p5()
-                                                .size(px(16.0))
-                                                .rounded_sm()
-                                                .bg(if import_checked {
-                                                    palette.accent
-                                                } else {
-                                                    palette.bg_surface
-                                                })
-                                                .border_1()
-                                                .border_color(if import_checked {
-                                                    palette.accent
-                                                } else {
-                                                    palette.border_focus
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(import_checked, |box_el| {
-                                                    box_el.child(
-                                                        Icon::new(LucideIcon::Check)
-                                                            .size(palette.icon(11.0))
-                                                            .text_color(gpui_kit::rgb(0xffffff)),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(palette.text_primary)
-                                                        .child(match locale {
-                                                            Locale::ZhCn => format!(
-                                                                "导入 {project_count} 个项目及其历史对话"
-                                                            ),
-                                                            Locale::EnUs => format!(
-                                                                "Import {project_count} projects and their threads"
-                                                            ),
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fs(11.0))
-                                                        .text_color(palette.text_muted)
-                                                        .child(tr(
-                                                            locale,
-                                                            "From your qioqio-harness, Claude Code, and Codex history",
-                                                            "来自本地 qioqio-harness、Claude Code 与 Codex 历史记录",
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_muted)
-                                        .child(match locale {
-                                            Locale::ZhCn => format!("查看全部 {thread_count} 条 ⌄"),
-                                            Locale::EnUs => format!("Review all {thread_count} ⌄"),
-                                        }),
-                                ),
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_secondary)
+                                .child(match locale {
+                                    Locale::ZhCn => format!("已有 {project_count} 个项目、{thread_count} 条对话"),
+                                    Locale::EnUs => format!("{project_count} existing projects, {thread_count} conversations"),
+                                }),
                         ),
                 )
                 // Row 3: Phone / Remote Daemon
@@ -437,16 +365,7 @@ pub fn render_welcome_view(
                         .child(
                             action_button(
                                 "welcome-start",
-                                if import_checked {
-                                    match locale {
-                                        Locale::ZhCn => format!("导入 {project_count} 个项目并开始"),
-                                        Locale::EnUs => {
-                                            format!("Import {project_count} projects and start")
-                                        }
-                                    }
-                                } else {
-                                    tr(locale, "Start fresh workspace", "创建空白工作区").to_string()
-                                },
+                                tr(locale, "Continue", "继续"),
                                 ControlTone::Primary,
                                 ControlSize::Default,
                                 palette,
@@ -455,18 +374,6 @@ pub fn render_welcome_view(
                                     st_start.update(cx, |s, cx| {
                                         s.store.onboarding_open = false;
                                         s.refresh_local_acp_backends(cx);
-                                        s.store.push_toast(
-                                            ToastLevel::Success,
-                                            tr(locale, "Workbench Ready", "工作台已就绪"),
-                                            Some(
-                                                tr(
-                                                    locale,
-                                                    "Add a local folder or start a thread to begin.",
-                                                    "添加本地目录或新建对话即可开始。",
-                                                )
-                                                .into(),
-                                            ),
-                                        );
                                         cx.notify();
                                     });
                                 }),

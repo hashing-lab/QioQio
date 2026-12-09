@@ -243,6 +243,8 @@ impl DesktopStore {
             schedule_draft: ScheduleDraftState::default(),
             desktop_client_id,
             composer_chips: Vec::new(),
+            composer_draft_text: HashMap::new(),
+            inactive_composer_chips: HashMap::new(),
             terminals,
             active_terminal_idx: 0,
             terminal_output_seq: 0,
@@ -271,6 +273,7 @@ impl DesktopStore {
             page_nav_stack: Vec::new(),
             right_dock_open,
             right_dock_tab,
+            diff_review_expanded: false,
             dev_panel_tab: DevPanelTab::Presets,
             terminal_open: snapshot.open_terminal,
             diff_scope: DiffScope::Uncommitted,
@@ -814,6 +817,7 @@ impl DesktopStore {
         self.projects = snap.projects;
         self.threads = snap.threads;
         self.active_thread_id = snap.active_thread_id;
+        self.clear_composer_drafts();
         self.timelines = snap.timelines;
         self.diffs = snap.diffs;
         self.queued_messages = snap.queued_messages;
@@ -870,6 +874,7 @@ impl DesktopStore {
         self.projects.clear();
         self.threads.clear();
         self.active_thread_id = None;
+        self.clear_composer_drafts();
         self.timelines.clear();
         self.diffs.clear();
         self.queued_messages.clear();

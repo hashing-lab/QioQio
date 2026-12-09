@@ -185,7 +185,7 @@ fn ui_branch_switcher_search_create_checkout_and_worktree_lifecycle(cx: &mut Tes
     assert!(ui.store_read(cx, |s| s.branch_switcher_open));
     ui.assert_visible(cx, "cmp-branch-switcher-panel");
     ui.assert_visible(cx, "cmp-branch-search-input");
-    ui.assert_visible(cx, "cmp-wt-create-new");
+    ui.assert_absent(cx, "cmp-wt-create-new");
 
     // Wait for initial live git refresh so branches are populated
     assert!(
@@ -234,8 +234,8 @@ fn ui_branch_switcher_search_create_checkout_and_worktree_lifecycle(cx: &mut Tes
         "clicking filtered branch item must switch repo back to main"
     );
 
-    // 4. Create isolated Worktree via `Work in a New Worktree`
-    ui.click(cx, "cmp-branch-badge");
+    // 4. Create isolated Worktree from the separate execution-location control.
+    ui.click(cx, "cmp-env-trigger");
     ui.assert_visible(cx, "cmp-wt-create-new");
     ui.click(cx, "cmp-wt-create-new");
     assert!(

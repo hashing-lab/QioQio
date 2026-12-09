@@ -30,6 +30,7 @@ mod project_groups;
 mod settings_sidebar;
 mod thread_context_menu;
 mod thread_row;
+pub(crate) use thread_row::format_sidebar_age;
 use project_groups::{render_project_grouped_threads, render_project_section_bar};
 use settings_sidebar::render_settings_sidebar;
 use thread_row::*;

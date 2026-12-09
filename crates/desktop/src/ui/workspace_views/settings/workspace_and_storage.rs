@@ -849,38 +849,44 @@ pub(super) fn render_settings_storage_toml_tab(
             v_flex()
                 .border_t_1()
                 .border_color(palette.border_subtle)
-                .child(flat_info_row(
-                    tr(locale, "Service internals", "服务内部状态"),
-                    &match &live_status {
-                        Some(st) => match locale {
-                            Locale::ZhCn => format!(
-                                "阶段: {:?} · 网关 :{} · 前端 :{} · 代理: {:?}",
-                                st.phase,
-                                st.gateway.port,
-                                st.frontend.port,
-                                st.system_proxy.state
-                            ),
-                            Locale::EnUs => format!(
-                                "Phase: {:?} · Gateway :{} · Frontend :{} · Proxy: {:?}",
-                                st.phase,
-                                st.gateway.port,
-                                st.frontend.port,
-                                st.system_proxy.state
-                            ),
-                        },
-                        None => tr(locale, "Disconnected", "未连接")
-                            .to_owned(),
-                    },
-                    palette,
-                ))
-                .child(flat_info_row(
-                    tr(locale, "Preferences TOML", "TOML 配置文件"),
-                    &config_path_str,
-                    palette,
-                ))
-                .child(flat_info_row(
-                    tr(locale, "Local SQLite WAL", "本地 SQLite WAL"),
-                    db_label,
+                .child(super::super::details::Details::new(
+                    "set-diag-runtime-paths",
+                    tr(locale, "Service & storage details", "服务和存储详情"),
+                    v_flex()
+                        .child(flat_info_row(
+                            tr(locale, "Service internals", "服务内部状态"),
+                            &match &live_status {
+                                Some(st) => match locale {
+                                    Locale::ZhCn => format!(
+                                        "阶段: {:?} · 网关 :{} · 前端 :{} · 代理: {:?}",
+                                        st.phase,
+                                        st.gateway.port,
+                                        st.frontend.port,
+                                        st.system_proxy.state
+                                    ),
+                                    Locale::EnUs => format!(
+                                        "Phase: {:?} · Gateway :{} · Frontend :{} · Proxy: {:?}",
+                                        st.phase,
+                                        st.gateway.port,
+                                        st.frontend.port,
+                                        st.system_proxy.state
+                                    ),
+                                },
+                                None => tr(locale, "Disconnected", "未连接")
+                                    .to_owned(),
+                            },
+                            palette,
+                        ))
+                        .child(flat_info_row(
+                            tr(locale, "Preferences TOML", "TOML 配置文件"),
+                            &config_path_str,
+                            palette,
+                        ))
+                        .child(flat_info_row(
+                            tr(locale, "Local SQLite WAL", "本地 SQLite WAL"),
+                            db_label,
+                            palette,
+                        )),
                     palette,
                 ))
                 .child(setting_toggle_row(

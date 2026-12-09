@@ -3,9 +3,8 @@
 //! Renders a compact recessed top tray nestled seamlessly above `cmp-card` containing:
 //! - Environment selector (`This Computer` / `Worktree` / Remote Daemon)
 //! - Project selector (instant project switching + Open Folder / Clone Repo)
-//! - Unified Branch & Worktree Switcher (live search, occupied-branch awareness via
-//!   `git worktree list --porcelain`, inline `git checkout -b`, one-click `Work in a New Worktree`,
-//!   and `Previous Worktrees` attachment & cleanup)
+//! - Branch selector: live Git branches and linked-worktree attachment.
+//! - Isolated Worktree creation under the separate workspace location control.
 //! - Quick `···` entry to the full `GitModal` (Commit / Push / Smart PR)
 
 use std::path::PathBuf;
@@ -29,8 +28,26 @@ pub(super) fn render_workspace_top_shelf(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
-    let project_name = store
-        .active_project()
+    let active_project = store.active_project();
+    let active_directory = store.active_workdir();
+    // Git data in the store is refreshed asynchronously. Check the resolved directory's
+    // checkout marker before presenting branch controls from a different project.
+    let has_git = active_directory.as_deref().is_some_and(|dir| {
+        dir.ancestors().any(|ancestor| ancestor.join(".git").exists())
+    });
+    let local_directory = active_project
+        .and_then(|project| crate::infra::git::resolve_existing_dir(&project.root_path));
+    let is_worktree = is_worktree
+        && active_directory.as_deref().is_some_and(|directory| {
+            local_directory.as_deref().is_none_or(|local| directory != local)
+        });
+    let branch_label = if is_worktree {
+        branch_label
+    } else {
+        active_project.map_or("", |project| project.default_branch.as_str())
+    };
+    let has_git = has_git && !branch_label.trim().is_empty();
+    let project_name = active_project
         .map(|p| p.name.clone())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| tr(locale, "No project", "未选择项目").to_string());
@@ -41,7 +58,9 @@ pub(super) fn render_workspace_top_shelf(
 
     let env_popover = build_env_popover(
         app_state,
+        active_directory,
         is_worktree,
+        has_git,
         env_open,
         locale,
         *palette,
@@ -69,7 +88,7 @@ pub(super) fn render_workspace_top_shelf(
     );
 
     let st_git = app_state.clone();
-    let git_actions_btn = icon_button(
+    let git_actions_btn = has_git.then(|| icon_button(
         "cmp-git-actions-btn",
         LucideIcon::Ellipsis,
         ControlSize::Compact,
@@ -89,7 +108,7 @@ pub(super) fn render_workspace_top_shelf(
             s.refresh_live_git_diff(cx);
             cx.notify();
         });
-    });
+    }));
 
     let shelf_bg = if palette.is_dark {
         palette.bg_sidebar
@@ -135,28 +154,32 @@ pub(super) fn render_workspace_top_shelf(
                 .child(env_popover)
                 .child(shelf_sep())
                 .child(project_popover)
-                .child(shelf_sep())
-                .child(branch_popover),
+                .when(has_git, |row| {
+                    row.child(shelf_sep()).child(branch_popover)
+                }),
         )
         .child(
             h_flex()
                 .flex_shrink_0()
                 .items_center()
                 .gap_1()
-                .child(git_actions_btn),
+                .when_some(git_actions_btn, gpui_kit::ParentElement::child),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_env_popover(
     app_state: &Entity<AppState>,
+    directory: Option<PathBuf>,
     is_worktree: bool,
+    can_create_worktree: bool,
     open: bool,
     locale: Locale,
     palette: T3Palette,
 ) -> FloatingPopover {
     let app = app_state.clone();
     let st_open = app_state.clone();
-    let (leading, label, fg) = if is_worktree {
+    let (leading, location_kind, fg) = if is_worktree {
         (
             h_flex()
                 .items_center()
@@ -182,6 +205,40 @@ fn build_env_popover(
         )
     };
 
+    let mut location_hint = match &directory {
+        Some(path) => format!(
+            "{}：{}",
+            tr(locale, "Working directory", "执行目录"),
+            path.display(),
+        ),
+        None => tr(locale, "No working directory selected", "尚未选择执行目录").to_string(),
+    };
+    if can_create_worktree {
+        location_hint.push('\n');
+        location_hint.push_str(tr(
+            locale,
+            "Change execution location or create an isolated Worktree",
+            "切换执行位置或新建隔离 Worktree",
+        ));
+    }
+    // Show a useful path suffix rather than repeating the adjacent project name.
+    let label = directory
+        .as_deref()
+        .and_then(|path| {
+            let name = path.file_name()?.to_string_lossy();
+            let parent = path.parent().and_then(std::path::Path::file_name);
+            Some(match parent {
+                Some(parent) => format!("…/{}/{name}", parent.to_string_lossy()),
+                None => name.into_owned(),
+            })
+        })
+        .unwrap_or_else(|| {
+            if directory.is_some() {
+                location_kind.clone()
+            } else {
+                tr(locale, "Location", "执行位置").to_string()
+            }
+        });
     let trigger_btn = toolbar_select_trigger(
         "cmp-env-trigger",
         Some(leading),
@@ -191,7 +248,9 @@ fn build_env_popover(
         fg,
         Some(px(132.0)),
         &palette,
-    );
+    )
+    .tooltip(location_hint);
+    let full_location = directory.as_deref().map(shorten_display_path);
 
     FloatingPopover::new("cmp-env-popover")
         .placement(Placement::Top)
@@ -211,8 +270,16 @@ fn build_env_popover(
             });
         })
         .trigger(trigger_btn)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
+            let worktree_name = window.use_keyed_state(
+                "cmp-new-isolated-worktree-name",
+                cx,
+                |window, cx| InputState::new(window, cx)
+                    .placeholder(tr(locale, "Optional branch name", "分支名（可选）")),
+            );
+            let name_for_create = worktree_name.clone();
+            let input_app = app.clone();
             let store = &app.read(cx).store;
             let wt_root_short = shorten_display_path(&store.config.resolve_worktree_root_dir());
             let remotes = store.config.remote_daemons.clone();
@@ -232,10 +299,21 @@ fn build_env_popover(
                         .gap(px(2.0))
                         .test_support()
                         .child(section_heading(
-                            tr(locale, "Environment", "运行环境"),
+                            tr(locale, "Execution location", "执行位置"),
                             &palette,
                         ))
-                        .child(two_line_menu_row(
+                        .when_some(full_location, |col, path| {
+                            col.child(
+                                div()
+                                    .px_2()
+                                    .pb_1()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(path),
+                            )
+                        })
+                        .when(can_create_worktree, |col| col.child(two_line_menu_row(
                             "cmp-env-local",
                             LucideIcon::SquareTerminal,
                             if !is_worktree {
@@ -243,7 +321,7 @@ fn build_env_popover(
                             } else {
                                 palette.text_muted
                             },
-                            tr(locale, "This Computer", "本机主目录"),
+                            tr(locale, "Main checkout", "主工作目录"),
                             tr(
                                 locale,
                                 "Work directly in main checkout",
@@ -257,22 +335,65 @@ fn build_env_popover(
                                 });
                                 pop_local.update(cx, |p, cx| p.dismiss(window, cx));
                             },
-                        ))
-                        .child(two_line_menu_row(
-                            "cmp-env-new-wt",
-                            LucideIcon::GitFork,
-                            palette.accent,
-                            tr(locale, "New Isolated Worktree", "新建隔离 Worktree"),
-                            wt_root_short,
-                            false,
-                            &palette,
-                            move |window, cx| {
-                                st_wt.update(cx, |s, cx| {
-                                    s.create_new_worktree_live(None, cx);
-                                });
-                                pop_wt.update(cx, |p, cx| p.dismiss(window, cx));
-                            },
-                        ))
+                        )))
+                        .when(can_create_worktree, |col| {
+                            col.child(crate::ui::controls::bubble_divider(&palette))
+                                .child(section_heading(
+                                    tr(locale, "Isolated Worktree", "隔离 Worktree"),
+                                    &palette,
+                                ))
+                                .child(
+                                    div()
+                                        .id("cmp-wt-name")
+                                        .px_2()
+                                        .test_support()
+                                        .child(
+                                            crate::ui::context_menu::with_input_edit_context_menu(
+                                                Input::new(&worktree_name).small(),
+                                                &worktree_name,
+                                                &input_app,
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .px_2()
+                                        .pb_1()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_muted)
+                                                .child(wt_root_short),
+                                        )
+                                        .child(
+                                            action_button(
+                                                "cmp-wt-create-new",
+                                                tr(locale, "Create Worktree", "新建 Worktree"),
+                                                ControlTone::Secondary,
+                                                ControlSize::Compact,
+                                                &palette,
+                                            )
+                                            .icon(Icon::new(LucideIcon::GitFork))
+                                            .on_click(move |_, window, cx| {
+                                                let raw = name_for_create.read(cx).value();
+                                                let custom = (!raw.trim().is_empty())
+                                                    .then(|| raw.trim().to_owned());
+                                                name_for_create.update(cx, |input, cx| {
+                                                    input.set_value("", window, cx);
+                                                });
+                                                st_wt.update(cx, |s, cx| {
+                                                    s.create_new_worktree_live(custom, cx);
+                                                });
+                                                pop_wt.update(cx, |p, cx| p.dismiss(window, cx));
+                                            }),
+                                        ),
+                                )
+                        })
                         .when(!remotes.is_empty(), |col| {
                             col.child(crate::ui::controls::bubble_divider(&palette))
                                 .child(section_heading(
@@ -608,8 +729,8 @@ fn build_branch_switcher_popover(
     )
     .tooltip(tr(
         locale,
-        "Switch Git branch or worktree",
-        "切换 Git 分支或 Worktree",
+        "Switch Git branch",
+        "切换 Git 分支",
     ));
 
     let pop_w = 344.0_f32.min((viewport_w - 24.0).max(280.0));
@@ -719,7 +840,6 @@ fn build_branch_switcher_popover(
 
             let search_clear = search_in.clone();
             let search_clear_on_quick = search_in.clone();
-            let search_clear_on_wt = search_in.clone();
             let search_for_rows = search_in.clone();
             let app_search_ctx = app.clone();
             let app_new_ctx = app.clone();
@@ -731,26 +851,15 @@ fn build_branch_switcher_popover(
             let st_open_create = app.clone();
             let st_confirm_create = app.clone();
             let st_cancel_create = app.clone();
-            let st_new_wt = app.clone();
             let st_git_modal = app.clone();
             let pop_local = pop.clone();
             let pop_merge = pop.clone();
             let pop_rm_active = pop.clone();
             let pop_quick = pop.clone();
             let pop_confirm = pop.clone();
-            let pop_wt = pop.clone();
             let pop_modal = pop.clone();
             let new_branch_for_confirm = new_branch_in.clone();
             let quick_branch_name = trimmed_query.clone();
-            let wt_custom_name = can_quick_create.then(|| trimmed_query.clone());
-            let new_wt_title = match &wt_custom_name {
-                Some(name) => match locale {
-                    Locale::EnUs => format!("Work in New Worktree \"{name}\""),
-                    Locale::ZhCn => format!("在新 Worktree 中创建 \"{name}\""),
-                },
-                None => tr(locale, "Work in a New Worktree", "在新 Worktree 中工作").to_string(),
-            };
-
             let branch_list_max_h = if is_worktree && has_any_linked_wt {
                 px(58.0)
             } else if has_any_linked_wt {
@@ -1248,31 +1357,6 @@ fn build_branch_switcher_popover(
                                 .test_support()
                                 .into_any_element()
                         })
-                        // 5. Work in a New Worktree (Antigravity-style)
-                        .child(crate::ui::controls::bubble_divider(&palette))
-                        .child(two_line_menu_row(
-                            "cmp-wt-create-new",
-                            LucideIcon::GitFork,
-                            palette.accent,
-                            new_wt_title,
-                            tr(
-                                locale,
-                                "Keeps your checkout untouched",
-                                "保持当前主工作目录不变",
-                            ),
-                            false,
-                            &palette,
-                            move |window, cx| {
-                                let custom = wt_custom_name.clone();
-                                search_clear_on_wt.update(cx, |i, cx| {
-                                    i.set_value("", window, cx);
-                                });
-                                st_new_wt.update(cx, |s, cx| {
-                                    s.create_new_worktree_live(custom, cx);
-                                });
-                                pop_wt.update(cx, |p, cx| p.dismiss(window, cx));
-                            },
-                        ))
                         // 6. Previous Worktrees (Antigravity-style discovery & quick cleanup)
                         .when(has_any_linked_wt, |col| {
                             col.child(crate::ui::controls::bubble_divider(&palette))

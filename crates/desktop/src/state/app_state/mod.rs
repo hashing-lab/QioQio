@@ -803,6 +803,9 @@ pub struct DesktopStore {
     pub schedule_draft: ScheduleDraftState,
     pub desktop_client_id: String,
     pub composer_chips: Vec<ContextChip>,
+    // Text is synced from the textarea; only the active draft's chips are exposed to composer actions.
+    composer_draft_text: HashMap<Option<ThreadId>, String>,
+    inactive_composer_chips: HashMap<Option<ThreadId>, Vec<ContextChip>>,
 
     // Terminal drawer tabs (real alacritty_terminal + rightkit-pty instances)
     pub terminals: Vec<EmbeddedTerminal>,
@@ -835,6 +838,7 @@ pub struct DesktopStore {
     pub page_nav_stack: Vec<NavSnapshot>,
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
+    pub diff_review_expanded: bool,
     pub dev_panel_tab: DevPanelTab,
     pub terminal_open: bool,
     pub diff_view_mode: DiffViewMode,

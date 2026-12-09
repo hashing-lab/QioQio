@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -249,6 +251,8 @@ struct PtySessionHandle {
     ctrl_tx: mpsc::UnboundedSender<PtyControl>,
     alive: Arc<AtomicBool>,
     shell_name: String,
+    #[cfg(target_os = "linux")]
+    shell_pid: Arc<AtomicU32>,
 }
 
 impl PtySessionHandle {
@@ -482,6 +486,23 @@ impl EmbeddedTerminal {
         self.pty.as_ref().is_some_and(PtySessionHandle::is_alive)
     }
 
+    /// Working directory of the actual PTY shell, when the OS exposes it.
+    ///
+    /// Never infer this from typed `cd` commands, process output, or the active thread:
+    /// the shell may reject a command, and a terminal can outlive a workspace switch.
+    #[must_use]
+    pub fn live_shell_cwd(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let shell = self.pty.as_ref().filter(|pty| pty.is_alive())?;
+            let pid = shell.shell_pid.load(Ordering::Acquire);
+            if pid != 0 {
+                return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+            }
+        }
+        None
+    }
+
     #[must_use]
     pub fn pty_shell_name(&self) -> Option<&str> {
         self.pty
@@ -549,6 +570,10 @@ impl EmbeddedTerminal {
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_task = alive.clone();
+        #[cfg(target_os = "linux")]
+        let shell_pid = Arc::new(AtomicU32::new(0));
+        #[cfg(target_os = "linux")]
+        let shell_pid_task = shell_pid.clone();
         let status_shared = Arc::new(Mutex::new(PtyStatus::Running {
             shell: shell_name.clone(),
         }));
@@ -586,6 +611,9 @@ impl EmbeddedTerminal {
                     return;
                 }
             };
+
+            #[cfg(target_os = "linux")]
+            shell_pid_task.store(child.id(), Ordering::Release);
 
             let reader = match child.take_reader() {
                 Ok(Some(r)) => r,
@@ -724,6 +752,8 @@ impl EmbeddedTerminal {
             ctrl_tx,
             alive,
             shell_name,
+            #[cfg(target_os = "linux")]
+            shell_pid,
         });
         Some(out_rx)
     }
@@ -1249,6 +1279,39 @@ mod tests {
             "expected cd directory to persist in PTY: {text}"
         );
         term.stop_pty();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_shell_cwd_tracks_successful_cd_without_replacing_start_directory() {
+        let dir = tempfile::tempdir().expect("terminal working directory fixture");
+        let sub = dir.path().join("new-directory");
+        std::fs::create_dir(&sub).unwrap();
+        let expected = sub.canonicalize().unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let mut term = EmbeddedTerminal::new("t-cwd", "sh", dir.path().display().to_string());
+        assert_eq!(term.live_shell_cwd(), None);
+        let mut rx = term.start_pty_session(&rt).expect("spawn interactive PTY");
+        assert!(term.send_pty_line("cd new-directory && pwd"));
+
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while term.live_shell_cwd().as_ref() != Some(&expected) {
+                    tokio::select! {
+                        output = rx.recv() => {
+                            term.feed_bytes(&output.expect("PTY still alive"));
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("the PTY shell should report its changed directory");
+        });
+        assert_eq!(term.cwd, dir.path().display().to_string());
+        term.stop_pty();
+        assert_eq!(term.live_shell_cwd(), None);
     }
 
     #[test]

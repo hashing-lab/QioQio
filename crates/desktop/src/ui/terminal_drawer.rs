@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -14,7 +15,7 @@ use gpui_kit::{
 use crate::domain::ToastLevel;
 use crate::i18n::tr;
 use crate::infra::terminal::{
-    TerminalGridPos, TerminalSelection, TerminalSpan, encode_keystroke_to_pty,
+    TerminalGridPos, TerminalSelection, TerminalSpan, display_short_cwd, encode_keystroke_to_pty,
     evaluate_terminal_scroll_wheel, extract_selection_text, line_plain_text, word_bounds_at,
 };
 use crate::state::AppState;
@@ -40,6 +41,26 @@ pub fn render_terminal_drawer(
     let locale = store.active_locale();
     let active_idx = store.active_terminal_idx;
     let active_term = store.terminals.get(active_idx);
+    let directory = active_term.map(|terminal| {
+        let current = terminal.live_shell_cwd();
+        let label = if current.is_some() {
+            tr(locale, "Shell directory", "终端目录")
+        } else {
+            tr(locale, "Start directory", "启动目录")
+        };
+        let raw = current.map_or_else(
+            || terminal.cwd.clone(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+        let full: String = raw
+            .chars()
+            .map(|ch| if ch.is_control() { '�' } else { ch })
+            .collect();
+        (
+            format!("{label} · {}", display_short_cwd(&full)),
+            format!("{label}: {full}"),
+        )
+    });
     let auto_scroll = store.terminal_auto_scroll;
     let selection = store.terminal_selection;
     let grid_focused = terminal_focus.is_focused(window);
@@ -289,6 +310,22 @@ pub fn render_terminal_drawer(
                                 })
                         })),
                 )
+                .when_some(directory, |row, (label, full)| {
+                    row.child(
+                        div()
+                            .id("term-working-directory")
+                            .flex_1()
+                            .min_w(px(100.0))
+                            .max_w(px(360.0))
+                            .truncate()
+                            .text_right()
+                            .text_color(palette.text_muted)
+                            .text_size(palette.fonts.xs)
+                            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                            .child(label)
+                            .test_support(),
+                    )
+                })
                 .child(
                     h_flex()
                         .items_center()

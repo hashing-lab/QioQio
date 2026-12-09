@@ -175,6 +175,7 @@ pub struct DesktopShell {
     sidebar_search_input: Entity<InputState>,
     settings_search_input: Entity<InputState>,
     composer_input: Entity<TextareaState>,
+    composer_thread_id: Option<String>,
     palette_input: Entity<InputState>,
     commit_input: Entity<InputState>,
     provider_name_input: Entity<InputState>,
@@ -466,10 +467,20 @@ impl DesktopShell {
             InputState::new(window, cx)
                 .placeholder(tr(initial_locale, "Search settings...", "搜索设置…"))
         });
+        let composer_thread_id = app_state.read(cx).store.active_thread_id.clone();
         let composer_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut input = TextareaState::new(window, cx)
                 .auto_grow(2, 7)
-                .placeholder(crate::i18n::t(initial_locale, crate::i18n::UiText::ComposerPlaceholder))
+                .placeholder(crate::i18n::t(initial_locale, crate::i18n::UiText::ComposerPlaceholder));
+            let draft = app_state
+                .read(cx)
+                .store
+                .composer_draft_text(composer_thread_id.as_deref())
+                .to_owned();
+            if !draft.is_empty() {
+                input.set_value(draft, window, cx);
+            }
+            input
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
@@ -625,7 +636,15 @@ impl DesktopShell {
 
         let mut subs = Vec::new();
 
-        subs.push(cx.observe(&app_state, |_, _, cx| {
+        subs.push(cx.observe_in(&app_state, window, |this, app, window, cx| {
+            let store = &app.read(cx).store;
+            if store.active_thread_id != this.composer_thread_id {
+                this.composer_thread_id = store.active_thread_id.clone();
+                let draft = store.composer_draft_text(this.composer_thread_id.as_deref()).to_owned();
+                // set_value also clears undo history so Ctrl+Z in the new session cannot expose a
+                // previous session's draft, even when the current text happens to be blank.
+                this.composer_input.update(cx, |input, cx| input.set_value(draft, window, cx));
+            }
             cx.notify();
         }));
 
@@ -737,6 +756,24 @@ impl DesktopShell {
                 cx.stop_propagation();
             }
         }));
+        // Observe state, not InputEvent::Change: programmatic edits (history, restore, submit)
+        // do not always emit a change event. Only repaint at toolbar state boundaries.
+        let composer_draft_kind = std::cell::Cell::new((false, false));
+        subs.push(cx.observe(&composer_input, move |this, input, cx| {
+            let value = input.read(cx).value();
+            let scope = this.composer_thread_id.clone();
+            if this.app_state.read(cx).store.composer_draft_text(scope.as_deref()) != &*value {
+                this.app_state.update(cx, |app, _| {
+                    app.store.set_composer_draft_text(scope, value.to_string());
+                });
+            }
+            let text = value.trim_start();
+            let next = (!text.is_empty(), text.starts_with('/'));
+            if composer_draft_kind.replace(next) != next {
+                cx.notify();
+            }
+        }));
+
         let st_cmp = app_state.clone();
         let popup_scroll_cmp = composer_popup_scroll.clone();
         subs.push(cx.subscribe_in(
@@ -811,6 +848,7 @@ impl DesktopShell {
                     }
                     input.update(cx, |i, cx| i.set_value("", window, cx));
                     st_cmp.update(cx, |s, cx| {
+                        s.store.clear_active_composer_draft_text();
                         s.store.dismiss_composer_popup();
                         s.submit_prompt_and_stream(raw, cx);
                     });
@@ -855,7 +893,8 @@ impl DesktopShell {
                             .store
                             .model_picker_focus_index
                             .and_then(|idx| rows.get(idx))
-                            .or_else(|| rows.first())
+                            .filter(|row| !row.is_disabled())
+                            .or_else(|| rows.iter().find(|row| !row.is_disabled()))
                             .map(|row| row.id.clone());
                         if let Some(model_id) = picked {
                             s.store.set_active_model(&model_id);
@@ -1098,6 +1137,7 @@ impl DesktopShell {
             sidebar_search_input,
             settings_search_input,
             composer_input,
+            composer_thread_id,
             palette_input,
             commit_input,
             provider_name_input,
@@ -1447,6 +1487,11 @@ impl Render for DesktopShell {
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
         let right_dock_tab = store.right_dock_tab;
+        let diff_review_expanded = primary_mode == PrimaryMode::Workspace
+            && right_dock_open
+            && right_dock_tab == RightDockTab::Diff
+            && !store.approvals_drawer_open
+            && store.diff_review_expanded;
         let show_dev_tools = store.dev_mock_mode
             || store.config.show_developer_tools
             || right_dock_tab == RightDockTab::DevPanel;
@@ -1492,11 +1537,14 @@ impl Render for DesktopShell {
         let st_dock_tree = self.app_state.clone();
         let st_dock_dev = self.app_state.clone();
         let st_dock_close = self.app_state.clone();
+        let st_diff_review = self.app_state.clone();
 
         let radii = window_corner_radii(window, cx);
 
         let right_dock = v_flex()
+            .id("ws-right-dock")
             .size_full()
+            .test_support()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
@@ -1529,6 +1577,7 @@ impl Render for DesktopShell {
                                 .on_click(move |_, _, cx| {
                                     st_dock_files.update(cx, |s, cx| {
                                         s.store.right_dock_tab = RightDockTab::Files;
+                                        s.store.diff_review_expanded = false;
                                         s.refresh_live_git_diff(cx);
                                         cx.notify();
                                     });
@@ -1565,6 +1614,7 @@ impl Render for DesktopShell {
                                 .on_click(move |_, _, cx| {
                                     st_dock_tree.update(cx, |s, cx| {
                                         s.store.right_dock_tab = RightDockTab::SessionTree;
+                                        s.store.diff_review_expanded = false;
                                         cx.notify();
                                     });
                                 }),
@@ -1583,6 +1633,7 @@ impl Render for DesktopShell {
                                     .on_click(move |_, _, cx| {
                                         st_dock_dev.update(cx, |s, cx| {
                                             s.store.right_dock_tab = RightDockTab::DevPanel;
+                                            s.store.diff_review_expanded = false;
                                             s.store.refresh_db_stats();
                                             cx.notify();
                                         });
@@ -1591,18 +1642,52 @@ impl Render for DesktopShell {
                             }),
                     )
                     .child(
-                        icon_button(
-                            "dock-close",
-                            LucideIcon::X,
-                            ControlSize::Compact,
-                            &palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            st_dock_close.update(cx, |s, cx| {
-                                s.store.right_dock_open = false;
-                                cx.notify();
-                            });
-                        }),
+                        h_flex()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(right_dock_tab == RightDockTab::Diff, |row| {
+                                let label = if diff_review_expanded {
+                                    tr(locale, "Return to split view (Esc)", "返回分栏（Esc）")
+                                } else {
+                                    tr(locale, "Expand diff review", "展开审查")
+                                };
+                                row.child(
+                                    icon_button(
+                                        "dock-diff-review-toggle",
+                                        if diff_review_expanded {
+                                            LucideIcon::Minimize2
+                                        } else {
+                                            LucideIcon::Maximize2
+                                        },
+                                        ControlSize::Compact,
+                                        &palette,
+                                    )
+                                    .accessibility_label(label)
+                                    .tooltip(label)
+                                    .on_click(move |_, _, cx| {
+                                        st_diff_review.update(cx, |s, cx| {
+                                            s.store.diff_review_expanded =
+                                                !s.store.diff_review_expanded;
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
+                                icon_button(
+                                    "dock-close",
+                                    LucideIcon::X,
+                                    ControlSize::Compact,
+                                    &palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_dock_close.update(cx, |s, cx| {
+                                        s.store.right_dock_open = false;
+                                        s.store.diff_review_expanded = false;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
                     ),
             )
             .child(
@@ -1783,6 +1868,7 @@ impl Render for DesktopShell {
         };
 
         let primary_surface: gpui_kit::AnyElement = match primary_mode {
+            PrimaryMode::Workspace if diff_review_expanded => right_dock.into_any_element(),
             PrimaryMode::Workspace if right_dock_open && !approvals_drawer_open => {
                 h_resizable("ws-chat-dock-split")
                     .child(
@@ -2039,7 +2125,7 @@ impl Render for DesktopShell {
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminalDrawer, _, cx| {
                 this.app_state.update(cx, |s, cx| {
-                    s.store.terminal_open = !s.store.terminal_open;
+                    s.store.toggle_terminal_drawer();
                     if s.store.terminal_open {
                         s.ensure_active_terminal_pty(cx);
                     }
@@ -2104,7 +2190,7 @@ impl Render for DesktopShell {
                     cx.notify();
                 });
             }))
-            .on_action(cx.listener(|this, _: &CloseOverlays, window, cx| {
+            .on_action(cx.listener(move |this, _: &CloseOverlays, window, cx| {
                 if this.app_state.read(cx).store.active_context_menu.is_some() {
                     crate::ui::context_menu::dismiss_context_menu(&this.app_state, window, cx);
                     return;
@@ -2140,6 +2226,13 @@ impl Render for DesktopShell {
                     (store.context_popover_open, had)
                 };
                 if !had_overlay {
+                    if diff_review_expanded {
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.diff_review_expanded = false;
+                            cx.notify();
+                        });
+                        return;
+                    }
                     if this.app_state.read(cx).store.primary_mode == PrimaryMode::CallTrace {
                         let (disp_open, search_open) = this
                             .app_state
@@ -2478,7 +2571,7 @@ impl Render for DesktopShell {
                 let right_chrome_w = if primary_mode == PrimaryMode::Workspace {
                     if approvals_drawer_open {
                         380.0
-                    } else if right_dock_open {
+                    } else if right_dock_open && !diff_review_expanded {
                         410.0
                     } else {
                         0.0

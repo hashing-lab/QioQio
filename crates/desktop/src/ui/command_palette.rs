@@ -19,6 +19,7 @@ use crate::ui::controls::{
     ControlSize, FLOATING_BUBBLE_ROW_RADIUS, icon_button, style_floating_bubble,
 };
 use crate::ui::motion::{self, SessionDotKind};
+use crate::ui::sidebar::format_sidebar_age;
 
 /// Opens the native OS folder picker and attaches the selected directory as a workspace project.
 pub fn prompt_open_local_folder(app_state: &Entity<AppState>, locale: Locale, cx: &mut App) {
@@ -84,6 +85,7 @@ enum RowLeading {
     ThreadStatus {
         status: SessionStatus,
         unread: bool,
+        project: Option<SharedString>,
     },
 }
 
@@ -116,6 +118,7 @@ fn thread_matches_query(
         return true;
     }
     if thread.title.to_ascii_lowercase().contains(query)
+        || thread.display_title(store.active_locale()).to_ascii_lowercase().contains(query)
         || project_name.to_ascii_lowercase().contains(query)
         || store
             .thread_agent_backend(&thread.id)
@@ -453,7 +456,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         }
     }
 
-    // 2. Chats / Threads — sorted by recent activity, showing project name on the right (Figure 1).
+    // 2. Chats / Threads — recent first, project shown immediately under the title.
     // Empty query lists active (non-archived) chats; typing a query also surfaces archived chats.
     let mut matching_threads: Vec<(&Thread, String)> = store
         .threads
@@ -476,15 +479,12 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
     });
 
     for (thread, proj_name) in matching_threads.into_iter().take(30) {
+        let backend = store.thread_agent_backend(&thread.id).short_label();
+        let age = format_sidebar_age(thread.last_activity_ms, &thread.updated_at, locale);
         let trailing = if thread.archived {
-            let tag = tr(locale, "Archived", "已归档");
-            if proj_name.is_empty() {
-                Some(tag.into())
-            } else {
-                Some(format!("{tag} · {proj_name}").into())
-            }
+            format!("{} · {backend} · {age}", tr(locale, "Archived", "已归档"))
         } else {
-            (!proj_name.is_empty()).then(|| proj_name.into())
+            format!("{backend} · {age}")
         };
         entries.push(QuickSearchEntry {
             id: format!("cp-th-{}", thread.id),
@@ -492,9 +492,10 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
             leading: RowLeading::ThreadStatus {
                 status: thread.status,
                 unread: thread.unread,
+                project: (!proj_name.is_empty()).then(|| proj_name.into()),
             },
-            title: thread.title.clone().into(),
-            trailing,
+            title: thread.display_title(locale).to_owned().into(),
+            trailing: Some(trailing.into()),
             trailing_is_shortcut: false,
             action: QuickSearchAction::SelectThread(thread.id.clone()),
         });
@@ -979,18 +980,19 @@ fn render_quick_search_row(
     let st_click = app_state.clone();
     let st_hover = app_state.clone();
     let action = entry.action;
+    let is_chat = matches!(entry.section, QuickSearchSection::Chats);
 
-    let leading_el: AnyElement = match entry.leading {
-        RowLeading::Icon(icon) => Icon::new(icon)
+    let (leading_el, project): (AnyElement, Option<SharedString>) = match entry.leading {
+        RowLeading::Icon(icon) => (Icon::new(icon)
             .size(palette.icon(15.0))
             .text_color(if selected {
                 palette.text_primary
             } else {
                 palette.text_secondary
             })
-            .into_any_element(),
-        RowLeading::ThreadStatus { status, unread } => {
-            if let (Some(kind), Some(color)) = (
+            .into_any_element(), None),
+        RowLeading::ThreadStatus { status, unread, project } => {
+            let dot = if let (Some(kind), Some(color)) = (
                 SessionDotKind::from_status(status),
                 palette.session_dot_color(status),
             ) {
@@ -1008,7 +1010,8 @@ fn render_quick_search_row(
                     .border_1()
                     .border_color(palette.text_muted.opacity(0.6))
                     .into_any_element()
-            }
+            };
+            (dot, project)
         }
     };
 
@@ -1017,7 +1020,8 @@ fn render_quick_search_row(
         .cursor_pointer()
         .w_full()
         .min_w_0()
-        .h(px(36.0))
+        .min_h(px(36.0))
+        .when(project.is_some(), |el| el.py_1())
         .px_2p5()
         .gap_2p5()
         .items_center()
@@ -1050,18 +1054,33 @@ fn render_quick_search_row(
                 .child(leading_el),
         )
         .child(
-            div()
+            v_flex()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(palette.fonts.sm)
-                .font_weight(if selected {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(palette.text_primary)
-                .child(entry.title),
+                .gap_0p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(if selected || project.is_some() {
+                            gpui_kit::FontWeight::MEDIUM
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(palette.text_primary)
+                        .child(entry.title),
+                )
+                .when_some(project, |text, project| {
+                    text.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_secondary)
+                            .child(project),
+                    )
+                }),
         )
         .when_some(entry.trailing, |row, meta| {
             row.child(
@@ -1069,7 +1088,7 @@ fn render_quick_search_row(
                     .flex_shrink_0()
                     .max_w(px(150.0))
                     .truncate()
-                    .text_size(if entry.trailing_is_shortcut {
+                    .text_size(if is_chat || entry.trailing_is_shortcut {
                         palette.fonts.micro
                     } else {
                         palette.fonts.xs

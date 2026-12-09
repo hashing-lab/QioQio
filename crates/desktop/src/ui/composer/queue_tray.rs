@@ -3,7 +3,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, Focusable as _, InteractiveElement as _, IntoElement,
@@ -14,6 +14,7 @@ use crate::domain::QueuedMessage;
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::T3Palette;
+use crate::ui::controls::{ControlSize, icon_button};
 
 use super::set_textarea_history_end;
 
@@ -48,9 +49,30 @@ pub(super) fn render_queue_tray(
     palette: &T3Palette,
     locale: Locale,
     _window: &mut Window,
-    _cx: &App,
+    cx: &App,
 ) -> impl IntoElement {
     let total = queued.len();
+    let generating = app_state
+        .read(cx)
+        .store
+        .active_thread()
+        .is_some_and(|thread| thread.status.is_active_work());
+    let send_label = if compacting {
+        tr(
+            locale,
+            "Waiting for context compaction to finish",
+            "等待上下文压缩完成后再发送",
+        )
+    } else if generating {
+        tr(
+            locale,
+            "Interrupt current turn and send now",
+            "中断当前生成并立即发送",
+        )
+    } else {
+        tr(locale, "Send now", "立即发送")
+    };
+    let restore_label = tr(locale, "Return to composer", "退回输入框");
     let tray_bg = if palette.is_dark {
         palette.bg_surface_elevated
     } else {
@@ -233,124 +255,62 @@ pub(super) fn render_queue_tray(
                                     )
                                 }),
                         )
-                        // Right compact action group: [立即发送] [× 退回输入框]
+                        // Icon-only actions. The tooltips and accessibility labels name the effects.
                         .child(
                             h_flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    h_flex()
-                                        .id(ElementId::Name(format!("q-send-{}", qm.id).into()))
-                                        .h(px(22.0))
-                                        .px_2()
-                                        .rounded_md()
-                                        .items_center()
-                                        .gap_1()
-                                        .bg(palette.bg_surface)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .text_size(palette.fonts.micro)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(if compacting {
-                                            palette.text_muted
-                                        } else {
-                                            palette.text_secondary
+                                    icon_button(
+                                        ElementId::Name(format!("q-send-{}", qm.id).into()),
+                                        LucideIcon::ArrowUp,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .disabled(compacting)
+                                    .accessibility_label(send_label)
+                                    .tooltip(send_label)
+                                    .when(!compacting, |button| {
+                                        button.on_click(move |_, _, cx| {
+                                            st_send.update(cx, |s, cx| {
+                                                s.send_queued_message_now(qid_send.clone(), cx);
+                                            });
                                         })
-                                        .when(compacting, |el| el.opacity(0.55))
-                                        .when(!compacting, |el| {
-                                            el.cursor_pointer().hover(|s| {
-                                                s.bg(palette.accent_soft)
-                                                    .border_color(palette.accent.opacity(0.45))
-                                                    .text_color(palette.accent)
-                                            })
-                                        })
-                                        .tooltip(move |window, cx| {
-                                            let msg = if compacting {
-                                                tr(
-                                                    locale,
-                                                    "Waiting for context compaction to finish",
-                                                    "等待上下文压缩完成后再发送",
-                                                )
-                                            } else {
-                                                tr(
-                                                    locale,
-                                                    "Interrupt current turn and send now",
-                                                    "中断当前生成并立即发送",
-                                                )
-                                            };
-                                            Tooltip::new(msg).build(window, cx)
-                                        })
-                                        .when(!compacting, |el| {
-                                            el.on_click(move |_, _, cx| {
-                                                let id = qid_send.clone();
-                                                st_send.update(cx, |s, cx| {
-                                                    s.send_queued_message_now(id, cx);
-                                                });
-                                            })
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::ArrowUp)
-                                                .size(palette.icon(11.0))
-                                                .text_color(if compacting {
-                                                    palette.text_muted
-                                                } else {
-                                                    palette.accent
-                                                }),
-                                        )
-                                        .child(tr(locale, "Send now", "立即发送"))
-                                        .test_support(),
+                                    }),
                                 )
                                 .child(
-                                    h_flex()
-                                        .id(ElementId::Name(format!("q-rm-{}", qm.id).into()))
-                                        .cursor_pointer()
-                                        .size(px(22.0))
-                                        .rounded_md()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(palette.text_muted)
-                                        .hover(|s| {
-                                            s.bg(palette.bg_surface)
-                                                .text_color(palette.text_primary)
-                                        })
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(tr(
-                                                locale,
-                                                "Move back to composer",
-                                                "移回输入框编辑",
-                                            ))
-                                            .build(window, cx)
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let id = qid_restore.clone();
-                                            let taken = st_restore.update(cx, |s, cx| {
-                                                let item = s.store.take_queued_message(&id);
-                                                if let Some(ref qm) = item {
-                                                    s.store.restore_queued_chips(qm.chips.clone());
-                                                }
-                                                cx.notify();
-                                                item
-                                            });
-                                            if let Some(qm) = taken {
-                                                let current =
-                                                    inp_restore.read(cx).value().to_string();
-                                                let merged =
-                                                    merge_restored_prompt(&current, &qm.text);
-                                                inp_restore.update(cx, |inp, cx| {
-                                                    set_textarea_history_end(
-                                                        inp, merged, window, cx,
-                                                    );
-                                                    inp.focus_handle(cx).focus(window, cx);
-                                                });
+                                    icon_button(
+                                        ElementId::Name(format!("q-rm-{}", qm.id).into()),
+                                        LucideIcon::Undo2,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(restore_label)
+                                    .tooltip(restore_label)
+                                    .on_click(move |_, window, cx| {
+                                        let id = qid_restore.clone();
+                                        let taken = st_restore.update(cx, |s, cx| {
+                                            let item = s.store.take_queued_message(&id);
+                                            if let Some(ref qm) = item {
+                                                s.store.restore_queued_chips(qm.chips.clone());
                                             }
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::X)
-                                                .size(palette.icon(12.5))
-                                                .text_color(palette.text_muted),
-                                        )
-                                        .test_support(),
+                                            cx.notify();
+                                            item
+                                        });
+                                        if let Some(qm) = taken {
+                                            let current =
+                                                inp_restore.read(cx).value().to_string();
+                                            let merged =
+                                                merge_restored_prompt(&current, &qm.text);
+                                            inp_restore.update(cx, |inp, cx| {
+                                                set_textarea_history_end(
+                                                    inp, merged, window, cx,
+                                                );
+                                                inp.focus_handle(cx).focus(window, cx);
+                                            });
+                                        }
+                                    }),
                                 ),
                         )
                         .test_support()

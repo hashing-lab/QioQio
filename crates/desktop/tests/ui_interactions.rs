@@ -1340,10 +1340,25 @@ fn ui_diff_panel_empty_state_and_dev_mock_toggle(cx: &mut TestAppContext) {
 fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut TestAppContext) {
     use qioqio_desktop::domain::ThemePreference;
     use qioqio_desktop::i18n::Locale;
+    use qioqio_desktop::infra::service::{AcpBackendStatus, AgentBackend};
     use qioqio_desktop::state::{AcpConfigChoice, AcpDynamicConfigOption};
 
     let ui = UiDriver::launch_empty_thread(cx);
     ui.store_update(cx, |s| {
+        s.local_acp_backends = vec![
+            AcpBackendStatus {
+                backend: AgentBackend::AcpCodex,
+                installed: false,
+                via_npx_fallback: true,
+                binary_path: None,
+            },
+            AcpBackendStatus {
+                backend: AgentBackend::AcpPi,
+                installed: false,
+                via_npx_fallback: false,
+                binary_path: None,
+            },
+        ];
         s.record_acp_capabilities(
             "acp:codex",
             vec![AcpDynamicConfigOption {
@@ -1372,6 +1387,13 @@ fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut 
     ui.navigate_rail(cx, PrimaryMode::Integrations);
     ui.assert_visible(cx, "int-acp-models-AcpCodex");
     ui.assert_visible(cx, "int-acp-reprobe-AcpCodex");
+    ui.assert_absent(cx, "int-acp-use-AcpPi");
+    ui.assert_absent(cx, "int-acp-detail-body-AcpPi");
+    ui.click(cx, "int-acp-detail-AcpPi");
+    ui.assert_visible(cx, "int-acp-detail-body-AcpPi");
+    ui.click(cx, "int-acp-detail-AcpPi");
+    ui.assert_absent(cx, "int-acp-detail-body-AcpPi");
+
 
     // Toggle locale via global bottom status bar & inspect Settings 3-family Theme grid + QioQio variants
     ui.click(cx, "sb-status-lang");
@@ -3686,6 +3708,7 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
     ui.click(cx, "mdl-rail-acp-zcode");
     ui.assert_visible(cx, "mdl-ext-agent-banner");
     ui.assert_visible(cx, "mdl-ext-agent-switch");
+    ui.assert_visible(cx, "mdl-switch-hint-0");
     let h_ext = f32::from(ui.bounds(cx, "mdl-picker-list-viewport").size.height);
     assert!(
         (h_all - h_ext).abs() < 1.0,
@@ -3716,6 +3739,25 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
         ui.store_read(cx, |s| s.model_picker_open),
         "clicking a disabled model row must not dismiss the picker"
     );
+
+    // Typing and Enter hit the actual search field, not the background Composer.
+    ui.click(cx, "cmp-model-panel");
+    ui.input(cx, "GLM");
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_query.clone()), "GLM");
+    ui.press(cx, "enter");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::Native,
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| {
+            s.active_thread()
+                .map(|t| t.model_id.clone())
+                .unwrap_or_else(|| s.config.default_model_id.clone())
+        }),
+        model_before_disabled_click,
+    );
+    ui.click(cx, "mdl-search-clear");
 
     // 3. Filter by OpenAI: right-side row brand icons disappear, height stays strictly identical
     ui.click(cx, "mdl-rail-openai");
@@ -3766,6 +3808,15 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
     assert!(claude_rows.iter().any(|r| r.id == "gpt-5.4"));
     assert!(claude_rows.iter().any(|r| r.id == "deepseek-reasoner"));
     assert!(!claude_rows.iter().any(|r| r.id == "antigravity-internal-only"));
+    assert!(
+        claude_rows.iter().any(|row| row.id == zcode_acc_row.id
+            && row.requires_agent_switch == Some(AgentBackend::AcpZcode)),
+        "another ACP agent can discover a previously probed ZCode model without selecting it"
+    );
+    ui.store_update(cx, |s| s.model_picker_query = "GLM-5.3-Flash".into());
+    let matches = ui.store_read(cx, qioqio_desktop::ui::composer::filtered_model_picker_rows);
+    assert!(matches.iter().any(|r| r.id == zcode_acc_row.id && r.is_disabled()));
+    ui.store_update(cx, |s| s.model_picker_query.clear());
 
     // 6. Switch to Antigravity ACP: strictly isolated to official `agy acp` models only
     ui.store_update(cx, |s| {

@@ -609,6 +609,92 @@ pub(super) fn render_plan_card(
         })
 }
 
+#[derive(gpui_kit::IntoElement)]
+struct ErrorDiagnostics {
+    id: String,
+    title: String,
+    detail: String,
+    badge: &'static str,
+    locale: Locale,
+    palette: T3Palette,
+}
+
+impl gpui_kit::RenderOnce for ErrorDiagnostics {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, title, detail, badge, locale, palette } = self;
+        let state = window.use_keyed_state(
+            ElementId::Name(format!("error-diagnostics-state-{id}").into()),
+            cx,
+            |_, _| false,
+        );
+        let open = *state.read(cx);
+        let copied = format!("{title}\n{detail}");
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(
+                action_button(
+                    ElementId::Name(format!("err-details-{id}").into()),
+                    if open {
+                        tr(locale, "Hide diagnostics", "收起诊断详情")
+                    } else {
+                        tr(locale, "Show diagnostics", "查看诊断详情")
+                    },
+                    ControlTone::Ghost,
+                    ControlSize::Compact,
+                    &palette,
+                )
+                .icon(Icon::new(if open { LucideIcon::ChevronUp } else { LucideIcon::ChevronDown }))
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |open, _| *open = !*open);
+                    window.refresh();
+                }),
+            )
+            .when(open, |this| {
+                this.child(
+                    v_flex()
+                        .id(ElementId::Name(format!("err-diagnostics-{id}").into()))
+                        .gap_2()
+                        .w_full()
+                        .min_w_0()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().min_w_0().text_size(palette.fonts.xs).child(format!("{badge} · {title}")))
+                                .child(
+                                    action_button(
+                                        ElementId::Name(format!("err-copy-{id}").into()),
+                                        t(locale, UiText::ActionCopy),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        &palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::Copy))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                    }),
+                                ),
+                        )
+                        .child(
+                            BaseTextView::markdown(
+                                ElementId::Name(format!("err-sel-{id}").into()),
+                                detail,
+                            )
+                            .selectable(true)
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_primary),
+                        )
+                        .test_support(),
+                )
+            })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_error_banner(
     app_state: &Entity<AppState>,
@@ -626,8 +712,29 @@ pub(super) fn render_error_banner(
     let st_retry = app_state.clone();
     let st_providers = app_state.clone();
     let st_selfcheck = app_state.clone();
-    let st_err_cp = app_state.clone();
-    let copy_err_text = format!("{title}\n{detail}");
+    let is_auth = error_kind == ErrorKind::AuthExpired;
+    let (headline, guidance) = match error_kind {
+        ErrorKind::RateLimit429 => (
+            tr(locale, "Model rate limited", "模型暂时限流"),
+            tr(locale, "Wait a moment before retrying.", "稍等片刻后再试。"),
+        ),
+        ErrorKind::ContextOverflow => (
+            tr(locale, "Conversation is too long", "会话超出上下文上限"),
+            tr(locale, "Shorten the prompt or continue in a new conversation.", "缩短提示，或在新对话中继续。"),
+        ),
+        ErrorKind::SandboxTimeout => (
+            tr(locale, "Execution timed out", "执行超时"),
+            tr(locale, "Check the run environment if this keeps happening.", "如果反复超时，请检查运行环境。"),
+        ),
+        ErrorKind::AuthExpired => (
+            tr(locale, "Model connection needs attention", "模型连接需要重新配置"),
+            tr(locale, "Check the provider credentials before retrying.", "检查供应商凭证后再重试。"),
+        ),
+        ErrorKind::ExecutionFailed => (
+            tr(locale, "The turn could not finish", "本轮未能完成"),
+            tr(locale, "Check the environment or open diagnostics.", "可以先自检，或查看诊断详情。"),
+        ),
+    };
 
     v_flex()
         .w_full()
@@ -640,97 +747,51 @@ pub(super) fn render_error_banner(
         .child(
             h_flex()
                 .items_center()
-                .justify_between()
+                .gap_2()
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(LucideIcon::CircleAlert)
-                                .size(palette.icon(15.0))
-                                .text_color(palette.danger),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.danger)
-                                .child(title.to_string()),
-                        ),
+                    Icon::new(LucideIcon::CircleAlert)
+                        .size(palette.icon(15.0))
+                        .text_color(palette.danger),
                 )
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .id(ElementId::Name(format!("err-copy-{id}").into()))
-                                .cursor_pointer()
-                                .px_1p5()
-                                .py_0p5()
-                                .gap_1()
-                                .items_center()
-                                .rounded_md()
-                                .hover(|s| s.bg(palette.bg_canvas.opacity(0.6)))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_err_text.clone(),
-                                    ));
-                                    st_err_cp.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(locale, "Copied error details", "已复制错误详情"),
-                                            None,
-                                        );
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Copy)
-                                        .size(palette.icon(11.0))
-                                        .text_color(palette.danger),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fs(10.0))
-                                        .text_color(palette.danger)
-                                        .child(t(locale, UiText::ActionCopy)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(palette.bg_canvas)
-                                .text_size(palette.fs(10.0))
-                                .text_color(palette.danger)
-                                .child(error_kind.badge_for(locale)),
-                        ),
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.danger)
+                        .child(headline),
                 ),
         )
+        .child(div().text_size(palette.fonts.xs).text_color(palette.text_primary).child(guidance))
         .child(
-            div().w_full().min_w_0().child(
-                BaseTextView::markdown(
-                    ElementId::Name(format!("err-sel-{id}").into()),
-                    detail.to_string(),
-                )
-                .selectable(true)
-                .text_size(palette.fonts.xs)
-                .text_color(palette.text_primary),
-            ),
-        )
-        .when(recoverable, |this| {
-            let is_auth = error_kind == ErrorKind::AuthExpired;
-            this.child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .when(is_auth, |row| {
+                    row.child(
+                        action_button(
+                            ElementId::Name(format!("err-providers-{id}").into()),
+                            t(locale, UiText::ActionAddApiKey),
+                            ControlTone::Primary,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::KeyRound))
+                        .on_click(move |_, _, cx| {
+                            st_providers.update(cx, |s, cx| {
+                                s.store.primary_mode = PrimaryMode::Resources;
+                                s.store.resources_tab = ResourcesTab::Providers;
+                                s.store.add_provider_open = true;
+                                cx.notify();
+                            });
+                        }),
+                    )
+                })
+                .when(recoverable, |row| {
+                    row.child(
                         action_button(
                             ElementId::Name(format!("err-retry-{id}").into()),
                             t(locale, UiText::ActionRetry),
-                            ControlTone::Primary,
+                            if is_auth { ControlTone::Secondary } else { ControlTone::Primary },
                             ControlSize::Compact,
                             palette,
                         )
@@ -738,18 +799,13 @@ pub(super) fn render_error_banner(
                         .on_click(move |_, _, cx| {
                             let bid = id_retry_dismiss.clone();
                             st_retry.update(cx, |s, cx| {
-                                let prompt = s.store.last_user_prompt();
-                                s.store.dismiss_error_banner(&bid);
-                                if let Some(last_prompt) = prompt {
+                                if let Some(last_prompt) = s.store.last_user_prompt() {
+                                    s.store.dismiss_error_banner(&bid);
                                     s.submit_prompt_and_stream(last_prompt, cx);
                                 } else {
                                     s.store.push_toast(
                                         ToastLevel::Info,
-                                        tr(
-                                            locale,
-                                            "No previous prompt to retry",
-                                            "没有可重试的上一条提示词",
-                                        ),
+                                        tr(locale, "No previous prompt to retry", "没有可重试的上一条提示词"),
                                         None,
                                     );
                                     cx.notify();
@@ -757,61 +813,49 @@ pub(super) fn render_error_banner(
                             });
                         }),
                     )
-                    .when(is_auth, |row| {
-                        row.child(
-                            action_button(
-                                ElementId::Name(format!("err-providers-{id}").into()),
-                                t(locale, UiText::ActionAddApiKey),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::KeyRound))
-                            .on_click(move |_, _, cx| {
-                                st_providers.update(cx, |s, cx| {
-                                    s.store.primary_mode = PrimaryMode::Resources;
-                                    s.store.resources_tab = ResourcesTab::Providers;
-                                    s.store.add_provider_open = true;
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                    })
-                    .child(
-                        action_button(
-                            ElementId::Name(format!("err-selfcheck-{id}").into()),
-                            t(locale, UiText::ActionSelfCheck),
-                            ControlTone::Secondary,
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .icon(Icon::new(LucideIcon::ShieldAlert))
-                        .on_click(move |_, _, cx| {
-                            st_selfcheck.update(cx, |s, cx| {
-                                s.store.primary_mode = PrimaryMode::Settings;
-                                s.store.settings_tab = SettingsTab::Environment;
-                                s.refresh_env_self_check(cx);
-                                cx.notify();
-                            });
-                        }),
+                })
+                .child(
+                    action_button(
+                        ElementId::Name(format!("err-selfcheck-{id}").into()),
+                        t(locale, UiText::ActionSelfCheck),
+                        ControlTone::Secondary,
+                        ControlSize::Compact,
+                        palette,
                     )
-                    .child(
-                        action_button(
-                            ElementId::Name(format!("err-dismiss-{id}").into()),
-                            t(locale, UiText::ActionDismiss),
-                            ControlTone::Ghost,
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let bid = id_dismiss.clone();
-                            st_dismiss.update(cx, |s, cx| {
-                                s.store.dismiss_error_banner(&bid);
-                                cx.notify();
-                            });
-                        }),
-                    ),
-            )
+                    .icon(Icon::new(LucideIcon::ShieldAlert))
+                    .on_click(move |_, _, cx| {
+                        st_selfcheck.update(cx, |s, cx| {
+                            s.store.primary_mode = PrimaryMode::Settings;
+                            s.store.settings_tab = SettingsTab::Environment;
+                            s.refresh_env_self_check(cx);
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        ElementId::Name(format!("err-dismiss-{id}").into()),
+                        t(locale, UiText::ActionDismiss),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let bid = id_dismiss.clone();
+                        st_dismiss.update(cx, |s, cx| {
+                            s.store.dismiss_error_banner(&bid);
+                            cx.notify();
+                        });
+                    }),
+                ),
+        )
+        .child(ErrorDiagnostics {
+            id: id.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            badge: error_kind.badge_for(locale),
+            locale,
+            palette: *palette,
         })
 }
 

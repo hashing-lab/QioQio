@@ -8,7 +8,8 @@ pub(super) fn render_integrations_agents_tab(
     let store = &app_state.read(cx).store;
     let int_locale = store.active_locale();
     let agents = store.live_agents.clone();
-    let acp_backends = store.local_acp_backends.clone();
+    let mut acp_backends = store.local_acp_backends.clone();
+    acp_backends.sort_by_key(|item| !(item.installed || item.via_npx_fallback));
     let acp_model_counts: std::collections::HashMap<AgentBackend, usize> = acp_backends
         .iter()
         .map(|i| (i.backend, store.acp_probed_model_count(i.backend)))
@@ -48,41 +49,51 @@ pub(super) fn render_integrations_agents_tab(
                 )
                 .child(
                     settings_group_card(palette)
-                        .children(acp_backends.into_iter().map(|item| {
+                        .children({
+                            let mut latest_group = None;
+                            acp_backends.into_iter().map(move |item| {
                             let b = item.backend;
+                            let available = item.installed || item.via_npx_fallback;
+                            let starts_group = latest_group != Some(available);
+                            latest_group = Some(available);
                             let is_active = b == active_backend;
                             let model_count = acp_model_counts.get(&b).copied().unwrap_or(0);
                             let st_use = app_state.clone();
                             let st_reprobe = app_state.clone();
                             let (dot_color, status_text) = if item.installed {
-                                (
-                                    palette.success,
-                                    tr(int_locale, "Installed", "已安装"),
-                                )
+                                (palette.success, tr(int_locale, "Installed", "已安装"))
                             } else if item.via_npx_fallback {
-                                (
-                                    palette.warning,
-                                    tr(
-                                        int_locale,
-                                        "npx fallback",
-                                        "npx 回退可用",
-                                    ),
+                                (palette.warning, tr(int_locale, "Available via npx", "可通过 npx 使用"))
+                            } else {
+                                (palette.text_muted, tr(int_locale, "Not installed", "未安装"))
+                            };
+                            let detail_line = if item.installed {
+                                item.binary_path.as_ref().map_or_else(
+                                    || b.command_summary().to_owned(),
+                                    |path| format!("{} · {}", b.command_summary(), path.display()),
                                 )
                             } else {
-                                (
-                                    palette.text_muted,
-                                    tr(
-                                        int_locale,
-                                        "Not installed",
-                                        "未安装",
-                                    ),
-                                )
+                                b.install_hint().to_owned()
                             };
-                            let detail_line = item
-                                .binary_path
-                                .as_ref()
-                                .map(|p| format!("{} · {}", b.command_summary(), p.display()))
-                                .unwrap_or_else(|| format!("{} · {}", b.command_summary(), b.install_hint()));
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .when(starts_group, |group| {
+                                    group.child(
+                                        div()
+                                            .pt_3()
+                                            .pb_1()
+                                            .text_size(palette.fonts.sm)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_secondary)
+                                            .child(if available {
+                                                tr(int_locale, "Available", "可用")
+                                            } else {
+                                                tr(int_locale, "Needs installation", "待安装")
+                                            }),
+                                    )
+                                })
+                                .child(
                             h_flex()
                                 .py_3()
                                 .gap_3()
@@ -149,13 +160,6 @@ pub(super) fn render_integrations_agents_tab(
                                                                 ),
                                                         ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fs(11.5))
-                                                        .text_color(palette.text_muted)
-                                                        .truncate()
-                                                        .child(detail_line),
-                                                ),
                                         ),
                                 )
                                 .child(
@@ -163,7 +167,7 @@ pub(super) fn render_integrations_agents_tab(
                                         .gap_1p5()
                                         .items_center()
                                         .flex_shrink_0()
-                                        .when(b != AgentBackend::Native && model_count > 0, |r| {
+                                        .when(available && b != AgentBackend::Native && model_count > 0, |r| {
                                             r.child(
                                                 div()
                                                     .id(ElementId::Name(
@@ -179,7 +183,7 @@ pub(super) fn render_integrations_agents_tab(
                                                     .test_support(),
                                             )
                                         })
-                                        .when(b != AgentBackend::Native, |r| {
+                                        .when(available && b != AgentBackend::Native, |r| {
                                             r.child(
                                                 action_button(
                                                     ElementId::Name(
@@ -197,7 +201,7 @@ pub(super) fn render_integrations_agents_tab(
                                                 }),
                                             )
                                         })
-                                        .child(if is_active {
+                                        .when(available || is_active, |r| r.child(if is_active {
                                             div()
                                                 .px_2()
                                                 .text_size(palette.fs(12.0))
@@ -224,9 +228,27 @@ pub(super) fn render_integrations_agents_tab(
                                                 });
                                             })
                                             .into_any_element()
-                                        }),
+                                        })),
                                 )
-                        })),
+                                )
+                                .child(super::details::Details::new(
+                                    ElementId::Name(format!("int-acp-detail-{b:?}").into()),
+                                    if item.installed {
+                                        tr(int_locale, "Details", "详情")
+                                    } else {
+                                        tr(int_locale, "Installation", "安装说明")
+                                    },
+                                    div()
+                                        .id(ElementId::Name(format!("int-acp-detail-body-{b:?}").into()))
+                                        .mb_3()
+                                        .px_3()
+                                        .text_size(palette.fonts.xs)
+                                        .text_color(palette.text_muted)
+                                        .test_support()
+                                        .child(detail_line),
+                                    palette,
+                                ))
+                        })}),
                 ),
         )
         .child(

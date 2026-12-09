@@ -1170,6 +1170,56 @@ impl DesktopStore {
         self.composer_popup_token_range = None;
     }
 
+    pub fn composer_draft_text(&self, thread_id: Option<&str>) -> &str {
+        self.composer_draft_text
+            .get(&thread_id.map(str::to_owned))
+            .map_or("", String::as_str)
+    }
+
+    pub fn set_composer_draft_text(&mut self, thread_id: Option<ThreadId>, text: String) {
+        if text.is_empty()
+            || thread_id.as_ref().is_some_and(|id| !self.threads.iter().any(|t| &t.id == id))
+        {
+            self.composer_draft_text.remove(&thread_id);
+        } else {
+            self.composer_draft_text.insert(thread_id, text);
+        }
+    }
+
+    pub fn clear_active_composer_draft_text(&mut self) {
+        self.composer_draft_text.remove(&self.active_thread_id);
+    }
+
+    pub(super) fn clear_composer_drafts(&mut self) {
+        self.composer_chips.clear();
+        self.composer_draft_text.clear();
+        self.inactive_composer_chips.clear();
+        self.dismiss_composer_popup();
+        self.reset_prompt_history_navigation();
+    }
+
+    // The OS file picker can finish after navigation; attach to the draft that opened it.
+    pub fn add_composer_files_for_draft(
+        &mut self,
+        thread_id: Option<ThreadId>,
+        paths: &[PathBuf],
+    ) -> usize {
+        if thread_id == self.active_thread_id {
+            return self.add_composer_files(paths);
+        }
+        if thread_id.as_ref().is_some_and(|id| !self.threads.iter().any(|t| &t.id == id)) {
+            return 0;
+        }
+        let mut target_chips = self.inactive_composer_chips.remove(&thread_id).unwrap_or_default();
+        std::mem::swap(&mut self.composer_chips, &mut target_chips);
+        let added = self.add_composer_files(paths);
+        std::mem::swap(&mut self.composer_chips, &mut target_chips);
+        if !target_chips.is_empty() {
+            self.inactive_composer_chips.insert(thread_id, target_chips);
+        }
+        added
+    }
+
     pub fn add_composer_chip(&mut self, kind: ContextChipKind, label: &str, detail: &str) {
         let duplicate = self.composer_chips.iter().any(|c| {
             if !detail.is_empty() {
@@ -1482,7 +1532,12 @@ impl DesktopStore {
                         .map(|c| c.label.chars().take(48).collect())
                         .unwrap_or_else(|| "Attachments".to_string())
                 };
-                self.create_thread(None, Some(fallback_title))
+                // Sending the no-session draft deliberately transfers its chips into the new
+                // session; ordinary navigation never transfers attachments between drafts.
+                let chips = std::mem::take(&mut self.composer_chips);
+                let thread_id = self.create_thread(None, Some(fallback_title));
+                self.restore_queued_chips(chips);
+                thread_id
             }
         };
 

@@ -1,7 +1,7 @@
 use super::thread_context_menu::{build_thread_context_menu, open_thread_copy_menu};
 use super::*;
 
-pub(super) fn format_sidebar_age(last_activity_ms: i64, raw: &str, locale: Locale) -> SharedString {
+pub(crate) fn format_sidebar_age(last_activity_ms: i64, raw: &str, locale: Locale) -> SharedString {
     if last_activity_ms > 0 {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let secs = ((now_ms - last_activity_ms).max(0)) / 1000;
@@ -110,7 +110,7 @@ pub(super) fn render_orca_thread_row(
     let tid_more_archive = thread.id.clone();
     let tid_more_del = thread.id.clone();
     let session_mod_overrides = thread.module_overrides.len();
-    let title_copy = thread.title.clone();
+    let title_copy = thread.display_title(locale).to_owned();
     let is_pinned = thread.pinned;
     let is_archived = thread.archived;
     let is_working = thread.status.is_active_work();
@@ -536,7 +536,7 @@ pub(super) fn render_orca_thread_row(
                         })
                         .whitespace_nowrap()
                         .truncate()
-                        .child(thread.title.clone()),
+                        .child(thread.display_title(locale).to_owned()),
                 )
                 .when(show_project_subtitle, |col| {
                     col.child(

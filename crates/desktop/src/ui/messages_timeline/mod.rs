@@ -29,7 +29,7 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button};
 use crate::ui::motion;
 use crate::ui::summary_panel::{
     SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX, SummaryLayoutDecision,
-    compute_summary_layout, render_thread_summary_overlay,
+    compute_summary_layout, render_thread_summary_overlay, timeline_has_turn_action,
 };
 
 mod cards;
@@ -241,6 +241,7 @@ pub fn render_messages_timeline(
     let items: Vec<TimelineItem> = store.active_timeline().to_vec();
     let highlighter = store.highlighter.clone();
     let focused_id = store.focused_timeline_item_id.clone();
+    let awaiting_action = timeline_has_turn_action(&items);
 
     // Shared horizontal gutter geometry (keeps timeline & composer strictly vertically aligned)
     let gutters = compute_chat_column_gutters(store, window);
@@ -260,6 +261,7 @@ pub fn render_messages_timeline(
         app_state,
         summary_quick_add_input,
         summary_layout,
+        scroll_handle,
         palette,
         window,
         cx,
@@ -553,6 +555,7 @@ pub fn render_messages_timeline(
                                     app_state,
                                     composer_input,
                                     item,
+                                    awaiting_action,
                                     project_root.as_deref(),
                                     &highlighter,
                                     palette,
@@ -653,13 +656,11 @@ pub fn render_empty_hero_header(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let has_project = store.active_project().is_some();
     let project_subtitle = store
-        .active_project()
-        .map(|p| crate::infra::git::shorten_display_path(std::path::Path::new(&p.root_path)))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| tr(locale, "Open a local folder to start", "打开本地文件夹开始").to_string());
-    let st_proj = app_state.clone();
+        .active_workdir()
+        .as_deref()
+        .map(crate::infra::git::shorten_display_path)
+        .unwrap_or_else(|| tr(locale, "Choose a project to start", "先选择一个项目").to_string());
     let logo_path = crate::ui::rail::brand_logo_path();
 
     motion::animate_message_enter(
@@ -683,23 +684,9 @@ pub fn render_empty_hero_header(
             .child(
                 h_flex()
                     .id("hero-start-without-project")
-                    .cursor_pointer()
                     .px_2p5()
                     .py_0p5()
-                    .gap_1()
                     .items_center()
-                    .rounded_md()
-                    .hover(|s| s.bg(palette.bg_row_hover))
-                    .on_click(move |_, _, cx| {
-                        st_proj.update(cx, |s, cx| {
-                            if has_project {
-                                s.store.command_palette_open = true;
-                            } else {
-                                s.store.onboarding_open = true;
-                            }
-                            cx.notify();
-                        });
-                    })
                     .child(
                         div()
                             .max_w(px(420.0))
@@ -714,8 +701,78 @@ pub fn render_empty_hero_header(
     )
 }
 
-/// Capsule-free horizontal quick actions rendered cleanly BELOW the empty-thread Composer.
-/// Strictly `[15px icon + crisp label]` with zero background fill, border, or rounded pill chrome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EmptyThreadStep {
+    OpenProject,
+    ConnectModel,
+    SetUpAgent,
+    Start,
+}
+
+fn empty_thread_step(store: &crate::state::DesktopStore) -> EmptyThreadStep {
+    if store.active_project().is_none() || store.active_workdir().is_none() {
+        return EmptyThreadStep::OpenProject;
+    }
+    if store.dev_mock_mode || DesktopConfig::dev_mock_enabled() {
+        return EmptyThreadStep::Start;
+    }
+    let backend = store.active_agent_backend;
+    if backend != AgentBackend::Native {
+        // A successful handshake can still use the agent's default model even when
+        // the agent does not expose a list of model choices.
+        return if store.acp_config_options.contains_key(&backend)
+            && !store.acp_probe_errors.contains_key(&backend)
+        {
+            EmptyThreadStep::Start
+        } else {
+            EmptyThreadStep::SetUpAgent
+        };
+    }
+
+    let model = store.active_thread().map_or(
+        store.config.default_model_id.as_str(),
+        |thread| thread.model_id.as_str(),
+    );
+    let (direct_provider, _) = store.resolve_native_provider_and_model(model);
+    // These are actual direct credentials, not the availability of the background daemon.
+    let direct_key_names: &[&str] = match direct_provider.as_deref() {
+        Some("anthropic") => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        Some("openai") => &["OPENAI_API_KEY"],
+        Some("openrouter") => &["OPENROUTER_API_KEY"],
+        Some("deepseek") => &["DEEPSEEK_API_KEY"],
+        Some("gemini") => &["GEMINI_API_KEY"],
+        Some("zhipu") => &["ZHIPU_API_KEY"],
+        Some("minimax") => &["MINIMAX_API_KEY"],
+        Some("moonshot") => &["MOONSHOT_API_KEY"],
+        // Native leaves the untouched default unspecified when no Gateway matches.
+        // A direct Anthropic key can still serve this default without qioqiod.
+        None if model == "claude-sonnet-4-5" => {
+            &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        }
+        _ => &[],
+    };
+    let direct_ready = direct_key_names.iter().any(|key| {
+        store
+            .live_turn_env_overrides
+            .iter()
+            .find(|(name, _)| name == *key)
+            .map_or_else(
+                || std::env::var(key).is_ok_and(|value| !value.trim().is_empty()),
+                |(_, value)| !value.trim().is_empty(),
+            )
+    });
+    let gateway_model_ready = store.http_client.gateway_config().is_some()
+        && store.live_providers_error.is_none()
+        && (store.has_gateway_pool_model(model)
+            || !store.resolve_native_harness_route(model).extra_env.is_empty());
+    if direct_ready || gateway_model_ready {
+        EmptyThreadStep::Start
+    } else {
+        EmptyThreadStep::ConnectModel
+    }
+}
+
+/// One primary next step on an empty thread; secondary tools stay quiet.
 pub fn render_empty_quick_actions(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
@@ -723,65 +780,28 @@ pub fn render_empty_quick_actions(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let has_project = store.active_project().is_some();
-    let env_blocking = store
-        .env_check_report
-        .as_ref()
-        .map_or(0, crate::infra::env_check::EnvCheckReport::blocking_count);
-    let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
-
-    let mut real_starters: Vec<(LucideIcon, String, &'static str, bool)> = Vec::new();
-    if env_blocking > 0 {
-        real_starters.push((
-            LucideIcon::TriangleAlert,
-            match locale {
-                Locale::EnUs => format!("Fix {env_blocking} setup issue(s)"),
-                Locale::ZhCn => format!("修复 {env_blocking} 项环境阻断问题"),
-            },
-            "__OPEN_ENV_CHECK__",
-            true,
-        ));
-    } else {
-        real_starters.push((
-            LucideIcon::Terminal,
-            t(locale, UiText::HeroStarterEnvCheck).to_owned(),
-            "__OPEN_ENV_CHECK__",
-            false,
-        ));
-    }
-    if has_project {
-        real_starters.push((
-            LucideIcon::Folder,
-            t(locale, UiText::HeroStarterExplainRepo).to_owned(),
-            "Summarize this repository's architecture, main modules, and build/test commands.",
-            false,
-        ));
-        real_starters.push((
-            LucideIcon::Code,
-            t(locale, UiText::HeroStarterRunTests).to_owned(),
-            "Run the workspace test suite and summarize any failures or warnings.",
-            false,
-        ));
-        real_starters.push((
-            LucideIcon::GitBranch,
-            t(locale, UiText::HeroStarterReviewDiff).to_owned(),
-            "__OPEN_DIFF__",
-            false,
-        ));
-    } else {
-        real_starters.push((
+    let step = empty_thread_step(store);
+    let (icon, label) = match step {
+        EmptyThreadStep::OpenProject => (
             LucideIcon::FolderOpen,
-            t(locale, UiText::HeroStarterOpenProject).to_owned(),
-            "__OPEN_PALETTE__",
-            false,
-        ));
-        real_starters.push((
-            LucideIcon::Activity,
-            t(locale, UiText::ProvidersStartDaemon).to_owned(),
-            "__START_DAEMON__",
-            false,
-        ));
-    }
+            tr(locale, "Open project", "打开项目"),
+        ),
+        EmptyThreadStep::ConnectModel => (
+            LucideIcon::Cpu,
+            tr(locale, "Connect a model", "连接模型"),
+        ),
+        EmptyThreadStep::SetUpAgent => (
+            LucideIcon::SquareTerminal,
+            tr(locale, "Set up this Agent", "设置当前 Agent"),
+        ),
+        EmptyThreadStep::Start => (
+            LucideIcon::Folder,
+            t(locale, UiText::HeroStarterExplainRepo),
+        ),
+    };
+    let primary_state = app_state.clone();
+    let secondary_state = app_state.clone();
+    let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
 
     let quick_chips = [
         (tr(locale, "Streaming", "流式输出"), PresetId::ActiveStreamingTurn),
@@ -802,69 +822,73 @@ pub fn render_empty_quick_actions(
             h_flex()
                 .flex_wrap()
                 .justify_center()
-                .gap_6()
-                .children(
-                    real_starters
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, (icon, label, action, urgent))| {
-                            let st = app_state.clone();
-                            let base_fg = if urgent {
-                                palette.danger
-                            } else {
-                                palette.text_secondary
-                            };
-                            let hover_fg = if urgent {
-                                palette.danger
-                            } else {
-                                palette.accent
-                            };
-                            h_flex()
-                                .id(ElementId::Name(format!("empty-starter-{idx}").into()))
-                                .cursor_pointer()
-                                .py_1()
-                                .gap_1p5()
-                                .items_center()
-                                .text_size(palette.fonts.xs)
-                                .text_color(base_fg)
-                                .hover(move |s| s.text_color(hover_fg))
-                                .on_click(move |_, _, cx| {
-                                    st.update(cx, |s, cx| match action {
-                                        "__OPEN_ENV_CHECK__" => {
-                                            s.store.primary_mode =
-                                                crate::state::PrimaryMode::Settings;
-                                            s.store.settings_tab =
-                                                crate::state::SettingsTab::Environment;
-                                            s.refresh_env_self_check(cx);
-                                            cx.notify();
-                                        }
-                                        "__OPEN_DIFF__" => {
-                                            s.store.right_dock_open = true;
-                                            s.store.right_dock_tab = RightDockTab::Diff;
-                                            s.refresh_live_git_diff(cx);
-                                            cx.notify();
-                                        }
-                                        "__OPEN_PALETTE__" => {
-                                            s.store.command_palette_open = true;
-                                            cx.notify();
-                                        }
-                                        "__START_DAEMON__" => {
-                                            s.start_or_connect_qioqiod(cx);
-                                        }
-                                        prompt => {
-                                            s.submit_prompt_and_stream(prompt.to_owned(), cx);
-                                        }
-                                    });
-                                })
-                                .child(
-                                    Icon::new(icon)
-                                        .size(palette.icon(15.0))
-                                        .text_color(base_fg),
-                                )
-                                .child(label)
-                                .test_support()
+                .items_center()
+                .gap_3()
+                .child(
+                    action_button(
+                        "empty-starter-0",
+                        label,
+                        ControlTone::Primary,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .icon(Icon::new(icon))
+                    .on_click(move |_, _, cx| {
+                        if step == EmptyThreadStep::OpenProject {
+                            crate::ui::command_palette::prompt_open_local_folder(
+                                &primary_state,
+                                locale,
+                                cx,
+                            );
+                            return;
+                        }
+                        primary_state.update(cx, |s, cx| match step {
+                            EmptyThreadStep::OpenProject => unreachable!(),
+                            EmptyThreadStep::ConnectModel => {
+                                s.store.resources_tab = ResourcesTab::Providers;
+                                s.store.navigate_to_mode(PrimaryMode::Resources, 0.0, false);
+                                s.scan_local_credentials(cx);
+                                if s.store.http_client.gateway_config().is_some() {
+                                    s.refresh_gateway_providers(cx);
+                                }
+                                cx.notify();
+                            }
+                            EmptyThreadStep::SetUpAgent => {
+                                s.store.integrations_tab = crate::state::IntegrationsTab::Agents;
+                                s.store.navigate_to_mode(PrimaryMode::Integrations, 0.0, false);
+                                cx.notify();
+                            }
+                            EmptyThreadStep::Start => s.submit_prompt_and_stream(
+                                tr(
+                                    locale,
+                                    "Summarize the architecture, main modules, and test commands of this repository.",
+                                    "梳理此仓库的架构、主要模块和测试命令。",
+                                ).to_owned(),
+                                cx,
+                            ),
+                        });
+                    }),
+                )
+                .when(step == EmptyThreadStep::Start, |row| {
+                    row.child(
+                        action_button(
+                            "empty-starter-diff",
+                            t(locale, UiText::HeroStarterReviewDiff),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::GitBranch))
+                        .on_click(move |_, _, cx| {
+                            secondary_state.update(cx, |s, cx| {
+                                s.store.right_dock_open = true;
+                                s.store.right_dock_tab = RightDockTab::Diff;
+                                s.refresh_live_git_diff(cx);
+                                cx.notify();
+                            });
                         }),
-                ),
+                    )
+                }),
         )
         .when(dev_mock, |col| {
             col.child(
@@ -908,10 +932,12 @@ pub fn render_empty_quick_actions(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_timeline_item(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     item: TimelineItem,
+    awaiting_action: bool,
     project_root: Option<&str>,
     highlighter: &SyntaxHighlighter,
     palette: &T3Palette,
@@ -1001,6 +1027,7 @@ fn render_timeline_item(
             segments,
             project_root,
             is_streaming,
+            awaiting_action,
             duration_ms,
             tokens_in,
             tokens_out,

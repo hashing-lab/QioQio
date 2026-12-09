@@ -20,9 +20,7 @@ use crate::ui::sidebar::project_folder_icon;
 use crate::ui::summary_panel::build_summary_context_menu;
 use crate::ui::window_drag::use_unified_top_titlebar;
 
-/// Minimalist 44px Orca-inspired top TitleBar:
-/// Left: `[Folder] Project / Thread`
-/// Right: 2 quiet engineering panel toggles (`Terminal`, `Right Sidebar`) + conditional pending HITL indicator
+/// Workspace location on the left; explicit actions and panel toggles on the right.
 pub fn render_chat_header(
     app_state: &Entity<AppState>,
     palette: &T3Palette,
@@ -102,7 +100,7 @@ pub fn render_chat_header(
                 .threads
                 .iter()
                 .find(|th| th.id == tr_state.thread_id)
-                .map(|th| th.title.clone())
+                .map(|th| th.display_title(locale).to_owned())
                 .unwrap_or_else(|| tr_state.thread_id.clone())
         }),
     };
@@ -110,10 +108,10 @@ pub fn render_chat_header(
     let project_name = store
         .active_project()
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| "qioqio-harness".into());
+        .unwrap_or_else(|| tr(locale, "No project", "未选择项目").to_owned());
     let thread_title = store
         .active_thread()
-        .map(|th| th.title.clone())
+        .map(|th| th.display_title(locale).to_owned())
         .unwrap_or_else(|| t(locale, UiText::HeaderNewThread).to_owned());
 
     let st_sb = app_state.clone();
@@ -121,6 +119,7 @@ pub fn render_chat_header(
     let st_back = app_state.clone();
     let st_fwd = app_state.clone();
     let st_new_in_proj = app_state.clone();
+    let new_thread_tip = format!("{} ({mod_key}N)", t(locale, UiText::HeaderNewThread));
     let st_appr = app_state.clone();
     let st_summary = app_state.clone();
     let st_summary_ctx = app_state.clone();
@@ -349,29 +348,18 @@ pub fn render_chat_header(
                             this.child(
                                 h_flex()
                                     .id("hdr-project-crumb")
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
+                                    .min_w_0()
                                     .items_center()
                                     .gap_1p5()
                                     .px_1()
                                     .py_0p5()
-                                    .rounded_md()
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        st_new_in_proj.update(cx, |s, cx| {
-                                            s.store.create_thread(None, None);
-                                            cx.notify();
-                                        });
-                                    })
+                                    .test_support()
                                     .child(project_folder_icon(false, palette))
                                     .child(
                                         div()
-                                            .when(approx_bar_w < 680.0, |d| {
-                                                d.max_w(px(136.0)).truncate()
-                                            })
+                                            .min_w_0()
+                                            .max_w(px(if approx_bar_w < 680.0 { 110.0 } else { 176.0 }))
+                                            .truncate()
                                             .text_size(palette.fonts.sm)
                                             .text_color(palette.text_muted)
                                             .child(project_name.clone()),
@@ -417,7 +405,7 @@ pub fn render_chat_header(
                             )
                         }),
                 )
-                // Right: Conditional urgent Approvals indicator + 2 quiet panel toggles (Terminal / Right Sidebar)
+                // Actions stay distinct from the breadcrumb even when the sidebar is closed.
                 .child(
                     h_flex()
                         .items_center()
@@ -467,6 +455,24 @@ pub fn render_chat_header(
                                         )
                                     })
                                     .test_support(),
+                            )
+                        })
+                        .when(primary_mode == PrimaryMode::Workspace && !sidebar_open, |row| {
+                            row.child(
+                                icon_button(
+                                    "hdr-new-thread",
+                                    LucideIcon::SquarePen,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                    .accessibility_label(t(locale, UiText::HeaderNewThread))
+                                    .tooltip(new_thread_tip)
+                                    .on_click(move |_, _, cx| {
+                                        st_new_in_proj.update(cx, |s, cx| {
+                                            s.store.create_thread(None, None);
+                                            cx.notify();
+                                        });
+                                    }),
                             )
                         })
                         .when(primary_mode == PrimaryMode::Workspace, |this| {
@@ -559,7 +565,7 @@ pub fn render_chat_header(
                                     })
                                     .on_click(move |_, _, cx| {
                                         st_term.update(cx, |s, cx| {
-                                            s.store.terminal_open = !s.store.terminal_open;
+                                            s.store.toggle_terminal_drawer();
                                             if s.store.terminal_open {
                                                 s.ensure_active_terminal_pty(cx);
                                             }
@@ -600,6 +606,7 @@ pub fn render_chat_header(
                                     .on_click(move |_, _, cx| {
                                         st_right_dock.update(cx, |s, cx| {
                                             s.store.right_dock_open = !s.store.right_dock_open;
+                                            s.store.diff_review_expanded = false;
                                             if s.store.right_dock_open {
                                                 if s.store.right_dock_tab == RightDockTab::DevPanel
                                                     && !s.store.is_dev_mode()

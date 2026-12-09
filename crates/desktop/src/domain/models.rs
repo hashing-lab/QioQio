@@ -499,6 +499,16 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// Localize the app-generated draft title without mutating its persisted sentinel.
+    #[must_use]
+    pub fn display_title(&self, locale: Locale) -> &str {
+        if self.title == "New thread" {
+            tr(locale, "New thread", "新对话")
+        } else {
+            &self.title
+        }
+    }
+
     /// Returns a truthful view separating runtime active context estimate, latest actual
     /// provider request input tokens, and known model context window (`None` if unknown).
     #[must_use]

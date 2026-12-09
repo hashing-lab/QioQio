@@ -315,11 +315,16 @@ pub(super) fn render_tool_group(
     is_primary_group: bool,
     entries: Vec<&WorkLogEntry>,
     collapsed: bool,
+    awaiting_action: bool,
     project_root: Option<&str>,
     palette: &T3Palette,
     locale: Locale,
 ) -> impl IntoElement {
-    let (summary_label, is_running, has_error) = summarize_tool_group(&entries, locale);
+    let (mut summary_label, mut is_running, has_error) = summarize_tool_group(&entries, locale);
+    if is_running && awaiting_action {
+        is_running = false;
+        summary_label = tr(locale, "Work log", "执行记录").to_owned();
+    }
     let hdr_id: SharedString = if is_primary_group {
         format!("wl-hdr-{turn_id}").into()
     } else {

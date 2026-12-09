@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::{details::Details, *};
 
 pub(super) fn render_settings_environment_tab(
     app_state: &Entity<AppState>,
@@ -161,12 +161,6 @@ pub(super) fn render_settings_environment_tab(
                         ),
                 ),
         )
-        // Runtime build-fingerprint consistency card (Desktop / CLI / Daemon)
-        .child(
-            crate::ui::shell::consistency_banner::render_consistency_settings_card(
-                app_state, palette, cx,
-            ),
-        )
         // Honest top summary banner + counts
         .child(
             v_flex()
@@ -227,6 +221,16 @@ pub(super) fn render_settings_environment_tab(
                         )),
                 ),
         )
+        .child(Details::new(
+            "set-env-build-details",
+            if store.runtime_consistency.as_ref().is_some_and(|report| report.has_mismatch()) {
+                tr(locale, "Component versions differ · Details", "组件版本不一致 · 详情")
+            } else {
+                tr(locale, "Component build details", "组件构建详情")
+            },
+            crate::ui::shell::consistency_banner::render_consistency_settings_card(app_state, palette, cx),
+            palette,
+        ))
         // Categorized live check items
         .when_some(report, |col, rep| {
             col.children(EnvCheckCategory::ALL.into_iter().map(|cat| {
@@ -273,6 +277,7 @@ pub(super) fn render_settings_environment_tab(
                         let is_busy = busy_id.as_deref()
                             == Some(item.id.as_str());
                         let item_id = item.id.clone();
+                        let detail_id = ElementId::Name(format!("env-check-detail-{}", item.id).into());
                         let sev = item.severity;
                         let st_fix = app_state.clone();
                         h_flex()
@@ -325,13 +330,18 @@ pub(super) fn render_settings_environment_tab(
                                                     .child(item.severity.label_for(locale)),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .pl_3p5()
-                                            .text_size(palette.fonts.xs)
-                                            .text_color(palette.text_muted)
-                                            .child(item.detail),
-                                    ),
+                                    .when(!item.detail.is_empty(), |col| {
+                                        col.child(Details::new(
+                                            detail_id,
+                                            tr(locale, "Details", "详情"),
+                                            div()
+                                                .pl_3p5()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_muted)
+                                                .child(item.detail),
+                                            palette,
+                                        ))
+                                    }),
                             )
                             .when_some(item.fix_action, |row, act| {
                                 let lbl = if is_busy {

@@ -204,6 +204,7 @@ fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &T3Palette
         })
 }
 
+mod details;
 mod integrations;
 mod integrations_agents;
 mod provider_inspector;

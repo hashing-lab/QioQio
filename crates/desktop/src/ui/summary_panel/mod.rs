@@ -16,18 +16,18 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{
-    RightDockTab, SummaryPanelMode, SummarySectionVisibility, ThreadSummarySnapshot,
+    PlanStatus, RightDockTab, SummaryPanelMode, SummarySectionVisibility, ThreadSummarySnapshot, TimelineItem,
     format_countdown_label,
 };
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
 use crate::theme::T3Palette;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
-use crate::ui::controls::{bubble_divider, style_floating_bubble};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, style_floating_bubble};
 use crate::ui::motion::{self, SessionDotKind};
 
 mod sections;
@@ -332,11 +332,76 @@ pub fn build_summary_context_menu(
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnActionKind {
+    Approval,
+    Question,
+    Plan,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TurnAction<'a> {
+    index: usize,
+    id: &'a str,
+    kind: TurnActionKind,
+}
+
+fn current_turn_action(timeline: &[TimelineItem]) -> Option<TurnAction<'_>> {
+    // Do not resurrect a question, failure or approval from a prior prompt.
+    for (index, item) in timeline.iter().enumerate().rev() {
+        let (id, kind) = match item {
+            TimelineItem::UserMessage { .. }
+            | TimelineItem::SessionHandoff { .. }
+            | TimelineItem::AssistantTurn { is_streaming: true, .. } => break,
+            TimelineItem::ApprovalCard { id, resolution: None, .. } => (id, TurnActionKind::Approval),
+            TimelineItem::AskUserCard { id, submitted: false, .. } => (id, TurnActionKind::Question),
+            TimelineItem::ProposedPlanCard { id, status: PlanStatus::Pending, .. } => (id, TurnActionKind::Plan),
+            TimelineItem::ErrorBanner { id, dismissed: false, .. } => (id, TurnActionKind::Error),
+            _ => continue,
+        };
+        return Some(TurnAction { index, id, kind });
+    }
+    None
+}
+
+impl TurnActionKind {
+    fn copy(self, locale: Locale) -> (&'static str, LucideIcon) {
+        match self {
+            Self::Approval => (tr(locale, "Review approval", "查看待审批"), LucideIcon::ShieldAlert),
+            Self::Question => (tr(locale, "Answer question", "回答追问"), LucideIcon::MessageCircle),
+            Self::Plan => (tr(locale, "Review plan", "查看待审方案"), LucideIcon::ListTodo),
+            Self::Error => (tr(locale, "View recovery options", "查看恢复操作"), LucideIcon::CircleAlert),
+        }
+    }
+}
+
+fn jump_to_turn_action(
+    state: &Entity<AppState>,
+    scroll: &ScrollHandle,
+    index: usize,
+    id: &str,
+    cx: &mut App,
+) {
+    scroll.scroll_to_item(index);
+    state.update(cx, |s, cx| {
+        s.store.focused_timeline_item_id = Some(id.to_owned());
+        s.store.pending_scroll_to_bottom = false;
+        s.store.summary_expand.narrow_overlay_expanded = false;
+        cx.notify();
+    });
+}
+
+pub(crate) fn timeline_has_turn_action(timeline: &[TimelineItem]) -> bool {
+    current_turn_action(timeline).is_some()
+}
+
 /// 渲染消息区右上角悬浮摘要层（当空对话或模式为 `Hidden` 时返回 `None`）。
 pub fn render_thread_summary_overlay(
     app_state: &Entity<AppState>,
     quick_add_input: &Entity<InputState>,
     layout: SummaryLayoutDecision,
+    scroll: &ScrollHandle,
     palette: &T3Palette,
     window: &mut Window,
     cx: &App,
@@ -345,7 +410,10 @@ pub fn render_thread_summary_overlay(
         return None;
     }
     let store = &app_state.read(cx).store;
-    let snapshot = store.active_thread_summary()?;
+    let mut snapshot = store.active_thread_summary()?;
+    // The Composer queue owns pending messages and their controls.
+    snapshot.next_steps.retain(|step| !step.is_queued_message);
+    let action = current_turn_action(store.active_timeline());
     let locale = store.active_locale();
     let configured_mode = store.config.summary_panel_mode;
     let sections = store.config.summary_sections;
@@ -357,6 +425,8 @@ pub fn render_thread_summary_overlay(
         SummaryPanelMode::Pill => Some(render_summary_pill(
             app_state,
             &snapshot,
+            action,
+            scroll,
             configured_mode,
             sections,
             layout.is_narrow_auto_pill,
@@ -368,6 +438,8 @@ pub fn render_thread_summary_overlay(
             app_state,
             quick_add_input,
             &snapshot,
+            action,
+            scroll,
             configured_mode,
             sections,
             !layout.reserve_right_gutter,
@@ -384,6 +456,8 @@ pub fn render_thread_summary_overlay(
 fn render_summary_pill(
     app_state: &Entity<AppState>,
     snap: &ThreadSummarySnapshot,
+    action: Option<TurnAction<'_>>,
+    scroll: &ScrollHandle,
     configured_mode: SummaryPanelMode,
     sections: SummarySectionVisibility,
     is_narrow_auto: bool,
@@ -399,6 +473,30 @@ fn render_summary_pill(
         "Expand summary panel (right-click for options)",
         "展开摘要面板（右键查看更多选项）",
     );
+
+    if let Some(action) = action {
+        let (label, icon) = action.kind.copy(locale);
+        let state = app_state.clone();
+        let scroll = scroll.clone();
+        let id = action.id.to_owned();
+        let index = action.index;
+        let st_ctx = app_state.clone();
+        return action_button(
+            "thread-summary-pill",
+            label,
+            ControlTone::Secondary,
+            ControlSize::Default,
+            palette,
+        )
+        .icon(Icon::new(icon))
+        .on_click(move |_, _, cx| jump_to_turn_action(&state, &scroll, index, &id, cx))
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            let menu = build_summary_context_menu(&st_ctx, configured_mode, sections, locale);
+            open_context_menu(&st_ctx, ev.position, menu, window, cx);
+            cx.stop_propagation();
+        })
+        .into_any_element();
+    }
 
     let progress_chip: Option<String> = if snap.milestones_total > 0 {
         Some(format!("{}/{}", snap.milestones_reached, snap.milestones_total))
@@ -453,7 +551,7 @@ fn render_summary_pill(
                 palette.text_secondary
             }),
     )
-    .when(snap.is_working, |row| {
+    .when(snap.is_working && action.is_none(), |row| {
         row.child(div().size(px(6.0)).rounded_full().bg(palette.status_running))
     })
     .when_some(snap.branch_name.clone(), |row, branch| {
@@ -565,6 +663,8 @@ fn render_summary_card(
     app_state: &Entity<AppState>,
     quick_add_input: &Entity<InputState>,
     snap: &ThreadSummarySnapshot,
+    action: Option<TurnAction<'_>>,
+    scroll: &ScrollHandle,
     configured_mode: SummaryPanelMode,
     sections: SummarySectionVisibility,
     is_narrow_overlay: bool,
@@ -581,7 +681,7 @@ fn render_summary_card(
 
     // 仅渲染真正有数据（或正在内联新增）的分区，绝不显示无数据的空占位行
     let show_diff = sections.diff;
-    let show_task = sections.current_task && snap.current_task.is_some();
+    let show_task = sections.current_task && snap.current_task.is_some() && action.is_none();
     let show_schedule = sections.schedule && !snap.schedules.is_empty();
     let show_next = sections.next_steps && (!snap.next_steps.is_empty() || adding_task);
     let show_milestones = sections.milestones && (!snap.milestones.is_empty() || adding_ms);
@@ -822,6 +922,29 @@ fn render_summary_card(
         );
     }
 
+    if let Some(action) = action {
+        if rendered_any {
+            body = body.child(bubble_divider(palette));
+        }
+        rendered_any = true;
+        let (label, icon) = action.kind.copy(locale);
+        let state = app_state.clone();
+        let scroll = scroll.clone();
+        let id = action.id.to_owned();
+        let index = action.index;
+        body = body.child(
+            action_button(
+                "summary-current-action",
+                label,
+                ControlTone::Ghost,
+                ControlSize::Compact,
+                palette,
+            )
+            .icon(Icon::new(icon))
+            .on_click(move |_, _, cx| jump_to_turn_action(&state, &scroll, index, &id, cx)),
+        );
+    }
+
     if show_task {
         if rendered_any {
             body = body.child(bubble_divider(palette));
@@ -915,7 +1038,7 @@ fn render_summary_card(
                     .min_w_0()
                     .items_center()
                     .gap_1p5()
-                    .when(snap.is_working, |row| {
+                    .when(snap.is_working && action.is_none(), |row| {
                         row.child(motion::render_session_status_dot(
                             SessionDotKind::Running,
                             palette.status_running,
@@ -1008,6 +1131,42 @@ fn render_summary_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_only_links_to_the_current_unresolved_turn() {
+        let error = |id: &str, dismissed| TimelineItem::ErrorBanner {
+            id: id.into(),
+            title: "Rate limited".into(),
+            detail: "retry after cooling down".into(),
+            error_kind: crate::domain::ErrorKind::RateLimit429,
+            recoverable: true,
+            dismissed,
+        };
+        let question = |id: &str, submitted| TimelineItem::AskUserCard {
+            id: id.into(),
+            question: "Which target?".into(),
+            options: vec![],
+            multi_select: false,
+            selected_ids: vec![],
+            custom_note: String::new(),
+            submitted,
+        };
+        let user = TimelineItem::UserMessage {
+            id: "user".into(),
+            text: "Continue".into(),
+            timestamp: String::new(),
+            chips: vec![],
+        };
+
+        let items = [error("prior", false), user.clone(), question("resolved", true)];
+        assert_eq!(current_turn_action(&items), None);
+
+        let items = [user, question("pending", false), error("dismissed", true)];
+        assert_eq!(
+            current_turn_action(&items),
+            Some(TurnAction { index: 1, id: "pending", kind: TurnActionKind::Question }),
+        );
+    }
 
     #[test]
     fn adaptive_layout_reserves_gutter_on_wide_and_folds_on_narrow_or_dock() {

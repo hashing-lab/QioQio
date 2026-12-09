@@ -754,6 +754,7 @@ pub(super) fn render_assistant_turn(
     segments: Vec<TurnSegment>,
     project_root: Option<&str>,
     is_streaming: bool,
+    awaiting_action: bool,
     duration_ms: u64,
     tokens_in: u64,
     tokens_out: u64,
@@ -763,6 +764,18 @@ pub(super) fn render_assistant_turn(
     palette: &T3Palette,
     locale: Locale,
 ) -> impl IntoElement {
+    let mut thinking = thinking;
+    let mut segments = segments;
+    if is_streaming && awaiting_action {
+        if let Some(thinking) = &mut thinking {
+            thinking.is_active = false;
+        }
+        for segment in &mut segments {
+            if let TurnSegment::Thinking(thinking) = segment {
+                thinking.is_active = false;
+            }
+        }
+    }
     let copy_text = markdown.to_string();
     let ctx_copy_text = markdown.to_string();
     let ctx_turn_id = id.to_string();
@@ -789,8 +802,9 @@ pub(super) fn render_assistant_turn(
     } else {
         has_markdown || has_work_log || cleaned_thinking.is_some()
     };
-    let waiting_first_chunk = is_streaming && !has_visible_segment;
-    let active_thinking = is_streaming
+    let show_working_state = is_streaming && !awaiting_action;
+    let waiting_first_chunk = show_working_state && !has_visible_segment;
+    let active_thinking = show_working_state
         && (if use_segments {
             matches!(segments.last(), Some(TurnSegment::Thinking(tb)) if tb.is_active)
         } else {
@@ -799,7 +813,7 @@ pub(super) fn render_assistant_turn(
     let active_tool_running =
         is_streaming && work_log.iter().any(|e| e.status == ToolStatus::Running);
     let show_stream_cursor =
-        is_streaming && !waiting_first_chunk && !active_thinking && !active_tool_running;
+        show_working_state && !waiting_first_chunk && !active_thinking && !active_tool_running;
 
     v_flex()
         .id(ElementId::Name(format!("asst-{id}").into()))
@@ -921,6 +935,7 @@ pub(super) fn render_assistant_turn(
                                 is_primary,
                                 group_entries,
                                 collapsed,
+                                is_streaming && awaiting_action,
                                 project_root,
                                 palette,
                                 locale,
@@ -963,6 +978,7 @@ pub(super) fn render_assistant_turn(
                     true,
                     entries,
                     work_log_collapsed,
+                    is_streaming && awaiting_action,
                     project_root,
                     palette,
                     locale,

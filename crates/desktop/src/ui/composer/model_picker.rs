@@ -202,7 +202,7 @@ pub(super) fn build_model_popover(
                 filtered.iter().filter(|r| r.is_live_acp).cloned().collect();
             let live_native_rows: Vec<PickerModelRow> = filtered
                 .iter()
-                .filter(|r| !r.is_live_acp && !r.is_mock)
+                .filter(|r| !r.is_live_acp && !r.is_mock && !r.is_disabled())
                 .cloned()
                 .collect();
             let mock_rows: Vec<PickerModelRow> = filtered
@@ -210,6 +210,9 @@ pub(super) fn build_model_popover(
                 .filter(|r| !r.is_live_acp && r.is_mock)
                 .cloned()
                 .collect();
+            let external_rows: Vec<PickerModelRow> =
+                filtered.iter().filter(|r| r.is_disabled()).cloned().collect();
+            let external_count = external_rows.len();
             let live_count = live_rows.len() + live_native_rows.len();
             let mock_count = mock_rows.len();
             let total_shown = filtered.len();
@@ -279,14 +282,11 @@ pub(super) fn build_model_popover(
                 let pop_pick = pop.clone();
                 let is_mock = row.is_mock;
                 let tip_text = row.tooltip_detail.clone();
-                let source_tag = if is_disabled || show_source_tag {
-                    row.source_tag.clone()
-                } else {
-                    None
-                };
+                let source_tag = show_source_tag.then(|| row.source_tag.clone()).flatten();
                 let mock_badge_text = if locale == Locale::ZhCn { "模拟" } else { "MOCK" };
 
-                if is_disabled {
+                if let Some(switch_label) = row.agent_switch_label(locale) {
+                    let accessible_label = format!("{} — {switch_label}", row.label);
                     return Button::new(ElementId::Name(format!("{prefix}-{local_idx}").into()))
                         .ghost()
                         .w_full()
@@ -294,7 +294,7 @@ pub(super) fn build_model_popover(
                         .flex_shrink_0()
                         .disabled(true)
                         .cursor_not_allowed()
-                        .opacity(0.48)
+                        .accessibility_label(accessible_label)
                         .px_2()
                         .rounded_md()
                         .tooltip(tip_text)
@@ -345,14 +345,16 @@ pub(super) fn build_model_popover(
                                         .flex_shrink_0()
                                         .items_center()
                                         .gap_1()
-                                        .when_some(source_tag, |r, tag| {
-                                            r.child(
-                                                div()
-                                                    .text_size(palette.fs(10.5))
-                                                    .text_color(palette.text_muted)
-                                                    .child(tag),
-                                            )
-                                        })
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("mdl-switch-hint-{local_idx}").into(),
+                                                ))
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_secondary)
+                                                .child(switch_label)
+                                                .test_support(),
+                                        )
                                         .child(
                                             Icon::new(LucideIcon::Lock)
                                                 .size(palette.icon(11.5))
@@ -561,6 +563,17 @@ pub(super) fn build_model_popover(
                 })
                 .collect();
 
+            let external_row_offset = live_native_elements.len();
+            let external_elements: Vec<_> = external_rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let f = running_flat_idx;
+                    running_flat_idx += 1;
+                    render_model_row(f, external_row_offset + i, "pop-cat-mdl", r)
+                })
+                .collect();
+
             let acp_refresh_tip = if locale == Locale::ZhCn {
                 if is_probing_acp {
                     format!("正在从 {} ACP 获取模型…", live_backend.short_label())
@@ -633,8 +646,8 @@ pub(super) fn build_model_popover(
                             });
                             if committed {
                                 pop_keys.update(cx, |p, cx| p.dismiss(window, cx));
-                                cx.stop_propagation();
                             }
+                            cx.stop_propagation();
                         } else if key == "escape" {
                             st_keys.update(cx, |s, cx| {
                                 s.store.model_picker_open = false;
@@ -692,9 +705,10 @@ pub(super) fn build_model_popover(
                                                     })
                                                     .hover(|s| s.bg(palette.bg_row_hover))
                                                     .tooltip(move |window, cx| {
-                                                        Tooltip::new(t(
+                                                        Tooltip::new(tr(
                                                             locale,
-                                                            UiText::ModelPickerAll,
+                                                            "Available with current agent",
+                                                            "当前 Agent 可用模型",
                                                         ))
                                                         .build(window, cx)
                                                     })
@@ -1387,6 +1401,7 @@ pub(super) fn build_model_popover(
                                                             .children(mock_elements)
                                                         },
                                                     )
+                                                    .children(external_elements)
                                                     .when(total_shown == 0, |col| {
                                                         col.child(
                                                             v_flex()
@@ -1555,6 +1570,21 @@ pub(super) fn build_model_popover(
                                         )
                                     })
                                     .into_any_element()
+                            } else if external_count > 0 {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(match locale {
+                                        Locale::ZhCn => format!(
+                                            "{live_count} 可用 · {external_count} 需切换",
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "{live_count} available · {external_count} locked",
+                                        ),
+                                    })
+                                    .into_any_element()
                             } else if !is_acp && mock_count > 0 {
                                 h_flex()
                                     .items_center()
@@ -1587,12 +1617,12 @@ pub(super) fn build_model_popover(
                                     .text_color(palette.text_muted)
                                     .child(if locale == Locale::ZhCn {
                                         format!(
-                                            "{total_shown} 个模型 · {}",
+                                            "{live_count} 个可用模型 · {}",
                                             live_backend.short_label()
                                         )
                                     } else {
                                         format!(
-                                            "{total_shown} models · {}",
+                                            "{live_count} available · {}",
                                             live_backend.short_label()
                                         )
                                     })

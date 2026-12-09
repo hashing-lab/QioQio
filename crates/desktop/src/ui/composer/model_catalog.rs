@@ -57,7 +57,7 @@ pub struct PickerModelRow {
     pub is_live_acp: bool,
     pub is_mock: bool,
     /// When `Some(agent)`, this model can only run under that external ACP agent and is
-    /// disabled under the currently selected agent (`QioQio` / Native) with a switch-agent hint.
+    /// disabled under the currently selected agent, with visible switch guidance.
     pub requires_agent_switch: Option<AgentBackend>,
 }
 
@@ -65,6 +65,13 @@ impl PickerModelRow {
     #[must_use]
     pub fn is_disabled(&self) -> bool {
         self.requires_agent_switch.is_some()
+    }
+
+    pub(super) fn agent_switch_label(&self, locale: Locale) -> Option<String> {
+        self.requires_agent_switch.map(|agent| match locale {
+            Locale::ZhCn => format!("需切换到 {}", agent.short_label()),
+            Locale::EnUs => format!("Switch to {}", agent.short_label()),
+        })
     }
 }
 
@@ -363,9 +370,7 @@ fn push_acp_choices_for_backend(
 ///   1. Active ACP backend's own live ACP models (direct native path),
 ///   2. Unified `qioqiod` Gateway pool (all ready catalog models, OAuth subscriptions, and
 ///      configured/scanned providers incl. ZCode — routed via loopback `qioqiod` `/v1` proxy),
-///   3. For `Native` (`QioQio`): also surfaces probed non-Antigravity ACP-only account models
-///      (such as ZCode's `account:bigmodel-individual-coding-plan\...`) delegated cleanly via
-///      official ACP,
+///   3. Probed ACP-only models of other supported agents, locked until the agent changes,
 ///   4. Static mock catalog strictly when `is_dev_mode && !is_acp`.
 pub fn assemble_model_picker_catalog(
     store_snap: &crate::state::DesktopStore,
@@ -602,21 +607,22 @@ pub fn assemble_model_picker_catalog(
         }
     }
 
-    // 3. In Native (QioQio) mode, still list probed non-Antigravity ACP-only models
-    //    (e.g. ZCode's `account:bigmodel-individual-coding-plan\GLM-5.3-Flash`) in a disabled
-    //    state with a hover tooltip prompting the user to switch to the owning ACP agent.
-    if !is_acp {
-        for owner in [
-            AgentBackend::AcpZcode,
-            AgentBackend::AcpClaudeCode,
-            AgentBackend::AcpCodex,
-            AgentBackend::AcpPi,
-        ] {
-            push_acp_choices_for_backend(store_snap, owner, false, locale, &mut seen, &mut rows);
+    // Real ACP choices retain dedup priority over mock models with matching IDs.
+    let mut external_rows = Vec::new();
+    for owner in [
+        AgentBackend::AcpZcode,
+        AgentBackend::AcpClaudeCode,
+        AgentBackend::AcpCodex,
+        AgentBackend::AcpPi,
+    ] {
+        if owner != live_backend {
+            push_acp_choices_for_backend(
+                store_snap, owner, false, locale, &mut seen, &mut external_rows,
+            );
         }
     }
 
-    // 4. Static mock catalog strictly for Developer Mode in Native mode
+    // 3. Static mock catalog strictly for Developer Mode in Native mode
     if is_dev_mode && !is_acp {
         let mock_route = if locale == Locale::ZhCn {
             "内置静态 Mock（仅开发者模式）"
@@ -657,6 +663,9 @@ pub fn assemble_model_picker_catalog(
         }
     }
 
+    // 4. Already-probed external models are visible below the active choices in search.
+    rows.extend(external_rows);
+
     rows
 }
 
@@ -681,11 +690,11 @@ pub(super) fn resolve_effective_rail_key<'a>(
 /// Applies Option 3 left-rail filtering + search query:
 /// - `All` (`None`): shows currently usable models (`!r.is_disabled()`) when query is empty so
 ///   external ACP-only models never spam the default list; when searching, matching external ACP
-///   models also appear below usable matches (disabled with hover switch guidance).
+///   models also appear below usable matches (disabled with explicit switch guidance).
 /// - `Favorites`: favorited usable models.
 /// - Upper vendor key (`claude`, `openai`, `zhipu`, ...): strictly currently usable models for that vendor.
 /// - ACP agent key (`acp:zcode`, `acp:claude`, ...): all models owned by that ACP agent (unlocked
-///   when active, or disabled + switchable banner when viewing another external agent under QioQio).
+///   when active, or disabled with a switch action when viewing another agent).
 #[must_use]
 pub(super) fn filter_model_picker_rows_with_catalog(
     store_snap: &crate::state::DesktopStore,
@@ -741,6 +750,29 @@ mod tests {
             discovered_models: None,
             auth_type: Some("api_key".to_owned()),
         }
+    }
+
+    #[test]
+    fn external_model_has_localized_switch_guidance_but_runnable_model_does_not() {
+        let mut model = PickerModelRow {
+            id: "model".into(),
+            label: "Model".into(),
+            subtitle: String::new(),
+            source_tag: None,
+            tooltip_detail: String::new(),
+            provider_key: acp_rail_key(AgentBackend::AcpCodex),
+            brand: BrandIcon::OpenAi,
+            origin: PickerModelOrigin::LiveAcp(AgentBackend::AcpCodex),
+            is_live_acp: false,
+            is_mock: false,
+            requires_agent_switch: Some(AgentBackend::AcpCodex),
+        };
+        assert!(model.is_disabled());
+        assert_eq!(model.agent_switch_label(Locale::ZhCn).as_deref(), Some("需切换到 Codex"));
+        assert_eq!(model.agent_switch_label(Locale::EnUs).as_deref(), Some("Switch to Codex"));
+        model.requires_agent_switch = None;
+        assert!(!model.is_disabled());
+        assert_eq!(model.agent_switch_label(Locale::ZhCn), None);
     }
 
     #[test]

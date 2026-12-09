@@ -101,7 +101,12 @@ impl EnvFixAction {
             }
             Self::InstallNpmPackage { .. } => tr(locale, "Install via npm", "通过 npm 安装").to_owned(),
             Self::InitLocalCa => tr(locale, "Init Root CA", "初始化根证书").to_owned(),
-            Self::CopyInstallCommand { label, .. } => label.clone(),
+            Self::CopyInstallCommand { label, .. } => match label.as_str() {
+                "Copy Build Cmd" => tr(locale, "Copy build command", "复制构建命令").to_owned(),
+                "Copy Install Cmd" => tr(locale, "Copy install command", "复制安装命令").to_owned(),
+                "Copy Check Cmd" => tr(locale, "Copy check command", "复制检查命令").to_owned(),
+                _ => label.clone(),
+            },
             Self::OpenAgentsTab => tr(locale, "Select Agent", "选择智能体").to_owned(),
         }
     }

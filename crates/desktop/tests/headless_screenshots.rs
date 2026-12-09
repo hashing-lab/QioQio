@@ -29,7 +29,7 @@ use gpui_kit::{
 use tempfile::TempDir;
 
 use qioqio_desktop::domain::{
-    HandoffStatus, MilestoneSource, MilestoneStatus, PresetId, ScheduleRunStatus, ScheduleTrigger,
+    HandoffStatus, MilestoneSource, MilestoneStatus, PresetId, RightDockTab, ScheduleRunStatus, ScheduleTrigger,
     ScheduleWorkMode, ScheduledTask, SessionStatus, SummaryPanelMode, TaskSource, TaskStepStatus,
     ThemePreference, ThreadMilestone, ThreadTaskItem, TimelineItem, ToolKind, ToolStatus,
     WorkLogEntry,
@@ -384,6 +384,248 @@ fn capture_headless_showcase_screenshots() {
     });
 
     let std_size = size(px(1440.0), px(900.0));
+
+    if should_run(&filter, "ui_approved_draft") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1120.0), px(770.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        let original = h.update_store(|store| {
+            store.toasts.clear();
+            store.sidebar_open = true;
+            store.active_thread_id.clone().expect("original thread")
+        });
+        let draft = "A 会话草稿：不要带到新会话";
+        h.type_composer_text(draft);
+        let attachment = h._tmp.path().join("draft-scope.txt");
+        std::fs::write(&attachment, "fixture attachment").expect("write fixture attachment");
+        h.update_store(|store| assert_eq!(store.add_composer_files(&[attachment]), 1));
+        h.click("sb-new-thread");
+        let read_input = |h: &mut HeadlessHarness| {
+            let shell = h.shell.clone();
+            h.cx.update(|cx| shell.read(cx).composer_input().read(cx).value().to_string())
+        };
+        assert!(read_input(&mut h).is_empty(), "new conversation inherited the previous draft");
+        let second = h.update_store(|store| {
+            assert_ne!(store.active_thread_id.as_deref(), Some(original.as_str()));
+            assert!(store.composer_chips.is_empty(), "previous conversation attachment leaked");
+            store.active_thread_id.clone().expect("second thread")
+        });
+        let second_draft = "B 会话独立草稿";
+        h.type_composer_text(second_draft);
+        h.update_store(|store| store.select_thread(&original));
+        assert_eq!(read_input(&mut h), draft);
+        h.update_store(|store| {
+            assert_eq!(store.composer_chips.len(), 1);
+            assert!(store.composer_chips[0].label.contains("draft-scope.txt"));
+        });
+        let delayed_attachment = h._tmp.path().join("late-picker.txt");
+        std::fs::write(&delayed_attachment, "delayed file picker fixture").expect("write fixture");
+        h.update_store(|store| {
+            assert_eq!(store.add_composer_files_for_draft(Some(second.clone()), &[delayed_attachment]), 1);
+            assert_eq!(store.composer_chips.len(), 1, "late file picker altered session A");
+            store.select_thread(&second);
+            assert_eq!(store.composer_chips.len(), 1);
+            assert_eq!(store.composer_chips[0].label, "late-picker.txt");
+        });
+        assert_eq!(read_input(&mut h), second_draft);
+        h.update_store(|store| store.select_thread(&original));
+        h.capture_png(&out_dir.join("approved_thread_draft.png"));
+        println!("CHECKED per-thread unsent text and attachment isolation, including a delayed picker");
+    }
+
+    if should_run(&filter, "ui_approved_start") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.0), px(720.0)),
+            ThemePreference::QioQioCream,
+            PresetId::EmptyFirstRun,
+        );
+        h.update_store(|store| {
+            store.toasts.clear();
+            store.set_language(LanguagePreference::ZhCn);
+        });
+        h.capture_png(&out_dir.join("approved_first_use.png"));
+    }
+
+    if should_run(&filter, "ui_approved_workspace") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1140.0), px(770.0)),
+            ThemePreference::QioQioCream,
+            PresetId::EmptyFirstRun,
+        );
+        let project = h._tmp.path().join("fixture-repo");
+        std::fs::create_dir(&project).expect("create sandbox project");
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git").current_dir(&project)
+                    .args(args).status().expect("fixture git command").success()
+            );
+        };
+        git(&["init", "-q", "-b", "fixture"]);
+        git(&["-c", "user.name=UI Test", "-c", "user.email=ui@test.invalid", "-c", "commit.gpgsign=false",
+              "commit", "-qm", "Fixture", "--allow-empty"]);
+        h.update_store(|store| {
+            store.toasts.clear();
+            store.set_language(LanguagePreference::ZhCn);
+            store.add_project_from_path(&project);
+            assert_eq!(store.active_workdir().as_deref(), Some(project.as_path()));
+            assert_eq!(store.active_project().unwrap().default_branch, "fixture");
+        });
+        h.click("cmp-branch-badge");
+        h.cx.update_window(h.handle, |_, window, _| {
+            assert!(window.try_find("cmp-branch-switcher-panel").is_some());
+            assert!(window.try_find("cmp-wt-create-new").is_none());
+        }).expect("branch menu");
+        h.click("cmp-branch-badge");
+        h.click("cmp-env-trigger");
+        h.cx.update_window(h.handle, |_, window, _| {
+            assert!(window.try_find("cmp-wt-create-new").is_some());
+        }).expect("separate location menu");
+        h.capture_png(&out_dir.join("approved_workspace_target.png"));
+        println!("CHECKED real local checkout and separate isolated-worktree action");
+    }
+
+    if should_run(&filter, "ui_approved_queue_icons") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.0), px(768.0)),
+            ThemePreference::QioQioMidnight,
+            PresetId::ActiveStreamingTurn,
+        );
+        let queue_id = h.update_store(|store| {
+            store.toasts.clear();
+            store.sidebar_open = false;
+            store.set_language(LanguagePreference::ZhCn);
+            store.active_queued()[0].id.clone()
+        });
+        h.type_composer_text("本轮结束后，再补充两个用例。");
+        h.capture_png(&out_dir.join("approved_queue_icons.png"));
+        let send = ElementId::Name(format!("q-send-{queue_id}").into());
+        h.cx.update_window(h.handle, |_, window, cx| {
+            window.hover(send, cx);
+            window.render_frame(cx);
+        }).expect("hover queue interrupt action");
+        h.cx.advance_clock(Duration::from_millis(900));
+        h.capture_png(&out_dir.join("approved_queue_hover.png"));
+        h.click(ElementId::Name(format!("q-rm-{queue_id}").into()));
+        let shell = h.shell.clone();
+        let draft = h.cx.update(|cx| shell.read(cx).composer_input().read(cx).value().to_string());
+        assert!(draft.contains("本轮结束后，再补充两个用例。"));
+        assert!(draft.contains("After that"));
+        h.update_store(|store| {
+            assert!(store.active_queued().is_empty());
+            assert!(store.active_thread().unwrap().status.is_active_work());
+        });
+        println!("CHECKED restore queued message without interrupting or losing current draft");
+    }
+
+    if should_run(&filter, "ui_approved_diff_focus") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.0), px(740.0)),
+            ThemePreference::QioQioMidnight,
+            PresetId::MultiFileDiffAndCheckpoints,
+        );
+        h.update_store(|store| {
+            store.toasts.clear();
+            store.right_dock_open = true;
+            store.right_dock_tab = RightDockTab::Diff;
+        });
+        let dock_width = |h: &mut HeadlessHarness| {
+            h.cx.update_window(h.handle, |_, window, _| {
+                window.find("ws-right-dock").bounds().size.width
+            })
+            .expect("right dock layout")
+        };
+        let split_width = dock_width(&mut h);
+        let selected_diff = h.update_store(|store| store.selected_diff_file_id.clone());
+        h.click("dock-diff-review-toggle");
+        assert!(h.update_store(|store| store.diff_review_expanded));
+        assert!(
+            dock_width(&mut h) > split_width + px(100.0),
+            "expanded review should give the diff over 100 extra pixels",
+        );
+        assert_eq!(
+            h.update_store(|store| store.selected_diff_file_id.clone()),
+            selected_diff
+        );
+        h.capture_png(&out_dir.join("approved_diff_focus.png"));
+        h.click("dock-diff-review-toggle");
+        assert!(!h.update_store(|store| store.diff_review_expanded));
+        assert_eq!(dock_width(&mut h), split_width);
+        h.click("dock-diff-review-toggle");
+        h.click("dock-tab-tree");
+        assert!(h.update_store(|store| {
+            store.right_dock_tab == RightDockTab::SessionTree && !store.diff_review_expanded
+        }));
+        println!("CHECKED diff expands, retains selection, restores split, and leaves Event Tree reachable");
+    }
+
+    if should_run(&filter, "ui_approved_recovery") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1140.0), px(770.0)),
+            ThemePreference::QioQioCream,
+            PresetId::ErrorRateLimitRecovery,
+        );
+        h.update_store(|store| store.toasts.clear());
+        let details_are_open = |h: &mut HeadlessHarness| {
+            h.cx.update_window(h.handle, |_, window, _| {
+                window.try_find("err-diagnostics-err-429").is_some()
+            }).expect("find error diagnostics")
+        };
+        assert!(!details_are_open(&mut h));
+        h.capture_png(&out_dir.join("approved_recovery.png"));
+        h.click("err-details-err-429");
+        assert!(details_are_open(&mut h));
+        h.click("err-details-err-429");
+        assert!(!details_are_open(&mut h));
+        println!("CHECKED recovery-first card and reversible diagnostic disclosure");
+    }
+
+    if should_run(&filter, "ui_approved_extensions") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1280.0), px(800.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|store| {
+            store.toasts.clear();
+            store.primary_mode = PrimaryMode::Integrations;
+            store.set_language(LanguagePreference::ZhCn);
+        });
+        h.capture_png(&out_dir.join("approved_extensions.png"));
+    }
+
+    if should_run(&filter, "harness_ui_pass") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.0), px(768.0)),
+            ThemePreference::QioQioMidnight,
+            PresetId::ActiveStreamingTurn,
+        );
+        let (initial_thread, queued_before) = h.update_store(|store| {
+            store.sidebar_open = false;
+            store.toasts.clear();
+            store.set_language(LanguagePreference::ZhCn);
+            (store.active_thread_id.clone(), store.active_queued().len())
+        });
+        assert!(initial_thread.is_some());
+
+        h.click("hdr-project-crumb");
+        assert_eq!(h.update_store(|store| store.active_thread_id.clone()), initial_thread);
+
+        let follow_up = "补充一个回归测试，等当前任务完成后执行。";
+        h.type_composer_text(follow_up);
+        h.capture_png(&out_dir.join("midnight_follow_up.png"));
+        h.click("cmp-queue-btn");
+        h.update_store(|store| {
+            assert!(store.active_thread().unwrap().status.is_active_work());
+            assert_eq!(store.active_queued().len(), queued_before + 1);
+            assert_eq!(store.active_queued().last().unwrap().text, follow_up);
+        });
+
+        h.click("hdr-new-thread");
+        assert_ne!(h.update_store(|store| store.active_thread_id.clone()), initial_thread);
+        println!("Checked breadcrumb, queue without interruption, and explicit new thread");
+    }
 
     if should_run(&filter, "cream_chat") {
         let mut h = HeadlessHarness::launch(
@@ -1270,6 +1512,11 @@ fn capture_headless_showcase_screenshots() {
             s.model_picker_provider = Some("__favorites__".to_owned());
         });
         h.capture_png(&out_dir.join("model_picker_empty_favorites.png"));
+
+        h.update_store(|s| {
+            s.model_picker_provider = Some("acp:zcode".to_owned());
+        });
+        h.capture_png(&out_dir.join("model_picker_external_zcode.png"));
     }
 
     if should_run(&filter, "chat_timeline_simplified") {
