@@ -1349,6 +1349,69 @@ fn ui_orca_file_tree_drawer_filter_and_mention(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn ui_checkpoint_diff_does_not_show_unrelated_files(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{DiffFile, DiffScope, FileChangeStatus};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        let timeline = s.timelines.entry(tid.clone()).or_default();
+        for (id, turn) in [("cp-with-files", 7), ("cp-without-data", 8)] {
+            timeline.push(TimelineItem::CheckpointMarker {
+                id: id.into(),
+                turn_index: turn,
+                git_ref: format!("checkpoint-{turn}"),
+                files_changed: 1,
+                added: 1,
+                removed: 0,
+                summary: "Checkpoint fixture".into(),
+            });
+        }
+        s.diffs.insert(
+            tid,
+            [("worktree", None), ("turn-seven", Some(7))]
+                .into_iter()
+                .map(|(id, checkpoint_turn)| DiffFile {
+                    id: id.into(),
+                    path: format!("src/{id}.rs"),
+                    status: FileChangeStatus::Modified,
+                    staged: false,
+                    language: "rust".into(),
+                    added: 1,
+                    removed: 0,
+                    hunks: Vec::new(),
+                    checkpoint_turn,
+                })
+                .collect(),
+        );
+    });
+    ui.click(cx, "cp-diff-cp-with-files");
+    ui.assert_visible(cx, "df-item-turn-seven");
+    ui.assert_absent(cx, "df-item-worktree");
+
+    ui.click(cx, "cp-diff-cp-without-data");
+    assert_eq!(
+        ui.store_read(cx, |s| s.diff_scope.clone()),
+        DiffScope::Checkpoint(8)
+    );
+    ui.assert_absent(cx, "df-item-turn-seven");
+    ui.assert_absent(cx, "df-item-worktree");
+    ui.assert_visible(cx, "diff-empty-state");
+
+    // Cycle back to the working tree, then to the latest checkpoint with file data.
+    ui.click(cx, "diff-scope-cycle");
+    ui.click(cx, "diff-scope-cycle");
+    ui.assert_visible(cx, "df-item-worktree");
+    ui.click(cx, "diff-scope-cycle");
+    assert_eq!(
+        ui.store_read(cx, |s| s.diff_scope.clone()),
+        DiffScope::Checkpoint(7)
+    );
+    ui.assert_visible(cx, "df-item-turn-seven");
+    ui.assert_absent(cx, "df-item-worktree");
+}
+
 /// Verifies Phase 4 Codex-style Diff empty state & unlocked Dev Panel:
 /// - Clean empty diffs display `diff-empty-state` centered card
 /// - Opening Dev drawer via `sb-status-dev` exposes all 10 presets immediately without QIOQIO_DEV_MOCK

@@ -49,22 +49,28 @@ pub fn render_diff_panel(
     let selected_id = store.selected_diff_file_id.clone();
     let highlighter = store.highlighter.clone();
 
-    let files: Vec<DiffFile> = match &scope {
-        DiffScope::Checkpoint(turn) => all_files
-            .iter()
-            .filter(|f| f.checkpoint_turn == Some(*turn))
-            .cloned()
-            .collect(),
-        _ => all_files.clone(),
-    };
-    let scoped_files = if files.is_empty() { all_files } else { files };
-    let visible_files: Vec<DiffFile> = if filter_q.is_empty() {
-        scoped_files
+    let latest_checkpoint = all_files.iter().filter_map(|f| f.checkpoint_turn).max();
+    let mut scoped_files = all_files;
+    if let DiffScope::Checkpoint(turn) = scope {
+        scoped_files.retain(|f| f.checkpoint_turn == Some(turn));
+    }
+    let has_scoped_files = !scoped_files.is_empty();
+    if !filter_q.is_empty() {
+        scoped_files.retain(|f| f.path.to_ascii_lowercase().contains(&filter_q));
+    }
+    let visible_files = scoped_files;
+    let (empty_title, empty_sub) = if has_scoped_files && !filter_q.is_empty() {
+        (
+            tr(locale, "No matching files", "没有匹配的文件"),
+            tr(locale, "Try a different file name or clear the filter.", "换个文件名，或清空筛选。"),
+        )
+    } else if matches!(scope, DiffScope::Checkpoint(_)) {
+        (
+            tr(locale, "No file diff recorded for this checkpoint", "此检查点没有可用的文件差异"),
+            tr(locale, "Switch the scope to see working tree changes.", "切换范围可查看工作区改动。"),
+        )
     } else {
-        scoped_files
-            .into_iter()
-            .filter(|f| f.path.to_ascii_lowercase().contains(&filter_q))
-            .collect()
+        (t(locale, UiText::DiffEmptyTitle), t(locale, UiText::DiffEmptySub))
     };
 
     let active_file = selected_id
@@ -148,7 +154,9 @@ pub fn render_diff_panel(
                                     .on_click(move |_, _, cx| {
                                         st_scope.update(cx, |s, cx| {
                                             s.store.diff_scope = match s.store.diff_scope {
-                                                DiffScope::Uncommitted => DiffScope::Checkpoint(2),
+                                                DiffScope::Uncommitted => latest_checkpoint
+                                                    .map(DiffScope::Checkpoint)
+                                                    .unwrap_or(DiffScope::BranchVsMain),
                                                 DiffScope::Checkpoint(_) => DiffScope::BranchVsMain,
                                                 DiffScope::BranchVsMain => DiffScope::Uncommitted,
                                             };
@@ -434,6 +442,7 @@ pub fn render_diff_panel(
                                 );
                             open_context_menu(&st_ctx, ev.position, menu, window, cx);
                         })
+                        .test_support()
                 })),
             )
         })
@@ -489,14 +498,14 @@ pub fn render_diff_panel(
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .text_center()
-                        .child(t(locale, UiText::DiffEmptyTitle)),
+                        .child(empty_title),
                 )
                 .child(
                     div()
                         .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .text_center()
-                        .child(t(locale, UiText::DiffEmptySub)),
+                        .child(empty_sub),
                 )
                 .test_support()
                 .into_any_element(),
