@@ -9,14 +9,15 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::text::{
     CodeBlock as BaseCodeBlock, TextView as BaseTextView, TextViewStyle as BaseTextViewStyle,
 };
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AlignItems, AnyElement, App, Bounds, ClipboardItem, DefiniteLength, Display, Element,
     ElementId, Entity, FlexDirection, FontStyle, GlobalElementId, HighlightStyle, Hsla,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Length,
-    ParentElement as _, Pixels, ShapedLine, SharedString, Size, StatefulInteractiveElement as _,
-    Style, StyleRefinement, Styled as _, TextAlign, Window, div, point, px, relative,
+    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Length, ParentElement as _,
+    Pixels, ShapedLine, SharedString, Size, StatefulInteractiveElement as _, Style,
+    StyleRefinement, Styled as _, TextAlign, Window, div, point, px, relative,
 };
 
 use crate::domain::ToastLevel;
@@ -163,8 +164,8 @@ impl Element for WrappedCodeWithGutter {
         let code_bounds = window.layout_bounds(*code_layout_id);
         self.code_el.prepaint(window, cx);
 
-        let line_height = window
-            .pixel_snap(relative(1.65).to_pixels(self.font_size.into(), window.rem_size()));
+        let line_height =
+            window.pixel_snap(relative(1.65).to_pixels(self.font_size.into(), window.rem_size()));
         let mut ts = window.text_style();
         ts.font_family = self.mono_font_family.clone();
         ts.font_size = self.font_size.into();
@@ -260,12 +261,7 @@ impl Element for WrappedCodeWithGutter {
     }
 }
 
-fn build_code_text_el(
-    key: &str,
-    language: &str,
-    body: &str,
-    palette: &T3Palette,
-) -> AnyElement {
+fn build_code_text_el(key: &str, language: &str, body: &str, palette: &T3Palette) -> AnyElement {
     let ct = palette.code_theme;
     let code_style = BaseTextViewStyle::default()
         .with_foreground(ct.fg)
@@ -375,12 +371,13 @@ pub fn render_code_card_with_header(
     v_flex()
         .w_full()
         .min_w_0()
-        .rounded_xl()
+        .rounded_lg()
         .bg(ct.bg)
         .border_1()
         .border_color(ct.border)
-        .when(accent_left, |el| el.border_l_2().border_color(palette.accent))
-        .when(!palette.is_dark, gpui_kit::Styled::shadow_xs)
+        .when(accent_left, |el| {
+            el.border_l_2().border_color(palette.accent)
+        })
         .overflow_hidden()
         .child(
             h_flex()
@@ -417,10 +414,6 @@ pub fn render_code_card_with_header(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_sm()
-                                .bg(ct.fg.opacity(if ct.is_dark { 0.08 } else { 0.06 }))
                                 .font_family(palette.mono_font_family)
                                 .text_size(palette.fonts.micro)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -438,12 +431,14 @@ pub fn render_code_card_with_header(
                             h_flex()
                                 .id(ElementId::Name(format!("copy-code-{key}").into()))
                                 .cursor_pointer()
-                                .h(px(22.0))
-                                .px_2()
-                                .gap_1()
+                                .size(px(24.0))
                                 .items_center()
+                                .justify_center()
                                 .rounded_md()
                                 .hover(|s| s.bg(ct.fg.opacity(0.08)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(t(locale, UiText::ActionCopy)).build(window, cx)
+                                })
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -462,12 +457,6 @@ pub fn render_code_card_with_header(
                                     Icon::new(LucideIcon::Copy)
                                         .size(palette.icon(11.5))
                                         .text_color(header_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(header_muted)
-                                        .child(t(locale, UiText::ActionCopy)),
                                 )
                                 .test_support(),
                         ),
@@ -501,16 +490,6 @@ pub fn render_treesitter_code_card(
     locale: Locale,
 ) -> AnyElement {
     render_code_card_with_header(
-        app_state,
-        key,
-        None,
-        language,
-        code,
-        None,
-        false,
-        true,
-        None,
-        palette,
-        locale,
+        app_state, key, None, language, code, None, false, true, None, palette, locale,
     )
 }

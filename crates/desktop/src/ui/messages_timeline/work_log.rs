@@ -271,21 +271,91 @@ fn format_step_row_label(entry: &WorkLogEntry, locale: Locale) -> String {
     }
 }
 
-fn short_cwd_prefix(project_root: Option<&str>) -> String {
-    let Some(root) = project_root.map(str::trim).filter(|r| !r.is_empty()) else {
-        return "$".to_owned();
-    };
-    let name = short_path_label(root);
-    if name.is_empty() {
-        "$".to_owned()
-    } else {
-        format!("…/{name} $")
+fn tool_icon(kind: ToolKind) -> LucideIcon {
+    match kind {
+        ToolKind::Bash => LucideIcon::Terminal,
+        ToolKind::Read => LucideIcon::FileText,
+        ToolKind::Search => LucideIcon::Search,
+        ToolKind::Edit | ToolKind::Write => LucideIcon::Diff,
+        ToolKind::SubAgent | ToolKind::Mcp => LucideIcon::Wrench,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_tool_detail_section(
+    app_state: &Entity<AppState>,
+    key: &str,
+    label: &'static str,
+    copy_id: String,
+    copy_label: &'static str,
+    payload: &str,
+    language: &str,
+    preview: &str,
+    is_input: bool,
+    locale: Locale,
+    palette: &T3Palette,
+) -> impl IntoElement {
+    let state = app_state.clone();
+    let payload = payload.to_owned();
+    let ct = palette.code_theme;
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .when(is_input, |section| section.bg(ct.header_bg))
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(30.0))
+                .pl_3()
+                .pr_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(ct.fg.opacity(0.8))
+                        .child(label),
+                )
+                .child(
+                    h_flex()
+                        .id(ElementId::Name(copy_id.into()))
+                        .size(px(24.0))
+                        .cursor_pointer()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .hover(|s| s.bg(ct.fg.opacity(0.1)))
+                        .tooltip(move |window, cx| Tooltip::new(copy_label).build(window, cx))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+                            state.update(cx, |s, cx| {
+                                s.store.push_toast(
+                                    ToastLevel::Info,
+                                    tr(locale, "Copied", "已复制"),
+                                    None,
+                                );
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(LucideIcon::Copy)
+                                .size(palette.icon(12.0))
+                                .text_color(ct.fg.opacity(0.8)),
+                        )
+                        .test_support(),
+                ),
+        )
+        .child(div().w_full().min_w_0().px_3().pb_2p5().child(
+            crate::ui::code_view::render_selectable_code_body_compact(
+                key, language, preview, palette,
+            ),
+        ))
+}
+
 fn truncate_preview_output(raw: &str, max_lines: usize, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
         return String::new();
     }
     let lines: Vec<&str> = trimmed.lines().collect();
@@ -316,7 +386,6 @@ pub(super) fn render_tool_group(
     entries: Vec<&WorkLogEntry>,
     collapsed: bool,
     awaiting_action: bool,
-    project_root: Option<&str>,
     palette: &T3Palette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -325,6 +394,11 @@ pub(super) fn render_tool_group(
         is_running = false;
         summary_label = tr(locale, "Work log", "执行记录").to_owned();
     }
+    let group_icon = if entries.iter().all(|entry| entry.kind == ToolKind::Bash) {
+        LucideIcon::Terminal
+    } else {
+        LucideIcon::Wrench
+    };
     let hdr_id: SharedString = if is_primary_group {
         format!("wl-hdr-{turn_id}").into()
     } else {
@@ -333,11 +407,8 @@ pub(super) fn render_tool_group(
     let turn_id_toggle = turn_id.to_owned();
     let group_id_toggle = group_id.map(str::to_owned);
     let st_toggle = app_state.clone();
-    let body_anim_id: SharedString = format!(
-        "anim-wl-body-{turn_id}-{}",
-        group_id.unwrap_or("primary")
-    )
-    .into();
+    let body_anim_id: SharedString =
+        format!("anim-wl-body-{turn_id}-{}", group_id.unwrap_or("primary")).into();
 
     v_flex()
         .w_full()
@@ -348,13 +419,16 @@ pub(super) fn render_tool_group(
                 .cursor_pointer()
                 .items_center()
                 .gap_1p5()
+                .px_2()
+                .py_1()
+                .rounded_md()
                 .text_size(palette.fonts.xs)
                 .text_color(if is_running {
                     palette.text_secondary
                 } else {
                     palette.text_muted
                 })
-                .hover(|s| s.text_color(palette.text_primary))
+                .hover(|s| s.bg(palette.bg_row_hover).text_color(palette.text_primary))
                 .on_click(move |_, _, cx| {
                     let tid = turn_id_toggle.clone();
                     let gid = group_id_toggle.clone();
@@ -369,20 +443,31 @@ pub(super) fn render_tool_group(
                 })
                 .when(is_running, |row| {
                     row.child(motion::animate_pulse(
-                        div().size(px(6.0)).rounded_full().bg(palette.accent),
+                        Icon::new(group_icon)
+                            .size(palette.icon(13.0))
+                            .text_color(palette.accent),
                         ElementId::Name(
-                            format!(
-                                "anim-wl-run-{turn_id}-{}",
-                                group_id.unwrap_or("primary")
-                            )
-                            .into(),
+                            format!("anim-wl-run-{turn_id}-{}", group_id.unwrap_or("primary"))
+                                .into(),
                         ),
                         0.3,
                         1100,
                     ))
                 })
-                .when(!is_running && has_error, |row| {
-                    row.child(div().size(px(6.0)).rounded_full().bg(palette.danger))
+                .when(!is_running, |row| {
+                    row.child(
+                        Icon::new(if has_error {
+                            LucideIcon::CircleAlert
+                        } else {
+                            group_icon
+                        })
+                        .size(palette.icon(13.0))
+                        .text_color(if has_error {
+                            palette.danger
+                        } else {
+                            palette.text_muted
+                        }),
+                    )
                 })
                 .child(div().truncate().child(summary_label))
                 .child(
@@ -399,17 +484,13 @@ pub(super) fn render_tool_group(
         .when(!collapsed, |col| {
             col.child(motion::animate_expand_reveal(
                 v_flex()
-                    .pl_3p5()
+                    .ml_2()
+                    .pl_2p5()
+                    .border_l_1()
+                    .border_color(palette.border_subtle)
                     .gap_1p5()
                     .children(entries.into_iter().map(|entry| {
-                        render_tool_step_row(
-                            app_state,
-                            turn_id,
-                            entry.clone(),
-                            project_root,
-                            palette,
-                            locale,
-                        )
+                        render_tool_step_row(app_state, turn_id, entry.clone(), palette, locale)
                     })),
                 ElementId::Name(body_anim_id),
             ))
@@ -420,7 +501,6 @@ fn render_tool_step_row(
     app_state: &Entity<AppState>,
     turn_id: &str,
     entry: WorkLogEntry,
-    project_root: Option<&str>,
     palette: &T3Palette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -456,13 +536,18 @@ fn render_tool_step_row(
                 .items_center()
                 .justify_between()
                 .gap_2()
+                .px_1p5()
+                .py_1()
+                .rounded_md()
                 .text_size(palette.fonts.xs)
                 .text_color(if is_failed {
                     palette.danger
                 } else {
                     palette.text_muted
                 })
-                .hover(|s| s.text_color(palette.text_primary))
+                .when(has_detail, |row| {
+                    row.hover(|s| s.bg(palette.bg_row_hover).text_color(palette.text_primary))
+                })
                 .when(has_detail, |el| {
                     el.on_click(move |_, _, cx| {
                         let t = tid.clone();
@@ -489,19 +574,27 @@ fn render_tool_step_row(
                                 1000,
                             ))
                         })
-                        .when(is_failed, |row| {
-                            row.child(div().size(px(5.0)).rounded_full().bg(palette.danger))
+                        .when(!is_running && entry.delegated_agent.is_none(), |row| {
+                            row.child(
+                                Icon::new(if is_failed {
+                                    LucideIcon::CircleAlert
+                                } else {
+                                    tool_icon(entry.kind)
+                                })
+                                .size(palette.icon(12.0))
+                                .text_color(if is_failed {
+                                    palette.danger
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
                         })
                         .when_some(entry.delegated_agent, |row, sub_agent| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .child(render_agent_runtime_icon(
-                                        sub_agent,
-                                        palette.icon(12.5),
-                                        palette,
-                                    )),
-                            )
+                            row.child(div().flex_shrink_0().child(render_agent_runtime_icon(
+                                sub_agent,
+                                palette.icon(12.5),
+                                palette,
+                            )))
                         })
                         .child(div().min_w_0().truncate().child(row_label))
                         .when_some(entry.diff_stats, |row, (add, del)| {
@@ -510,8 +603,16 @@ fn render_tool_step_row(
                                     .flex_shrink_0()
                                     .gap_1()
                                     .text_size(palette.fonts.micro)
-                                    .child(div().text_color(palette.diff_add_fg).child(format!("+{add}")))
-                                    .child(div().text_color(palette.diff_del_fg).child(format!("-{del}"))),
+                                    .child(
+                                        div()
+                                            .text_color(palette.diff_add_fg)
+                                            .child(format!("+{add}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(palette.diff_del_fg)
+                                            .child(format!("-{del}")),
+                                    ),
                             )
                         })
                         .when(has_detail, |row| {
@@ -538,164 +639,94 @@ fn render_tool_step_row(
                 .test_support(),
         )
         .when(entry.expanded && has_detail, |col| {
-            let st_cp = app_state.clone();
-            let copy_payload = if entry.kind == ToolKind::Bash && !entry.target.trim().is_empty() {
-                if entry.detail_output.trim().is_empty() {
-                    entry.target.clone()
-                } else {
-                    format!("$ {}\n{}", entry.target.trim(), entry.detail_output.trim())
-                }
-            } else if !entry.detail_output.trim().is_empty() {
-                entry.detail_output.clone()
-            } else if !entry.summary.trim().is_empty() {
-                entry.summary.clone()
+            let output = if entry.detail_output.trim().is_empty() {
+                &entry.summary
             } else {
-                entry.target.clone()
+                &entry.detail_output
             };
-            let preview_out = truncate_preview_output(&entry.detail_output, 14, 1_800);
-            let fallback_summary = entry.summary.trim().to_owned();
-            let shown_body = if !preview_out.is_empty() {
-                preview_out
-            } else {
-                fallback_summary
-            };
+            let preview = truncate_preview_output(output, 14, 1_800);
+            let has_target = !entry.target.trim().is_empty();
             let is_bash = entry.kind == ToolKind::Bash;
-            let cwd_prefix = short_cwd_prefix(project_root);
-            let cmd_or_target = entry.target.trim().to_owned();
-
+            let key = format!("{turn_id}-{}", entry.id);
+            let ct = palette.code_theme;
             col.child(
                 v_flex()
-                    .id(ElementId::Name(
-                        format!("wl-card-{turn_id}-{}", entry.id).into(),
-                    ))
+                    .id(ElementId::Name(format!("wl-card-{key}").into()))
                     .w_full()
+                    .min_w_0()
                     .rounded_lg()
-                    .bg(palette.bg_code)
+                    .bg(ct.bg)
                     .border_1()
                     .border_color(if is_failed {
                         palette.danger.opacity(0.45)
                     } else {
-                        palette.border_subtle
+                        ct.border
                     })
                     .overflow_hidden()
-                    // Top bar: `$ command` (Bash) or full target path/query (other tools) + Copy button
-                    .when(!cmd_or_target.is_empty(), |card| {
-                        card.child(
-                            h_flex()
-                                .w_full()
-                                .px_3()
-                                .py_2()
-                                .items_start()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_start()
-                                        .gap_1p5()
-                                        .font_family(palette.mono_font_family)
-                                        .text_size(palette.fonts.micro)
-                                        .when(is_bash, |r| {
-                                            r.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_color(palette.text_muted)
-                                                    .child(cwd_prefix),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(palette.text_primary)
-                                                .child(cmd_or_target),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .id(ElementId::Name(
-                                            format!("wl-copy-{turn_id}-{}", entry.id).into(),
-                                        ))
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .size(px(22.0))
-                                        .rounded_sm()
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(|s| s.bg(palette.bg_row_hover))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(t(locale, UiText::ActionCopy))
-                                                .build(window, cx)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_payload.clone(),
-                                            ));
-                                            st_cp.update(cx, |s, cx| {
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    tr(locale, "Copied output", "已复制输出"),
-                                                    None,
-                                                );
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::Copy)
-                                                .size(palette.icon(11.5))
-                                                .text_color(palette.text_muted),
-                                        ),
-                                ),
-                        )
+                    .when(has_target, |card| {
+                        card.child(render_tool_detail_section(
+                            app_state,
+                            &format!("wl-input-{key}"),
+                            if is_bash {
+                                tr(locale, "Command", "命令")
+                            } else {
+                                tr(locale, "Target", "目标")
+                            },
+                            format!("wl-copy-command-{key}"),
+                            if is_bash {
+                                tr(locale, "Copy command", "复制命令")
+                            } else {
+                                tr(locale, "Copy target", "复制目标")
+                            },
+                            &entry.target,
+                            if is_bash { "bash" } else { "" },
+                            &entry.target,
+                            true,
+                            locale,
+                            palette,
+                        ))
                     })
-                    // Output preview section (separated by a hairline when top command bar is present)
-                    .when(!shown_body.is_empty(), |card| {
-                        card.when(!entry.target.trim().is_empty(), |c| {
-                            c.child(div().h(px(1.0)).w_full().bg(palette.border_subtle))
+                    .when(!preview.is_empty(), |card| {
+                        card.when(has_target, |card| {
+                            card.child(div().h(px(1.0)).w_full().bg(ct.border))
                         })
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px_3()
-                                .py_2()
-                                .font_family(palette.mono_font_family)
-                                .text_size(palette.fonts.micro)
-                                .line_height(gpui_kit::relative(1.5))
-                                .text_color(if is_failed {
-                                    palette.danger
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .child(shown_body),
-                        )
+                        .child(render_tool_detail_section(
+                            app_state,
+                            &format!("wl-output-{key}"),
+                            if is_failed {
+                                tr(locale, "Error output", "错误输出")
+                            } else {
+                                tr(locale, "Output", "输出")
+                            },
+                            format!("wl-copy-{key}"),
+                            tr(locale, "Copy full output", "复制完整输出"),
+                            output,
+                            "",
+                            &preview,
+                            false,
+                            locale,
+                            palette,
+                        ))
                     })
                     .when(entry.diff_stats.is_some(), |card| {
                         card.child(
-                            h_flex()
-                                .px_2p5()
-                                .pb_2()
-                                .justify_end()
-                                .child(
-                                    action_button(
-                                        ElementId::Name(
-                                            format!("wl-open-diff-{}", entry.id).into(),
-                                        ),
-                                        tr(locale, "View in Diff", "查看变更"),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::Diff))
-                                    .on_click(move |_, _, cx| {
-                                        st_diff.update(cx, |s, cx| {
-                                            s.store.right_dock_open = true;
-                                            s.store.right_dock_tab = RightDockTab::Diff;
-                                            cx.notify();
-                                        });
-                                    }),
-                                ),
+                            h_flex().px_2p5().pb_2().justify_end().child(
+                                action_button(
+                                    ElementId::Name(format!("wl-open-diff-{}", entry.id).into()),
+                                    tr(locale, "View in Diff", "查看变更"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::Diff))
+                                .on_click(move |_, _, cx| {
+                                    st_diff.update(cx, |s, cx| {
+                                        s.store.right_dock_open = true;
+                                        s.store.right_dock_tab = RightDockTab::Diff;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
                         )
                     })
                     .test_support(),

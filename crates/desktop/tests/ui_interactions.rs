@@ -4062,6 +4062,17 @@ fn ui_tool_disclosure_interleaved_and_terminal_card(cx: &mut gpui_kit::TestAppCo
     // Click command step row -> compact terminal command + output card expands
     ui.click(cx, "wl-row-t-tool-1-e-cmd");
     ui.assert_visible(cx, "wl-card-t-tool-1-e-cmd");
+    ui.click(cx, "wl-copy-command-t-tool-1-e-cmd");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+        Some("cargo test --locked -p qioqio-desktop --test qa_audit_timeline"),
+    );
+    ui.click(cx, "wl-copy-t-tool-1-e-cmd");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+        Some("cargo test: 38 passed (3 suites, 490.09s)"),
+    );
+    ui.assert_visible(cx, "wl-card-t-tool-1-e-cmd");
 }
 
 #[gpui_kit::test]

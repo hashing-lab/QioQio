@@ -549,6 +549,35 @@ pub(super) fn render_session_handoff_card(
         .test_support()
 }
 
+fn render_thinking_indicator(palette: &T3Palette, pulse_id: Option<ElementId>) -> AnyElement {
+    let color = if pulse_id.is_some() {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    let frame = palette.icon(13.0);
+    let dot = palette.icon(2.1);
+    let gap = palette.icon(1.5);
+    let matrix = v_flex()
+        .w(frame)
+        .h(frame)
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(gap)
+        .children((0..3).map(|_| {
+            h_flex().gap(gap).children(
+                (0..3).map(|_| div().w(dot).h(dot).rounded_full().bg(color)),
+            )
+        }));
+
+    if let Some(id) = pulse_id {
+        motion::animate_pulse(matrix, id, 0.55, 1300).into_any_element()
+    } else {
+        matrix.into_any_element()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_thinking_disclosure(
     app_state: &Entity<AppState>,
@@ -636,22 +665,10 @@ fn render_thinking_disclosure(
                                 cx.notify();
                             });
                         })
-                        .child(if tb.is_active {
-                            motion::animate_pulse(
-                                Icon::new(LucideIcon::Brain)
-                                    .size(palette.icon(13.0))
-                                    .text_color(palette.accent),
-                                ElementId::Name(anim_id),
-                                0.4,
-                                1300,
-                            )
-                            .into_any_element()
-                        } else {
-                            Icon::new(LucideIcon::Brain)
-                                .size(palette.icon(12.5))
-                                .text_color(palette.text_muted)
-                                .into_any_element()
-                        })
+                        .child(render_thinking_indicator(
+                            palette,
+                            tb.is_active.then_some(ElementId::Name(anim_id)),
+                        ))
                         .child(div().child(think_label))
                         .when(!tb.is_active, |row| {
                             row.child(
@@ -752,7 +769,7 @@ pub(super) fn render_assistant_turn(
     work_log_collapsed: bool,
     markdown: &str,
     segments: Vec<TurnSegment>,
-    project_root: Option<&str>,
+    _project_root: Option<&str>,
     is_streaming: bool,
     awaiting_action: bool,
     duration_ms: u64,
@@ -869,13 +886,9 @@ pub(super) fn render_assistant_turn(
                     .id(ElementId::Name(format!("stream-status-{id}").into()))
                     .items_center()
                     .gap_1p5()
-                    .child(motion::animate_pulse(
-                        Icon::new(LucideIcon::Brain)
-                            .size(palette.icon(13.0))
-                            .text_color(palette.accent),
-                        ElementId::Name(format!("anim-wait-{id}").into()),
-                        0.4,
-                        1300,
+                    .child(render_thinking_indicator(
+                        palette,
+                        Some(ElementId::Name(format!("anim-wait-{id}").into())),
                     ))
                     .child(
                         div()
@@ -936,7 +949,6 @@ pub(super) fn render_assistant_turn(
                                 group_entries,
                                 collapsed,
                                 is_streaming && awaiting_action,
-                                project_root,
                                 palette,
                                 locale,
                             )
@@ -979,7 +991,6 @@ pub(super) fn render_assistant_turn(
                     entries,
                     work_log_collapsed,
                     is_streaming && awaiting_action,
-                    project_root,
                     palette,
                     locale,
                 ))
