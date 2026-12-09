@@ -171,7 +171,8 @@ pub(super) fn with_shell_actions(
         .on_action(cx.listener(|this, _: &NewThread, _, cx| {
             this.app_state.update(cx, |s, cx| {
                 s.store.primary_mode = PrimaryMode::Workspace;
-                s.store.create_thread(None, None);
+                let project = s.store.sidebar_project_filter.clone();
+                s.store.create_thread(project, None);
                 cx.notify();
             });
         }))

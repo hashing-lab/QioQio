@@ -656,6 +656,51 @@ fn ui_sidebar_view_switcher_and_new_thread_flow(cx: &mut TestAppContext) {
     assert_ne!(next_tid, prev_tid, "New Thread button must switch to a fresh draft thread");
 }
 
+#[gpui_kit::test]
+fn ui_shortcut_new_thread_follows_current_sidebar_project(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(
+        cx,
+        gpui_kit::size(gpui_kit::px(1024.0), gpui_kit::px(680.0)),
+    );
+    ui.store_update(cx, |s| {
+        s.apply_preset(PresetId::IdleWorkspace);
+        s.select_thread("th-desktop-ui");
+        s.clear_toasts();
+    });
+
+    // Filter to a project without opening one of its existing threads.
+    ui.click(cx, "sb-search-toggle");
+    ui.input(cx, "acme");
+    ui.click(cx, "cp-proj-proj-acme");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.sidebar_project_filter.clone()).as_deref(),
+        Some("proj-acme")
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
+        Some("th-desktop-ui")
+    );
+
+    ui.focus_composer(cx);
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "ctrl-n"
+    };
+    ui.press(cx, shortcut);
+    let (id, project) = ui.store_read(cx, |s| {
+        let thread = s.active_thread().expect("newly selected draft");
+        (thread.id.clone(), thread.project_id.clone())
+    });
+    assert_ne!(id, "th-desktop-ui");
+    assert_eq!(
+        project, "proj-acme",
+        "new draft must use the filtered project"
+    );
+    ui.assert_visible(cx, ElementId::Name(format!("wb-card-recent-{id}").into()));
+}
+
 /// Verifies redesigned 1-step Add Provider form (single primary CTA, protocol toggles, cancel)
 /// and Detected Local Credentials one-click import strip.
 #[gpui_kit::test]
