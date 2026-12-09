@@ -3423,9 +3423,9 @@ fn ui_terminal_drawer_connects_real_pty_and_runs_shell_command(cx: &mut TestAppC
         "PTY cwd must resolve to a real directory on disk, got `{cwd}`"
     );
 
-    // Send a real shell command through the live PTY and verify output arrives in the grid.
+    // The full marker is not in the input, so terminal echo cannot pass the assertion.
     ui.app_state.update(cx, |s, cx| {
-        s.run_terminal_command_live("echo QIOQIO_REAL_PTY_UI_OK".into(), cx);
+        s.run_terminal_command_live("printf '%s_%s\\n' QIOQIO_REAL PTY_UI_OK".into(), cx);
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut saw_output = false;
