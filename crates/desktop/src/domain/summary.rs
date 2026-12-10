@@ -213,6 +213,8 @@ pub struct SummaryMilestoneItem {
 pub struct ThreadSummarySnapshot {
     pub header_label: String,
     pub is_working: bool,
+    /// 当前会话生效的 Harness 场景 ID（如 `"minimal"`, `"software-dev"`, `"code-audit"`, `"cyber"`）。
+    pub scenario_id: String,
     /// 当前会话绑定的 Git 分支（或 Worktree 分支），非 Git 目录时为 `None`。
     pub branch_name: Option<String>,
     /// 当前会话是否运行在独立隔离的 Git Worktree 中。
@@ -259,6 +261,7 @@ pub fn derive_thread_summary(
     thread: &Thread,
     project_name: Option<&str>,
     default_branch: Option<&str>,
+    project_default_scenario: Option<&str>,
     diffs: &[DiffFile],
     timeline: &[TimelineItem],
     queued: &[QueuedMessage],
@@ -273,6 +276,8 @@ pub fn derive_thread_summary(
         .unwrap_or(thread.title.as_str())
         .to_owned();
     let is_working = thread.status.is_active_work();
+    let scenario_id =
+        crate::domain::resolve_thread_scenario_id(thread, timeline, project_default_scenario);
 
     let clean_default_branch = default_branch
         .map(str::trim)
@@ -523,6 +528,7 @@ pub fn derive_thread_summary(
     ThreadSummarySnapshot {
         header_label,
         is_working,
+        scenario_id,
         branch_name,
         is_worktree,
         worktree_path,
@@ -676,6 +682,7 @@ mod tests {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            scenario_id: None,
         }
     }
 
@@ -777,6 +784,7 @@ mod tests {
             &thread,
             Some("qioqio-harness"),
             Some("main"),
+            None,
             &[],
             &timeline,
             &[],
@@ -786,6 +794,7 @@ mod tests {
             Locale::ZhCn,
         );
         assert_eq!(snap.header_label, "qioqio-harness");
+        assert_eq!(snap.scenario_id, "minimal");
         assert_eq!(snap.branch_name.as_deref(), Some("main"));
         assert!(!snap.is_worktree);
         assert!(snap.worktree_path.is_none());
@@ -809,6 +818,7 @@ mod tests {
             &wt_thread,
             Some("qioqio-harness"),
             Some("main"),
+            Some("software-dev"),
             &[],
             &timeline,
             &[],
@@ -817,6 +827,7 @@ mod tests {
             &schedules,
             Locale::EnUs,
         );
+        assert_eq!(wt_snap.scenario_id, "software-dev");
         assert_eq!(wt_snap.branch_name.as_deref(), Some("feat/summary-wt"));
         assert!(wt_snap.is_worktree);
         assert_eq!(

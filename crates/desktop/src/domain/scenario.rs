@@ -1,0 +1,267 @@
+//! Harness scenario metadata, normalization, timeline extraction, and localized display labels.
+
+use crate::domain::{Thread, TimelineItem, ToolStatus};
+use crate::i18n::{Locale, tr};
+
+/// Default CLI scenario when no `--profile`, `.qioqio/profile.toml`, or `switch_scenario` is active.
+pub const DEFAULT_DESKTOP_SCENARIO_ID: &str = "minimal";
+
+/// Built-in canonical Harness scenarios in display order.
+pub const CANONICAL_DESKTOP_SCENARIOS: [&str; 5] = [
+    "minimal",
+    "software-dev",
+    "code-audit",
+    "cyber",
+    "general-collab-proposal",
+];
+
+/// Normalizes a raw scenario identifier (trims whitespace, lowercases, maps legacy aliases).
+/// Unknown custom slugs are preserved in normalized lowercase so custom profiles still display truthfully.
+#[must_use]
+pub fn normalize_desktop_scenario_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" => DEFAULT_DESKTOP_SCENARIO_ID.to_owned(),
+        "pentest-ctf" | "ctf" | "pentest" => "cyber".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Concise single-concept display label for the Summary Card & scenario switcher menu.
+#[must_use]
+pub fn scenario_display_label(id: &str, locale: Locale) -> String {
+    let normalized = normalize_desktop_scenario_id(id);
+    match normalized.as_str() {
+        "minimal" => tr(locale, "Minimal", "精简").to_owned(),
+        "software-dev" => tr(locale, "Software Dev", "研发").to_owned(),
+        "code-audit" => tr(locale, "Code Audit", "代码审计").to_owned(),
+        "cyber" => tr(locale, "Cyber", "安全研究").to_owned(),
+        "general-collab-proposal" => tr(locale, "Collab", "协同设计").to_owned(),
+        _ => normalized,
+    }
+}
+
+/// Compact badge label for the collapsed Summary Pill.
+#[must_use]
+pub fn scenario_short_badge(id: &str, locale: Locale) -> String {
+    let normalized = normalize_desktop_scenario_id(id);
+    match normalized.as_str() {
+        "minimal" => tr(locale, "minimal", "精简").to_owned(),
+        "software-dev" => tr(locale, "dev", "研发").to_owned(),
+        "code-audit" => tr(locale, "audit", "审计").to_owned(),
+        "cyber" => tr(locale, "cyber", "安全").to_owned(),
+        "general-collab-proposal" => tr(locale, "collab", "协作").to_owned(),
+        _ => normalized,
+    }
+}
+
+/// Concise localized description shown in tooltips for built-in scenarios.
+#[must_use]
+pub fn scenario_description(id: &str, locale: Locale) -> &'static str {
+    match normalize_desktop_scenario_id(id).as_str() {
+        "minimal" => tr(
+            locale,
+            "Minimal triage mode · auto-switches when specialized work begins",
+            "精简分流模式 · 识别专业任务时自动热切换",
+        ),
+        "software-dev" => tr(
+            locale,
+            "Software development · full edit, test & verification workflow",
+            "软件研发场景 · 启用完整编辑、测试与验证链路",
+        ),
+        "code-audit" => tr(
+            locale,
+            "Code security audit · deep static inspection & findings review",
+            "代码审计场景 · 深度静态分析与漏洞排查",
+        ),
+        "cyber" => tr(
+            locale,
+            "Authorized security research & CTF · isolated execution policy",
+            "授权安全研究场景 · 隔离执行与边界策略",
+        ),
+        "general-collab-proposal" => tr(
+            locale,
+            "Collaborative proposal & architecture design",
+            "协同设计场景 · 方案评审与架构推演",
+        ),
+        _ => tr(locale, "Custom Harness scenario profile", "自定义 Harness 场景配置"),
+    }
+}
+
+/// Parses a `switch_scenario` tool output payload (`{"to": "..."}` or `{"scenario": "..."}`).
+#[must_use]
+pub fn extract_switch_scenario_from_output(output: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
+    let raw = val
+        .get("to")
+        .or_else(|| val.get("scenario"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(normalize_desktop_scenario_id(raw))
+}
+
+/// Extracts the most recent successful `switch_scenario` result from a thread's timeline.
+#[must_use]
+pub fn extract_timeline_scenario_id(timeline: &[TimelineItem]) -> Option<String> {
+    for item in timeline.iter().rev() {
+        let TimelineItem::AssistantTurn { work_log, .. } = item else {
+            continue;
+        };
+        for entry in work_log.iter().rev() {
+            if entry.title == "switch_scenario"
+                && entry.status == ToolStatus::Success
+                && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)
+            {
+                return Some(sc);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the active scenario for a thread with deterministic precedence:
+/// 1. Explicit/runtime persisted `thread.scenario_id`
+/// 2. Latest successful `switch_scenario` tool entry in `timeline`
+/// 3. Project `<root>/.qioqio/profile.toml` default scenario
+/// 4. CLI default (`"minimal"`)
+#[must_use]
+pub fn resolve_thread_scenario_id(
+    thread: &Thread,
+    timeline: &[TimelineItem],
+    project_default: Option<&str>,
+) -> String {
+    if let Some(sc) = thread
+        .scenario_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return normalize_desktop_scenario_id(sc);
+    }
+    if let Some(sc) = extract_timeline_scenario_id(timeline) {
+        return sc;
+    }
+    if let Some(sc) = project_default.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_desktop_scenario_id(sc);
+    }
+    DEFAULT_DESKTOP_SCENARIO_ID.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{
+        ReasoningEffort, SessionStatus, ToolKind, WorkLogEntry, WorkMode, WorkspaceStrategy,
+    };
+
+    fn test_thread(scenario_id: Option<&str>) -> Thread {
+        Thread {
+            id: "thr-sc".into(),
+            project_id: "proj-1".into(),
+            title: "Test".into(),
+            pinned: false,
+            status: SessionStatus::Idle,
+            work_mode: WorkMode::Act,
+            workspace_strategy: WorkspaceStrategy::Local,
+            model_id: "claude-sonnet-4-5".into(),
+            agent_backend: crate::infra::service::AgentBackend::Native,
+            reasoning_effort: ReasoningEffort::Medium,
+            context_used_tokens: 0,
+            context_limit_tokens: 200_000,
+            last_input_tokens: None,
+            last_turn_input_tokens: None,
+            active_context_tokens_est: None,
+            pending_compaction_request_id: None,
+            diff_added: 0,
+            diff_removed: 0,
+            updated_at: "now".into(),
+            created_at_ms: 0,
+            last_activity_ms: 0,
+            pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
+            unread: false,
+            module_overrides: Default::default(),
+            scenario_id: scenario_id.map(str::to_owned),
+        }
+    }
+
+    fn switch_turn(to_json: &str, status: ToolStatus) -> TimelineItem {
+        TimelineItem::AssistantTurn {
+            id: "turn-1".into(),
+            model_id: "claude-sonnet-4-5".into(),
+            agent_backend: Some(crate::infra::service::AgentBackend::Native),
+            is_streaming: false,
+            thinking: None,
+            work_log: vec![WorkLogEntry {
+                id: "call-1".into(),
+                kind: ToolKind::Bash,
+                title: "switch_scenario".into(),
+                target: String::new(),
+                status,
+                duration_ms: 12,
+                summary: String::new(),
+                detail_output: to_json.into(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            }],
+            work_log_collapsed: true,
+            markdown: String::new(),
+            segments: Vec::new(),
+            duration_ms: 100,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        }
+    }
+
+    #[test]
+    fn normalizes_aliases_and_preserves_custom_slugs() {
+        assert_eq!(normalize_desktop_scenario_id(""), "minimal");
+        assert_eq!(normalize_desktop_scenario_id("pentest-ctf"), "cyber");
+        assert_eq!(normalize_desktop_scenario_id("CTF"), "cyber");
+        assert_eq!(normalize_desktop_scenario_id(" Software-Dev "), "software-dev");
+        assert_eq!(normalize_desktop_scenario_id("my-custom-flow"), "my-custom-flow");
+    }
+
+    #[test]
+    fn resolves_scenario_with_strict_precedence() {
+        let timeline = vec![switch_turn(r#"{"switched":true,"from":"minimal","to":"code-audit"}"#, ToolStatus::Success)];
+        let failed_timeline = vec![switch_turn(r#"{"to":"cyber"}"#, ToolStatus::Failed)];
+
+        // 1. Explicit thread.scenario_id wins over timeline and project default
+        let explicit = test_thread(Some("pentest-ctf"));
+        assert_eq!(
+            resolve_thread_scenario_id(&explicit, &timeline, Some("software-dev")),
+            "cyber"
+        );
+
+        // 2. Timeline switch_scenario wins over project default when thread.scenario_id is None
+        let implicit = test_thread(None);
+        assert_eq!(
+            resolve_thread_scenario_id(&implicit, &timeline, Some("software-dev")),
+            "code-audit"
+        );
+
+        // 3. Failed switch_scenario is ignored; falls back to project default
+        assert_eq!(
+            resolve_thread_scenario_id(&implicit, &failed_timeline, Some("software-dev")),
+            "software-dev"
+        );
+
+        // 4. Empty everywhere falls back to "minimal"
+        assert_eq!(resolve_thread_scenario_id(&implicit, &[], None), "minimal");
+    }
+
+    #[test]
+    fn localized_labels_and_badges_cover_all_canonical_scenarios() {
+        assert_eq!(scenario_display_label("minimal", Locale::ZhCn), "精简");
+        assert_eq!(scenario_display_label("software-dev", Locale::ZhCn), "研发");
+        assert_eq!(scenario_display_label("code-audit", Locale::EnUs), "Code Audit");
+        assert_eq!(scenario_short_badge("cyber", Locale::EnUs), "cyber");
+        assert_eq!(scenario_short_badge("general-collab-proposal", Locale::ZhCn), "协作");
+    }
+}

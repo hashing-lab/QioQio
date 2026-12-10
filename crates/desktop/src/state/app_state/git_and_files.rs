@@ -677,6 +677,12 @@ impl AppState {
                         }
                     }
                     let adaptive_plugins = self.store.config.adaptive_plugin_routing;
+                    let scenario_id = self
+                        .store
+                        .threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .and_then(|t| t.scenario_id.clone());
                     let profile_overlays: Vec<PathBuf> = self
                         .store
                         .materialize_thread_module_overlay(&thread_id)
@@ -695,6 +701,7 @@ impl AppState {
                             model_id,
                             effort,
                             executor,
+                            scenario_id,
                             session_dir: Some(session_dir),
                             profile_overlays,
                             mock_script: None,
@@ -1021,8 +1028,13 @@ impl AppState {
                 archived: false,
                 archived_at_ms: 0,
                 module_overrides: Default::default(),
+                scenario_id: self
+                    .store
+                    .active_thread()
+                    .and_then(|t| t.scenario_id.clone()),
             };
             let turn_model_id = thread.model_id.clone();
+            let race_scenario_id = thread.scenario_id.clone();
             let _ = self.store.db.upsert_thread(&thread);
             self.store.threads.insert(0, thread);
             self.store.thread_backends.insert(tid.clone(), backend);
@@ -1095,6 +1107,7 @@ impl AppState {
                     model_id: race_model_id,
                     effort: race_effort,
                     executor: backend.executor_flag().map(str::to_owned),
+                    scenario_id: race_scenario_id,
                     session_dir: Some(session_dir),
                     profile_overlays,
                     mock_script: None,

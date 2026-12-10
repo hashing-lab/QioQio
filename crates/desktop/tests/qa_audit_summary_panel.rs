@@ -467,3 +467,66 @@ fn ui_schedule_modal_slash_commands_and_busy_queue_safety(cx: &mut TestAppContex
         "due schedule firing during an active turn must enqueue into queued_messages safely"
     );
 }
+
+/// Verifies that the Summary Panel renders the active Harness scenario (`summary-scenario-row`),
+/// supports interactive switching + SQLite persistence, displays a compact pill badge only for
+/// specialized (non-`minimal`) scenarios, and reflects live `LiveTurnEvent::ScenarioUpdated`.
+#[gpui_kit::test]
+fn ui_summary_panel_displays_switches_and_persists_live_scenario(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.assert_absent(cx, "summary-scenario-row");
+
+    ui.seed_completed_turn(
+        cx,
+        "Audit the OAuth callback flow",
+        "Starting inspection of OAuth routes.",
+    );
+    ui.render(cx);
+
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.assert_visible(cx, "summary-scenario-row");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_summary().map(|snap| snap.scenario_id)),
+        Some("minimal".to_owned())
+    );
+
+    // Minimal scenario stays quiet in the collapsed pill
+    ui.click(cx, "summary-fold-pill");
+    ui.assert_visible(cx, "thread-summary-pill");
+    ui.assert_absent(cx, "summary-pill-scenario");
+    ui.click(cx, "thread-summary-pill");
+    ui.assert_visible(cx, "summary-scenario-row");
+
+    // Click scenario row -> switch to Code Audit -> persists to thread & shows pill chip
+    ui.click(cx, "summary-scenario-row");
+    ui.assert_visible(cx, "ctx-item-sum-scenario-code-audit");
+    ui.click(cx, "ctx-item-sum-scenario-code-audit");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_summary().map(|snap| snap.scenario_id)),
+        Some("code-audit".to_owned())
+    );
+    let persisted_sc = ui.store_read(cx, |s| {
+        s.active_thread().and_then(|t| t.scenario_id.clone())
+    });
+    assert_eq!(persisted_sc.as_deref(), Some("code-audit"));
+
+    ui.click(cx, "summary-fold-pill");
+    ui.assert_visible(cx, "summary-pill-scenario");
+    ui.click(cx, "thread-summary-pill");
+
+    // Live runtime hot-switch updates active thread scenario immediately
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    ui.store_update(cx, |s| {
+        s.apply_live_turn_event(LiveTurnEvent::ScenarioUpdated {
+            thread_id: tid,
+            turn_id: "turn-sc-1".into(),
+            scenario_id: "cyber".into(),
+        });
+    });
+    ui.render(cx);
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_summary().map(|snap| snap.scenario_id)),
+        Some("cyber".to_owned())
+    );
+    ui.assert_visible(cx, "summary-scenario-row");
+}

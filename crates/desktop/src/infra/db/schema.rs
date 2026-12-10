@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -33,6 +33,7 @@ impl DesktopDb {
             let mut has_active_est_col = false;
             let mut has_pending_compact_req_col = false;
             let mut has_thread_modules_col = false;
+            let mut has_thread_scenario_col = false;
             let mut has_project_modules_col = false;
             let mut has_project_remote_host_col = false;
             {
@@ -64,6 +65,7 @@ impl DesktopDb {
                         "active_context_tokens_est" => has_active_est_col = true,
                         "pending_compaction_request_id" => has_pending_compact_req_col = true,
                         "module_overrides_json" => has_thread_modules_col = true,
+                        "scenario_id" => has_thread_scenario_col = true,
                         _ => {}
                     }
                 }
@@ -144,6 +146,10 @@ impl DesktopDb {
                     "ALTER TABLE threads ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
                 )
                 .context("failed adding module_overrides_json column to threads")?;
+            }
+            if !has_thread_scenario_col {
+                conn.execute_batch("ALTER TABLE threads ADD COLUMN scenario_id TEXT;")
+                    .context("failed adding scenario_id column to threads")?;
             }
             // Legacy v1..v5 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
             // and hardcoded `context_limit_tokens = 200_000`.
@@ -259,7 +265,7 @@ impl DesktopDb {
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated schema to v12 (projects.remote_host_id for native Remote-SSH projects)",
+                "Migrated schema to v13 (threads.scenario_id for active Harness scenario)",
             );
         }
         Ok(())

@@ -678,3 +678,34 @@ fn v12_remote_ssh_project_host_id_roundtrips_cleanly() {
     assert_eq!(found.remote_host_id.as_deref(), Some("dev@gpu-box:2222"));
     assert_eq!(found.root_path, "/workspace/llm-core");
 }
+
+#[test]
+fn v13_thread_scenario_id_roundtrips_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("v13_scenario.db");
+    let db = DesktopDb::open_file(&db_path).expect("open v13 db");
+
+    let mut snap = crate::domain::build_preset_snapshot(crate::domain::PresetId::IdleWorkspace);
+    snap.threads[0].scenario_id = Some("code-audit".into());
+    db.seed_snapshot(&snap).expect("seed");
+    drop(db);
+
+    let reopened = DesktopDb::open_file(&db_path).expect("reopen v13 db");
+    let loaded = reopened
+        .load_workspace()
+        .expect("load")
+        .expect("non-empty");
+    assert_eq!(loaded.threads[0].scenario_id.as_deref(), Some("code-audit"));
+
+    let mut updated = loaded.threads[0].clone();
+    updated.scenario_id = Some("cyber".into());
+    reopened.upsert_thread(&updated).expect("upsert thread");
+    drop(reopened);
+
+    let reopened2 = DesktopDb::open_file(&db_path).expect("reopen2");
+    let loaded2 = reopened2
+        .load_workspace()
+        .expect("load2")
+        .expect("non-empty");
+    assert_eq!(loaded2.threads[0].scenario_id.as_deref(), Some("cyber"));
+}

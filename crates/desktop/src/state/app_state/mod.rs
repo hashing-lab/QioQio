@@ -884,6 +884,8 @@ pub struct DesktopStore {
     pub modules_popup_target: Option<ModulesPopupTarget>,
     pub modules_popup_only_overridden: bool,
     pub modules_last_profile_sync: Option<Result<PathBuf, String>>,
+    /// Cached project-level default scenario ids hydrated from `<project_root>/.qioqio/profile.toml`.
+    pub project_default_scenarios: HashMap<ProjectId, String>,
     pub trace_inspector: Option<TraceInspectorState>,
     pub settings_code_preview_lang: &'static str,
     pub git_modal_open: bool,

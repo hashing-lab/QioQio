@@ -189,6 +189,9 @@ impl DesktopStore {
         let project = self.active_project();
         let project_name = project.map(|p| p.name.as_str());
         let default_branch = project.map(|p| p.default_branch.as_str());
+        let project_default_scenario = project
+            .and_then(|p| self.project_default_scenarios.get(&p.id))
+            .map(String::as_str);
         let diffs = self.active_diffs();
         let queued = self
             .queued_messages
@@ -209,6 +212,7 @@ impl DesktopStore {
             thread,
             project_name,
             default_branch,
+            project_default_scenario,
             diffs,
             timeline,
             queued,
@@ -217,6 +221,27 @@ impl DesktopStore {
             &self.scheduled_tasks,
             self.active_locale(),
         ))
+    }
+
+    /// 设置指定对话的生效 Harness 场景并静默持久化到 SQLite。
+    pub fn set_thread_scenario(&mut self, thread_id: &str, scenario_id: &str) {
+        let normalized = normalize_desktop_scenario_id(scenario_id);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if t.scenario_id.as_deref() == Some(normalized.as_str()) {
+                return;
+            }
+            t.scenario_id = Some(normalized);
+            let clone = t.clone();
+            let _ = self.db.upsert_thread(&clone);
+        }
+    }
+
+    /// 设置当前活动对话的生效 Harness 场景并静默持久化到 SQLite。
+    pub fn set_active_thread_scenario(&mut self, scenario_id: &str) {
+        let Some(tid) = self.active_thread_id.clone() else {
+            return;
+        };
+        self.set_thread_scenario(&tid, scenario_id);
     }
 
     /// 切换摘要面板三态并推进动画代次（静默持久化到 `desktop.toml`，不弹冗余 Toast）。

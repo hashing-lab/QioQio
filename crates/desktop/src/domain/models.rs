@@ -562,6 +562,10 @@ pub struct Thread {
     /// Session-level hot-pluggable Harness module overrides (`module_id -> enabled`).
     #[serde(default)]
     pub module_overrides: BTreeMap<String, bool>,
+    /// Active Harness scenario profile id (e.g. `"minimal"`, `"software-dev"`, `"code-audit"`, `"cyber"`).
+    /// `None` defers to timeline `switch_scenario` history, project `.qioqio/profile.toml`, or `"minimal"`.
+    #[serde(default)]
+    pub scenario_id: Option<String>,
 }
 
 impl Thread {

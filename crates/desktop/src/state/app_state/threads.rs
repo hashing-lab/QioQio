@@ -536,6 +536,7 @@ impl DesktopStore {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            scenario_id: None,
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {

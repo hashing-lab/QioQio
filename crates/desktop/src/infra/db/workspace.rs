@@ -50,8 +50,8 @@ impl DesktopDb {
                     updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                     pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                    module_overrides_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                    module_overrides_json, scenario_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -80,6 +80,7 @@ impl DesktopDb {
                     i32::from(thread.archived),
                     thread.archived_at_ms,
                     serde_json::to_string(&thread.module_overrides)?,
+                    thread.scenario_id,
                 ],
             )?;
         }
@@ -162,7 +163,7 @@ impl DesktopDb {
                     updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms,
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                     pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                    module_overrides_json
+                    module_overrides_json, scenario_id
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
@@ -178,6 +179,7 @@ impl DesktopDb {
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(26)?,
                 ),
                 (
                     row.get::<_, i64>(9)? as u64,
@@ -213,6 +215,7 @@ impl DesktopDb {
                     strategy_json,
                     model_id,
                     effort_json,
+                    scenario_id_raw,
                 ),
                 (
                     context_used_tokens,
@@ -238,6 +241,11 @@ impl DesktopDb {
                 serde_json::from_str::<AgentBackend>(&agent_backend_json).unwrap_or_default();
             let parsed_mods = serde_json::from_str::<BTreeMap<String, bool>>(&module_overrides_json)
                 .unwrap_or_default();
+            let scenario_id = scenario_id_raw
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::domain::normalize_desktop_scenario_id);
             let created_at_ms = if created_at_ms_raw > 0 {
                 created_at_ms_raw
             } else {
@@ -270,6 +278,7 @@ impl DesktopDb {
                 archived_at_ms,
                 unread,
                 module_overrides: crate::domain::sanitize_module_overrides(&parsed_mods),
+                scenario_id,
             });
         }
 
@@ -361,8 +370,8 @@ impl DesktopDb {
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                 pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                module_overrides_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                module_overrides_json, scenario_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -387,7 +396,8 @@ impl DesktopDb {
                 created_at_ms = CASE WHEN threads.created_at_ms > 0 THEN threads.created_at_ms ELSE excluded.created_at_ms END,
                 archived = excluded.archived,
                 archived_at_ms = excluded.archived_at_ms,
-                module_overrides_json = excluded.module_overrides_json",
+                module_overrides_json = excluded.module_overrides_json,
+                scenario_id = excluded.scenario_id",
             params![
                 thread.id,
                 thread.project_id,
@@ -415,6 +425,7 @@ impl DesktopDb {
                 i32::from(thread.archived),
                 thread.archived_at_ms,
                 serde_json::to_string(&thread.module_overrides)?,
+                thread.scenario_id,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
@@ -466,8 +477,8 @@ impl DesktopDb {
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                 pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                module_overrides_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                module_overrides_json, scenario_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -492,7 +503,8 @@ impl DesktopDb {
                 created_at_ms = CASE WHEN threads.created_at_ms > 0 THEN threads.created_at_ms ELSE excluded.created_at_ms END,
                 archived = excluded.archived,
                 archived_at_ms = excluded.archived_at_ms,
-                module_overrides_json = excluded.module_overrides_json",
+                module_overrides_json = excluded.module_overrides_json,
+                scenario_id = excluded.scenario_id",
             params![
                 thread.id,
                 thread.project_id,
@@ -520,6 +532,7 @@ impl DesktopDb {
                 i32::from(thread.archived),
                 thread.archived_at_ms,
                 serde_json::to_string(&thread.module_overrides)?,
+                thread.scenario_id,
             ],
         )?;
         tx.execute(

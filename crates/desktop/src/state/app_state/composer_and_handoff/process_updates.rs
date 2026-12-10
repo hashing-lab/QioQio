@@ -91,6 +91,12 @@ impl DesktopStore {
                 turn_id,
                 entry,
             } => {
+                if entry.title == "switch_scenario"
+                    && entry.status == ToolStatus::Success
+                    && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)
+                {
+                    self.set_thread_scenario(&thread_id, &sc);
+                }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = if entry.status == ToolStatus::Running {
                         SessionStatus::RunningTools
@@ -293,6 +299,13 @@ impl DesktopStore {
                 self.apply_runtime_plan_update(&thread_id, tasks, milestones);
             }
             LiveTurnEvent::ScheduleUpdated { .. } => {}
+            LiveTurnEvent::ScenarioUpdated {
+                thread_id,
+                scenario_id,
+                ..
+            } => {
+                self.set_thread_scenario(&thread_id, &scenario_id);
+            }
         }
     }
 }

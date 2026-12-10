@@ -401,3 +401,24 @@ fn stream_json_subagent_call_and_result_extract_role_task_and_summary() {
     assert_eq!(team.kind, ToolKind::SubAgent);
     assert_eq!(team.target, "Audit API endpoints");
 }
+
+#[test]
+fn parses_stream_json_scenario_update_and_final_result_scenario() {
+    let sc_line = r#"{"type":"scenario_update","scenario":"software-dev"}"#;
+    let Some(LiveTurnEvent::ScenarioUpdated { scenario_id, .. }) =
+        parse_stream_json_line(sc_line, "th-1", "turn-1")
+    else {
+        panic!("expected ScenarioUpdated for scenario_update event");
+    };
+    assert_eq!(scenario_id, "software-dev");
+
+    let final_line = r#"{"type":"final_result","scenario":"code-audit","result":{"final_output":"ok"}}"#;
+    assert_eq!(
+        extract_final_result_scenario(final_line).as_deref(),
+        Some("code-audit")
+    );
+    assert!(matches!(
+        parse_stream_json_line(final_line, "th-1", "turn-1"),
+        Some(LiveTurnEvent::TurnComplete { .. })
+    ));
+}

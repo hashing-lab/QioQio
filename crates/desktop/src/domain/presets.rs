@@ -467,6 +467,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            scenario_id: None,
         },
         Thread {
             id: "th-merge-queue".into(),
@@ -498,6 +499,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            scenario_id: None,
         },
         Thread {
             id: "th-daemon-ws".into(),
@@ -526,6 +528,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: true,
             module_overrides: Default::default(),
+            scenario_id: None,
         },
         Thread {
             id: "th-hitl-guard".into(),
@@ -557,6 +560,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: true,
             module_overrides: Default::default(),
+            scenario_id: None,
         },
         Thread {
             id: "th-ctrl-diff".into(),
@@ -588,6 +592,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            scenario_id: None,
         },
         Thread {
             id: "th-ctrl-term".into(),
@@ -616,6 +621,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            scenario_id: None,
         },
         Thread {
             id: "th-acme-stripe".into(),
@@ -647,6 +653,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            scenario_id: None,
         },
     ]
 }

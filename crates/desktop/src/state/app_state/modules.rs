@@ -131,15 +131,22 @@ impl DesktopStore {
         resolve_all_modules(scope, &self.config.module_overrides, proj_ov, sess_ov)
     }
 
-    /// Hydrates empty SQLite project overrides from `<project_root>/.qioqio/profile.toml` on load.
+    /// Hydrates empty SQLite project overrides and cached default scenarios from
+    /// `<project_root>/.qioqio/profile.toml` on load.
     pub fn hydrate_projects_from_profile_toml(&mut self) {
         let mut dirty_ids: Vec<ProjectId> = Vec::new();
         for proj in &mut self.projects {
-            if !proj.module_overrides.is_empty() {
-                continue;
-            }
             let root = expand_project_root_path(&proj.root_path);
             if !root.is_dir() {
+                continue;
+            }
+            if let Some(default_sc) = crate::domain::read_project_profile_default_scenario(&root) {
+                self.project_default_scenarios
+                    .insert(proj.id.clone(), default_sc);
+            } else {
+                self.project_default_scenarios.remove(&proj.id);
+            }
+            if !proj.module_overrides.is_empty() {
                 continue;
             }
             let loaded = read_project_profile_module_overrides(&root);

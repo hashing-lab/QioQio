@@ -397,6 +397,11 @@ pub enum LiveTurnEvent {
         turn_id: String,
         action: String,
     },
+    ScenarioUpdated {
+        thread_id: String,
+        turn_id: String,
+        scenario_id: String,
+    },
     TurnComplete {
         thread_id: String,
         turn_id: String,
@@ -776,6 +781,20 @@ pub fn parse_stream_json_line(
                 action,
             })
         }
+        "scenario_update" => {
+            let scenario_id = val
+                .get("scenario")
+                .or_else(|| val.get("to"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            Some(LiveTurnEvent::ScenarioUpdated {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                scenario_id,
+            })
+        }
         "final_result" => {
             let res = val.get("result")?;
             let final_text = res
@@ -803,6 +822,20 @@ pub fn parse_stream_json_line(
         }
         _ => None,
     }
+}
+
+/// Extracts the optional top-level `"scenario"` field emitted on a `stream-json` `final_result` line.
+#[must_use]
+pub fn extract_final_result_scenario(line: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(line.trim()).ok()?;
+    if val.get("type").and_then(Value::as_str) != Some("final_result") {
+        return None;
+    }
+    val.get("scenario")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn tool_kind_from_name(name: &str) -> ToolKind {
@@ -1037,6 +1070,7 @@ pub struct LiveTurnRequest {
     pub model_id: Option<String>,
     pub effort: Option<String>,
     pub executor: Option<String>,
+    pub scenario_id: Option<String>,
     pub session_dir: Option<PathBuf>,
     pub profile_overlays: Vec<PathBuf>,
     pub mock_script: Option<PathBuf>,
@@ -1059,6 +1093,7 @@ pub fn spawn_live_harness_turn(
         model_id,
         effort,
         executor,
+        scenario_id,
         session_dir,
         profile_overlays,
         mock_script,
@@ -1090,6 +1125,9 @@ pub fn spawn_live_harness_turn(
             if existing_log.is_file() {
                 cmd.arg("--resume").arg(existing_log);
             }
+        }
+        if let Some(sc) = scenario_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--profile").arg(sc);
         }
         for overlay in &profile_overlays {
             cmd.arg("--profile-overlay").arg(overlay);
@@ -1170,6 +1208,18 @@ pub fn spawn_live_harness_turn(
                                 if let Some(ev) = parse_stream_json_line(&line, &thread_id, &turn_id) {
                                     if matches!(ev, LiveTurnEvent::TurnComplete { .. }) {
                                         saw_final = true;
+                                        if let Some(scenario_id) = extract_final_result_scenario(&line)
+                                            && tx
+                                                .send(LiveTurnEvent::ScenarioUpdated {
+                                                    thread_id: thread_id.clone(),
+                                                    turn_id: turn_id.clone(),
+                                                    scenario_id,
+                                                })
+                                                .is_err()
+                                        {
+                                            let _ = child.kill().await;
+                                            return;
+                                        }
                                     }
                                     if tx.send(ev).is_err() {
                                         let _ = child.kill().await;

@@ -303,6 +303,7 @@ impl DesktopStore {
             modules_popup_target: None,
             modules_popup_only_overridden: false,
             modules_last_profile_sync: None,
+            project_default_scenarios: HashMap::new(),
             trace_inspector: None,
             settings_code_preview_lang: "rust",
             git_modal_open: false,

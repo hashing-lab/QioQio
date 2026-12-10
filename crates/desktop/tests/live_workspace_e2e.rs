@@ -251,6 +251,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
             model_id: None,
             effort: None,
             executor: None,
+            scenario_id: None,
             session_dir: None,
             profile_overlays: Vec::new(),
             mock_script: Some(mock_script_path),

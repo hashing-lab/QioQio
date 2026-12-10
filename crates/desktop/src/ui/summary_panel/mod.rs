@@ -30,7 +30,9 @@ use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_
 use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, style_floating_bubble};
 use crate::ui::motion::{self, SessionDotKind};
 
+mod scenario_row;
 mod sections;
+use scenario_row::{render_pill_scenario_chip, render_scenario_row};
 use sections::*;
 
 /// 摘要面板展开卡片宽度（`296px`，贴近 Codex 悬浮摘要卡比例）。
@@ -557,6 +559,15 @@ fn render_summary_pill(
     .when(snap.is_working && action.is_none(), |row| {
         row.child(div().size(px(6.0)).rounded_full().bg(palette.status_running))
     })
+    .when_some(
+        render_pill_scenario_chip(&snap.scenario_id, locale, palette),
+        |row, chip| {
+            let has_following = snap.branch_name.is_some() || sections.diff;
+            row.child(chip).when(has_following, |r| {
+                r.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
+            })
+        },
+    )
     .when_some(snap.branch_name.clone(), |row, branch| {
         let is_wt = snap.is_worktree;
         row.child(
@@ -709,10 +720,7 @@ fn render_summary_card(
         .pb_2p5()
         .gap_1p5();
 
-    let mut rendered_any = false;
-
     if let Some(ref branch) = snap.branch_name {
-        rendered_any = true;
         let st_git = app_state.clone();
         let is_wt = snap.is_worktree;
         let wt_path_opt = snap.worktree_path.clone();
@@ -845,8 +853,14 @@ fn render_summary_card(
         );
     }
 
+    body = body.child(render_scenario_row(
+        app_state,
+        &snap.scenario_id,
+        locale,
+        palette,
+    ));
+
     if show_diff {
-        rendered_any = true;
         let files_label = if snap.diff_files > 0 {
             Some(match locale {
                 Locale::EnUs => format!("{} files", snap.diff_files),
@@ -926,10 +940,7 @@ fn render_summary_card(
     }
 
     if let Some(action) = action {
-        if rendered_any {
-            body = body.child(bubble_divider(palette));
-        }
-        rendered_any = true;
+        body = body.child(bubble_divider(palette));
         let (label, icon) = action.kind.copy(locale);
         let state = app_state.clone();
         let scroll = scroll.clone();
@@ -949,30 +960,21 @@ fn render_summary_card(
     }
 
     if show_task {
-        if rendered_any {
-            body = body.child(bubble_divider(palette));
-        }
-        rendered_any = true;
+        body = body.child(bubble_divider(palette));
         body = body.child(render_current_task_section(
             app_state, snap, locale, palette,
         ));
     }
 
     if show_schedule {
-        if rendered_any {
-            body = body.child(bubble_divider(palette));
-        }
-        rendered_any = true;
+        body = body.child(bubble_divider(palette));
         body = body.child(render_schedule_section(
             app_state, snap, budget, locale, palette, cx,
         ));
     }
 
     if show_next {
-        if rendered_any {
-            body = body.child(bubble_divider(palette));
-        }
-        rendered_any = true;
+        body = body.child(bubble_divider(palette));
         body = body.child(render_next_steps_section(
             app_state,
             quick_add_input,
@@ -985,10 +987,7 @@ fn render_summary_card(
     }
 
     if show_milestones {
-        if rendered_any {
-            body = body.child(bubble_divider(palette));
-        }
-        rendered_any = true;
+        body = body.child(bubble_divider(palette));
         body = body.child(render_milestones_section(
             app_state,
             quick_add_input,
@@ -998,21 +997,6 @@ fn render_summary_card(
             palette,
             cx,
         ));
-    }
-
-    if !rendered_any {
-        body = body.child(
-            div()
-                .px_2()
-                .py_1()
-                .text_size(palette.fonts.micro)
-                .text_color(palette.text_muted)
-                .child(tr(
-                    locale,
-                    "Click ··· to enable sections or add items",
-                    "点击 ··· 开启模块或快速添加条目",
-                )),
-        );
     }
 
     let card = style_floating_bubble(

@@ -221,6 +221,30 @@ pub fn render_desktop_modules_overlay_toml(
     ))
 }
 
+/// Reads an optional default scenario id from `<project_root>/.qioqio/profile.toml`
+/// (`[scenario].id` or `[ux].default_scenario`) if present.
+#[must_use]
+pub fn read_project_profile_default_scenario(project_root: &Path) -> Option<String> {
+    let profile_path = project_root.join(".qioqio").join("profile.toml");
+    let raw = std::fs::read_to_string(&profile_path).ok()?;
+    let table = toml::from_str::<toml::Table>(&raw).ok()?;
+    let scenario_id = table
+        .get("scenario")
+        .and_then(toml::Value::as_table)
+        .and_then(|s| s.get("id"))
+        .and_then(toml::Value::as_str)
+        .or_else(|| {
+            table
+                .get("ux")
+                .and_then(toml::Value::as_table)
+                .and_then(|u| u.get("default_scenario"))
+                .and_then(toml::Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(crate::domain::normalize_desktop_scenario_id(scenario_id))
+}
+
 /// Reads project-level module overrides from `<project_root>/.qioqio/profile.toml` if present.
 /// Supports both array-patch syntax (`[plugins.enabled]` with `$append` / `$unset`) and legacy
 /// explicit `plugins.enabled = [...]` arrays (interpreted relative to the minimal baseline).
