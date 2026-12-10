@@ -16,7 +16,7 @@ forbid_docker_sock = true
 read_only_rootfs = true
 cpu_limit = 2.0
 memory_limit_mb = 2048
-writable_paths = ["."]
+writable_paths = [".", "/tmp"]
 denied_paths = [
   ".env",
   ".env.*",
@@ -34,7 +34,7 @@ fail_closed = true
 network_mode = "scoped_whitelist"
 allowed_cidrs = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 allowed_domains = ["localhost", "*.ctf.local"]
-allowed_paths = ["."]
+allowed_paths = [".", "/tmp"]
 denied_paths = [
   ".env",
   ".env.*",
@@ -55,8 +55,8 @@ pinned_constraints = [
 ]
 
 [safety.budget]
-max_steps = 96
-max_tokens = 800000
+max_steps = 128
+max_tokens = 5000000
 max_wall_secs = 900
 
 [plugins]
@@ -104,7 +104,7 @@ target_flags = 0
 fail_closed = true
 require_hitl_for_high_risk = true
 enable_ask_user = true
-redact_secrets_in_output = true
+redact_secrets_in_output = false
 
 [plugins.config.m11_multi_agent_orchestrator]
 default_topology = "blackboard_swarm"

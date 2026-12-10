@@ -123,6 +123,8 @@ pub struct SafetyGuardConfig {
     #[serde(default)]
     pub denied_command_patterns: Vec<String>,
     pub pin_safety_constraints: bool,
+    #[serde(default = "default_true")]
+    pub redact_secrets_in_output: bool,
 }
 
 impl Default for SafetyGuardConfig {
@@ -149,6 +151,7 @@ impl Default for SafetyGuardConfig {
             require_approval_on_patch_delete: false,
             denied_command_patterns: Vec::new(),
             pin_safety_constraints: true,
+            redact_secrets_in_output: true,
         }
     }
 }
@@ -397,13 +400,13 @@ impl HarnessPlugin for SafetyGuardPlugin {
         _ctx: &PluginContext,
         resp: &mut LlmResponse,
     ) -> CoreResult<HookDecision> {
-        resp.content = self.redactor.redact_str(&resp.content).await;
-        if let Some(rc) = resp.reasoning_content.as_mut() {
-            *rc = self.redactor.redact_str(rc).await;
-        }
-        for tc in &mut resp.tool_calls {
-            let args = std::mem::take(&mut tc.arguments);
-            tc.arguments = self.redactor.redact_value(args).await;
+        // Never mutate outbound `resp.tool_calls[*].arguments` before tool execution;
+        // output redaction applies only to assistant text/reasoning when enabled.
+        if self.config.redact_secrets_in_output {
+            resp.content = self.redactor.redact_str(&resp.content).await;
+            if let Some(rc) = resp.reasoning_content.as_mut() {
+                *rc = self.redactor.redact_str(rc).await;
+            }
         }
         Ok(HookDecision::Continue)
     }
@@ -543,10 +546,12 @@ impl HarnessPlugin for SafetyGuardPlugin {
                 &mut out,
             );
         }
-        out.content = self.redactor.redact_str(&out.content).await;
-        for v in out.metadata.values_mut() {
-            let taken = std::mem::take(v);
-            *v = self.redactor.redact_value(taken).await;
+        if self.config.redact_secrets_in_output {
+            out.content = self.redactor.redact_str(&out.content).await;
+            for v in out.metadata.values_mut() {
+                let taken = std::mem::take(v);
+                *v = self.redactor.redact_value(taken).await;
+            }
         }
         Ok(out)
     }

@@ -615,6 +615,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     require_approval_on_patch_delete,
                     denied_command_patterns,
                     pin_safety_constraints: true,
+                    redact_secrets_in_output: m10.redact_secrets_in_output,
                 };
                 let approver = Arc::clone(&hitl);
                 let sg = Arc::new(

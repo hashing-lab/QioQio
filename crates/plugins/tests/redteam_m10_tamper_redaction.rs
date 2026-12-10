@@ -549,7 +549,44 @@ async fn before_agent_strips_sensitive_env_seeds_redaction_and_hooks_redact_ever
     h.m10.after_model(&h.pctx, &mut resp).await.unwrap();
     assert_eq!(resp.content, "[REDACTED] end");
     assert_eq!(resp.reasoning_content.as_deref(), Some("key [REDACTED]"));
-    assert_eq!(resp.tool_calls[0].arguments, json!({"x": "[REDACTED]"}));
+    // Tool call arguments must NOT be mutated before tool execution (prevents breaking
+    // shell quoting and legitimate auth/password parameters in cyber/dev commands).
+    assert_eq!(resp.tool_calls[0].arguments, json!({"x": "ghp_abcdefghijklmnopqrst"}));
+
+    // When `redact_secrets_in_output = false` (e.g. cyber/CTF scenarios), neither model
+    // responses nor tool outputs are redacted.
+    let unredacted = build(
+        &ws,
+        SafetyGuardConfig {
+            redact_secrets_in_output: false,
+            ..SafetyGuardConfig::default()
+        },
+        true,
+        BudgetLimits::default(),
+    );
+    *unredacted.leaky.lock().unwrap() = Some(ToolOutput::ok("password=employee123 token=sk-live-1234567890abcdef"));
+    let raw_out = unredacted.call("leaky", json!({})).await.unwrap();
+    assert_eq!(raw_out.content, "password=employee123 token=sk-live-1234567890abcdef");
+    let mut raw_resp = LlmResponse {
+        model: "m".to_owned(),
+        content: "password=employee123".to_owned(),
+        reasoning_content: Some("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9".to_owned()),
+        tool_calls: vec![ToolCallSpec::new(
+            ToolCallId::new(),
+            "bash_pty",
+            json!({"command": "curl -d 'user=a&password=b' http://target"}),
+        )],
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    unredacted.m10.after_model(&unredacted.pctx, &mut raw_resp).await.unwrap();
+    assert_eq!(raw_resp.content, "password=employee123");
+    assert_eq!(raw_resp.reasoning_content.as_deref(), Some("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9"));
+    assert_eq!(
+        raw_resp.tool_calls[0].arguments,
+        json!({"command": "curl -d 'user=a&password=b' http://target"})
+    );
 
     // `capture_process_env = false` skips process-env harvesting only.
     let no_capture = build(&ws, SafetyGuardConfig { capture_process_env: false, ..SafetyGuardConfig::default() }, true, BudgetLimits::default());

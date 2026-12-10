@@ -29,7 +29,7 @@ pub type ActiveMasksMap = Arc<RwLock<BTreeMap<(SessionId, String), Option<BTreeS
 /// - Enforces per-role `visible_tools` restriction in `before_model`
 /// - Records active `visible_tool_mask` and blocks direct calls to masked/unrevealed deferred tools in `wrap_tool_call`
 /// - Tracks active `PluginContext` per `(session_id, agent_id)` for nested `PolicyGuardedCodeModeTool` dispatch
-/// - Redacts secrets in `LlmResponse.reasoning_content` / `content` / `tool_calls` in `after_model`
+/// - Redacts secrets in `LlmResponse.reasoning_content` / `content` in `after_model` (never mutating tool call arguments)
 /// - Injects `model`, `cache_hint`, `temperature`, `max_tokens`, and `timeout_ms` defaults in `wrap_model_call`
 pub struct RuntimePolicyPlugin {
     meta: PluginMetadata,
@@ -437,14 +437,12 @@ impl HarnessPlugin for RuntimePolicyPlugin {
         _ctx: &PluginContext,
         resp: &mut LlmResponse,
     ) -> CoreResult<HookDecision> {
+        // Never redact outbound `resp.tool_calls[*].arguments` before tool execution;
+        // doing so breaks shell quoting and legitimate auth headers/form fields.
         if self.redactor.is_enabled() {
             resp.content = self.redactor.redact_str(&resp.content);
             if let Some(rc) = resp.reasoning_content.as_mut() {
                 *rc = self.redactor.redact_str(rc);
-            }
-            for tc in &mut resp.tool_calls {
-                let args = std::mem::take(&mut tc.arguments);
-                tc.arguments = self.redactor.redact_value(args);
             }
         }
         Ok(HookDecision::Continue)

@@ -53,8 +53,8 @@ pinned_constraints = [
 ]
 
 [safety.budget]
-max_steps = 96
-max_tokens = 800000
+max_steps = 128
+max_tokens = 5000000
 max_wall_secs = 900
 
 [plugins]
@@ -100,7 +100,7 @@ target_flags = 0
 fail_closed = false
 require_hitl_for_high_risk = false
 enable_ask_user = false
-redact_secrets_in_output = true
+redact_secrets_in_output = false
 
 [plugins.config.m11_multi_agent_orchestrator]
 default_topology = "blackboard_swarm"
