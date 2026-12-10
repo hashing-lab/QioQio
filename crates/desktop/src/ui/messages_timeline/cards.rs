@@ -788,8 +788,12 @@ pub(super) fn render_error_banner(
                         .icon(Icon::new(LucideIcon::KeyRound))
                         .on_click(move |_, _, cx| {
                             st_providers.update(cx, |s, cx| {
-                                s.store.primary_mode = PrimaryMode::Resources;
                                 s.store.resources_tab = ResourcesTab::Providers;
+                                s.store.navigate_to_settings_tab(
+                                    crate::state::SettingsTab::ModelProviders,
+                                    0.0,
+                                    false,
+                                );
                                 s.store.add_provider_open = true;
                                 cx.notify();
                             });

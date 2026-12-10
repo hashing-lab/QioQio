@@ -525,10 +525,12 @@ impl AppState {
                     .or_else(find_qioqio_harness_bin);
                 if let Some(harness_bin) = harness_bin {
                     let workdir = self.store.active_workdir().unwrap_or_else(|| {
-                        let scratch = DesktopConfig::desktop_home_dir().join("scratch");
-                        let _ = std::fs::create_dir_all(&scratch);
-                        scratch
+                        DesktopConfig::ensure_session_scratch_dir(&thread_id)
+                            .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
                     });
+                    if !workdir.exists() {
+                        let _ = std::fs::create_dir_all(&workdir);
+                    }
                     let rt = self.store.runtime.clone();
                     let (raw_model_id, work_mode, active_effort) = self
                         .store
@@ -1265,6 +1267,7 @@ impl AppState {
                             }
                             this.store.branch_switcher_open = false;
                             this.store.env_switcher_open = false;
+                            this.store.env_ssh_submenu_open = false;
                             this.store.branch_create_mode = false;
                             this.store.branch_switcher_query.clear();
                             this.store.sync_terminal_cwd_to_active_project();
@@ -1340,6 +1343,7 @@ impl AppState {
         }
         self.store.branch_switcher_open = false;
         self.store.env_switcher_open = false;
+        self.store.env_ssh_submenu_open = false;
         self.store.branch_create_mode = false;
         self.store.branch_switcher_query.clear();
         self.store.sync_terminal_cwd_to_active_project();
@@ -1372,6 +1376,7 @@ impl AppState {
         }
         self.store.branch_switcher_open = false;
         self.store.env_switcher_open = false;
+        self.store.env_ssh_submenu_open = false;
         self.store.branch_create_mode = false;
         self.store.branch_switcher_query.clear();
         self.store.sync_terminal_cwd_to_active_project();

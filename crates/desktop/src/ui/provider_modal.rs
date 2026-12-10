@@ -1833,6 +1833,28 @@ pub fn render_delete_confirm_modal(
                 Locale::EnUs => format!("Remove OAuth subscription account '{id}' from qioqiod?"),
             },
         ),
+        DeleteConfirmTarget::Project {
+            name, thread_count, ..
+        } => (
+            name.clone(),
+            match (locale, *thread_count) {
+                (Locale::ZhCn, 0) => {
+                    format!("从 QioQio 移除项目「{name}」？不会删除磁盘上的本地或远程文件。")
+                }
+                (Locale::ZhCn, n) => format!(
+                    "从 QioQio 移除项目「{name}」及其关联的 {n} 条对话记录？不会删除磁盘上的本地或远程文件。"
+                ),
+                (Locale::EnUs, 0) => format!(
+                    "Remove project '{name}' from QioQio? Local and remote files on disk will not be deleted."
+                ),
+                (Locale::EnUs, 1) => format!(
+                    "Remove project '{name}' and its 1 thread from QioQio? Local and remote files on disk will not be deleted."
+                ),
+                (Locale::EnUs, n) => format!(
+                    "Remove project '{name}' and its {n} threads from QioQio? Local and remote files on disk will not be deleted."
+                ),
+            },
+        ),
         DeleteConfirmTarget::ResetConfig => (
             tr(locale, "Desktop Config", "桌面端配置").to_owned(),
             tr(
@@ -1956,6 +1978,46 @@ pub fn render_delete_confirm_modal(
                                                 }
                                                 DeleteConfirmTarget::Subscription { id, .. } => {
                                                     s.delete_subscription_account(id, cx);
+                                                }
+                                                DeleteConfirmTarget::Project { id, name, .. } => {
+                                                    match s.store.remove_project(&id) {
+                                                        Ok(()) => {
+                                                            s.refresh_live_git_diff(cx);
+                                                            s.store.push_toast(
+                                                                ToastLevel::Info,
+                                                                match locale {
+                                                                    Locale::ZhCn => format!(
+                                                                        "已删除项目「{name}」"
+                                                                    ),
+                                                                    Locale::EnUs => format!(
+                                                                        "Removed project '{name}'"
+                                                                    ),
+                                                                },
+                                                                None,
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            let detail = if err.contains("Stop active sessions") {
+                                                                tr(
+                                                                    locale,
+                                                                    "Stop active sessions in this project before removing it.",
+                                                                    "请先停止该项目下正在运行的对话后再删除。",
+                                                                )
+                                                                .to_owned()
+                                                            } else {
+                                                                err
+                                                            };
+                                                            s.store.push_toast(
+                                                                ToastLevel::Warning,
+                                                                tr(
+                                                                    locale,
+                                                                    "Cannot delete project",
+                                                                    "无法删除项目",
+                                                                ),
+                                                                Some(detail),
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                                 DeleteConfirmTarget::ResetConfig => {
                                                     s.store.config = Default::default();

@@ -242,6 +242,13 @@ pub(super) fn build_thread_context_menu(
                 },
             )
         })
+        .submenu(
+            "thread-copy",
+            tr(locale, "Copy", "复制"),
+            Some(LucideIcon::Copy),
+            move |sub| append_copy_items(sub, &st_copy, targets, locale),
+        )
+        .separator()
         .item(
             "thread-archive",
             if is_archived {
@@ -262,13 +269,6 @@ pub(super) fn build_thread_context_menu(
                 });
             },
         )
-        .submenu(
-            "thread-copy",
-            tr(locale, "Copy", "复制"),
-            Some(LucideIcon::Copy),
-            move |sub| append_copy_items(sub, &st_copy, targets, locale),
-        )
-        .separator()
         .danger_item(
             "thread-delete",
             tr(locale, "Delete", "删除"),

@@ -53,15 +53,32 @@ impl WindowCloseBehavior {
     }
 }
 
-/// Saved remote daemon WebSocket / SSH-tunnel target.
-/// Security invariant: NEVER persists plaintext bearer tokens into `desktop.toml`
+/// Saved remote daemon WebSocket (`ws://`/`wss://`) or native SSH (`ssh://`) target.
+/// Security invariant: NEVER persists plaintext bearer tokens or SSH passwords into `desktop.toml`
 /// (only an optional environment variable name such as `QIOQIO_REMOTE_TOKEN`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteDaemonProfile {
     pub name: String,
+    /// Endpoint URI (`ssh://[user@]host[:port]/path`, `ws://...`, or `wss://...`).
+    /// Kept as `ws_url` for backward compatibility with existing `desktop.toml` files.
     pub ws_url: String,
     #[serde(default)]
     pub token_env_var: Option<String>,
+    /// Optional remote binary override for `ssh://` targets (defaults to `qioqio-harness` / auto-deployed `qioqio-remote-server`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_binary: Option<String>,
+}
+
+impl RemoteDaemonProfile {
+    #[must_use]
+    pub fn is_ssh(&self) -> bool {
+        self.ws_url.trim().starts_with("ssh://")
+    }
+
+    #[must_use]
+    pub fn transport_badge(&self) -> &'static str {
+        if self.is_ssh() { "SSH" } else { "WS" }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -227,6 +244,47 @@ impl DesktopConfig {
         Self::default_worktree_root_dir()
     }
 
+    /// Root directory for per-session temporary workspaces when working without a project:
+    /// `~/.qioqio/workspaces` (or `$QIOQIO_HOME/workspaces`).
+    #[must_use]
+    pub fn scratch_workspaces_root_dir() -> PathBuf {
+        Self::qioqio_home_dir().join("workspaces")
+    }
+
+    /// Deterministic isolated per-session temporary workspace path under `$HOME`:
+    /// `~/.qioqio/workspaces/<sanitized_thread_id>`.
+    #[must_use]
+    pub fn session_scratch_dir(thread_id: &str) -> PathBuf {
+        let slug: String = thread_id
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let clean = slug.trim_matches('-');
+        let leaf = if clean.is_empty() { "session" } else { clean };
+        Self::scratch_workspaces_root_dir().join(leaf)
+    }
+
+    /// Ensures the isolated per-session temporary workspace exists on disk and returns its path.
+    pub fn ensure_session_scratch_dir(thread_id: &str) -> std::io::Result<PathBuf> {
+        let dir = Self::session_scratch_dir(thread_id);
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Default managed directory for newly created projects when the user does not attach an
+    /// existing source folder: `~/.qioqio/projects` (or `$QIOQIO_HOME/projects`).
+    #[must_use]
+    pub fn managed_projects_root_dir() -> PathBuf {
+        Self::qioqio_home_dir().join("projects")
+    }
+
     pub fn desktop_home_dir() -> PathBuf {
         if let Ok(home) = std::env::var("QIOQIO_HOME")
             && !home.trim().is_empty()
@@ -388,7 +446,7 @@ impl DesktopConfig {
     }
 }
 
-fn expand_tilde_path(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde_path(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
         && let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
@@ -439,14 +497,28 @@ mod tests {
             name: "build-box".to_string(),
             ws_url: "wss://build.internal:9090/ws".to_string(),
             token_env_var: Some("QIOQIO_REMOTE_TOKEN".to_string()),
+            remote_binary: None,
+        });
+        cfg.remote_daemons.push(RemoteDaemonProfile {
+            name: "gpu-ssh".to_string(),
+            ws_url: "ssh://dev@gpu.internal:2222/workspace/app".to_string(),
+            token_env_var: None,
+            remote_binary: Some("qioqio-remote-server".to_string()),
         });
         cfg.save(&path).expect("save");
         let loaded = DesktopConfig::load_or_default(&path).expect("load");
-        assert_eq!(loaded.remote_daemons.len(), 1);
+        assert_eq!(loaded.remote_daemons.len(), 2);
         assert_eq!(loaded.remote_daemons[0].name, "build-box");
+        assert_eq!(loaded.remote_daemons[0].transport_badge(), "WS");
         assert_eq!(
             loaded.remote_daemons[0].ws_url,
             "wss://build.internal:9090/ws"
+        );
+        assert!(loaded.remote_daemons[1].is_ssh());
+        assert_eq!(loaded.remote_daemons[1].transport_badge(), "SSH");
+        assert_eq!(
+            loaded.remote_daemons[1].remote_binary.as_deref(),
+            Some("qioqio-remote-server")
         );
         let raw = fs::read_to_string(&path).expect("read");
         assert!(!raw.contains("secret"));

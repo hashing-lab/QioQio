@@ -347,11 +347,11 @@ fn qa_composer_agent_picker_footer_links_to_integrations(cx: &mut gpui_kit::Test
     ui.assert_visible(cx, "cmp-manage-agents-btn");
     ui.click(cx, "cmp-manage-agents-btn");
 
-    let (mode, tab) = ui.store_read(cx, |s| (s.primary_mode, s.integrations_tab));
+    let (mode, stab, tab) = ui.store_read(cx, |s| (s.primary_mode, s.settings_tab, s.integrations_tab));
     assert_eq!(
-        mode,
-        PrimaryMode::Integrations,
-        "Manage Agents footer must navigate to the Integrations page"
+        (mode, stab),
+        (PrimaryMode::Settings, qioqio_desktop::state::SettingsTab::Extensions),
+        "Manage Agents footer must navigate to Settings -> Extensions"
     );
     assert_eq!(
         tab,

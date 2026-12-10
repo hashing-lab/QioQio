@@ -12,9 +12,11 @@ use crate::ui::attachment_preview::render_attachment_preview_modal;
 use crate::ui::command_palette::render_command_palette;
 use crate::ui::git_modal::render_git_modal;
 use crate::ui::modules_popup::render_modules_popup_modal;
+use crate::ui::new_project_modal::render_new_project_modal;
 use crate::ui::provider_modal::{
     render_credential_scan_modal, render_delete_confirm_modal, render_provider_modal,
 };
+use crate::ui::remote_ssh_modal::render_remote_ssh_modal;
 use crate::ui::schedule_modal::render_schedule_modal;
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::welcome_view::render_welcome_view;
@@ -28,6 +30,8 @@ pub(super) struct OverlayState {
     settings_open: bool,
     git_modal_open: bool,
     schedule_modal_open: bool,
+    remote_ssh_modal_open: bool,
+    new_project_modal_open: bool,
     onboarding_open: bool,
     add_provider_open: bool,
     credential_scan_modal_open: bool,
@@ -45,6 +49,8 @@ impl OverlayState {
             settings_open: store.settings_open,
             git_modal_open: store.git_modal_open,
             schedule_modal_open: store.schedule_modal_open,
+            remote_ssh_modal_open: store.remote_ssh_modal.open,
+            new_project_modal_open: store.new_project_modal.open,
             onboarding_open: store.onboarding_open,
             add_provider_open: store.add_provider_open,
             credential_scan_modal_open: store.credential_scan_modal_open,
@@ -72,6 +78,8 @@ impl DesktopShell {
             settings_open,
             git_modal_open,
             schedule_modal_open,
+            remote_ssh_modal_open,
+            new_project_modal_open,
             onboarding_open,
             add_provider_open,
             credential_scan_modal_open,
@@ -120,6 +128,22 @@ impl DesktopShell {
                 this.child(render_git_modal(
                     &self.app_state,
                     &self.commit_input,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(remote_ssh_modal_open, |this| {
+                this.child(render_remote_ssh_modal(
+                    &self.app_state,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(new_project_modal_open, |this| {
+                this.child(render_new_project_modal(
+                    &self.app_state,
                     palette,
                     window,
                     cx,

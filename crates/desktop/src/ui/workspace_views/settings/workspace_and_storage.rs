@@ -8,7 +8,7 @@ pub(super) fn render_settings_git_worktrees_tab(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let cfg = store.config.clone();
-    let projects_snapshot = store.projects.clone();
+    let projects_snapshot: Vec<crate::domain::Project> = store.user_projects().cloned().collect();
     let threads_snapshot = store.threads.clone();
     let linked_worktrees: Vec<crate::infra::git::GitWorktreeInfo> = store
         .git_worktrees
@@ -299,7 +299,7 @@ pub(super) fn render_settings_git_worktrees_tab(
         })
         .child({
             let st_proj_add = app_state.clone();
-            let can_remove_any = projects_snapshot.len() > 1;
+            let can_remove_any = !projects_snapshot.is_empty();
             v_flex()
                 .gap_3()
                 .child(
@@ -326,7 +326,15 @@ pub(super) fn render_settings_git_worktrees_tab(
                             .icon(Icon::new(LucideIcon::FolderPlus))
                             .on_click(move |_, _, cx| {
                                     st_proj_add.update(cx, |s, cx| {
-                                        s.store.command_palette_open = true;
+                                        s.store.new_project_modal =
+                                            crate::state::NewProjectModalState {
+                                                open: true,
+                                                source_location:
+                                                    crate::domain::ExecutionLocationKind::Local,
+                                                source_folder: None,
+                                                remote_host: None,
+                                                error: None,
+                                            };
                                         cx.notify();
                                     });
                                 }),

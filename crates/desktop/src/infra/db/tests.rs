@@ -644,3 +644,37 @@ fn v8_to_v9_migration_adds_archive_columns_and_roundtrips_archived_threads() {
     assert!(persisted.archived);
     assert_eq!(persisted.archived_at_ms, 1_760_000_000_123);
 }
+
+#[test]
+fn v12_remote_ssh_project_host_id_roundtrips_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("v12_remote.db");
+    let db = DesktopDb::open_file(&db_path).expect("open v12 db");
+
+    let proj = crate::domain::Project {
+        id: "proj-ssh-gpu".into(),
+        name: "llm-core".into(),
+        root_path: "/workspace/llm-core".into(),
+        default_branch: "main".into(),
+        git_remote: "ssh://dev@gpu-box:2222".into(),
+        collapsed: false,
+        module_overrides: Default::default(),
+        remote_host_id: Some("dev@gpu-box:2222".into()),
+    };
+    db.upsert_project(&proj).expect("upsert remote project");
+    drop(db);
+
+    let reopened = DesktopDb::open_file(&db_path).expect("reopen v12 db");
+    let loaded = reopened
+        .load_workspace()
+        .expect("load")
+        .expect("non-empty");
+    let found = loaded
+        .projects
+        .iter()
+        .find(|p| p.id == "proj-ssh-gpu")
+        .expect("remote project persisted");
+    assert!(found.is_remote());
+    assert_eq!(found.remote_host_id.as_deref(), Some("dev@gpu-box:2222"));
+    assert_eq!(found.root_path, "/workspace/llm-core");
+}

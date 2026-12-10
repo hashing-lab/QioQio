@@ -1975,3 +1975,135 @@ fn spawn_slash_parser_prompt_builder_and_timeline_override() {
         .expect("user message recorded");
     assert_eq!(user_msg, "/spawn inspect auth.rs");
 }
+
+#[test]
+fn settings_hosts_models_and_extensions_with_page_back_restore() {
+    use crate::i18n::Locale;
+
+    assert!(SettingsTab::ALL.contains(&SettingsTab::ModelProviders));
+    assert!(SettingsTab::ALL.contains(&SettingsTab::Extensions));
+    assert_eq!(SettingsTab::ModelProviders.label_for(Locale::EnUs), "Models");
+    assert_eq!(SettingsTab::ModelProviders.label_for(Locale::ZhCn), "模型");
+    assert_eq!(SettingsTab::Extensions.label_for(Locale::EnUs), "Extensions");
+    assert_eq!(SettingsTab::Extensions.label_for(Locale::ZhCn), "扩展");
+
+    let mut store = test_store();
+    store.primary_mode = PrimaryMode::Workspace;
+    store.model_picker_provider = Some("openai".into());
+    store.navigate_to_settings_tab(SettingsTab::ModelProviders, -180.0, true);
+    assert_eq!(store.primary_mode, PrimaryMode::Settings);
+    assert_eq!(store.settings_tab, SettingsTab::ModelProviders);
+
+    store.navigate_to_settings_tab(SettingsTab::Extensions, 0.0, false);
+    assert_eq!(store.primary_mode, PrimaryMode::Settings);
+    assert_eq!(store.settings_tab, SettingsTab::Extensions);
+
+    store.navigate_page_back().expect("pop to ModelProviders");
+    assert_eq!(store.primary_mode, PrimaryMode::Settings);
+    assert_eq!(store.settings_tab, SettingsTab::ModelProviders);
+
+    store.navigate_page_back().expect("pop back to Workspace");
+    assert_eq!(store.primary_mode, PrimaryMode::Workspace);
+    assert!(store.model_picker_open);
+    assert_eq!(store.pending_restore_scroll_y, Some(-180.0));
+}
+
+#[test]
+fn no_project_creates_isolated_per_session_scratch_workspace_under_home() {
+    let mut store = test_store();
+    assert_eq!(store.draft_execution_location, ExecutionLocationKind::Local);
+
+    // Session 1 switches to "No Project" (`不在项目中工作`)
+    let tid1 = store.create_thread(None, Some("Scratch one".into()));
+    store.select_thread(&tid1);
+    store.switch_active_thread_to_no_project();
+    assert!(store.is_active_thread_no_project());
+    assert!(store.active_project().is_none());
+    assert!(
+        store.user_projects().all(|p| !p.is_no_project_sentinel()),
+        "hidden NO_PROJECT_ID sentinel must never leak into user_projects()"
+    );
+    let wd1 = store
+        .active_workdir()
+        .expect("no-project session must resolve a real on-disk scratch directory");
+    assert!(wd1.is_dir(), "scratch dir must exist on disk: {}", wd1.display());
+    assert!(
+        wd1.starts_with(DesktopConfig::scratch_workspaces_root_dir()),
+        "scratch dir {} must live inside ~/.qioqio/workspaces",
+        wd1.display()
+    );
+
+    // Session 2 gets a distinct isolated per-session directory
+    let tid2 = store.create_thread(Some(NO_PROJECT_ID.to_owned()), Some("Scratch two".into()));
+    store.select_thread(&tid2);
+    let wd2 = store
+        .active_workdir()
+        .expect("second no-project session must resolve its own scratch directory");
+    assert!(wd2.is_dir());
+    assert_ne!(wd1, wd2, "each session must receive its own isolated workspace dir");
+
+    // SQLite round-trip with PRAGMA foreign_keys = ON preserves sentinel and threads cleanly
+    let snap = store.current_snapshot();
+    store
+        .db
+        .seed_snapshot(&snap)
+        .expect("SQLite FK must accept NO_PROJECT_ID sentinel");
+    let loaded = store
+        .db
+        .load_workspace()
+        .expect("load workspace")
+        .expect("non-empty workspace");
+    assert!(loaded.threads.iter().any(|t| t.id == tid1 && t.project_id == NO_PROJECT_ID));
+    assert!(loaded.threads.iter().any(|t| t.id == tid2 && t.project_id == NO_PROJECT_ID));
+
+    // Deleting empty scratch threads cleans up their empty scratch directories safely
+    store.delete_thread(&tid1);
+    store.delete_thread(&tid2);
+    assert!(!wd1.exists(), "empty deleted scratch dir 1 should be cleaned up");
+    assert!(!wd2.exists(), "empty deleted scratch dir 2 should be cleaned up");
+}
+
+#[test]
+fn create_project_from_modal_supports_non_git_local_and_remote_projects() {
+    let mut store = test_store();
+
+    // Empty name + empty folder must return validation error
+    assert!(store.create_project_from_modal("   ", None, None).is_err());
+
+    // 1. Named non-Git project attached to an existing plain folder (no git init forced)
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plain_dir = tmp.path().join("copenhagen-trip");
+    std::fs::create_dir_all(&plain_dir).expect("mkdir");
+    let plain_str = plain_dir.display().to_string();
+    let pid1 = store
+        .create_project_from_modal("哥本哈根之旅", Some(&plain_str), None)
+        .expect("plain non-Git project creation should succeed");
+    let proj1 = store
+        .projects
+        .iter()
+        .find(|p| p.id == pid1)
+        .expect("project 1 stored");
+    assert_eq!(proj1.name, "哥本哈根之旅");
+    assert!(proj1.default_branch.is_empty(), "non-Git project must not fabricate a git branch");
+    assert!(!plain_dir.join(".git").exists(), "must not force git init");
+    assert_eq!(store.draft_execution_location, ExecutionLocationKind::Local);
+
+    // 2. Remote SSH project switches draft_execution_location cleanly to RemoteSsh
+    let pid2 = store
+        .create_project_from_modal("gpu-lab", Some("/workspace/train"), Some("usyc@192.168.10.26"))
+        .expect("remote SSH project creation should succeed");
+    let proj2 = store
+        .projects
+        .iter()
+        .find(|p| p.id == pid2)
+        .expect("project 2 stored");
+    assert!(proj2.is_remote());
+    assert_eq!(proj2.remote_host_id.as_deref(), Some("usyc@192.168.10.26"));
+    assert_eq!(store.draft_execution_location, ExecutionLocationKind::RemoteSsh);
+    assert!(store.active_workdir().is_none(), "remote project must not report a local workdir");
+
+    // Switching execution location back to Local switches cleanly off the remote project
+    store.set_draft_execution_location(ExecutionLocationKind::Local, None);
+    assert_eq!(store.draft_execution_location, ExecutionLocationKind::Local);
+    assert!(store.active_project().is_none_or(|p| !p.is_remote()));
+}

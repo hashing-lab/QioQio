@@ -7,7 +7,7 @@ use gpui_kit::Context;
 use uuid::Uuid;
 
 use crate::domain::*;
-use crate::i18n::{LanguagePreference, Locale, UiText, t};
+use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::infra::config::{
     CODE_FONT_SIZE_MAX, CODE_FONT_SIZE_MIN, DesktopConfig, RemoteDaemonProfile, UI_FONT_SIZE_MAX,
     UI_FONT_SIZE_MIN, WindowCloseBehavior,
@@ -76,6 +76,7 @@ pub enum ProviderModalTab {
 pub enum DeleteConfirmTarget {
     Provider { id: String, name: String },
     Subscription { id: String, label: String },
+    Project { id: ProjectId, name: String, thread_count: usize },
     ResetConfig,
     RestoreProxy,
 }
@@ -553,6 +554,8 @@ impl IntegrationsTab {
 pub enum SettingsTab {
     #[default]
     General,
+    ModelProviders,
+    Extensions,
     Environment,
     Modules,
     Appearance,
@@ -564,10 +567,12 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
-        Self::Environment,
+        Self::ModelProviders,
+        Self::Extensions,
         Self::Modules,
+        Self::Environment,
         Self::Gateway,
         Self::Models,
         Self::GitWorktrees,
@@ -582,6 +587,8 @@ impl SettingsTab {
     pub fn label_for(self, locale: Locale) -> &'static str {
         match (self, locale) {
             (Self::General | Self::Appearance, _) => t(locale, UiText::TabGeneral),
+            (Self::ModelProviders, _) => t(locale, UiText::SidebarNavProviders),
+            (Self::Extensions, _) => t(locale, UiText::SidebarNavAgents),
             (Self::Environment, _) => t(locale, UiText::TabEnvironment),
             (Self::Modules, Locale::ZhCn) => "模块",
             (Self::Modules, Locale::EnUs) => "Modules",
@@ -774,6 +781,16 @@ pub struct AttachmentPreviewTarget {
     pub removable_composer_chip_id: Option<String>,
 }
 
+/// Interactive state for the native GPUI `"Create Project"` (`创建项目`) modal.
+#[derive(Clone, Debug, Default)]
+pub struct NewProjectModalState {
+    pub open: bool,
+    pub source_location: ExecutionLocationKind,
+    pub source_folder: Option<String>,
+    pub remote_host: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Pure, headless-testable desktop application store containing all workspace data,
 /// UI layout toggles, mock simulator controls, and infrastructure handles.
 pub struct DesktopStore {
@@ -845,6 +862,7 @@ pub struct DesktopStore {
     pub diff_scope: DiffScope,
     pub selected_diff_file_id: Option<String>,
     pub focused_timeline_item_id: Option<String>,
+    pub active_timeline_dot_idx: Option<usize>,
     pub timeline_scrolled_up: bool,
     pub pending_scroll_to_bottom: bool,
     pub pending_restore_scroll_y: Option<f32>,
@@ -902,7 +920,12 @@ pub struct DesktopStore {
     pub branch_switcher_query: String,
     pub branch_create_mode: bool,
     pub project_switcher_open: bool,
+    pub project_switcher_query: String,
     pub env_switcher_open: bool,
+    pub env_ssh_submenu_open: bool,
+    pub draft_execution_location: ExecutionLocationKind,
+    pub draft_remote_host: Option<String>,
+    pub new_project_modal: NewProjectModalState,
     pub worktree_op_in_flight: bool,
     pub recent_git_commits: Vec<(String, String)>,
     pub prompt_history: Vec<String>,
@@ -939,6 +962,9 @@ pub struct DesktopStore {
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
     pub active_live_turn: Option<LiveTurnHandle>,
+    pub remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool,
+    pub remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState,
+    pub desktop_remote_hub: Option<crate::state::remote_workspace::DesktopRemoteHubHandle>,
     /// In-memory wall-clock timers + raw thinking buffers keyed by active `turn_id`.
     pub(crate) active_turn_timings: HashMap<String, ActiveTurnTiming>,
     pub compaction_in_flight: Option<ThreadId>,
@@ -1061,6 +1087,7 @@ mod git_and_files;
 mod modules;
 mod oauth_and_env;
 mod presets;
+mod remote_ssh_and_hub;
 mod summary_and_schedule;
 mod threads;
 

@@ -98,7 +98,7 @@ fn base_markdown_text_view_style(
 pub(super) fn markdown_inline_code_refinement(palette: &DesktopPalette) -> StyleRefinement {
     StyleRefinement::default()
         .font_family(palette.mono_font_family)
-        .text_size(palette.fs(12.5))
+        .text_size(palette.fs(12.0))
         .bg(palette.bg_code_inline)
         .text_color(palette.text_primary)
         .border_0()

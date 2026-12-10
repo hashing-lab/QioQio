@@ -38,69 +38,34 @@ pub(super) fn build_effort_popover(
                         .w(px(214.0))
                         .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .text_size(palette.fs(11.0))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .truncate()
-                            .child(header_title.clone()),
-                    )
-                    .children(support.levels.iter().copied().map(|eff| {
-                        let selected = eff == current_effort;
-                        let is_default = eff == support.default;
-                        let st = app.clone();
-                        let pop_pick = pop.clone();
-                        h_flex()
-                            .id(ElementId::Name(format!("pop-eff-{eff:?}").into()))
-                            .cursor_pointer()
-                            .px(px(9.0))
-                            .py_1p5()
-                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
-                            .items_center()
-                            .justify_between()
-                            .bg(if selected {
-                                palette.bg_row_active
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| s.bg(palette.bg_row_hover))
-                            .on_click(move |_, window, cx| {
-                                st.update(cx, |s, cx| {
-                                    s.store.set_active_reasoning_effort(eff);
-                                    cx.notify();
-                                });
-                                pop_pick.update(cx, |p, cx| p.dismiss(window, cx));
-                            })
-                            .child(
-                                div()
-                                    .text_size(palette.fonts.sm)
-                                    .font_weight(if selected {
-                                        gpui_kit::FontWeight::MEDIUM
-                                    } else {
-                                        gpui_kit::FontWeight::NORMAL
-                                    })
-                                    .text_color(palette.text_primary)
-                                    .child(eff.label_for(locale)),
+                        .child(crate::ui::controls::bubble_section_heading(
+                            header_title.clone(),
+                            &palette,
+                        ))
+                        .children(support.levels.iter().copied().map(|eff| {
+                            let selected = eff == current_effort;
+                            let is_default = eff == support.default;
+                            let st = app.clone();
+                            let pop_pick = pop.clone();
+                            crate::ui::controls::bubble_menu_row(
+                                ElementId::Name(format!("pop-eff-{eff:?}").into()),
+                                None,
+                                eff.label_for(locale),
+                                (!selected && is_default)
+                                    .then(|| t(locale, UiText::ThinkingEffortDefault).into()),
+                                None,
+                                selected,
+                                None,
+                                &palette,
+                                move |window, cx| {
+                                    st.update(cx, |s, cx| {
+                                        s.store.set_active_reasoning_effort(eff);
+                                        cx.notify();
+                                    });
+                                    pop_pick.update(cx, |p, cx| p.dismiss(window, cx));
+                                },
                             )
-                            .child(if selected {
-                                Icon::new(LucideIcon::Check)
-                                    .size(palette.icon(13.0))
-                                    .text_color(palette.accent)
-                                    .into_any_element()
-                            } else if is_default {
-                                div()
-                                    .text_size(palette.fs(10.5))
-                                    .text_color(palette.text_muted)
-                                    .child(t(locale, UiText::ThinkingEffortDefault))
-                                    .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                            .test_support()
-                    })),
+                        })),
                     &palette,
                 ),
                 "anim-pop-effort",
@@ -163,15 +128,10 @@ pub(super) fn build_backend_popover(
                         .w(px(240.0))
                         .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .text_size(palette.fonts.micro)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child(t(locale, UiText::AgentSwitchTitle)),
-                    )
+                    .child(crate::ui::controls::bubble_section_heading(
+                        t(locale, UiText::AgentSwitchTitle),
+                        &palette,
+                    ))
                     .children(list.into_iter().map(|st_item| {
                         let b = st_item.backend;
                         let selected = b == current;
@@ -215,8 +175,10 @@ pub(super) fn build_backend_popover(
                         h_flex()
                             .id(ElementId::Name(format!("pop-backend-{b:?}").into()))
                             .cursor_pointer()
+                            .w_full()
+                            .min_h(palette.controls.compact_h)
                             .px(px(9.0))
-                            .py_1p5()
+                            .py(px(4.5))
                             .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
                             .items_center()
                             .justify_between()
@@ -227,6 +189,7 @@ pub(super) fn build_backend_popover(
                                 gpui_kit::transparent_black()
                             })
                             .hover(|s| s.bg(palette.bg_row_hover))
+                            .active(|s| s.bg(palette.bg_row_active))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(runtime_tip.clone()).build(window, cx)
                             })
@@ -247,14 +210,14 @@ pub(super) fn build_backend_popover(
                                     .min_w_0()
                                     .child(render_agent_runtime_icon(
                                         b,
-                                        palette.icon(15.0),
+                                        palette.controls.icon_sm,
                                         &palette,
                                     ))
                                     .child(
                                         div()
-                                            .text_size(palette.fonts.sm)
+                                            .text_size(palette.fonts.xs)
                                             .font_weight(if selected {
-                                                gpui_kit::FontWeight::MEDIUM
+                                                gpui_kit::FontWeight::SEMIBOLD
                                             } else {
                                                 gpui_kit::FontWeight::NORMAL
                                             })
@@ -272,7 +235,7 @@ pub(super) fn build_backend_popover(
                                     .when(selected, |r| {
                                         r.child(
                                             Icon::new(LucideIcon::Check)
-                                                .size(palette.icon(13.0))
+                                                .size(palette.controls.icon_sm)
                                                 .text_color(palette.accent),
                                         )
                                     }),
@@ -280,77 +243,73 @@ pub(super) fn build_backend_popover(
                             .test_support()
                     }))
                     .when(has_messages, |col| {
-                        col.child(
-                            h_flex()
-                                .mt_1()
-                                .pt_1p5()
-                                .px_2()
-                                .gap_1p5()
-                                .items_center()
-                                .border_t_1()
-                                .border_color(palette.border_subtle)
-                                .child(
-                                    Icon::new(LucideIcon::Lock)
-                                        .size(palette.icon(11.0))
-                                        .text_color(palette.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(palette.text_muted)
-                                        .child(tr(
-                                            locale,
-                                            "Switching starts a new session",
-                                            "切换将开启新会话",
-                                        )),
-                                ),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .mt_1()
-                            .pt_1p5()
-                            .px_2()
-                            .items_center()
-                            .justify_end()
-                            .border_t_1()
-                            .border_color(palette.border_subtle)
+                        col.child(crate::ui::controls::bubble_divider(&palette))
                             .child(
                                 h_flex()
-                                    .id("cmp-manage-agents-btn")
-                                    .cursor_pointer()
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .gap_1p5()
                                     .items_center()
-                                    .gap_1()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .on_click(move |_, window, cx| {
-                                        st_manage.update(cx, |s, cx| {
-                                            s.store.integrations_tab = IntegrationsTab::Agents;
-                                            s.store.navigate_to_mode(
-                                                PrimaryMode::Integrations,
-                                                timeline_scroll_y,
-                                                false,
-                                            );
-                                            cx.notify();
-                                        });
-                                        pop_manage.update(cx, |p, cx| p.dismiss(window, cx));
-                                    })
                                     .child(
-                                        div()
-                                            .text_size(palette.fs(11.5))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(t(locale, UiText::AgentSwitchManage)),
-                                    )
-                                    .child(
-                                        Icon::new(LucideIcon::ArrowRight)
-                                            .size(palette.icon(11.5))
+                                        Icon::new(LucideIcon::Lock)
+                                            .size(palette.icon(11.0))
                                             .text_color(palette.text_muted),
                                     )
-                                    .test_support(),
-                            ),
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .child(tr(
+                                                locale,
+                                                "Switching starts a new session",
+                                                "切换将开启新会话",
+                                            )),
+                                    ),
+                            )
+                    })
+                    .child(crate::ui::controls::bubble_divider(&palette))
+                    .child(
+                        h_flex()
+                            .id("cmp-manage-agents-btn")
+                            .cursor_pointer()
+                            .w_full()
+                            .min_h(palette.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .active(|s| s.bg(palette.bg_row_active))
+                            .on_click(move |_, window, cx| {
+                                st_manage.update(cx, |s, cx| {
+                                    s.store.integrations_tab = IntegrationsTab::Agents;
+                                    s.store.navigate_to_settings_tab(
+                                        crate::state::SettingsTab::Extensions,
+                                        timeline_scroll_y,
+                                        false,
+                                    );
+                                    if s.store.http_client.gateway_config().is_some() {
+                                        s.refresh_gateway_integrations(cx);
+                                    }
+                                    cx.notify();
+                                });
+                                pop_manage.update(cx, |p, cx| p.dismiss(window, cx));
+                            })
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.xs)
+                                    .font_weight(gpui_kit::FontWeight::NORMAL)
+                                    .text_color(palette.text_secondary)
+                                    .child(t(locale, UiText::AgentSwitchManage)),
+                            )
+                            .child(
+                                Icon::new(LucideIcon::ArrowRight)
+                                    .size(palette.icon(12.0))
+                                    .text_color(palette.text_muted),
+                            )
+                            .test_support(),
                     ),
                     &palette,
                 ),
@@ -442,27 +401,17 @@ pub(super) fn build_mode_popover(
             motion::animate_popover_for(
                 crate::ui::controls::style_floating_bubble(
                     v_flex()
-                        .w(px(340.0))
-                        .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING + 1.0))
-                        .gap_1()
-                    .child(
-                        h_flex()
-                            .px_2p5()
-                            .py_1()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(palette.fonts.xs)
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.text_muted)
-                                    .child(if locale == Locale::ZhCn {
-                                        "选择 QioQio 操作审批模式"
-                                    } else {
-                                        "How should QioQio approve actions?"
-                                    }),
-                            ),
-                    )
+                        .w(px(304.0))
+                        .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                        .gap(px(2.0))
+                    .child(crate::ui::controls::bubble_section_heading(
+                        if locale == Locale::ZhCn {
+                            "选择 QioQio 操作审批模式"
+                        } else {
+                            "How should QioQio approve actions?"
+                        },
+                        &palette,
+                    ))
                     .children(modes.into_iter().map(|(mode, icon, title, desc)| {
                         let selected = mode == current;
                         let is_full = mode == WorkMode::Auto;
@@ -481,19 +430,20 @@ pub(super) fn build_mode_popover(
                             palette.text_secondary
                         };
                         let desc_fg = if is_full {
-                            full_access_fg
+                            full_access_fg.opacity(0.85)
                         } else {
                             palette.text_muted
                         };
                         h_flex()
                             .id(ElementId::Name(format!("pop-mode-{mode:?}").into()))
                             .cursor_pointer()
-                            .px_2p5()
-                            .py_2()
-                            .rounded_xl()
+                            .w_full()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
                             .items_center()
                             .justify_between()
-                            .gap_2p5()
+                            .gap_2()
                             .bg(if selected {
                                 if is_full {
                                     full_access_bg
@@ -504,6 +454,7 @@ pub(super) fn build_mode_popover(
                                 gpui_kit::transparent_black()
                             })
                             .hover(|s| s.bg(palette.bg_row_hover))
+                            .active(|s| s.bg(palette.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 st.update(cx, |s, cx| {
                                     s.store.set_active_work_mode(mode);
@@ -514,13 +465,13 @@ pub(super) fn build_mode_popover(
                             .child(
                                 h_flex()
                                     .items_start()
-                                    .gap_2p5()
+                                    .gap_2()
                                     .flex_1()
                                     .min_w_0()
                                     .child(
                                         div().pt(px(2.0)).flex_shrink_0().child(
                                             Icon::new(icon)
-                                                .size(palette.icon(16.0))
+                                                .size(palette.controls.icon_sm)
                                                 .text_color(icon_fg),
                                         ),
                                     )
@@ -528,17 +479,21 @@ pub(super) fn build_mode_popover(
                                         v_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .gap(px(2.0))
+                                            .gap(px(1.5))
                                             .child(
                                                 div()
-                                                    .text_size(palette.fonts.sm)
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_size(palette.fonts.xs)
+                                                    .font_weight(if selected {
+                                                        gpui_kit::FontWeight::SEMIBOLD
+                                                    } else {
+                                                        gpui_kit::FontWeight::MEDIUM
+                                                    })
                                                     .text_color(title_fg)
                                                     .child(title),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(palette.fs(11.5))
+                                                    .text_size(palette.fonts.micro)
                                                     .text_color(desc_fg)
                                                     .child(desc),
                                             ),
@@ -547,7 +502,7 @@ pub(super) fn build_mode_popover(
                             .when(selected, |row| {
                                 row.child(
                                     Icon::new(LucideIcon::Check)
-                                        .size(palette.icon(14.0))
+                                        .size(palette.controls.icon_sm)
                                         .text_color(if is_full {
                                             full_access_fg
                                         } else {
@@ -558,103 +513,110 @@ pub(super) fn build_mode_popover(
                             .test_support()
                     }))
                     .when(is_native, |col| {
-                        col.child(
-                            h_flex()
-                                .mt_1()
-                                .pt_1p5()
-                                .px_2()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .border_t_1()
-                                .border_color(palette.border_subtle)
-                                .child(
-                                    div()
-                                        .text_size(palette.fs(11.0))
-                                        .text_color(palette.text_muted)
-                                        .child(t(locale, UiText::NativeRoutingLabel)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .p(px(2.0))
-                                        .rounded_md()
-                                        .bg(palette.bg_surface_elevated)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
-                                        .gap(px(2.0))
-                                        .child(
-                                            h_flex()
-                                                .id("mdl-route-standard")
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(if !cur_adaptive {
-                                                    palette.bg_row_active
-                                                } else {
-                                                    gpui_kit::transparent_black()
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    st_std.update(cx, |s, cx| {
-                                                        s.store.set_adaptive_plugin_routing(false);
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fs(11.0))
-                                                        .text_color(if !cur_adaptive {
-                                                            palette.text_primary
-                                                        } else {
-                                                            palette.text_muted
-                                                        })
-                                                        .child(tr(locale, "Standard", "标准")),
-                                                )
-                                                .test_support(),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .id("mdl-route-adaptive")
-                                                .cursor_pointer()
-                                                .px_2()
-                                                .py_0p5()
-                                                .gap_1()
-                                                .items_center()
-                                                .rounded_sm()
-                                                .bg(if cur_adaptive {
-                                                    palette.bg_row_active
-                                                } else {
-                                                    gpui_kit::transparent_black()
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    st_adapt.update(cx, |s, cx| {
-                                                        s.store.set_adaptive_plugin_routing(true);
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .child(
-                                                    Icon::new(LucideIcon::Zap)
-                                                        .size(palette.icon(10.5))
-                                                        .text_color(if cur_adaptive {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.text_muted
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fs(11.0))
-                                                        .text_color(if cur_adaptive {
-                                                            palette.text_primary
-                                                        } else {
-                                                            palette.text_muted
-                                                        })
-                                                        .child(tr(locale, "Adaptive", "自适应")),
-                                                )
-                                                .test_support(),
-                                        ),
-                                ),
-                        )
+                        col.child(crate::ui::controls::bubble_divider(&palette))
+                            .child(
+                                h_flex()
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .child(t(locale, UiText::NativeRoutingLabel)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .p(px(2.0))
+                                            .rounded(px(
+                                                crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS,
+                                            ))
+                                            .bg(palette.bg_sidebar)
+                                            .border_1()
+                                            .border_color(palette.border_subtle)
+                                            .gap(px(2.0))
+                                            .child(
+                                                h_flex()
+                                                    .id("mdl-route-standard")
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(5.0))
+                                                    .bg(if !cur_adaptive {
+                                                        palette.bg_row_active
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        st_std.update(cx, |s, cx| {
+                                                            s.store.set_adaptive_plugin_routing(
+                                                                false,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fonts.micro)
+                                                            .text_color(if !cur_adaptive {
+                                                                palette.text_primary
+                                                            } else {
+                                                                palette.text_muted
+                                                            })
+                                                            .child(tr(locale, "Standard", "标准")),
+                                                    )
+                                                    .test_support(),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("mdl-route-adaptive")
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .rounded(px(5.0))
+                                                    .bg(if cur_adaptive {
+                                                        palette.bg_row_active
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        st_adapt.update(cx, |s, cx| {
+                                                            s.store
+                                                                .set_adaptive_plugin_routing(true);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(
+                                                        Icon::new(LucideIcon::Zap)
+                                                            .size(palette.icon(10.5))
+                                                            .text_color(if cur_adaptive {
+                                                                palette.accent
+                                                            } else {
+                                                                palette.text_muted
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fonts.micro)
+                                                            .text_color(if cur_adaptive {
+                                                                palette.text_primary
+                                                            } else {
+                                                                palette.text_muted
+                                                            })
+                                                            .child(tr(
+                                                                locale,
+                                                                "Adaptive",
+                                                                "自适应",
+                                                            )),
+                                                    )
+                                                    .test_support(),
+                                            ),
+                                    ),
+                            )
                     }),
                     &palette,
                 ),

@@ -125,7 +125,7 @@ fn provider_monogram_badge(prov: &GatewayProviderSummary, palette: &DesktopPalet
         .child(render_brand_icon(brand, palette.icon(17.5), palette))
 }
 
-/// Horizontal underline sub-tabs rendered inside centered flat settings/resources/integrations pages.
+/// Horizontal underline sub-tabs rendered inside centered Models / Extensions pages inside Settings.
 fn render_page_subtabs<T: Copy + PartialEq + 'static>(
     title: &'static str,
     items: &[(T, &'static str)],
@@ -137,8 +137,8 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
         .w_full()
         .min_w_0()
         .flex_wrap()
-        .gap_x_5()
-        .gap_y_2()
+        .gap_x_1p5()
+        .gap_y_1p5()
         .border_b_1()
         .border_color(palette.border_subtle)
         .children(items.iter().map(|&(item, label)| {
@@ -149,7 +149,10 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
                 .cursor_pointer()
                 .whitespace_nowrap()
                 .flex_shrink_0()
+                .px_3()
+                .pt_1p5()
                 .pb_2p5()
+                .rounded_t_md()
                 .border_b_2()
                 .border_color(if selected {
                     palette.accent
@@ -167,7 +170,14 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
                 } else {
                     palette.text_muted
                 })
-                .hover(|s| s.text_color(palette.text_primary))
+                .hover(|s| {
+                    if selected {
+                        s.text_color(palette.text_primary)
+                    } else {
+                        s.bg(palette.bg_row_hover.opacity(0.55))
+                            .text_color(palette.text_primary)
+                    }
+                })
                 .on_click(move |_, _, cx| cb(item, cx))
                 .child(label)
                 .test_support()
@@ -240,6 +250,8 @@ fn detail_kv(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoEle
 
 fn flat_info_row(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {
     h_flex()
+        .w_full()
+        .min_w_0()
         .py_3()
         .justify_between()
         .items_center()
@@ -248,12 +260,15 @@ fn flat_info_row(label: &str, value: &str, palette: &DesktopPalette) -> impl Int
         .border_color(palette.border_subtle)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_size(palette.fs(13.0))
                 .text_color(palette.text_primary)
                 .child(label.to_owned()),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(palette.fs(12.0))
                 .text_color(palette.text_muted)
                 .child(value.to_owned()),
@@ -269,17 +284,23 @@ fn setting_toggle_row(
     on_change: impl Fn(bool, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()
+        .w_full()
+        .min_w_0()
         .py_3p5()
+        .gap_4()
         .justify_between()
         .items_center()
         .border_b_1()
         .border_color(palette.border_subtle)
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
                 .gap_0p5()
                 .child(
                     div()
                         .text_size(palette.fs(13.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .child(title.to_owned()),
                 )
@@ -291,9 +312,11 @@ fn setting_toggle_row(
                 ),
         )
         .child(
-            Switch::new(id)
-                .checked(checked)
-                .on_change(move |v, _, cx| on_change(*v, cx)),
+            div().flex_shrink_0().child(
+                Switch::new(id)
+                    .checked(checked)
+                    .on_change(move |v, _, cx| on_change(*v, cx)),
+            ),
         )
 }
 
@@ -340,24 +363,23 @@ fn theme_option(
         .flex_1()
         .min_w_0()
         .cursor_pointer()
-        .p_2p5()
-        .gap_2()
-        .rounded_lg()
+        .p_3()
+        .gap_2p5()
+        .rounded_xl()
         .bg(palette.bg_surface)
-        .border_1()
-        .border_color(if selected {
-            palette.accent
-        } else {
-            palette.border
+        .when(selected, |card| card.border_2().border_color(palette.accent))
+        .when(!selected, |card| {
+            card.border_1()
+                .border_color(palette.border_subtle)
+                .hover(|s| s.bg(palette.bg_row_hover).border_color(palette.border))
         })
-        .hover(|s| s.bg(palette.bg_row_hover))
         .on_click(move |_, _, cx| on_click(cx))
         .child(
             // Mini UI wireframe preview (30% sidebar + 70% centered welcome composer)
             h_flex()
                 .w_full()
-                .h(px(74.0))
-                .rounded_md()
+                .h(px(80.0))
+                .rounded_lg()
                 .overflow_hidden()
                 .bg(bg_canvas)
                 .border_1()
@@ -369,25 +391,38 @@ fn theme_option(
                         .p_2()
                         .gap_1p5()
                         .bg(bg_side)
-                        .child(div().w_full().h(px(3.0)).rounded_full().bg(fg_accent.opacity(0.35)))
+                        .border_r_1()
+                        .border_color(border_col.opacity(0.65))
+                        .child(div().w_full().h(px(4.0)).rounded_full().bg(fg_accent.opacity(0.45)))
                         .child(div().w(gpui_kit::relative(0.82)).h(px(3.0)).rounded_full().bg(fg_accent.opacity(0.25)))
-                        .child(div().w(gpui_kit::relative(0.68)).h(px(3.0)).rounded_full().bg(fg_accent.opacity(0.2))),
+                        .child(div().w(gpui_kit::relative(0.68)).h(px(3.0)).rounded_full().bg(fg_accent.opacity(0.18))),
                 )
                 .child(
                     v_flex()
                         .flex_1()
                         .h_full()
+                        .px_2p5()
                         .items_center()
                         .justify_center()
                         .gap_2()
-                        .child(div().w(gpui_kit::relative(0.52)).h(px(4.0)).rounded_full().bg(fg_accent.opacity(0.5)))
+                        .child(div().w(gpui_kit::relative(0.50)).h(px(4.5)).rounded_full().bg(fg_accent.opacity(0.55)))
                         .child(
-                            div()
-                                .w(gpui_kit::relative(0.76))
-                                .h(px(22.0))
+                            h_flex()
+                                .w(gpui_kit::relative(0.82))
+                                .h(px(24.0))
+                                .px_2()
+                                .items_center()
+                                .justify_end()
                                 .rounded_md()
+                                .bg(bg_side.opacity(0.5))
                                 .border_1()
-                                .border_color(fg_accent.opacity(0.35)),
+                                .border_color(fg_accent.opacity(0.35))
+                                .child(
+                                    div()
+                                        .size(px(10.0))
+                                        .rounded_full()
+                                        .bg(fg_accent.opacity(0.75)),
+                                ),
                         ),
                 ),
         )
@@ -399,15 +434,28 @@ fn theme_option(
                 .child(
                     div()
                         .text_size(palette.fonts.sm)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .font_weight(if selected {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::MEDIUM
+                        })
                         .text_color(palette.text_primary)
                         .child(title.to_owned()),
                 )
                 .when(selected, |r| {
                     r.child(
-                        Icon::new(LucideIcon::Check)
-                            .size(palette.icon(13.5))
-                            .text_color(palette.accent),
+                        div()
+                            .size(px(18.0))
+                            .rounded_full()
+                            .bg(palette.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(LucideIcon::Check)
+                                    .size(palette.icon(11.5))
+                                    .text_color(palette.accent),
+                            ),
                     )
                 }),
         )

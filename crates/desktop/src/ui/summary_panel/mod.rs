@@ -383,13 +383,16 @@ fn jump_to_turn_action(
     id: &str,
     cx: &mut App,
 ) {
-    scroll.scroll_to_item(index);
+    let next_scrolled_up =
+        crate::ui::messages_timeline::scroll_timeline_to_anchor(scroll, index, 52.0);
     state.update(cx, |s, cx| {
         s.store.focused_timeline_item_id = Some(id.to_owned());
         s.store.pending_scroll_to_bottom = false;
+        s.store.timeline_scrolled_up = next_scrolled_up;
         s.store.summary_expand.narrow_overlay_expanded = false;
         cx.notify();
     });
+    cx.refresh_windows();
 }
 
 pub(crate) fn timeline_has_turn_action(timeline: &[TimelineItem]) -> bool {

@@ -90,11 +90,40 @@ pub fn render_chat_header(
     };
     let pending_approvals = store.pending_approvals_count();
     let approvals_open = store.approvals_drawer_open;
+    let in_settings_shell = matches!(
+        primary_mode,
+        PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations
+    );
+    let root_crumb_label = if in_settings_shell {
+        t(locale, UiText::ModeSettings)
+    } else {
+        primary_mode.label_for(locale)
+    };
     let sub_title: Option<String> = match primary_mode {
         PrimaryMode::Workspace => None,
-        PrimaryMode::Resources => Some(store.resources_tab.label_for(locale).to_owned()),
-        PrimaryMode::Integrations => Some(store.integrations_tab.label_for(locale).to_owned()),
-        PrimaryMode::Settings => Some(store.settings_tab.label_for(locale).to_owned()),
+        PrimaryMode::Resources => Some(format!(
+            "{} / {}",
+            t(locale, UiText::SidebarNavProviders),
+            store.resources_tab.label_for(locale)
+        )),
+        PrimaryMode::Integrations => Some(format!(
+            "{} / {}",
+            t(locale, UiText::SidebarNavAgents),
+            store.integrations_tab.label_for(locale)
+        )),
+        PrimaryMode::Settings => Some(match store.settings_tab {
+            crate::state::SettingsTab::ModelProviders => format!(
+                "{} / {}",
+                t(locale, UiText::SidebarNavProviders),
+                store.resources_tab.label_for(locale)
+            ),
+            crate::state::SettingsTab::Extensions => format!(
+                "{} / {}",
+                t(locale, UiText::SidebarNavAgents),
+                store.integrations_tab.label_for(locale)
+            ),
+            other => other.label_for(locale).to_owned(),
+        }),
         PrimaryMode::CallTrace => store.trace_inspector.as_ref().map(|tr_state| {
             store
                 .threads
@@ -108,7 +137,7 @@ pub fn render_chat_header(
     let project_name = store
         .active_project()
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| tr(locale, "No project", "未选择项目").to_owned());
+        .unwrap_or_else(|| tr(locale, "No Project", "无项目").to_owned());
     let thread_title = store
         .active_thread()
         .map(|th| th.display_title(locale).to_owned())
@@ -304,7 +333,7 @@ pub fn render_chat_header(
                             },
                         )
                         .when(
-                            has_page_back && !(primary_mode == PrimaryMode::Settings && sidebar_open),
+                            has_page_back && !(in_settings_shell && sidebar_open),
                             |this| {
                             let st_pb = st_page_back.clone();
                             let back_tip = if cfg!(target_os = "macos") {
@@ -324,8 +353,11 @@ pub fn render_chat_header(
                                 .tooltip(back_tip)
                                 .on_click(move |_, _, cx| {
                                     st_pb.update(cx, |s, cx| {
-                                        let leaving_resources =
-                                            s.store.primary_mode == PrimaryMode::Resources;
+                                        let leaving_resources = s.store.primary_mode
+                                            == PrimaryMode::Resources
+                                            || (s.store.primary_mode == PrimaryMode::Settings
+                                                && s.store.settings_tab
+                                                    == crate::state::SettingsTab::ModelProviders);
                                         s.store.navigate_page_back();
                                         if leaving_resources
                                             && s.store.http_client.gateway_config().is_some()
@@ -386,18 +418,22 @@ pub fn render_chat_header(
                         .when_some(sub_title, |this, sub| {
                             this.child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(palette.fonts.sm)
                                     .text_color(palette.text_muted)
-                                    .child(primary_mode.label_for(locale)),
+                                    .child(root_crumb_label),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(palette.fonts.sm)
                                     .text_color(palette.text_muted)
                                     .child("/"),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(palette.fonts.sm)
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)

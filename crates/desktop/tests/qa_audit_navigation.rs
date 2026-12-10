@@ -43,18 +43,24 @@ fn qa_nav_all_modes_render_key_surfaces(cx: &mut gpui_kit::TestAppContext) {
     assert_in_viewport(&ui, cx, "cmp-card", VP, "workspace composer");
 
     ui.navigate_rail(cx, PrimaryMode::Resources);
-    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Resources);
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::ModelProviders)
+    );
     assert_in_viewport(&ui, cx, "res-prov-refresh", VP, "providers top actions");
 
     ui.navigate_rail(cx, PrimaryMode::Integrations);
     assert_eq!(
-        ui.store_read(cx, |s| s.primary_mode),
-        PrimaryMode::Integrations
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::Extensions)
     );
     assert_in_viewport(&ui, cx, "int-agents-refresh", VP, "agents top actions");
 
     ui.navigate_rail(cx, PrimaryMode::Settings);
-    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::General)
+    );
     assert_in_viewport(&ui, cx, "set-theme-light", VP, "settings theme cards");
 
     qa.pass();
@@ -66,10 +72,12 @@ fn qa_nav_settings_six_subtabs_render_and_switch(cx: &mut gpui_kit::TestAppConte
     let ui = launch_en(cx);
     ui.navigate_rail(cx, PrimaryMode::Settings);
 
-    let tabs: [(&str, SettingsTab, Option<&str>); 8] = [
+    let tabs: [(&str, SettingsTab, Option<&str>); 10] = [
         ("General", SettingsTab::General, Some("set-theme-light")),
-        ("Environment", SettingsTab::Environment, Some("env-chk-recheck")),
+        ("Models", SettingsTab::ModelProviders, Some("res-prov-refresh")),
+        ("Extensions", SettingsTab::Extensions, Some("int-agents-refresh")),
         ("Modules", SettingsTab::Modules, Some("set-modules-scope-seg")),
+        ("Environment", SettingsTab::Environment, Some("env-chk-recheck")),
         ("Security", SettingsTab::Gateway, Some("set-net-refresh")),
         ("Network", SettingsTab::Models, None),
         ("Workspace", SettingsTab::GitWorktrees, Some("set-proj-add")),
@@ -190,19 +198,23 @@ fn qa_nav_page_back_returns_through_modes(cx: &mut gpui_kit::TestAppContext) {
     let ui = launch_en(cx);
 
     ui.navigate_rail(cx, PrimaryMode::Resources);
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::ModelProviders)
+    );
     ui.navigate_rail(cx, PrimaryMode::Integrations);
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::Extensions)
+    );
     ui.navigate_rail(cx, PrimaryMode::Settings);
     assert_eq!(
-        ui.store_read(cx, |s| s.primary_mode),
-        PrimaryMode::Settings
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::General)
     );
 
     ui.assert_absent(cx, "hdr-page-back");
     ui.click(cx, "rail-mode-Workspace");
-    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Integrations);
-    ui.click(cx, "sb-nav-back");
-    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Resources);
-    ui.click(cx, "sb-nav-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
 
     // Forward is THREAD-history forward (Workspace-scoped) per `navigate_forward` —

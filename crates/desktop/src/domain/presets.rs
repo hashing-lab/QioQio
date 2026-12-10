@@ -408,6 +408,7 @@ fn base_projects() -> Vec<Project> {
             git_remote: "origin/main".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            remote_host_id: None,
         },
         Project {
             id: "proj-control".into(),
@@ -417,6 +418,7 @@ fn base_projects() -> Vec<Project> {
             git_remote: "origin/main".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            remote_host_id: None,
         },
         Project {
             id: "proj-acme".into(),
@@ -426,6 +428,7 @@ fn base_projects() -> Vec<Project> {
             git_remote: "origin/develop".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            remote_host_id: None,
         },
     ]
 }

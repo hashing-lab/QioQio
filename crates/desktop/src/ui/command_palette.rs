@@ -50,7 +50,7 @@ pub fn prompt_open_local_folder(app_state: &Entity<AppState>, locale: Locale, cx
 enum QuickSearchAction {
     NewThread,
     OpenFolder,
-    NewGitProject(String),
+    OpenNewProjectModal,
     CloneGitRepo(String),
     OpenModels,
     OpenExtensions,
@@ -205,12 +205,12 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 id: "src-new".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::FolderPlus),
-                title: tr(locale, "New Git project", "新建 Git 项目").into(),
+                title: tr(locale, "Create project", "创建项目").into(),
                 trailing: None,
                 trailing_is_shortcut: false,
-                action: QuickSearchAction::NewGitProject(raw_query.to_owned()),
+                action: QuickSearchAction::OpenNewProjectModal,
             },
-            "new git project init repo 新建项目 初始化仓库",
+            "new create project workspace 新建项目 创建项目",
             false,
         ),
         (
@@ -503,7 +503,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
 
     // 3. Matching Projects (shown when typing a query)
     if !query.is_empty() {
-        for proj in &store.projects {
+        for proj in store.user_projects() {
             if proj.name.to_ascii_lowercase().contains(&query)
                 || proj.root_path.to_ascii_lowercase().contains(&query)
             {
@@ -578,11 +578,16 @@ fn execute_quick_search_action(
             });
             prompt_open_local_folder(app_state, locale, cx);
         }
-        QuickSearchAction::NewGitProject(name) => {
+        QuickSearchAction::OpenNewProjectModal => {
             app_state.update(cx, |s, cx| {
-                s.store.create_new_git_project(&name);
                 s.store.close_quick_search();
-                s.refresh_live_git_diff(cx);
+                s.store.new_project_modal = crate::state::NewProjectModalState {
+                    open: true,
+                    source_location: crate::domain::ExecutionLocationKind::Local,
+                    source_folder: None,
+                    remote_host: None,
+                    error: None,
+                };
                 cx.notify();
             });
         }
@@ -596,8 +601,13 @@ fn execute_quick_search_action(
         QuickSearchAction::OpenModels => {
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
-                s.store.navigate_to_mode(PrimaryMode::Resources, 0.0, false);
+                s.store
+                    .navigate_to_settings_tab(SettingsTab::ModelProviders, 0.0, false);
                 s.scan_local_credentials(cx);
+                if s.store.http_client.gateway_config().is_some() {
+                    s.refresh_gateway_providers(cx);
+                    s.refresh_gateway_control(cx);
+                }
                 cx.notify();
             });
         }
@@ -605,7 +615,10 @@ fn execute_quick_search_action(
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 s.store
-                    .navigate_to_mode(PrimaryMode::Integrations, 0.0, false);
+                    .navigate_to_settings_tab(SettingsTab::Extensions, 0.0, false);
+                if s.store.http_client.gateway_config().is_some() {
+                    s.refresh_gateway_integrations(cx);
+                }
                 cx.notify();
             });
         }

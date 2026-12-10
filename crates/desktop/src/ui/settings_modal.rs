@@ -1147,6 +1147,36 @@ fn render_settings_tab_body(
                 )
                 .into_any_element()
         }
+        target_tab @ (SettingsTab::ModelProviders | SettingsTab::Extensions) => {
+            let st_open = app_state.clone();
+            let title = target_tab.label_for(locale);
+            v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(title),
+                )
+                .child(
+                    action_button(
+                        "set-modal-open-cap",
+                        tr(locale, "Open in Settings", "在设置页中打开"),
+                        ControlTone::Primary,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_open.update(cx, |s, cx| {
+                            s.store.settings_open = false;
+                            s.store.navigate_to_settings_tab(target_tab, 0.0, false);
+                            cx.notify();
+                        });
+                    }),
+                )
+                .into_any_element()
+        }
         SettingsTab::Modules => {
             let st_open = app_state.clone();
             v_flex()

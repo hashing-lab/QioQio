@@ -351,6 +351,39 @@ pub(super) fn render_orca_thread_row(
                     )
                     .child(
                         h_flex()
+                            .id(ElementId::Name(
+                                format!("wb-more-copy-{prefix_owned}-{id_c}").into(),
+                            ))
+                            .cursor_pointer()
+                            .min_h(pal_more.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .gap(px(9.0))
+                            .items_center()
+                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .active(|s| s.bg(pal_more.bg_row_active))
+                            .on_click(move |_, window, cx| {
+                                let pos = window.mouse_position();
+                                pop_copy.update(cx, |p, cx| p.dismiss(window, cx));
+                                open_thread_copy_menu(&st_c, &id_c, pos, locale, window, cx);
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Copy)
+                                    .size(pal_more.icon(14.0))
+                                    .text_color(pal_more.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(pal_more.fonts.xs)
+                                    .text_color(pal_more.text_primary)
+                                    .child(tr(locale, "Copy…", "复制…")),
+                            ),
+                    )
+                    .child(bubble_divider(&pal_more))
+                    .child(
+                        h_flex()
                             .id(ElementId::Name(format!("wb-act-archive-{id_a}").into()))
                             .cursor_pointer()
                             .min_h(pal_more.controls.compact_h)
@@ -390,39 +423,6 @@ pub(super) fn render_orca_thread_row(
                             )
                             .test_support(),
                     )
-                    .child(
-                        h_flex()
-                            .id(ElementId::Name(
-                                format!("wb-more-copy-{prefix_owned}-{id_c}").into(),
-                            ))
-                            .cursor_pointer()
-                            .min_h(pal_more.controls.compact_h)
-                            .px(px(9.0))
-                            .py(px(4.5))
-                            .gap(px(9.0))
-                            .items_center()
-                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                            .hover(|s| s.bg(pal_more.bg_row_hover))
-                            .active(|s| s.bg(pal_more.bg_row_active))
-                            .on_click(move |_, window, cx| {
-                                let pos = window.mouse_position();
-                                pop_copy.update(cx, |p, cx| p.dismiss(window, cx));
-                                open_thread_copy_menu(&st_c, &id_c, pos, locale, window, cx);
-                            })
-                            .child(
-                                Icon::new(LucideIcon::Copy)
-                                    .size(pal_more.icon(14.0))
-                                    .text_color(pal_more.text_secondary),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(pal_more.fonts.xs)
-                                    .text_color(pal_more.text_primary)
-                                    .child(tr(locale, "Copy…", "复制…")),
-                            ),
-                    )
-                    .child(bubble_divider(&pal_more))
                     .child(
                         h_flex()
                             .id(ElementId::Name(

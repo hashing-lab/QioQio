@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -34,6 +34,7 @@ impl DesktopDb {
             let mut has_pending_compact_req_col = false;
             let mut has_thread_modules_col = false;
             let mut has_project_modules_col = false;
+            let mut has_project_remote_host_col = false;
             {
                 let mut stmt = conn.prepare("PRAGMA table_info(projects);")?;
                 let mut rows = stmt.query([])?;
@@ -41,6 +42,8 @@ impl DesktopDb {
                     let name: String = row.get(1)?;
                     if name == "module_overrides_json" {
                         has_project_modules_col = true;
+                    } else if name == "remote_host_id" {
+                        has_project_remote_host_col = true;
                     }
                 }
             }
@@ -70,6 +73,10 @@ impl DesktopDb {
                     "ALTER TABLE projects ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
                 )
                 .context("failed adding module_overrides_json column to projects")?;
+            }
+            if !has_project_remote_host_col {
+                conn.execute_batch("ALTER TABLE projects ADD COLUMN remote_host_id TEXT;")
+                    .context("failed adding remote_host_id column to projects")?;
             }
             if !has_agent_col {
                 conn.execute_batch(
@@ -252,7 +259,7 @@ impl DesktopDb {
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated schema to v11 (thread_tasks, thread_milestones, scheduled_tasks)",
+                "Migrated schema to v12 (projects.remote_host_id for native Remote-SSH projects)",
             );
         }
         Ok(())

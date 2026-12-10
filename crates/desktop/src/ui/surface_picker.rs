@@ -113,11 +113,15 @@ pub fn render_surface_picker(
                                         }
                                         "welcome" => s.store.onboarding_open = true,
                                         "browser" => {
-                                            s.store.primary_mode = PrimaryMode::Integrations;
                                             s.store.integrations_tab = IntegrationsTab::Browser;
+                                            s.store.navigate_to_settings_tab(
+                                                crate::state::SettingsTab::Extensions,
+                                                0.0,
+                                                false,
+                                            );
                                         }
                                         "settings" => {
-                                            s.store.primary_mode = PrimaryMode::Settings;
+                                            s.store.navigate_to_mode(PrimaryMode::Settings, 0.0, false);
                                         }
                                         _ => {}
                                     }

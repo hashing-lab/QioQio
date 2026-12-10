@@ -36,6 +36,8 @@ pub(super) fn subscribe_composer(
                 && !s.command_palette_open
                 && !s.settings_open
                 && !s.git_modal_open
+                && !s.remote_ssh_modal.open
+                && !s.new_project_modal.open
                 && !s.model_picker_open
                 && !s.context_popover_open
         };

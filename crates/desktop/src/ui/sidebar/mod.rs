@@ -14,7 +14,7 @@ use gpui_kit::{
 use crate::domain::{Project, Thread, UiDensity};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::service::AgentBackend;
-use crate::state::{AppState, PrimaryMode, SettingsTab};
+use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
@@ -46,11 +46,11 @@ pub fn project_folder_icon(open: bool, palette: &DesktopPalette) -> Icon {
     .text_color(palette.text_secondary)
 }
 
-/// Unified 252px Orca-inspired single Sidebar:
-/// - Top `44px` brand header (`QioQio` + `← →` + collapse)
-/// - Compact Quick-Nav (`New Thread`, `Providers & Models`, `Agents & Skills`)
-/// - Lightweight Project Filter Dropdown (`All Projects` / project / `Add` / `Manage`) + Search
-/// - Pinned + Recent groups sorted cleanly without status-based group jumping
+/// Unified 264px single Sidebar:
+/// - Top `48px` brand header (`QioQio` + Search + `← →` + collapse)
+/// - Focused primary action (`New Thread`) — Models & Extensions live cleanly inside Settings
+/// - Project Filter Dropdown (`All Projects` / project / `Add` / `Manage`) + Pinned + Recent + Archived
+/// - Full-width Settings footer (`⌘,` / `Ctrl+,`)
 pub fn render_sidebar(
     app_state: &Entity<AppState>,
     _search_input: &Entity<InputState>,
@@ -60,7 +60,10 @@ pub fn render_sidebar(
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
-    if app_state.read(cx).store.primary_mode == PrimaryMode::Settings {
+    if matches!(
+        app_state.read(cx).store.primary_mode,
+        PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations
+    ) {
         return render_settings_sidebar(app_state, settings_search_input, palette, window, cx);
     }
     let store = &app_state.read(cx).store;
@@ -84,7 +87,7 @@ pub fn render_sidebar(
         .as_ref()
         .map(|b| b.session_id().as_str().to_owned());
 
-    let projects = store.projects.clone();
+    let projects: Vec<Project> = store.user_projects().cloned().collect();
     let density = store.config.density;
     let matching_threads: Vec<Thread> = store
         .threads
@@ -150,8 +153,6 @@ pub fn render_sidebar(
     let st_back = app_state.clone();
     let st_fwd = app_state.clone();
     let st_new = app_state.clone();
-    let st_res = app_state.clone();
-    let st_int = app_state.clone();
     let st_set = app_state.clone();
     let st_search_top = app_state.clone();
     let st_search_unified = app_state.clone();
@@ -181,6 +182,11 @@ pub fn render_sidebar(
         "⌘N"
     } else {
         "Ctrl+N"
+    };
+    let settings_shortcut = if cfg!(target_os = "macos") {
+        "⌘,"
+    } else {
+        "Ctrl+,"
     };
 
     v_flex()
@@ -298,13 +304,13 @@ pub fn render_sidebar(
                     ),
             )
         })
-        // Clean Primary Nav (New Thread / Models / Extensions + Search on macOS unified titlebar)
+        // Clean Primary Action (New Thread + Search on macOS unified titlebar; Models & Extensions now live in Settings)
         .child(
             v_flex()
                 .px_3()
                 .pt_2()
-                .pb_2()
-                .gap_0p5()
+                .pb_2p5()
+                .gap_1p5()
                 .when(unified_top, |nav| {
                     let search_shortcut = if cfg!(target_os = "macos") {
                         "⌘K"
@@ -318,7 +324,7 @@ pub fn render_sidebar(
                             .w_full()
                             .h(px(32.0))
                             .px_2p5()
-                            .rounded_md()
+                            .rounded_lg()
                             .items_center()
                             .justify_between()
                             .hover(|s| s.bg(palette.bg_row_hover))
@@ -334,7 +340,7 @@ pub fn render_sidebar(
                                     .gap_2p5()
                                     .child(
                                         Icon::new(LucideIcon::Search)
-                                            .size(palette.icon(15.5))
+                                            .size(palette.icon(15.0))
                                             .text_color(palette.text_secondary),
                                     )
                                     .child(
@@ -358,12 +364,18 @@ pub fn render_sidebar(
                         .id("sb-new-thread")
                         .cursor_pointer()
                         .w_full()
-                        .h(px(34.0))
-                        .px_2p5()
-                        .rounded_md()
+                        .h(px(36.0))
+                        .px_3()
+                        .rounded_lg()
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
                         .items_center()
                         .justify_between()
-                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .hover(|s| {
+                            s.bg(palette.bg_row_hover)
+                                .border_color(palette.border)
+                        })
                         .on_click(move |_, _, cx| {
                             st_new.update(cx, |s, cx| {
                                 s.store.primary_mode = PrimaryMode::Workspace;
@@ -378,7 +390,7 @@ pub fn render_sidebar(
                                 .gap_2p5()
                                 .child(
                                     Icon::new(LucideIcon::SquarePen)
-                                        .size(palette.icon(16.5))
+                                        .size(palette.icon(15.5))
                                         .text_color(palette.accent),
                                 )
                                 .child(
@@ -391,123 +403,13 @@ pub fn render_sidebar(
                         )
                         .child(
                             div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(5.0))
+                                .bg(palette.bg_sidebar)
                                 .text_size(palette.fonts.micro)
                                 .text_color(palette.text_muted)
                                 .child(new_shortcut),
-                        )
-                        .test_support(),
-                )
-                .child(
-                    h_flex()
-                        .id("rail-mode-Resources")
-                        .cursor_pointer()
-                        .w_full()
-                        .h(px(34.0))
-                        .px_2p5()
-                        .rounded_md()
-                        .items_center()
-                        .gap_2p5()
-                        .bg(if active_mode == PrimaryMode::Resources {
-                            palette.bg_row_hover
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, _, cx| {
-                            st_res.update(cx, |s, cx| {
-                                s.store.navigate_to_mode(
-                                    PrimaryMode::Resources,
-                                    timeline_scroll_y,
-                                    false,
-                                );
-                                s.scan_local_credentials(cx);
-                                if s.store.http_client.gateway_config().is_some() {
-                                    s.refresh_gateway_providers(cx);
-                                    s.refresh_gateway_control(cx);
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Layers)
-                                .size(palette.icon(16.5))
-                                .text_color(if active_mode == PrimaryMode::Resources {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.sm)
-                                .font_weight(if active_mode == PrimaryMode::Resources {
-                                    gpui_kit::FontWeight::MEDIUM
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .text_color(if active_mode == PrimaryMode::Resources {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .truncate()
-                                .child(t(locale, UiText::SidebarNavProviders)),
-                        )
-                        .test_support(),
-                )
-                .child(
-                    h_flex()
-                        .id("rail-mode-Integrations")
-                        .cursor_pointer()
-                        .w_full()
-                        .h(px(34.0))
-                        .px_2p5()
-                        .rounded_md()
-                        .items_center()
-                        .gap_2p5()
-                        .bg(if active_mode == PrimaryMode::Integrations {
-                            palette.bg_row_hover
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, _, cx| {
-                            st_int.update(cx, |s, cx| {
-                                s.store.navigate_to_mode(
-                                    PrimaryMode::Integrations,
-                                    timeline_scroll_y,
-                                    false,
-                                );
-                                if s.store.http_client.gateway_config().is_some() {
-                                    s.refresh_gateway_integrations(cx);
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Blocks)
-                                .size(palette.icon(16.5))
-                                .text_color(if active_mode == PrimaryMode::Integrations {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.sm)
-                                .font_weight(if active_mode == PrimaryMode::Integrations {
-                                    gpui_kit::FontWeight::MEDIUM
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .text_color(if active_mode == PrimaryMode::Integrations {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .truncate()
-                                .child(t(locale, UiText::SidebarNavAgents)),
                         )
                         .test_support(),
                 ),
@@ -724,11 +626,11 @@ pub fn render_sidebar(
                     )
                 }),
         )
-        // Sidebar Footer: Settings
+        // Sidebar Footer: Settings (single unified entry for Preferences, Models, Extensions & Runtime)
         .child(
             h_flex()
                 .mx_3()
-                .py_2()
+                .py_2p5()
                 .border_t_1()
                 .border_color(palette.border_subtle)
                 .items_center()
@@ -738,13 +640,14 @@ pub fn render_sidebar(
                         .cursor_pointer()
                         .w_full()
                         .min_w_0()
-                        .h(px(28.0))
+                        .h(px(34.0))
                         .px_2p5()
                         .gap_2()
                         .items_center()
-                        .rounded_md()
+                        .justify_between()
+                        .rounded_lg()
                         .bg(if active_mode == PrimaryMode::Settings {
-                            palette.bg_row_hover
+                            palette.bg_row_active
                         } else {
                             gpui_kit::transparent_black()
                         })
@@ -764,28 +667,40 @@ pub fn render_sidebar(
                             });
                         })
                         .child(
-                            Icon::new(LucideIcon::Settings)
-                                .size(palette.icon(15.0))
-                                .text_color(if active_mode == PrimaryMode::Settings {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                }),
+                            h_flex()
+                                .items_center()
+                                .gap_2p5()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(LucideIcon::Settings)
+                                        .size(palette.icon(15.5))
+                                        .text_color(if active_mode == PrimaryMode::Settings {
+                                            palette.accent
+                                        } else {
+                                            palette.text_secondary
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.sm)
+                                        .font_weight(if active_mode == PrimaryMode::Settings {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(if active_mode == PrimaryMode::Settings {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .child(t(locale, UiText::ModeSettings)),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(if active_mode == PrimaryMode::Settings {
-                                    gpui_kit::FontWeight::MEDIUM
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .text_color(if active_mode == PrimaryMode::Settings {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                })
-                                .child(t(locale, UiText::ModeSettings)),
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(settings_shortcut),
                         )
                         .test_support(),
                 ),

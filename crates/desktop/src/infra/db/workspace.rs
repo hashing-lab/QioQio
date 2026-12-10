@@ -25,8 +25,8 @@ impl DesktopDb {
 
         for (idx, proj) in snapshot.projects.iter().enumerate() {
             tx.execute(
-                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order, module_overrides_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order, module_overrides_json, remote_host_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     proj.id,
                     proj.name,
@@ -36,6 +36,7 @@ impl DesktopDb {
                     i32::from(proj.collapsed),
                     idx as i64,
                     serde_json::to_string(&proj.module_overrides)?,
+                    proj.remote_host_id,
                 ],
             )?;
         }
@@ -129,7 +130,7 @@ impl DesktopDb {
     pub fn load_workspace(&self) -> Result<Option<WorkspaceSnapshot>> {
         let conn = self.lock_conn()?;
         let mut proj_stmt = conn.prepare(
-            "SELECT id, name, root_path, default_branch, git_remote, collapsed, module_overrides_json
+            "SELECT id, name, root_path, default_branch, git_remote, collapsed, module_overrides_json, remote_host_id
              FROM projects ORDER BY sort_order ASC",
         )?;
         let projects: Vec<Project> = proj_stmt
@@ -145,6 +146,7 @@ impl DesktopDb {
                     git_remote: row.get(4)?,
                     collapsed: row.get::<_, i32>(5)? != 0,
                     module_overrides: crate::domain::sanitize_module_overrides(&parsed_mods),
+                    remote_host_id: row.get(7)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -317,15 +319,16 @@ impl DesktopDb {
     pub fn upsert_project(&self, project: &Project) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order, module_overrides_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE((SELECT MAX(sort_order) + 1 FROM projects), 0), ?7)
+            "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order, module_overrides_json, remote_host_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE((SELECT MAX(sort_order) + 1 FROM projects), 0), ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 root_path = excluded.root_path,
                 default_branch = excluded.default_branch,
                 git_remote = excluded.git_remote,
                 collapsed = excluded.collapsed,
-                module_overrides_json = excluded.module_overrides_json",
+                module_overrides_json = excluded.module_overrides_json,
+                remote_host_id = excluded.remote_host_id",
             params![
                 project.id,
                 project.name,
@@ -334,6 +337,7 @@ impl DesktopDb {
                 project.git_remote,
                 i32::from(project.collapsed),
                 serde_json::to_string(&project.module_overrides)?,
+                project.remote_host_id,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_PROJECT", &project.id);

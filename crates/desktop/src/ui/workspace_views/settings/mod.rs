@@ -7,6 +7,7 @@ mod font_picker;
 pub(crate) mod modules;
 mod modules_pickers;
 pub(crate) mod modules_row;
+mod remote_hub_panel;
 mod typography_panel;
 mod workspace_and_storage;
 
@@ -21,15 +22,17 @@ use workspace_and_storage::{
     render_settings_git_worktrees_tab, render_settings_storage_toml_tab,
 };
 
-/// Primary `Settings` surface (pinned at bottom of Left Rail).
-/// General & Appearance auto-save immediately; side-effectful Network & Diagnostics stay explicit.
+/// Primary `Settings` surface (Preferences, Capabilities [Models / Extensions / Modules],
+/// Runtime, Workspace, System). General & Appearance auto-save immediately; side-effectful
+/// Network & Diagnostics stay explicit.
 pub fn render_settings_view(
     app_state: &Entity<AppState>,
     inputs: WorkspaceViewInputs<'_>,
     palette: &DesktopPalette,
     system_is_dark: bool,
+    window: &mut Window,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
     let remote_url_in = inputs.remote_ws_url;
     let remote_tok_in = inputs.remote_ws_token;
     let store = &app_state.read(cx).store;
@@ -37,6 +40,18 @@ pub fn render_settings_view(
         SettingsTab::Appearance => SettingsTab::General,
         other => other,
     };
+
+    // Delegate full-height Master-Detail `Models` (`Resources`) and `Extensions` (`Integrations`)
+    // directly so their own scroll panes and pinned right-hand inspectors stay full-height.
+    match active_tab {
+        SettingsTab::ModelProviders => {
+            return render_resources_view(app_state, inputs, palette, window, cx).into_any_element();
+        }
+        SettingsTab::Extensions => {
+            return render_integrations_view(app_state, palette, cx).into_any_element();
+        }
+        _ => {}
+    }
 
     v_flex()
         .flex_1()
@@ -68,6 +83,7 @@ pub fn render_settings_view(
                             cx,
                         )
                     }
+                    SettingsTab::ModelProviders | SettingsTab::Extensions => unreachable!(),
                     SettingsTab::Environment => {
                         render_settings_environment_tab(app_state, palette, cx)
                     }
@@ -98,4 +114,5 @@ pub fn render_settings_view(
                     }
                 }),
         )
+        .into_any_element()
 }

@@ -7,6 +7,7 @@ pub mod instance;
 pub mod logging;
 pub mod markdown;
 pub mod service;
+pub mod ssh_config;
 pub mod syntax;
 pub mod terminal;
 pub mod version_consistency;

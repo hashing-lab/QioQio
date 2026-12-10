@@ -2,11 +2,13 @@ pub mod app_state;
 pub mod harness_bridge;
 pub mod live_turn;
 pub mod mock_engine;
+pub mod remote_workspace;
 
 pub use app_state::{
     AppState, AttachmentPreviewTarget, CompactionSupport, ComposerPopupKind, DeleteConfirmTarget,
     DesktopStore, FileTreeSearchMode, IntegrationsTab, ModulesPopover, ModulesPopupTarget,
-    NavSnapshot, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, ProviderModalTab,
+    NavSnapshot, NewProjectModalState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode,
+    ProviderModalTab,
     ReasoningEffortSupport, ResourcesTab, RevertedPrompt, ScheduleDraftState, ScheduleScope,
     ScheduleTriggerKind, SessionCompactionCapability, SettingsTab, SummaryPanelExpandState,
     SummaryQuickAddTarget, SummarySectionKind, ThreadCopyTargets, TraceInspectorState,

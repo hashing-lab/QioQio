@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::domain::{ProjectId, SidebarOrganizeMode, SidebarSortOrder};
+use crate::state::SettingsTab;
 use crate::ui::command_palette::prompt_open_local_folder;
 
 /// Default maximum non-pinned threads visible per project before displaying a `Show more` toggle.
@@ -255,16 +256,10 @@ pub(super) fn render_project_section_bar(
                         .w(px(214.0))
                         .p(px(FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
-                        .child(
-                            div()
-                                .px_2p5()
-                                .pt_1()
-                                .pb_0p5()
-                                .text_size(pal_org.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(pal_org.text_muted)
-                                .child(tr(locale, "Organize sidebar", "整理侧边栏")),
-                        )
+                        .child(crate::ui::controls::bubble_section_heading(
+                            tr(locale, "Organize sidebar", "整理侧边栏"),
+                            &pal_org,
+                        ))
                         .child(select_menu_row(
                             "sb-org-by-project",
                             Some(
@@ -311,16 +306,10 @@ pub(super) fn render_project_section_bar(
                             },
                         ))
                         .child(bubble_divider(&pal_org))
-                        .child(
-                            div()
-                                .px_2p5()
-                                .pt_0p5()
-                                .pb_0p5()
-                                .text_size(pal_org.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(pal_org.text_muted)
-                                .child(tr(locale, "Sort chats by", "对话排序方式")),
-                        )
+                        .child(crate::ui::controls::bubble_section_heading(
+                            tr(locale, "Sort chats by", "对话排序方式"),
+                            &pal_org,
+                        ))
                         .child(select_menu_row(
                             "sb-sort-updated",
                             None,
@@ -378,9 +367,11 @@ pub(super) fn render_project_section_bar(
         )
         .content(move |_, _, cx| {
             let pop_folder = cx.entity();
+            let pop_ssh = cx.entity();
             let pop_new = cx.entity();
             let pop_clone = cx.entity();
             let st_folder = st_add_pop.clone();
+            let st_ssh = st_add_pop.clone();
             let st_new = st_add_pop.clone();
             let st_clone = st_add_pop.clone();
 
@@ -388,9 +379,30 @@ pub(super) fn render_project_section_bar(
                 style_floating_bubble(
                     v_flex()
                         .id("sb-add-project-menu")
-                        .w(px(196.0))
+                        .w(px(212.0))
                         .p(px(FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
+                        .child(add_project_menu_row(
+                            "sb-add-proj-new",
+                            LucideIcon::FolderPlus,
+                            tr(locale, "New project", "创建项目"),
+                            &pal_add,
+                            move |window, cx| {
+                                pop_new.update(cx, |p, cx| p.dismiss(window, cx));
+                                st_new.update(cx, |s, cx| {
+                                    s.store.new_project_modal =
+                                        crate::state::NewProjectModalState {
+                                            open: true,
+                                            source_location:
+                                                crate::domain::ExecutionLocationKind::Local,
+                                            source_folder: None,
+                                            remote_host: None,
+                                            error: None,
+                                        };
+                                    cx.notify();
+                                });
+                            },
+                        ))
                         .child(add_project_menu_row(
                             "sb-add-proj-folder",
                             LucideIcon::FolderOpen,
@@ -402,17 +414,14 @@ pub(super) fn render_project_section_bar(
                             },
                         ))
                         .child(add_project_menu_row(
-                            "sb-add-proj-new",
-                            LucideIcon::FolderPlus,
-                            tr(locale, "New Git project", "新建 Git 项目"),
+                            "sb-add-proj-ssh",
+                            LucideIcon::Terminal,
+                            tr(locale, "Open remote SSH…", "SSH 打开远程文件夹…"),
                             &pal_add,
                             move |window, cx| {
-                                pop_new.update(cx, |p, cx| p.dismiss(window, cx));
-                                st_new.update(cx, |s, cx| {
-                                    s.store.open_quick_search();
-                                    s.store.command_palette_query =
-                                        tr(locale, "New Git", "新建 Git").to_owned();
-                                    cx.notify();
+                                pop_ssh.update(cx, |p, cx| p.dismiss(window, cx));
+                                st_ssh.update(cx, |s, cx| {
+                                    s.open_remote_ssh_modal(cx);
                                 });
                             },
                         ))
@@ -635,6 +644,8 @@ pub(super) fn render_project_grouped_threads(
             let pid_more = proj.id.clone();
             let pid_ctx_new = proj.id.clone();
             let pid_ctx_filter = proj.id.clone();
+            let pid_ctx_delete = proj.id.clone();
+            let name_ctx_delete = proj.name.clone();
             let path_ctx_copy = proj.root_path.clone();
             let proj_mod_overrides = proj.module_overrides.len();
             let st_toggle = app_state.clone();
@@ -672,8 +683,11 @@ pub(super) fn render_project_grouped_threads(
                             let st_n = st_ctx.clone();
                             let st_f = st_ctx.clone();
                             let st_m = st_ctx.clone();
+                            let st_del = st_ctx.clone();
                             let p_new = pid_ctx_new.clone();
                             let p_flt = pid_ctx_filter.clone();
+                            let p_del = pid_ctx_delete.clone();
+                            let p_del_name = name_ctx_delete.clone();
                             let p_path = path_ctx_copy.clone();
                             let p_mods = p_new.clone();
                             let st_mods = st_ctx.clone();
@@ -747,10 +761,52 @@ pub(super) fn render_project_grouped_threads(
                                             cx.notify();
                                         });
                                     },
-                                );
+                                )
+                                .when(p_del != crate::domain::NO_PROJECT_ID, |menu| {
+                                    menu.danger_item(
+                                        "proj-delete",
+                                        tr(locale, "Delete project", "删除项目"),
+                                        Some(LucideIcon::Trash),
+                                        move |_, cx| {
+                                            let pid = p_del.clone();
+                                            let pname = p_del_name.clone();
+                                            st_del.update(cx, |s, cx| {
+                                                let thread_count = s
+                                                    .store
+                                                    .threads
+                                                    .iter()
+                                                    .filter(|t| t.project_id == pid)
+                                                    .count();
+                                                s.store.delete_confirm_modal = Some(
+                                                    crate::state::DeleteConfirmTarget::Project {
+                                                        id: pid,
+                                                        name: pname,
+                                                        thread_count,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                });
                             open_context_menu(&st_ctx, ev.position, menu, window, cx);
                         })
                         .child(project_folder_icon(!proj.collapsed, palette))
+                        .when(proj.is_remote(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(4.0))
+                                    .bg(palette.bg_surface)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_size(palette.fonts.micro)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.accent)
+                                    .child("SSH"),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -858,22 +914,37 @@ pub(super) fn render_project_grouped_threads(
                 .test_support()
         }))
         .when(!orphan_threads.is_empty(), |col| {
-            col.children(orphan_threads.into_iter().map(|thread| {
-                render_orca_thread_row(
-                    app_state,
-                    thread,
-                    store.thread_agent_backend(&thread.id),
-                    None,
-                    active_thread_id == Some(thread.id.as_str()),
-                    false,
-                    false,
-                    "recent",
-                    timeline_scroll_y,
-                    density,
-                    locale,
-                    palette,
-                )
-            }))
+            col.child(
+                v_flex()
+                    .id("sb-no-project-grp")
+                    .gap(px(1.5))
+                    .pt_1()
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .text_size(palette.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_muted)
+                            .child(tr(locale, "No Project", "无项目")),
+                    )
+                    .children(orphan_threads.into_iter().map(|thread| {
+                        render_orca_thread_row(
+                            app_state,
+                            thread,
+                            store.thread_agent_backend(&thread.id),
+                            None,
+                            active_thread_id == Some(thread.id.as_str()),
+                            false,
+                            false,
+                            "recent",
+                            timeline_scroll_y,
+                            density,
+                            locale,
+                            palette,
+                        )
+                    })),
+            )
         })
         .test_support()
         .into_any_element()

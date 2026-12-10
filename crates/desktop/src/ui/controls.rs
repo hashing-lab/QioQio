@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -208,13 +209,41 @@ pub fn toolbar_select_trigger(
         .child(inner)
 }
 
-/// Consistent interactive option row inside Select / Popover dropdown menus.
+/// Consistent interactive single-line option row inside Select / Popover dropdown menus.
 #[allow(clippy::too_many_arguments)]
 pub fn select_menu_row(
     id: impl Into<ElementId>,
     leading: Option<AnyElement>,
     label: impl Into<SharedString>,
     trailing_meta: Option<SharedString>,
+    selected: bool,
+    mono_font: Option<&'static str>,
+    palette: &DesktopPalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    bubble_menu_row(
+        id,
+        leading,
+        label,
+        trailing_meta,
+        None,
+        selected,
+        mono_font,
+        palette,
+        on_click,
+    )
+}
+
+/// Canonical single-line floating-bubble menu row (`min_h = compact_h`, `px(9px)`, `py(4.5px)`,
+/// concentric `FLOATING_BUBBLE_ROW_RADIUS`, `fonts.xs` label, muted `fonts.micro` trailing meta,
+/// optional hover tooltip, and right-aligned accent checkmark).
+#[allow(clippy::too_many_arguments)]
+pub fn bubble_menu_row(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    trailing_meta: Option<SharedString>,
+    tooltip: Option<String>,
     selected: bool,
     mono_font: Option<&'static str>,
     palette: &DesktopPalette,
@@ -227,8 +256,8 @@ pub fn select_menu_row(
         .cursor_pointer()
         .w_full()
         .min_h(pal.controls.compact_h)
-        .px_2p5()
-        .py_1()
+        .px(px(9.0))
+        .py(px(4.5))
         .gap_2()
         .items_center()
         .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
@@ -239,6 +268,9 @@ pub fn select_menu_row(
         })
         .hover(move |s| s.bg(pal.bg_row_hover))
         .active(move |s| s.bg(pal.bg_row_active))
+        .when_some(tooltip, |row, tip| {
+            row.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        })
         .on_click(move |_, window, cx| on_click(window, cx))
         .when_some(leading, gpui_kit::ParentElement::child)
         .child({
@@ -262,6 +294,10 @@ pub fn select_menu_row(
         .when_some(trailing_meta, |row, meta| {
             row.child(
                 div()
+                    .flex_shrink_0()
+                    .pl_2()
+                    .max_w(px(196.0))
+                    .truncate()
                     .text_size(pal.fonts.micro)
                     .text_color(pal.text_muted)
                     .child(meta),
@@ -654,5 +690,23 @@ pub fn bubble_divider(palette: &DesktopPalette) -> AnyElement {
         .mx_2()
         .my_1()
         .bg(palette.border_subtle)
+        .into_any_element()
+}
+
+/// Unified section heading inside floating popover bubbles (`px(9px)`, `fonts.micro`, muted).
+#[must_use]
+pub fn bubble_section_heading(
+    label: impl Into<SharedString>,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    div()
+        .px(px(9.0))
+        .pt_1()
+        .pb_0p5()
+        .truncate()
+        .text_size(palette.fonts.micro)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(palette.text_muted)
+        .child(label.into())
         .into_any_element()
 }

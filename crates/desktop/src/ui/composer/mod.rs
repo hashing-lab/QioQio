@@ -18,8 +18,7 @@ use crate::domain::{ReasoningEffort, ToastLevel, WorkMode, catalog_models};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::service::{AcpBackendStatus, AgentBackend};
 use crate::state::{
-    AppState, ComposerPopupKind, IntegrationsTab, PrimaryMode, ReasoningEffortSupport,
-    ResourcesTab,
+    AppState, ComposerPopupKind, IntegrationsTab, ReasoningEffortSupport, ResourcesTab,
 };
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
@@ -68,6 +67,7 @@ pub fn render_composer(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     model_search_input: &Entity<InputState>,
+    project_search_input: &Entity<InputState>,
     branch_search_input: &Entity<InputState>,
     new_branch_input: &Entity<InputState>,
     popup_scroll: &ScrollHandle,
@@ -331,6 +331,7 @@ pub fn render_composer(
     let workspace_top_shelf = show_workspace_shelf.then(|| {
         render_workspace_top_shelf(
             app_state,
+            project_search_input,
             branch_search_input,
             new_branch_input,
             is_worktree,

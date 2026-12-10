@@ -73,6 +73,8 @@ impl DesktopStore {
             .to_ascii_lowercase()
             .as_str()
         {
+            "models" | "providers" | "resources" => SettingsTab::ModelProviders,
+            "extensions" | "integrations" | "agents" | "skills" => SettingsTab::Extensions,
             "env" | "environment" | "check" | "doctor" => SettingsTab::Environment,
             "modules" | "plugins" | "hotplug" => SettingsTab::Modules,
             "security" | "approvals" | "gateway" => SettingsTab::Gateway,
@@ -279,6 +281,7 @@ impl DesktopStore {
             diff_scope: DiffScope::Uncommitted,
             selected_diff_file_id,
             focused_timeline_item_id: None,
+            active_timeline_dot_idx: None,
             timeline_scrolled_up: false,
             pending_scroll_to_bottom: false,
             pending_restore_scroll_y: None,
@@ -336,7 +339,12 @@ impl DesktopStore {
             branch_switcher_query: String::new(),
             branch_create_mode: false,
             project_switcher_open: false,
+            project_switcher_query: String::new(),
             env_switcher_open: false,
+            env_ssh_submenu_open: false,
+            draft_execution_location: ExecutionLocationKind::Local,
+            draft_remote_host: None,
+            new_project_modal: NewProjectModalState::default(),
             worktree_op_in_flight: false,
             recent_git_commits: Vec::new(),
             prompt_history: Vec::new(),
@@ -361,6 +369,9 @@ impl DesktopStore {
             last_db_stats,
             active_harness_bridge: None,
             active_live_turn: None,
+            remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool::default(),
+            remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState::default(),
+            desktop_remote_hub: None,
             active_turn_timings: HashMap::new(),
             compaction_in_flight: None,
             unpersisted_compaction_projections: HashMap::new(),
@@ -591,6 +602,12 @@ impl DesktopStore {
         store.calibrate_local_missed_schedules(Utc::now().timestamp_millis());
         store.refresh_local_skills();
         store.refresh_discovered_sessions();
+        if let Some(tid) = store.active_thread_id.clone() {
+            store.sync_draft_execution_location_from_active_thread();
+            if store.is_active_thread_no_project() {
+                let _ = DesktopConfig::ensure_session_scratch_dir(&tid);
+            }
+        }
         store
     }
 
@@ -689,7 +706,31 @@ impl DesktopStore {
 
     pub fn active_project(&self) -> Option<&Project> {
         let thread = self.active_thread()?;
-        self.projects.iter().find(|p| p.id == thread.project_id)
+        self.projects
+            .iter()
+            .find(|p| p.id == thread.project_id && !p.is_no_project_sentinel())
+    }
+
+    /// Iterates over all user-facing projects, excluding the internal `NO_PROJECT_ID` sentinel.
+    pub fn user_projects(&self) -> impl Iterator<Item = &Project> {
+        self.projects.iter().filter(|p| !p.is_no_project_sentinel())
+    }
+
+    /// Returns `true` when the active thread is working without a project (`NO_PROJECT_ID`).
+    #[must_use]
+    pub fn is_active_thread_no_project(&self) -> bool {
+        self.active_thread()
+            .is_some_and(|t| t.project_id == NO_PROJECT_ID)
+    }
+
+    /// Ensures the hidden `NO_PROJECT_ID` sentinel project row exists in memory and SQLite so
+    /// project-free threads satisfy the `threads.project_id` foreign-key constraint cleanly.
+    pub fn ensure_no_project_sentinel(&mut self) {
+        if !self.projects.iter().any(Project::is_no_project_sentinel) {
+            let sentinel = Project::no_project_sentinel();
+            let _ = self.db.upsert_project(&sentinel);
+            self.projects.push(sentinel);
+        }
     }
 
     pub fn active_timeline(&self) -> &[TimelineItem] {
@@ -840,6 +881,7 @@ impl DesktopStore {
         }
         self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
         self.focused_timeline_item_id = None;
+        self.active_timeline_dot_idx = None;
         self.timeline_scrolled_up = false;
         self.pending_scroll_to_bottom = true;
         self.refresh_db_stats();
@@ -882,6 +924,7 @@ impl DesktopStore {
         self.active_agent_backend = AgentBackend::Native;
         self.selected_diff_file_id = None;
         self.focused_timeline_item_id = None;
+        self.active_timeline_dot_idx = None;
         self.timeline_scrolled_up = false;
         self.nav_history.clear();
         self.nav_index = 0;
@@ -1460,14 +1503,24 @@ impl DesktopStore {
         }
     }
 
-    /// Saves a remote daemon WebSocket target (never writes plaintext tokens into `desktop.toml`).
-    pub fn add_remote_daemon_profile(&mut self, name: String, ws_url: String) -> bool {
-        let trimmed_url = ws_url.trim().to_owned();
-        if !trimmed_url.starts_with("ws://") && !trimmed_url.starts_with("wss://") {
+    /// Saves a remote daemon WebSocket (`ws://`/`wss://`) or native SSH (`ssh://`) target
+    /// (never writes plaintext tokens or passwords into `desktop.toml`).
+    pub fn add_remote_daemon_profile(&mut self, name: String, endpoint_url: String) -> bool {
+        let trimmed_url = endpoint_url.trim().to_owned();
+        if trimmed_url.starts_with("ssh://") {
+            if let Err(err) = qioqio_daemon::SshTarget::parse(&trimmed_url) {
+                self.push_toast(
+                    ToastLevel::Warning,
+                    "Invalid SSH Target",
+                    Some(err.to_string()),
+                );
+                return false;
+            }
+        } else if !trimmed_url.starts_with("ws://") && !trimmed_url.starts_with("wss://") {
             self.push_toast(
                 ToastLevel::Warning,
-                "Invalid WebSocket URL",
-                Some("Expected ws://... or wss://...".into()),
+                "Invalid Remote Endpoint URL",
+                Some("Expected ssh://user@host/path, ws://..., or wss://...".into()),
             );
             return false;
         }
@@ -1488,6 +1541,7 @@ impl DesktopStore {
                 name: clean_name,
                 ws_url: trimmed_url,
                 token_env_var: None,
+                remote_binary: None,
             });
         }
         let _ = self.config.save(&self.config_path);

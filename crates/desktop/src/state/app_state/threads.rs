@@ -42,9 +42,14 @@ impl DesktopStore {
             }
             self.summary_expand.quick_add_target = None;
             self.close_workspace_shelf_popovers();
+            self.sync_draft_execution_location_from_active_thread();
+            if self.is_active_thread_no_project() {
+                let _ = DesktopConfig::ensure_session_scratch_dir(thread_id);
+            }
             self.active_agent_backend = self.thread_agent_backend(thread_id);
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
+            self.active_timeline_dot_idx = None;
             self.timeline_scrolled_up = false;
             self.pending_scroll_to_bottom = true;
             self.pending_restore_scroll_y = None;
@@ -85,8 +90,49 @@ impl DesktopStore {
         self.branch_create_mode = false;
         self.project_switcher_open = false;
         self.env_switcher_open = false;
+        self.env_ssh_submenu_open = false;
         self.dismiss_composer_popup();
         self.primary_mode = mode;
+    }
+
+    /// Navigates into `PrimaryMode::Settings` on a specific `SettingsTab` (such as
+    /// `ModelProviders` or `Extensions`), recording a `NavSnapshot` so `← Back` restores
+    /// the prior workspace thread, scroll position, and optional model picker cleanly.
+    pub fn navigate_to_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        timeline_scroll_offset_y: f32,
+        restore_model_picker: bool,
+    ) {
+        let already_there = self.primary_mode == PrimaryMode::Settings
+            && self.settings_tab == tab
+            && !restore_model_picker;
+        if !already_there {
+            self.page_nav_stack.push(NavSnapshot {
+                primary_mode: self.primary_mode,
+                resources_tab: self.resources_tab,
+                integrations_tab: self.integrations_tab,
+                settings_tab: self.settings_tab,
+                active_thread_id: self.active_thread_id.clone(),
+                timeline_scroll_offset_y,
+                restore_model_picker,
+                model_picker_provider: self.model_picker_provider.clone(),
+                model_picker_query: self.model_picker_query.clone(),
+            });
+            if self.page_nav_stack.len() > 24 {
+                self.page_nav_stack.remove(0);
+            }
+        }
+        self.model_picker_open = false;
+        self.context_popover_open = false;
+        self.branch_switcher_open = false;
+        self.branch_create_mode = false;
+        self.project_switcher_open = false;
+        self.env_switcher_open = false;
+        self.env_ssh_submenu_open = false;
+        self.dismiss_composer_popup();
+        self.primary_mode = PrimaryMode::Settings;
+        self.settings_tab = tab;
     }
 
     /// Navigates back to the previous page snapshot, preserving draft, model filter, scroll position,
@@ -115,14 +161,26 @@ impl DesktopStore {
         Some(snap)
     }
 
-    /// Returns the effective on-disk working directory for the active thread:
-    /// prefers an existing isolated Git Worktree directory when Worktree mode is active,
-    /// falling back to the active project's root directory.
+    /// Returns the effective local on-disk working directory for the active thread:
+    /// - For `"No Project"` (`NO_PROJECT_ID`) local sessions: isolated per-session directory
+    ///   `~/.qioqio/workspaces/<thread_id>/`.
+    /// - For isolated Git Worktree sessions: the linked worktree path.
+    /// - For local projects: the project's root directory (returns `None` for remote SSH projects).
     #[must_use]
     pub fn active_workdir(&self) -> Option<PathBuf> {
-        let project_root = self
-            .active_project()
-            .and_then(|p| resolve_existing_dir(&p.root_path));
+        if let Some(thread) = self.active_thread()
+            && thread.project_id == NO_PROJECT_ID
+        {
+            if self.draft_execution_location == ExecutionLocationKind::RemoteSsh {
+                return None;
+            }
+            return Some(DesktopConfig::session_scratch_dir(&thread.id));
+        }
+        let project = self.active_project()?;
+        if project.is_remote() {
+            return None;
+        }
+        let project_root = resolve_existing_dir(&project.root_path);
         if let Some(WorkspaceStrategy::Worktree { path, .. }) =
             self.active_thread().map(|t| &t.workspace_strategy)
         {
@@ -137,6 +195,33 @@ impl DesktopStore {
             }
         }
         project_root
+    }
+
+    /// Synchronizes `draft_execution_location` and `draft_remote_host` from the currently active
+    /// thread's project binding (Local by default, RemoteSsh when bound to a remote SSH project).
+    pub fn sync_draft_execution_location_from_active_thread(&mut self) {
+        let active_proj_remote = self.active_project().map(|proj| {
+            proj.remote_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(ToOwned::to_owned)
+        });
+        match active_proj_remote {
+            Some(Some(host)) => {
+                self.draft_execution_location = ExecutionLocationKind::RemoteSsh;
+                self.draft_remote_host = Some(host);
+            }
+            Some(None) => {
+                self.draft_execution_location = ExecutionLocationKind::Local;
+                self.draft_remote_host = None;
+            }
+            None if self.draft_execution_location != ExecutionLocationKind::RemoteSsh => {
+                self.draft_execution_location = ExecutionLocationKind::Local;
+                self.draft_remote_host = None;
+            }
+            None => {}
+        }
     }
 
     pub(super) fn sync_terminal_cwd_to_active_project(&mut self) {
@@ -255,6 +340,7 @@ impl DesktopStore {
                 git_remote: format!("origin/{detected_branch}"),
                 collapsed: false,
                 module_overrides: read_project_profile_module_overrides(&canonical),
+                remote_host_id: None,
             };
             let _ = self.db.upsert_project(&proj);
             self.projects.push(proj);
@@ -399,12 +485,24 @@ impl DesktopStore {
             return existing_id;
         }
 
-        let proj_id = project_id
+        let proj_id = match project_id
             .or_else(|| self.active_thread().map(|t| t.project_id.clone()))
-            .or_else(|| self.projects.first().map(|p| p.id.clone()))
-            .unwrap_or_else(|| "proj-qioqio".to_string());
+            .or_else(|| self.user_projects().next().map(|p| p.id.clone()))
+        {
+            Some(pid) => pid,
+            None => {
+                self.ensure_no_project_sentinel();
+                NO_PROJECT_ID.to_owned()
+            }
+        };
+        if proj_id == NO_PROJECT_ID {
+            self.ensure_no_project_sentinel();
+        }
 
         let id = format!("th-{}", &Uuid::new_v4().to_string()[..8]);
+        if proj_id == NO_PROJECT_ID {
+            let _ = DesktopConfig::ensure_session_scratch_dir(&id);
+        }
         let initial_model_id = if self.active_agent_backend == AgentBackend::Native {
             self.config.default_model_id.clone()
         } else {
@@ -581,6 +679,11 @@ impl DesktopStore {
     }
 
     pub fn delete_thread(&mut self, thread_id: &str) {
+        let was_no_project = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| t.project_id == NO_PROJECT_ID);
         self.threads.retain(|t| t.id != thread_id);
         let draft_key = Some(thread_id.to_owned());
         self.composer_draft_text.remove(&draft_key);
@@ -599,6 +702,14 @@ impl DesktopStore {
             }
         }
         let _ = self.db.delete_thread(thread_id);
+        // Clean up empty per-session scratch workspace directory safely (never touch non-empty dirs).
+        if was_no_project {
+            let root = DesktopConfig::scratch_workspaces_root_dir();
+            let dir = DesktopConfig::session_scratch_dir(thread_id);
+            if dir.starts_with(&root) && dir.is_dir() {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
         if self.active_thread_id.as_deref() == Some(thread_id) {
             let next_id = self
                 .threads
@@ -623,8 +734,8 @@ impl DesktopStore {
 
     /// Removes a project and its sessions cleanly (refusing if any session in the project is active).
     pub fn remove_project(&mut self, project_id: &str) -> Result<(), String> {
-        if self.projects.len() <= 1 {
-            return Err("At least one project must remain in the workspace".to_owned());
+        if project_id == NO_PROJECT_ID {
+            return Err("System scratch workspace cannot be removed".to_owned());
         }
         if self
             .threads
@@ -646,6 +757,9 @@ impl DesktopStore {
         if self.sidebar_project_filter.as_deref() == Some(project_id) {
             self.sidebar_project_filter = None;
         }
+        if self.modules_selected_project_id.as_deref() == Some(project_id) {
+            self.modules_selected_project_id = None;
+        }
         let _ = self.db.delete_project(project_id);
         self.refresh_db_stats();
         Ok(())
@@ -663,6 +777,7 @@ impl DesktopStore {
             git_remote: "origin/main".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            remote_host_id: None,
         });
         let _ = self.db.seed_snapshot(&self.current_snapshot());
         self.refresh_db_stats();
@@ -784,7 +899,9 @@ impl DesktopStore {
         self.branch_switcher_query.clear();
         self.branch_create_mode = false;
         self.project_switcher_open = false;
+        self.project_switcher_query.clear();
         self.env_switcher_open = false;
+        self.env_ssh_submenu_open = false;
     }
 
     /// Switches the workspace context to `project_id` from the Composer Top Context Shelf.
@@ -793,6 +910,10 @@ impl DesktopStore {
     pub fn switch_active_thread_project(&mut self, project_id: &str) {
         self.close_workspace_shelf_popovers();
         if self.is_active_thread_workspace_locked() {
+            return;
+        }
+        if project_id == NO_PROJECT_ID {
+            self.switch_active_thread_to_no_project();
             return;
         }
         if !self.projects.iter().any(|p| p.id == project_id) {
@@ -809,9 +930,294 @@ impl DesktopStore {
             t.workspace_strategy = WorkspaceStrategy::Local;
             let _ = self.db.upsert_thread(t);
         }
+        self.sync_draft_execution_location_from_active_thread();
         self.sync_terminal_cwd_to_active_project();
         self.refresh_local_skills();
         self.refresh_db_stats();
+    }
+
+    /// Switches the active empty draft thread into `"No Project"` / `"不在项目中工作"` mode,
+    /// allocating an isolated per-session temporary workspace at `~/.qioqio/workspaces/<thread_id>/`.
+    pub fn switch_active_thread_to_no_project(&mut self) {
+        self.close_workspace_shelf_popovers();
+        if self.is_active_thread_workspace_locked() {
+            return;
+        }
+        self.ensure_no_project_sentinel();
+        let tid = match self.active_thread_id.clone() {
+            Some(id) => id,
+            None => self.create_thread(Some(NO_PROJECT_ID.to_owned()), None),
+        };
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+            t.project_id = NO_PROJECT_ID.to_owned();
+            t.workspace_strategy = WorkspaceStrategy::Local;
+            t.diff_added = 0;
+            t.diff_removed = 0;
+            let _ = self.db.upsert_thread(t);
+        }
+        let _ = DesktopConfig::ensure_session_scratch_dir(&tid);
+        self.git_branches.clear();
+        self.git_worktrees.clear();
+        self.diffs.insert(tid, Vec::new());
+        self.selected_diff_file_id = None;
+        self.sync_terminal_cwd_to_active_project();
+        self.refresh_local_skills();
+        self.refresh_db_stats();
+    }
+
+    /// Switches the draft execution location (`This Computer` vs `Remote SSH`) on the Composer shelf.
+    pub fn set_draft_execution_location(
+        &mut self,
+        loc: ExecutionLocationKind,
+        remote_host: Option<String>,
+    ) {
+        self.close_workspace_shelf_popovers();
+        if self.is_active_thread_workspace_locked() {
+            return;
+        }
+        self.draft_execution_location = loc;
+        match loc {
+            ExecutionLocationKind::Local => {
+                self.draft_remote_host = None;
+                // If active project is remote, move the draft thread to the first local project or No Project.
+                if self.active_project().is_some_and(Project::is_remote) {
+                    let local_pid = self
+                        .user_projects()
+                        .find(|p| !p.is_remote())
+                        .map(|p| p.id.clone());
+                    if let Some(local_pid) = local_pid {
+                        self.switch_active_thread_project(&local_pid);
+                    } else {
+                        self.switch_active_thread_to_no_project();
+                    }
+                }
+            }
+            ExecutionLocationKind::RemoteSsh => {
+                self.draft_remote_host = remote_host
+                    .map(|h| h.trim().to_owned())
+                    .filter(|h| !h.is_empty())
+                    .or_else(|| {
+                        self.user_projects()
+                            .find(|p| p.is_remote())
+                            .and_then(|p| p.remote_host_id.clone())
+                    });
+                // If active project is local, move draft thread to a matching remote project or No Project.
+                if self.active_project().is_some_and(|p| !p.is_remote()) {
+                    let matching_remote = self
+                        .user_projects()
+                        .find(|p| {
+                            p.is_remote()
+                                && self
+                                    .draft_remote_host
+                                    .as_deref()
+                                    .is_none_or(|h| p.remote_host_id.as_deref() == Some(h))
+                        })
+                        .map(|p| p.id.clone());
+                    if let Some(rpid) = matching_remote {
+                        self.switch_active_thread_project(&rpid);
+                    } else {
+                        self.ensure_no_project_sentinel();
+                        if let Some(tid) = self.active_thread_id.clone()
+                            && let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+                        {
+                            t.project_id = NO_PROJECT_ID.to_owned();
+                            t.workspace_strategy = WorkspaceStrategy::Local;
+                            let _ = self.db.upsert_thread(t);
+                        }
+                        self.git_branches.clear();
+                        self.git_worktrees.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Creates a new project from the native `"Create Project"` (`创建项目`) modal without requiring Git.
+    ///
+    /// - Supports both local folders and remote SSH folders, OR pure named projects without an
+    ///   attached folder (auto-creating a clean workspace folder under `~/.qioqio/projects/`).
+    /// - Reuses the current empty unlocked draft thread when possible instead of spawning duplicates.
+    pub fn create_project_from_modal(
+        &mut self,
+        raw_name: &str,
+        source_folder: Option<&str>,
+        remote_host: Option<&str>,
+    ) -> Result<ProjectId, String> {
+        let trimmed_name = raw_name.trim();
+        let clean_folder = source_folder.map(str::trim).filter(|s| !s.is_empty());
+        let clean_host = remote_host.map(str::trim).filter(|s| !s.is_empty());
+
+        if trimmed_name.is_empty() && clean_folder.is_none() {
+            return Err(tr(
+                self.active_locale(),
+                "Enter a project name or add a source folder.",
+                "请输入项目名称或添加源文件夹。",
+            )
+            .to_owned());
+        }
+
+        // Remote SSH project creation
+        if let Some(host) = clean_host {
+            let remote_path = clean_folder.ok_or_else(|| {
+                tr(
+                    self.active_locale(),
+                    "Select a remote folder via SSH first.",
+                    "请先通过 SSH 选择远程文件夹。",
+                )
+                .to_owned()
+            })?;
+            let display_name = if trimmed_name.is_empty() {
+                crate::state::remote_workspace::remote_project_display_name(remote_path, host)
+            } else {
+                trimmed_name.to_owned()
+            };
+            let id = format!("proj-ssh-{}", &Uuid::new_v4().to_string()[..8]);
+            let proj = Project {
+                id: id.clone(),
+                name: display_name.clone(),
+                root_path: remote_path.to_owned(),
+                default_branch: String::new(),
+                git_remote: format!("ssh://{host}"),
+                collapsed: false,
+                module_overrides: Default::default(),
+                remote_host_id: Some(host.to_owned()),
+            };
+            let _ = self.db.upsert_project(&proj);
+            self.projects.push(proj);
+            if !self.is_active_thread_workspace_locked() && self.active_thread_id.is_some() {
+                self.switch_active_thread_project(&id);
+            } else {
+                self.create_thread(Some(id.clone()), None);
+            }
+            self.new_project_modal = NewProjectModalState::default();
+            self.push_toast(
+                ToastLevel::Success,
+                match self.active_locale() {
+                    crate::i18n::Locale::EnUs => format!("Created project `{display_name}`"),
+                    crate::i18n::Locale::ZhCn => format!("已创建项目「{display_name}」"),
+                },
+                Some(format!("{host}:{remote_path}")),
+            );
+            return Ok(id);
+        }
+
+        // Local project creation (existing folder OR managed folder under ~/.qioqio/projects/)
+        let target_dir = if let Some(folder) = clean_folder {
+            let p = crate::infra::config::expand_tilde_path(folder);
+            if !p.exists() {
+                std::fs::create_dir_all(&p)
+                    .map_err(|e| format!("failed creating folder '{}': {e}", p.display()))?;
+            }
+            p.canonicalize().unwrap_or(p)
+        } else {
+            let safe_slug: String = trimmed_name
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let slug_trimmed = safe_slug.trim_matches('-');
+            let base = if slug_trimmed.is_empty() {
+                "project"
+            } else {
+                slug_trimmed
+            };
+            let root = DesktopConfig::managed_projects_root_dir();
+            let mut candidate = root.join(base);
+            if candidate.exists() {
+                candidate = root.join(format!("{base}-{}", &Uuid::new_v4().to_string()[..6]));
+            }
+            std::fs::create_dir_all(&candidate)
+                .map_err(|e| format!("failed creating project folder: {e}"))?;
+            candidate.canonicalize().unwrap_or(candidate)
+        };
+
+        let root_str = target_dir.display().to_string();
+        let display_name = if trimmed_name.is_empty() {
+            target_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project")
+                .to_owned()
+        } else {
+            trimmed_name.to_owned()
+        };
+        let detected_branch = detect_git_branch(&target_dir).unwrap_or_default();
+        let git_remote = if detected_branch.is_empty() {
+            String::new()
+        } else {
+            format!("origin/{detected_branch}")
+        };
+
+        let proj_id = if let Some(existing) = self
+            .projects
+            .iter_mut()
+            .find(|p| !p.is_remote() && !p.is_no_project_sentinel() && p.root_path == root_str)
+        {
+            if !trimmed_name.is_empty() {
+                existing.name = display_name.clone();
+            }
+            existing.default_branch = detected_branch.clone();
+            existing.collapsed = false;
+            let _ = self.db.upsert_project(existing);
+            existing.id.clone()
+        } else {
+            let id = format!("proj-{}", &Uuid::new_v4().to_string()[..8]);
+            let proj = Project {
+                id: id.clone(),
+                name: display_name.clone(),
+                root_path: root_str.clone(),
+                default_branch: detected_branch.clone(),
+                git_remote,
+                collapsed: false,
+                module_overrides: read_project_profile_module_overrides(&target_dir),
+                remote_host_id: None,
+            };
+            let _ = self.db.upsert_project(&proj);
+            self.projects.push(proj);
+            id
+        };
+
+        let tid = if !self.is_active_thread_workspace_locked() && self.active_thread_id.is_some() {
+            self.switch_active_thread_project(&proj_id);
+            self.active_thread_id.clone().unwrap_or_default()
+        } else {
+            self.create_thread(Some(proj_id.clone()), None)
+        };
+
+        if let Some(slot) = self.terminals.get_mut(self.active_terminal_idx) {
+            *slot = EmbeddedTerminal::new(
+                slot.id.clone(),
+                format!("{} · {display_name}", default_shell_name()),
+                root_str.clone(),
+            );
+        }
+
+        if !detected_branch.is_empty() {
+            let snap = inspect_workspace_git(&target_dir);
+            self.apply_git_snapshot(&tid, snap);
+            self.git_branches = git_list_branches(&target_dir);
+            self.git_worktrees = git_list_worktrees(&target_dir);
+        } else {
+            self.git_branches.clear();
+            self.git_worktrees.clear();
+        }
+        self.refresh_local_skills();
+        self.refresh_db_stats();
+        self.new_project_modal = NewProjectModalState::default();
+        self.push_toast(
+            ToastLevel::Success,
+            match self.active_locale() {
+                crate::i18n::Locale::EnUs => format!("Created project `{display_name}`"),
+                crate::i18n::Locale::ZhCn => format!("已创建项目「{display_name}」"),
+            },
+            Some(root_str),
+        );
+        Ok(proj_id)
     }
 
     pub fn set_show_developer_tools(&mut self, enabled: bool) {

@@ -193,6 +193,8 @@ pub(super) fn with_shell_actions(
                     || store.settings_open
                     || store.approvals_drawer_open
                     || store.git_modal_open
+                    || store.remote_ssh_modal.open
+                    || store.new_project_modal.open
                     || store.schedule_modal_open
                     || store.summary_expand.narrow_overlay_expanded
                     || store.summary_expand.quick_add_target.is_some()
@@ -262,6 +264,9 @@ pub(super) fn with_shell_actions(
                 s.store.settings_open = false;
                 s.store.approvals_drawer_open = false;
                 s.store.git_modal_open = false;
+                s.store.remote_ssh_modal.open = false;
+                s.store.new_project_modal.open = false;
+                s.store.new_project_modal.error = None;
                 s.store.close_schedule_modal();
                 s.store.summary_expand.narrow_overlay_expanded = false;
                 s.store.summary_expand.quick_add_target = None;
@@ -272,6 +277,7 @@ pub(super) fn with_shell_actions(
                 s.store.branch_switcher_query.clear();
                 s.store.project_switcher_open = false;
                 s.store.env_switcher_open = false;
+                s.store.env_ssh_submenu_open = false;
                 s.store.ui_font_picker_target = None;
                 s.store.ui_font_picker_focus_index = None;
                 s.store.context_popover_open = false;

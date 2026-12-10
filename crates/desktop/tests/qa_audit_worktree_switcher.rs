@@ -234,8 +234,8 @@ fn ui_branch_switcher_search_create_checkout_and_worktree_lifecycle(cx: &mut Tes
         "clicking filtered branch item must switch repo back to main"
     );
 
-    // 4. Create isolated Worktree from the separate execution-location control.
-    ui.click(cx, "cmp-env-trigger");
+    // 4. Create isolated Worktree from the unified Branch & Worktree Switcher.
+    ui.click(cx, "cmp-branch-badge");
     ui.assert_visible(cx, "cmp-wt-create-new");
     ui.click(cx, "cmp-wt-create-new");
     assert!(

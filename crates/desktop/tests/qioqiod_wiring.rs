@@ -48,6 +48,7 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
                 ..ServeOptions::default()
             },
             session_registry_path: Some(registry_path.clone()),
+            remote_hub_bind: None,
         })
         .await
         .expect("start unified qioqiod");
@@ -598,6 +599,7 @@ fn oauth_subscriptions_and_cliproxyapi_v1_gateway_end_to_end() {
                 ..ServeOptions::default()
             },
             session_registry_path: None,
+            remote_hub_bind: None,
         })
         .await
         .expect("start unified qioqiod");

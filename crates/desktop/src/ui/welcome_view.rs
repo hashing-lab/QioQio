@@ -240,10 +240,13 @@ pub fn render_welcome_view(
                                             .on_click(move |_, _, cx| {
                                                 st_browse_acp.update(cx, |s, cx| {
                                                     s.store.onboarding_open = false;
-                                                    s.store.primary_mode =
-                                                        crate::state::PrimaryMode::Integrations;
                                                     s.store.integrations_tab =
                                                         crate::state::IntegrationsTab::Agents;
+                                                    s.store.navigate_to_settings_tab(
+                                                        crate::state::SettingsTab::Extensions,
+                                                        0.0,
+                                                        false,
+                                                    );
                                                     s.refresh_local_acp_backends(cx);
                                                     cx.notify();
                                                 });

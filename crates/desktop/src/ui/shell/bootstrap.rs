@@ -103,8 +103,8 @@ impl DesktopShell {
         let remote_ws_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "ws://127.0.0.1:9090 or wss://host/ws",
-                "ws://127.0.0.1:9090 或 wss://host/ws",
+                "ssh://user@host/path or wss://host/ws",
+                "ssh://user@host/path 或 wss://host/ws",
             ))
         });
         let remote_ws_token_input = cx.new(|cx| {
@@ -183,6 +183,13 @@ impl DesktopShell {
                 initial_locale,
                 "Prompt to run when schedule triggers...",
                 "定时触发时发送给 Agent 的指令…",
+            ))
+        });
+        let project_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search projects...",
+                "搜索项目",
             ))
         });
         let branch_search_input = cx.new(|cx| {
@@ -324,6 +331,21 @@ impl DesktopShell {
             cx,
         );
 
+        let st_proj_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &project_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_proj_search.update(cx, |s, cx| {
+                        s.store.project_switcher_query = q;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
         let st_prov_search = app_state.clone();
         subs.push(cx.subscribe_in(
             &provider_search_input,
@@ -457,6 +479,7 @@ impl DesktopShell {
             remote_ws_token_input,
             blackboard_note_input,
             model_search_input,
+            project_search_input,
             branch_search_input,
             new_branch_input,
             ui_font_search_input,
@@ -475,6 +498,7 @@ impl DesktopShell {
             last_applied_locale: Some(initial_locale),
             last_command_palette_open: false,
             last_model_picker_open: false,
+            last_project_switcher_open: false,
             last_branch_switcher_open: false,
             last_branch_create_mode: false,
             last_terminal_open: false,

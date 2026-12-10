@@ -397,6 +397,40 @@ impl WorkspaceStrategy {
     }
 }
 
+/// Reserved system project ID backing `"No Project"` / `"不在项目中工作"` sessions.
+///
+/// Keeping a hidden sentinel row in SQLite `projects` preserves the `threads.project_id`
+/// foreign-key constraint while allowing project-free sessions to run inside isolated
+/// per-session `~/.qioqio/workspaces/<thread_id>/` directories.
+pub const NO_PROJECT_ID: &str = "__qioqio_no_project__";
+
+/// Execution location chosen on the Composer Top Context Shelf (or Create Project modal).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionLocationKind {
+    #[default]
+    Local,
+    RemoteSsh,
+}
+
+impl ExecutionLocationKind {
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Local => tr(locale, "This Computer", "此电脑"),
+            Self::RemoteSsh => tr(locale, "Remote SSH", "远程 SSH"),
+        }
+    }
+
+    #[must_use]
+    pub const fn subtitle_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Local => tr(locale, "Runs on this machine", "在此设备上运行"),
+            Self::RemoteSsh => tr(locale, "Runs on a remote host via SSH", "通过 SSH 在远程主机运行"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
@@ -408,9 +442,41 @@ pub struct Project {
     /// Project-level hot-pluggable Harness module overrides (`module_id -> enabled`).
     #[serde(default)]
     pub module_overrides: BTreeMap<String, bool>,
+    /// Optional SSH host destination (e.g. `user@gpu-box:2222`) when this project lives on a
+    /// remote `qioqio-remote-server` instead of the local filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host_id: Option<String>,
 }
 
 impl Project {
+    /// Returns `true` when this row is the hidden system sentinel for project-free sessions.
+    #[must_use]
+    pub fn is_no_project_sentinel(&self) -> bool {
+        self.id == NO_PROJECT_ID
+    }
+
+    /// Constructs the hidden system sentinel project row backing project-free sessions.
+    #[must_use]
+    pub fn no_project_sentinel() -> Self {
+        Self {
+            id: NO_PROJECT_ID.to_owned(),
+            name: "No Project".to_owned(),
+            root_path: String::new(),
+            default_branch: String::new(),
+            git_remote: String::new(),
+            collapsed: false,
+            module_overrides: BTreeMap::new(),
+            remote_host_id: None,
+        }
+    }
+
+    /// Returns `true` when this project is backed by a remote SSH host (`qioqio-remote-server`).
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.remote_host_id
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+    }
     /// Two-letter monogram badge for the project icon (e.g. `QH`, `QC`, `AB`).
     pub fn monogram(&self) -> String {
         let parts: Vec<&str> = self

@@ -163,7 +163,15 @@ impl DesktopShell {
                 .focus(window, cx);
         }
         self.last_ui_font_picker_target = ui_font_picker_target;
-        let (summary_qadd_now, sched_seeds, branch_open_now, branch_query_empty, branch_create_now) = {
+        let (
+            summary_qadd_now,
+            sched_seeds,
+            proj_open_now,
+            proj_query_empty,
+            branch_open_now,
+            branch_query_empty,
+            branch_create_now,
+        ) = {
             let store = &self.app_state.read(cx).store;
             let has_seed = store.schedule_draft.seed_title.is_some()
                 || store.schedule_draft.seed_trigger.is_some()
@@ -171,11 +179,24 @@ impl DesktopShell {
             (
                 store.summary_expand.quick_add_target,
                 has_seed,
+                store.project_switcher_open,
+                store.project_switcher_query.is_empty(),
                 store.branch_switcher_open,
                 store.branch_switcher_query.is_empty(),
                 store.branch_create_mode,
             )
         };
+        if proj_open_now && !self.last_project_switcher_open {
+            if proj_query_empty && !self.project_search_input.read(cx).value().is_empty() {
+                self.project_search_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            self.project_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        self.last_project_switcher_open = proj_open_now;
         if branch_open_now && !self.last_branch_switcher_open {
             if branch_query_empty && !self.branch_search_input.read(cx).value().is_empty() {
                 self.branch_search_input
@@ -391,8 +412,8 @@ impl DesktopShell {
             i.set_placeholder(
                 tr(
                     locale,
-                    "ws://127.0.0.1:9090 or wss://host/ws",
-                    "ws://127.0.0.1:9090 或 wss://host/ws",
+                    "ssh://user@host/path or wss://host/ws",
+                    "ssh://user@host/path 或 wss://host/ws",
                 ),
                 window,
                 cx,
@@ -422,6 +443,9 @@ impl DesktopShell {
         });
         self.model_search_input.update(cx, |i, cx| {
             i.set_placeholder(tr(locale, "Search models...", "搜索模型…"), window, cx);
+        });
+        self.project_search_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Search projects...", "搜索项目"), window, cx);
         });
         self.branch_search_input.update(cx, |i, cx| {
             i.set_placeholder(

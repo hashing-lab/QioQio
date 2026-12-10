@@ -226,6 +226,109 @@ fn compute_visible_dot_window(
         .collect()
 }
 
+/// Computes the exact GPUI vertical scroll offset (`<= 0.0`) that places `item_top`
+/// cleanly at `viewport_top + top_inset_px`, clamped within `[-max_y, 0.0]`.
+pub(crate) fn compute_anchor_target_offset_y(
+    viewport_top: f32,
+    item_top: f32,
+    top_inset_px: f32,
+    max_y: f32,
+) -> f32 {
+    if max_y <= 0.0 {
+        return 0.0;
+    }
+    (viewport_top + top_inset_px - item_top).clamp(-max_y, 0.0)
+}
+
+/// Scrolls the conversation timeline so `scroll_idx` aligns cleanly to the top reading inset
+/// (never hiding its reply at the bottom of the viewport or ignoring already-visible items).
+/// Returns whether the resulting scroll position is scrolled up from the bottom.
+pub(crate) fn scroll_timeline_to_anchor(
+    handle: &ScrollHandle,
+    scroll_idx: usize,
+    top_inset_px: f32,
+) -> bool {
+    let max_y = f32::from(handle.max_offset().y);
+    let viewport = handle.bounds();
+    if let Some(item_bounds) = handle.bounds_for_item(scroll_idx)
+        && f32::from(viewport.size.height) > 1.0
+    {
+        let target_y = compute_anchor_target_offset_y(
+            f32::from(viewport.top()),
+            f32::from(item_bounds.top()),
+            top_inset_px,
+            max_y,
+        );
+        handle.set_offset(gpui_kit::point(px(0.0), px(target_y)));
+        return max_y > 40.0 && (max_y + target_y) > 48.0;
+    }
+    handle.scroll_to_top_of_item(scroll_idx);
+    let cur_y = f32::from(handle.offset().y);
+    max_y > 40.0 && (max_y + cur_y) > 48.0
+}
+
+fn compute_active_dot_index_from_tops(
+    item_visual_tops: &[f32],
+    probe_rel_y: f32,
+    at_bottom: bool,
+) -> usize {
+    if item_visual_tops.is_empty() {
+        return 0;
+    }
+    if at_bottom {
+        return item_visual_tops.len() - 1;
+    }
+    let mut active = 0usize;
+    for (idx, &top_rel) in item_visual_tops.iter().enumerate() {
+        if top_rel <= probe_rel_y {
+            active = idx;
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+fn compute_active_dot_index(
+    dots: &[TimelineDot],
+    scroll_handle: &ScrollHandle,
+    top_inset_px: f32,
+) -> usize {
+    if dots.is_empty() {
+        return 0;
+    }
+    let max_y = f32::from(scroll_handle.max_offset().y);
+    let offset_y = f32::from(scroll_handle.offset().y);
+    let viewport = scroll_handle.bounds();
+    let viewport_top = f32::from(viewport.top());
+    let probe_rel_y = top_inset_px + 48.0;
+    let at_bottom = max_y > 1.0 && (max_y + offset_y) <= 2.0;
+
+    if f32::from(viewport.size.height) > 1.0 {
+        let mut tops = Vec::with_capacity(dots.len());
+        let mut all_present = true;
+        for dot in dots {
+            if let Some(b) = scroll_handle.bounds_for_item(dot.scroll_idx) {
+                tops.push(f32::from(b.top()) + offset_y - viewport_top);
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+        if all_present {
+            return compute_active_dot_index_from_tops(&tops, probe_rel_y, at_bottom);
+        }
+    }
+
+    if at_bottom {
+        return dots.len() - 1;
+    }
+    let top_ix = scroll_handle.top_item();
+    dots.iter()
+        .rposition(|d| d.scroll_idx <= top_ix)
+        .unwrap_or(0)
+}
+
 pub fn render_messages_timeline(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
@@ -249,14 +352,15 @@ pub fn render_messages_timeline(
     let target_pr = gutters.target_pr;
     let prev_pr = gutters.prev_pr;
     let summary_anim_gen = gutters.summary_anim_gen;
-    let timeline_top_pad = if summary_layout.effective_mode == SummaryPanelMode::Pill
+    let top_inset_px = if summary_layout.effective_mode == SummaryPanelMode::Pill
         || (summary_layout.effective_mode == SummaryPanelMode::Expanded
             && !summary_layout.reserve_right_gutter)
     {
-        px(52.0)
+        52.0
     } else {
-        px(24.0)
+        24.0
     };
+    let timeline_top_pad = px(top_inset_px);
     let summary_overlay = render_thread_summary_overlay(
         app_state,
         summary_quick_add_input,
@@ -369,15 +473,7 @@ pub fn render_messages_timeline(
     {
         idx
     } else {
-        let max_y = f32::from(scroll_handle.max_offset().y);
-        if max_y > 1.0 {
-            let cur_y = (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_y);
-            let ratio = (cur_y / max_y).clamp(0.0, 1.0);
-            ((ratio * (total_dots.saturating_sub(1)) as f32).round() as usize)
-                .min(total_dots.saturating_sub(1))
-        } else {
-            0
-        }
+        compute_active_dot_index(&dots, scroll_handle, top_inset_px)
     };
 
     let visible_slots = compute_visible_dot_window(total_dots, active_idx, MAX_VISIBLE_DOTS);
@@ -393,6 +489,7 @@ pub fn render_messages_timeline(
     let st_scroll_sync = app_state.clone();
     let st_jump = app_state.clone();
     let rail_dots = dots.clone();
+    let scroll_dots = dots.clone();
     let rail_handle = scroll_handle.clone();
     let scroll_check = scroll_handle.clone();
     let st_rail_wheel = app_state.clone();
@@ -426,8 +523,9 @@ pub fn render_messages_timeline(
                     .opacity(0.55)
                     .hover(|s| s.opacity(1.0))
                     .on_scroll(move |event, _, cx| {
+                        cx.stop_propagation();
                         let dy = f32::from(event.delta.pixel_delta(px(20.0)).y);
-                        if dy.abs() < 0.5 || rail_dots.is_empty() {
+                        if dy.abs() < 4.0 || rail_dots.is_empty() {
                             return;
                         }
                         let next_idx = if dy < 0.0 {
@@ -437,12 +535,20 @@ pub fn render_messages_timeline(
                         };
                         if next_idx != active_idx {
                             let target = &rail_dots[next_idx];
-                            rail_handle.scroll_to_item(target.scroll_idx);
+                            let next_scrolled_up = scroll_timeline_to_anchor(
+                                &rail_handle,
+                                target.scroll_idx,
+                                top_inset_px,
+                            );
                             let id = target.item_id.clone();
                             st_rail_wheel.update(cx, |s, cx| {
                                 s.store.focused_timeline_item_id = Some(id);
+                                s.store.active_timeline_dot_idx = Some(next_idx);
+                                s.store.pending_scroll_to_bottom = false;
+                                s.store.timeline_scrolled_up = next_scrolled_up;
                                 cx.notify();
                             });
+                            cx.refresh_windows();
                         }
                     })
                     .child(
@@ -451,14 +557,15 @@ pub fn render_messages_timeline(
                             .items_center()
                             .children(visible_slots.into_iter().map(|slot| {
                                 let dot = &dots[slot.dot_idx];
-                                let is_active = slot.dot_idx == active_idx;
+                                let dot_idx = slot.dot_idx;
+                                let is_active = dot_idx == active_idx;
                                 let handle = scroll_handle.clone();
                                 let st = app_state.clone();
                                 let item_id = dot.item_id.clone();
                                 let scroll_idx = dot.scroll_idx;
                                 let tip = format!(
                                     "{} / {} · {}",
-                                    slot.dot_idx + 1,
+                                    dot_idx + 1,
                                     total_dots,
                                     dot.tooltip
                                 );
@@ -480,12 +587,20 @@ pub fn render_messages_timeline(
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     })
                                     .on_click(move |_, _, cx| {
-                                        handle.scroll_to_item(scroll_idx);
+                                        let next_scrolled_up = scroll_timeline_to_anchor(
+                                            &handle,
+                                            scroll_idx,
+                                            top_inset_px,
+                                        );
                                         let id = item_id.clone();
                                         st.update(cx, |s, cx| {
                                             s.store.focused_timeline_item_id = Some(id);
+                                            s.store.active_timeline_dot_idx = Some(dot_idx);
+                                            s.store.pending_scroll_to_bottom = false;
+                                            s.store.timeline_scrolled_up = next_scrolled_up;
                                             cx.notify();
                                         });
+                                        cx.refresh_windows();
                                     })
                                     .child(
                                         div()
@@ -528,11 +643,19 @@ pub fn render_messages_timeline(
                         .on_scroll(move |_, _, cx| {
                             let cur_max_y = f32::from(scroll_check.max_offset().y);
                             let cur_off_y = f32::from(scroll_check.offset().y);
-                            let next_scrolled_up = cur_max_y > 40.0 && (cur_max_y + cur_off_y) > 48.0;
+                            let next_scrolled_up =
+                                cur_max_y > 40.0 && (cur_max_y + cur_off_y) > 48.0;
+                            let next_active_dot = (!scroll_dots.is_empty()).then(|| {
+                                compute_active_dot_index(&scroll_dots, &scroll_check, top_inset_px)
+                            });
                             st_scroll_sync.update(cx, |s, cx| {
                                 let mut changed = s.store.focused_timeline_item_id.take().is_some();
                                 if s.store.timeline_scrolled_up != next_scrolled_up {
                                     s.store.timeline_scrolled_up = next_scrolled_up;
+                                    changed = true;
+                                }
+                                if s.store.active_timeline_dot_idx != next_active_dot {
+                                    s.store.active_timeline_dot_idx = next_active_dot;
                                     changed = true;
                                 }
                                 if changed {
@@ -622,6 +745,9 @@ pub fn render_messages_timeline(
                                     .on_click(move |_, _, cx| {
                                         jump_handle.scroll_to_bottom();
                                         st_jump.update(cx, |s, cx| {
+                                            s.store.focused_timeline_item_id = None;
+                                            s.store.active_timeline_dot_idx =
+                                                total_dots.checked_sub(1);
                                             s.store.timeline_scrolled_up = false;
                                             cx.notify();
                                         });
@@ -648,7 +774,7 @@ pub fn render_messages_timeline(
 }
 
 /// Calm centered Welcome Hero sitting directly above the empty-thread Composer:
-/// Official unredrawn Cat-Q mark + welcoming title + quiet folder/project picker.
+/// Welcoming title + quiet active workspace path subtitle.
 pub fn render_empty_hero_header(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
@@ -656,24 +782,50 @@ pub fn render_empty_hero_header(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let project_subtitle = store
-        .active_workdir()
-        .as_deref()
-        .map(crate::infra::git::shorten_display_path)
-        .unwrap_or_else(|| tr(locale, "Choose a project to start", "先选择一个项目").to_string());
-    let logo_path = crate::ui::rail::brand_logo_path();
+    let project_subtitle = if let Some(proj) = store.active_project() {
+        if let Some(host) = proj.remote_host_id.as_deref().filter(|h| !h.trim().is_empty()) {
+            format!("{host} · {}", proj.root_path)
+        } else {
+            store
+                .active_workdir()
+                .as_deref()
+                .map(crate::infra::git::shorten_display_path)
+                .unwrap_or_else(|| proj.root_path.clone())
+        }
+    } else if store.draft_execution_location == crate::domain::ExecutionLocationKind::RemoteSsh {
+        match store.draft_remote_host.as_deref() {
+            Some(host) => match locale {
+                Locale::ZhCn => format!("远程临时工作空间 · {host}"),
+                Locale::EnUs => format!("Remote temporary workspace · {host}"),
+            },
+            None => tr(
+                locale,
+                "Remote SSH · Temporary session workspace",
+                "远程 SSH · 临时会话工作空间",
+            )
+            .to_owned(),
+        }
+    } else if let Some(scratch) = store.active_workdir() {
+        let short = crate::infra::git::shorten_display_path(&scratch);
+        match locale {
+            Locale::ZhCn => format!("临时工作空间 · {short}"),
+            Locale::EnUs => format!("Temporary workspace · {short}"),
+        }
+    } else {
+        tr(
+            locale,
+            "Temporary workspace · ~/.qioqio/workspaces",
+            "临时工作空间 · ~/.qioqio/workspaces",
+        )
+        .to_owned()
+    };
 
     motion::animate_message_enter(
         v_flex()
             .w_full()
             .items_center()
             .pb_5()
-            .gap_2p5()
-            .child(
-                gpui_kit::img(logo_path)
-                    .size(px(50.0))
-                    .rounded_xl(),
-            )
+            .gap_2()
             .child(
                 div()
                     .text_size(palette.fonts.hero)
@@ -703,18 +855,14 @@ pub fn render_empty_hero_header(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EmptyThreadStep {
-    OpenProject,
     ConnectModel,
     SetUpAgent,
-    Start,
+    Ready,
 }
 
 fn empty_thread_step(store: &crate::state::DesktopStore) -> EmptyThreadStep {
-    if store.active_project().is_none() || store.active_workdir().is_none() {
-        return EmptyThreadStep::OpenProject;
-    }
     if store.dev_mock_mode || DesktopConfig::dev_mock_enabled() {
-        return EmptyThreadStep::Start;
+        return EmptyThreadStep::Ready;
     }
     let backend = store.active_agent_backend;
     if backend != AgentBackend::Native {
@@ -723,7 +871,7 @@ fn empty_thread_step(store: &crate::state::DesktopStore) -> EmptyThreadStep {
         return if store.acp_config_options.contains_key(&backend)
             && !store.acp_probe_errors.contains_key(&backend)
         {
-            EmptyThreadStep::Start
+            EmptyThreadStep::Ready
         } else {
             EmptyThreadStep::SetUpAgent
         };
@@ -766,13 +914,14 @@ fn empty_thread_step(store: &crate::state::DesktopStore) -> EmptyThreadStep {
         && (store.has_gateway_pool_model(model)
             || !store.resolve_native_harness_route(model).extra_env.is_empty());
     if direct_ready || gateway_model_ready {
-        EmptyThreadStep::Start
+        EmptyThreadStep::Ready
     } else {
         EmptyThreadStep::ConnectModel
     }
 }
 
-/// One primary next step on an empty thread; secondary tools stay quiet.
+/// Optional contextual action below an empty thread (shown only when model/agent setup is
+/// incomplete or dev mock mode is enabled; ready threads stay clean and distraction-free).
 pub fn render_empty_quick_actions(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
@@ -781,26 +930,18 @@ pub fn render_empty_quick_actions(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let step = empty_thread_step(store);
-    let (icon, label) = match step {
-        EmptyThreadStep::OpenProject => (
-            LucideIcon::FolderOpen,
-            tr(locale, "Open project", "打开项目"),
-        ),
-        EmptyThreadStep::ConnectModel => (
+    let primary_cta = match step {
+        EmptyThreadStep::ConnectModel => Some((
             LucideIcon::Cpu,
             tr(locale, "Connect a model", "连接模型"),
-        ),
-        EmptyThreadStep::SetUpAgent => (
+        )),
+        EmptyThreadStep::SetUpAgent => Some((
             LucideIcon::SquareTerminal,
             tr(locale, "Set up this Agent", "设置当前 Agent"),
-        ),
-        EmptyThreadStep::Start => (
-            LucideIcon::Folder,
-            t(locale, UiText::HeroStarterExplainRepo),
-        ),
+        )),
+        EmptyThreadStep::Ready => None,
     };
     let primary_state = app_state.clone();
-    let secondary_state = app_state.clone();
     let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
 
     let quick_chips = [
@@ -811,6 +952,10 @@ pub fn render_empty_quick_actions(
         (tr(locale, "Multi-Diff", "多文件变更"), PresetId::MultiFileDiffAndCheckpoints),
     ];
 
+    if primary_cta.is_none() && !dev_mock {
+        return div().into_any_element();
+    }
+
     v_flex()
         .w_full()
         .max_w(px(CHAT_MAX_WIDTH))
@@ -818,78 +963,56 @@ pub fn render_empty_quick_actions(
         .items_center()
         .pt_4()
         .gap_3()
-        .child(
-            h_flex()
-                .flex_wrap()
-                .justify_center()
-                .items_center()
-                .gap_3()
-                .child(
-                    action_button(
-                        "empty-starter-0",
-                        label,
-                        ControlTone::Primary,
-                        ControlSize::Default,
-                        palette,
-                    )
-                    .icon(Icon::new(icon))
-                    .on_click(move |_, _, cx| {
-                        if step == EmptyThreadStep::OpenProject {
-                            crate::ui::command_palette::prompt_open_local_folder(
-                                &primary_state,
-                                locale,
-                                cx,
-                            );
-                            return;
-                        }
-                        primary_state.update(cx, |s, cx| match step {
-                            EmptyThreadStep::OpenProject => unreachable!(),
-                            EmptyThreadStep::ConnectModel => {
-                                s.store.resources_tab = ResourcesTab::Providers;
-                                s.store.navigate_to_mode(PrimaryMode::Resources, 0.0, false);
-                                s.scan_local_credentials(cx);
-                                if s.store.http_client.gateway_config().is_some() {
-                                    s.refresh_gateway_providers(cx);
-                                }
-                                cx.notify();
-                            }
-                            EmptyThreadStep::SetUpAgent => {
-                                s.store.integrations_tab = crate::state::IntegrationsTab::Agents;
-                                s.store.navigate_to_mode(PrimaryMode::Integrations, 0.0, false);
-                                cx.notify();
-                            }
-                            EmptyThreadStep::Start => s.submit_prompt_and_stream(
-                                tr(
-                                    locale,
-                                    "Summarize the architecture, main modules, and test commands of this repository.",
-                                    "梳理此仓库的架构、主要模块和测试命令。",
-                                ).to_owned(),
-                                cx,
-                            ),
-                        });
-                    }),
-                )
-                .when(step == EmptyThreadStep::Start, |row| {
-                    row.child(
+        .when_some(primary_cta, |col, (icon, label)| {
+            col.child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .items_center()
+                    .gap_3()
+                    .child(
                         action_button(
-                            "empty-starter-diff",
-                            t(locale, UiText::HeroStarterReviewDiff),
-                            ControlTone::Ghost,
-                            ControlSize::Compact,
+                            "empty-starter-0",
+                            label,
+                            ControlTone::Primary,
+                            ControlSize::Default,
                             palette,
                         )
-                        .icon(Icon::new(LucideIcon::GitBranch))
+                        .icon(Icon::new(icon))
                         .on_click(move |_, _, cx| {
-                            secondary_state.update(cx, |s, cx| {
-                                s.store.right_dock_open = true;
-                                s.store.right_dock_tab = RightDockTab::Diff;
-                                s.refresh_live_git_diff(cx);
-                                cx.notify();
+                            primary_state.update(cx, |s, cx| match step {
+                                EmptyThreadStep::ConnectModel => {
+                                    s.store.resources_tab = ResourcesTab::Providers;
+                                    s.store.navigate_to_settings_tab(
+                                        crate::state::SettingsTab::ModelProviders,
+                                        0.0,
+                                        false,
+                                    );
+                                    s.scan_local_credentials(cx);
+                                    if s.store.http_client.gateway_config().is_some() {
+                                        s.refresh_gateway_providers(cx);
+                                    }
+                                    cx.notify();
+                                }
+                                EmptyThreadStep::SetUpAgent => {
+                                    s.store.integrations_tab =
+                                        crate::state::IntegrationsTab::Agents;
+                                    s.store.navigate_to_settings_tab(
+                                        crate::state::SettingsTab::Extensions,
+                                        0.0,
+                                        false,
+                                    );
+                                    if s.store.http_client.gateway_config().is_some() {
+                                        s.refresh_gateway_integrations(cx);
+                                    }
+                                    cx.notify();
+                                }
+                                EmptyThreadStep::Ready => {}
                             });
                         }),
-                    )
-                }),
-        )
+                    ),
+            )
+        })
         .when(dev_mock, |col| {
             col.child(
                 v_flex()
@@ -930,6 +1053,7 @@ pub fn render_empty_quick_actions(
                     ),
             )
         })
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,5 +1324,45 @@ mod tests {
         assert_eq!(bottom[0].diameter_px, 4.0);
         assert_eq!(bottom[14].dot_idx, 59);
         assert_eq!(bottom[14].diameter_px, 7.0);
+    }
+
+    #[test]
+    fn anchor_target_offset_aligns_to_top_inset_and_clamps() {
+        // Item 0 sits at viewport_top + top_inset_px -> offset 0.0
+        assert_eq!(compute_anchor_target_offset_y(100.0, 124.0, 24.0, 2000.0), 0.0);
+        // Middle item at 1500px -> scrolls to exact top inset (100 + 24 - 1500 = -1376)
+        assert_eq!(
+            compute_anchor_target_offset_y(100.0, 1500.0, 24.0, 2000.0),
+            -1376.0
+        );
+        // Near-bottom item beyond max_y -> clamps cleanly to -max_y
+        assert_eq!(
+            compute_anchor_target_offset_y(100.0, 2400.0, 24.0, 2000.0),
+            -2000.0
+        );
+        // Non-scrollable conversation -> always 0.0
+        assert_eq!(compute_anchor_target_offset_y(100.0, 300.0, 24.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn active_dot_tracks_real_item_tops_for_uneven_turns() {
+        // Turn 0 has a 4000px reply; turns 1..3 are short near the bottom.
+        // At scroll y = -2000px, turn 0 is at -1976px and turn 1 is still at +2024px.
+        let tops = [-1976.0, 2024.0, 2180.0, 2320.0];
+        assert_eq!(compute_active_dot_index_from_tops(&tops, 72.0, false), 0);
+
+        // Once turn 1 crosses the top reading line, active dot advances to 1.
+        let tops_turn1 = [-4050.0, 32.0, 188.0, 328.0];
+        assert_eq!(
+            compute_active_dot_index_from_tops(&tops_turn1, 72.0, false),
+            1
+        );
+
+        // At exact bottom of conversation, highlights final anchor even if short.
+        let tops_bottom = [-4200.0, -200.0, 120.0, 260.0];
+        assert_eq!(
+            compute_active_dot_index_from_tops(&tops_bottom, 72.0, true),
+            3
+        );
     }
 }

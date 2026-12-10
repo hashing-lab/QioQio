@@ -461,18 +461,54 @@ impl UiDriver {
         self.assert_visible(cx, "pop-mode-Act");
     }
 
-    /// Switches primary left-rail surface (`Workspace`, `Resources`, `Integrations`, `Settings`).
+    /// Switches primary navigation surface (`Workspace`, `Settings`, and Settings-hosted
+    /// `Resources` [Models] / `Integrations` [Extensions]).
     pub fn navigate_rail(&self, cx: &mut TestAppContext, mode: PrimaryMode) {
-        let id: ElementId = format!("rail-mode-{}", mode.label()).into();
-        if !self.exists(cx, id.clone())
-            && self.store_read(cx, |s| s.primary_mode) == PrimaryMode::Settings
-        {
-            // Option 1 Settings reuses the 264px sidebar (`← Back` = `rail-mode-Workspace`).
-            self.click(cx, "rail-mode-Workspace");
-            if mode == PrimaryMode::Workspace {
-                return;
+        let in_settings_shell = |s: &DesktopStore| {
+            matches!(
+                s.primary_mode,
+                PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations
+            )
+        };
+        if mode == PrimaryMode::Workspace {
+            for _ in 0..8 {
+                if self.store_read(cx, |s| s.primary_mode) == PrimaryMode::Workspace {
+                    return;
+                }
+                if self.exists(cx, "rail-mode-Workspace") {
+                    self.click(cx, "rail-mode-Workspace");
+                } else {
+                    break;
+                }
             }
+            return;
         }
-        self.click(cx, id);
+        if !self.store_read(cx, in_settings_shell) {
+            self.click(cx, "rail-mode-Settings");
+        }
+        let locale = self.store_read(cx, DesktopStore::active_locale);
+        let settings_title = qioqio_desktop::i18n::t(locale, qioqio_desktop::i18n::UiText::ModeSettings);
+        match mode {
+            PrimaryMode::Resources => {
+                let lbl = qioqio_desktop::state::SettingsTab::ModelProviders.label_for(locale);
+                self.click(cx, ElementId::Name(format!("subnav-{settings_title}-{lbl}").into()));
+            }
+            PrimaryMode::Integrations => {
+                let lbl = qioqio_desktop::state::SettingsTab::Extensions.label_for(locale);
+                self.click(cx, ElementId::Name(format!("subnav-{settings_title}-{lbl}").into()));
+            }
+            PrimaryMode::Settings => {
+                let cur_tab = self.store_read(cx, |s| s.settings_tab);
+                if matches!(
+                    cur_tab,
+                    qioqio_desktop::state::SettingsTab::ModelProviders
+                        | qioqio_desktop::state::SettingsTab::Extensions
+                ) {
+                    let lbl = qioqio_desktop::state::SettingsTab::General.label_for(locale);
+                    self.click(cx, ElementId::Name(format!("subnav-{settings_title}-{lbl}").into()));
+                }
+            }
+            PrimaryMode::Workspace | PrimaryMode::CallTrace => {}
+        }
     }
 }

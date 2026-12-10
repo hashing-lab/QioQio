@@ -23,7 +23,7 @@ use crate::infra::instance::{
 };
 use crate::infra::logging::init_desktop_tracing;
 use crate::infra::service;
-use crate::state::{AppState, DesktopStore, IntegrationsTab, PrimaryMode};
+use crate::state::{AppState, DesktopStore, IntegrationsTab};
 use crate::theme::apply_desktop_theme;
 use crate::ui::{
     CloseWindow, DesktopShell, HideApp, HideOthers, MinimizeWindow, NewThread, OpenSettings,
@@ -186,8 +186,9 @@ fn handle_activation_command(raw: &str, cx: &mut App) {
 
     if let Some(link) = parse_extension_login_uri(trimmed) {
         app_state.update(cx, |s, cx| {
-            s.store.primary_mode = PrimaryMode::Integrations;
             s.store.integrations_tab = IntegrationsTab::Browser;
+            s.store
+                .navigate_to_settings_tab(crate::state::SettingsTab::Extensions, 0.0, false);
             if s.store.http_client.gateway_config().is_some() {
                 s.refresh_gateway_integrations(cx);
             }

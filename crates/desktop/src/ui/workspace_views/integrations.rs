@@ -57,10 +57,30 @@ pub fn render_integrations_view(
                     },
                 ))
                 .children(live_err.map(|err| {
-                    div()
-                        .text_size(palette.fs(12.0))
-                        .text_color(palette.danger)
-                        .child(err)
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded_lg()
+                        .bg(palette.danger.opacity(0.08))
+                        .border_1()
+                        .border_color(palette.danger.opacity(0.24))
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(palette.icon(13.5))
+                                .text_color(palette.danger),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.danger)
+                                .child(err),
+                        )
                 }))
                 .child(match active_tab {
                             IntegrationsTab::Agents => {

@@ -837,6 +837,7 @@ pub(super) fn render_settings_models_tab(
             let st_ws_conn = app_state.clone();
             let st_ws_save = app_state.clone();
             let saved_remotes = cfg.remote_daemons.clone();
+            let ssh_config_hosts = crate::infra::ssh_config::discover_ssh_config_hosts();
             v_flex()
                 .py_3p5()
                 .gap_3()
@@ -852,8 +853,8 @@ pub(super) fn render_settings_models_tab(
                                 .text_color(palette.text_primary)
                                 .child(tr(
                                     locale,
-                                    "Remote Daemon Pairing (WebSocket / SSH Tunnel)",
-                                    "远程守护进程配对（WebSocket / SSH 隧道）",
+                                    "Remote Pairing (Native SSH / WebSocket)",
+                                    "远程连接配对（原生 SSH / WebSocket）",
                                 )),
                         )
                         .child(
@@ -862,11 +863,58 @@ pub(super) fn render_settings_models_tab(
                                 .text_color(palette.text_muted)
                                 .child(tr(
                                     locale,
-                                    "Attach to a remote `qioqio-harness daemon --ws` endpoint. Saved targets store URLs only; session tokens stay in memory.",
-                                    "连接远程 `qioqio-harness daemon --ws` 端点。已保存的目标仅保存 URL，会话令牌仅保留在内存中。",
+                                    "Connect via native `ssh://[user@]host[:port]/path` or remote `ws://` / `wss://` daemon. Saved targets store URIs only; session tokens stay in memory.",
+                                    "支持原生 `ssh://[user@]host[:port]/path` 或远程 `ws://` / `wss://` 守护进程。已保存目标仅保留地址，会话令牌仅驻留内存。",
                                 )),
                         ),
                 )
+                .when(!ssh_config_hosts.is_empty(), |col| {
+                    col.child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(palette.fs(11.5))
+                                    .text_color(palette.text_muted)
+                                    .child(tr(
+                                        locale,
+                                        "Quick-fill from ~/.ssh/config:",
+                                        "从 ~/.ssh/config 快速填入：",
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .children(ssh_config_hosts.into_iter().take(8).enumerate().map(
+                                        |(idx, entry)| {
+                                            let uri = entry.default_ssh_uri();
+                                            let label = format!(
+                                                "{} ({})",
+                                                entry.alias,
+                                                entry.display_detail()
+                                            );
+                                            let url_in_pick = remote_url_in.clone();
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!("set-net-ssh-cfg-{idx}").into(),
+                                                ),
+                                                label,
+                                                ControlTone::Secondary,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                let target_uri = uri.clone();
+                                                url_in_pick.update(cx, |i, cx| {
+                                                    i.set_value(target_uri, window, cx);
+                                                });
+                                            })
+                                        },
+                                    )),
+                            ),
+                    )
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -934,6 +982,7 @@ pub(super) fn render_settings_models_tab(
                                     let ws_url = url_in_save.read(cx).value().to_string();
                                     let host_label = ws_url
                                         .trim()
+                                        .trim_start_matches("ssh://")
                                         .trim_start_matches("wss://")
                                         .trim_start_matches("ws://")
                                         .split('/')
@@ -971,6 +1020,8 @@ pub(super) fn render_settings_models_tab(
                             .gap_1()
                             .children(saved_remotes.into_iter().enumerate().map(|(idx, prof)| {
                                 let ws_for_conn = prof.ws_url.clone();
+                                let bin_for_conn = prof.remote_binary.clone();
+                                let badge_text = prof.transport_badge();
                                 let tok_in_saved = remote_tok_in.clone();
                                 let st_c = app_state.clone();
                                 let st_rm = app_state.clone();
@@ -987,12 +1038,30 @@ pub(super) fn render_settings_models_tab(
                                             .min_w_0()
                                             .gap_0p5()
                                             .child(
-                                                div()
-                                                    .text_size(palette.fs(12.5))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(palette.text_primary)
-                                                    .truncate()
-                                                    .child(prof.name),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(px(4.0))
+                                                            .bg(palette.bg_surface)
+                                                            .border_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .text_size(palette.fs(10.5))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text_secondary)
+                                                            .child(badge_text),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fs(12.5))
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_primary)
+                                                            .truncate()
+                                                            .child(prof.name),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -1021,6 +1090,7 @@ pub(super) fn render_settings_models_tab(
                                                 )
                                                 .on_click(move |_, window, cx| {
                                                     let url = ws_for_conn.clone();
+                                                    let bin = bin_for_conn.clone();
                                                     let tok_raw = tok_in_saved.read(cx).value().to_string();
                                                     tok_in_saved.update(cx, |i, cx| {
                                                         i.set_value("", window, cx);
@@ -1031,7 +1101,7 @@ pub(super) fn render_settings_models_tab(
                                                         Some(tok_raw.trim().to_owned())
                                                     };
                                                     st_c.update(cx, |s, cx| {
-                                                        s.attach_remote_ws_session(url, tok, cx);
+                                                        s.attach_remote_endpoint(url, tok, bin, cx);
                                                     });
                                                 }),
                                             )
@@ -1061,6 +1131,9 @@ pub(super) fn render_settings_models_tab(
                     )
                 })
         })
+        .child(super::remote_hub_panel::render_remote_hub_settings_section(
+            app_state, palette, cx,
+        ))
         .into_any_element()
 
 }

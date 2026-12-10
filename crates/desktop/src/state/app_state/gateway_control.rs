@@ -549,26 +549,59 @@ impl AppState {
         .detach();
     }
 
-    /// Attaches GPUI Desktop to a remote `qioqio-daemon --ws` / `qioqiod` WebSocket endpoint.
+    /// Attaches GPUI Desktop to a remote `ssh://[user@]host[:port]/path`, `ws://`, or `wss://`
+    /// daemon endpoint.
+    pub fn attach_remote_endpoint(
+        &mut self,
+        endpoint_url: String,
+        token: Option<String>,
+        remote_binary: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = endpoint_url.trim().to_owned();
+        let clean_token = token.filter(|t| !t.trim().is_empty());
+        if trimmed.starts_with("ssh://") {
+            if let Err(err) = qioqio_daemon::SshTarget::parse(&trimmed) {
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    "Invalid SSH Target",
+                    Some(err.to_string()),
+                );
+                cx.notify();
+                return;
+            }
+            let mut tunnel_config = qioqio_daemon::SshTunnelConfig::default();
+            if let Some(bin) = remote_binary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tunnel_config.remote_binary = bin.to_owned();
+            }
+            let target = qioqio_daemon::AttachTarget::Ssh {
+                uri: trimmed,
+                tunnel_config,
+            };
+            self.connect_harness_session(target, clean_token, cx);
+            return;
+        }
+        if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "Invalid Remote Endpoint URL",
+                Some("Expected ssh://user@host/path, ws://..., or wss://...".into()),
+            );
+            cx.notify();
+            return;
+        }
+        let target = qioqio_daemon::AttachTarget::WebSocket { url: trimmed };
+        self.connect_harness_session(target, clean_token, cx);
+    }
+
+    /// Attaches GPUI Desktop to a remote `ssh://`, `ws://`, or `wss://` daemon endpoint.
     pub fn attach_remote_ws_session(
         &mut self,
         ws_url: String,
         token: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = ws_url.trim().to_owned();
-        if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
-            self.store.push_toast(
-                ToastLevel::Warning,
-                "Invalid WebSocket URL",
-                Some("Expected ws://... or wss://... remote daemon endpoint".into()),
-            );
-            cx.notify();
-            return;
-        }
-        let target = qioqio_daemon::AttachTarget::WebSocket { url: trimmed };
-        let clean_token = token.filter(|t| !t.trim().is_empty());
-        self.connect_harness_session(target, clean_token, cx);
+        self.attach_remote_endpoint(ws_url, token, None, cx);
     }
 
     /// Runs live `qioqiod` self-diagnostics (`POST /api/diagnostics/checks`).

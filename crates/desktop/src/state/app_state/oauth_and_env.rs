@@ -1297,13 +1297,15 @@ impl AppState {
                 .detach();
             }
             EnvFixAction::OpenProviders => {
-                self.store.primary_mode = PrimaryMode::Resources;
                 self.store.resources_tab = ResourcesTab::Providers;
+                self.store
+                    .navigate_to_settings_tab(SettingsTab::ModelProviders, 0.0, false);
                 cx.notify();
             }
             EnvFixAction::OpenAgentsTab => {
-                self.store.primary_mode = PrimaryMode::Integrations;
                 self.store.integrations_tab = IntegrationsTab::Agents;
+                self.store
+                    .navigate_to_settings_tab(SettingsTab::Extensions, 0.0, false);
                 cx.notify();
             }
             EnvFixAction::InitLocalCa => {

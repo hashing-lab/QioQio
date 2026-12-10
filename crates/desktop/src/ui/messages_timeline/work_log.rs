@@ -775,17 +775,17 @@ fn render_tool_step_row(
                                                 div()
                                                     .flex_shrink_0()
                                                     .font_family(palette.mono_font_family)
-                                                    .text_size(palette.fs(11.5))
+                                                    .text_size(palette.fonts.micro)
                                                     .line_height(gpui_kit::relative(1.5))
                                                     .text_color(palette.text_muted)
                                                     .child("$"),
                                             )
                                         })
                                         .when(is_file_step, |row| {
-                                            row.child(div().pt(px(2.5)).child(
+                                            row.child(div().pt(px(2.0)).child(
                                                 render_file_type_icon(
                                                     &entry.target,
-                                                    palette.icon(13.0),
+                                                    palette.icon(12.5),
                                                     palette,
                                                 ),
                                             ))
@@ -795,7 +795,7 @@ fn render_tool_step_row(
                                             if is_bash { "bash" } else { "" },
                                             &entry.target,
                                             palette.text_primary,
-                                            palette.fs(11.5),
+                                            palette.fonts.micro,
                                             false,
                                             palette,
                                         )),
@@ -827,7 +827,7 @@ fn render_tool_step_row(
                                     "",
                                     &preview,
                                     output_fg,
-                                    palette.fs(11.0),
+                                    palette.fonts.micro,
                                     false,
                                     palette,
                                 ))

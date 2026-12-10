@@ -79,8 +79,12 @@ pub fn render_status_bar(
                         .hover(|s| s.bg(palette.bg_row_hover))
                         .on_click(move |_, _, cx| {
                             st_gw.update(cx, |s, cx| {
-                                s.store.primary_mode = PrimaryMode::Resources;
                                 s.store.resources_tab = crate::state::ResourcesTab::Providers;
+                                s.store.navigate_to_settings_tab(
+                                    crate::state::SettingsTab::ModelProviders,
+                                    0.0,
+                                    false,
+                                );
                                 s.scan_local_credentials(cx);
                                 if s.store.http_client.gateway_config().is_some() {
                                     s.refresh_gateway_providers(cx);

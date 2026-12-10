@@ -107,6 +107,7 @@ pub struct DesktopShell {
     remote_ws_token_input: Entity<InputState>,
     blackboard_note_input: Entity<InputState>,
     model_search_input: Entity<InputState>,
+    project_search_input: Entity<InputState>,
     branch_search_input: Entity<InputState>,
     new_branch_input: Entity<InputState>,
     ui_font_search_input: Entity<InputState>,
@@ -125,6 +126,7 @@ pub struct DesktopShell {
     last_applied_locale: Option<Locale>,
     last_command_palette_open: bool,
     last_model_picker_open: bool,
+    last_project_switcher_open: bool,
     last_branch_switcher_open: bool,
     last_branch_create_mode: bool,
     last_terminal_open: bool,
@@ -294,6 +296,7 @@ impl Render for DesktopShell {
                     &self.app_state,
                     &self.composer_input,
                     &self.model_search_input,
+                    &self.project_search_input,
                     &self.branch_search_input,
                     &self.new_branch_input,
                     &self.composer_popup_scroll,
@@ -350,6 +353,7 @@ impl Render for DesktopShell {
                     &self.app_state,
                     &self.composer_input,
                     &self.model_search_input,
+                    &self.project_search_input,
                     &self.branch_search_input,
                     &self.new_branch_input,
                     &self.composer_popup_scroll,
@@ -462,9 +466,9 @@ impl Render for DesktopShell {
                 },
                 &palette,
                 system_is_dark,
+                window,
                 cx,
-            )
-            .into_any_element(),
+            ),
             PrimaryMode::CallTrace => {
                 if let Some(expected_q) = self
                     .app_state

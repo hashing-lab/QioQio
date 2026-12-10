@@ -422,10 +422,16 @@ fn ui_error_banner_auth_actions_navigate_to_providers_and_self_check(cx: &mut Te
     assert_eq!(
         ui.store_read(cx, |s| (
             s.primary_mode,
+            s.settings_tab,
             s.resources_tab,
             s.add_provider_open
         )),
-        (PrimaryMode::Resources, ResourcesTab::Providers, true)
+        (
+            PrimaryMode::Settings,
+            qioqio_desktop::state::SettingsTab::ModelProviders,
+            ResourcesTab::Providers,
+            true
+        )
     );
 }
 
@@ -881,6 +887,7 @@ fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
                 ..ServeOptions::default()
             },
             session_registry_path: None,
+            remote_hub_bind: None,
         })
         .await
         .expect("start real qioqiod with platform keychain");
@@ -1633,12 +1640,16 @@ fn ui_model_picker_hides_static_catalog_by_default_and_highlights_mock_in_dev_mo
     ui.click(cx, "mdl-empty-open-providers");
     ui.assert_absent(cx, "cmp-model-panel");
     assert_eq!(
-        ui.store_read(cx, |s| (s.primary_mode, s.resources_tab)),
-        (PrimaryMode::Resources, ResourcesTab::Providers)
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab, s.resources_tab)),
+        (
+            PrimaryMode::Settings,
+            qioqio_desktop::state::SettingsTab::ModelProviders,
+            ResourcesTab::Providers
+        )
     );
-    // Page Back returns to active Workspace and reopens Model Picker automatically
-    ui.assert_visible(cx, "hdr-page-back");
-    ui.click(cx, "hdr-page-back");
+    // Page Back (`← Back` in reused Settings sidebar) returns to active Workspace and reopens Model Picker automatically
+    ui.assert_visible(cx, "rail-mode-Workspace");
+    ui.click(cx, "rail-mode-Workspace");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
     ui.assert_visible(cx, "cmp-model-panel");
     ui.close_model_picker(cx);

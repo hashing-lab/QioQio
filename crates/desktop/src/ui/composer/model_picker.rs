@@ -295,8 +295,10 @@ pub(super) fn build_model_popover(
                         .disabled(true)
                         .cursor_not_allowed()
                         .accessibility_label(accessible_label)
-                        .px_2()
-                        .rounded_md()
+                        .px(px(9.0))
+                        .rounded(ButtonRounded::Size(px(
+                            crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS,
+                        )))
                         .tooltip(tip_text)
                         .child(
                             h_flex()
@@ -333,8 +335,8 @@ pub(super) fn build_model_popover(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_size(palette.fonts.sm)
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_size(palette.fonts.xs)
+                                                .font_weight(gpui_kit::FontWeight::NORMAL)
                                                 .text_color(palette.text_muted)
                                                 .truncate()
                                                 .child(row.label),
@@ -370,8 +372,8 @@ pub(super) fn build_model_popover(
                     .h(px(row_h))
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .px_2()
-                    .rounded_md()
+                    .px(px(9.0))
+                    .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
                     .items_center()
                     .justify_between()
                     .gap_1p5()
@@ -440,11 +442,11 @@ pub(super) fn build_model_popover(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(palette.fonts.sm)
+                                    .text_size(palette.fonts.xs)
                                     .font_weight(if selected {
                                         gpui_kit::FontWeight::SEMIBOLD
                                     } else {
-                                        gpui_kit::FontWeight::MEDIUM
+                                        gpui_kit::FontWeight::NORMAL
                                     })
                                     .text_color(palette.text_primary)
                                     .truncate()
@@ -1487,7 +1489,12 @@ pub(super) fn build_model_popover(
                                                                                     st_empty_providers
                                                                                         .update(cx, |s, cx| {
                                                                                             s.store.resources_tab = ResourcesTab::Providers;
-                                                                                            s.store.navigate_to_mode(PrimaryMode::Resources, timeline_scroll_y, true);
+                                                                                            s.store.navigate_to_settings_tab(
+                                                                                                crate::state::SettingsTab::ModelProviders,
+                                                                                                timeline_scroll_y,
+                                                                                                true,
+                                                                                            );
+                                                                                            s.scan_local_credentials(cx);
                                                                                             cx.notify();
                                                                                         });
                                                                                     pop_empty_providers
@@ -1641,11 +1648,12 @@ pub(super) fn build_model_popover(
                                     .on_click(move |_, window, cx| {
                                         st_settings.update(cx, |s, cx| {
                                             s.store.resources_tab = ResourcesTab::Providers;
-                                            s.store.navigate_to_mode(
-                                                PrimaryMode::Resources,
+                                            s.store.navigate_to_settings_tab(
+                                                crate::state::SettingsTab::ModelProviders,
                                                 timeline_scroll_y,
                                                 true,
                                             );
+                                            s.scan_local_credentials(cx);
                                             cx.notify();
                                         });
                                         pop_settings.update(cx, |p, cx| p.dismiss(window, cx));

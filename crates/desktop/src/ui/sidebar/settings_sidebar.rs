@@ -33,16 +33,29 @@ const PREF_ITEMS: &[SettingsNavEntry] = &[SettingsNavEntry {
     keywords: "general appearance theme font language typography 通用 外观 主题 字体 语言",
 }];
 
+const CAPABILITY_ITEMS: &[SettingsNavEntry] = &[
+    SettingsNavEntry {
+        tab: SettingsTab::ModelProviders,
+        icon: LucideIcon::Layers,
+        keywords: "models providers api key routing usage cost openai anthropic claude gemini deepseek ollama token 模型 供应商 密钥 路由 用量 费用",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Extensions,
+        icon: LucideIcon::Blocks,
+        keywords: "extensions integrations agents acp claude codex skills mcp browser endpoints bypass 扩展 智能体 技能 浏览器 端点 旁路",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Modules,
+        icon: LucideIcon::Cpu,
+        keywords: "modules plugins hot-plug harness m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 scaffold sandbox critic blackboard compressor 模块 插件 热插拔 脚手架 沙箱 盲审 黑板 压缩",
+    },
+];
+
 const RUNTIME_ITEMS: &[SettingsNavEntry] = &[
     SettingsNavEntry {
         tab: SettingsTab::Environment,
         icon: LucideIcon::Activity,
         keywords: "environment check doctor cli binary 环境 自检 诊断 依赖",
-    },
-    SettingsNavEntry {
-        tab: SettingsTab::Modules,
-        icon: LucideIcon::Blocks,
-        keywords: "modules plugins hot-plug harness m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 scaffold sandbox critic blackboard compressor 模块 插件 热插拔 脚手架 沙箱 盲审 黑板 压缩",
     },
     SettingsNavEntry {
         tab: SettingsTab::Gateway,
@@ -52,7 +65,7 @@ const RUNTIME_ITEMS: &[SettingsNavEntry] = &[
     SettingsNavEntry {
         tab: SettingsTab::Models,
         icon: LucideIcon::Globe,
-        keywords: "network service proxy daemon remote gateway ws 网络 服务 代理 远程 网关",
+        keywords: "network service proxy daemon remote ssh gateway ws mobile browser hub pwa pairing 网络 服务 代理 远程 网关 手机 浏览器 配对",
     },
 ];
 
@@ -82,6 +95,11 @@ const SETTINGS_GROUPS: &[SettingsNavGroup] = &[
         items: PREF_ITEMS,
     },
     SettingsNavGroup {
+        title_en: "Capabilities",
+        title_zh: "能力",
+        items: CAPABILITY_ITEMS,
+    },
+    SettingsNavGroup {
         title_en: "Runtime",
         title_zh: "运行",
         items: RUNTIME_ITEMS,
@@ -98,9 +116,9 @@ const SETTINGS_GROUPS: &[SettingsNavGroup] = &[
     },
 ];
 
-/// Option 1 Settings navigation: reuses the persistent 264px left sidebar with `← Back`,
-/// live search filter, and grouped vertical navigation so Settings scales cleanly without
-/// horizontal tab wrapping or nested double-sidebar squeezing.
+/// Reused 264px left sidebar for unified Settings (Preferences, Capabilities [Models / Extensions /
+/// Modules], Runtime, Workspace, System) with `← Back`, live search, active accent bar, and
+/// restrained live status indicators.
 pub(super) fn render_settings_sidebar(
     app_state: &Entity<AppState>,
     settings_search_input: &Entity<InputState>,
@@ -110,11 +128,25 @@ pub(super) fn render_settings_sidebar(
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let active_tab = match store.settings_tab {
-        SettingsTab::Appearance => SettingsTab::General,
-        other => other,
+    let active_tab = match store.primary_mode {
+        PrimaryMode::Resources => SettingsTab::ModelProviders,
+        PrimaryMode::Integrations => SettingsTab::Extensions,
+        _ => match store.settings_tab {
+            SettingsTab::Appearance => SettingsTab::General,
+            other => other,
+        },
     };
     let query = store.settings_search_query.trim().to_ascii_lowercase();
+    let provider_count = store.live_providers.iter().filter(|p| p.enabled).count();
+    let env_blocking = store
+        .env_check_report
+        .as_ref()
+        .map_or(0, crate::infra::env_check::EnvCheckReport::blocking_count);
+    let env_warnings = store
+        .env_check_report
+        .as_ref()
+        .map_or(0, crate::infra::env_check::EnvCheckReport::warning_count);
+    let remote_hub_live = store.desktop_remote_hub.is_some();
     let radii = window_corner_radii(window, cx);
     let unified_top = use_unified_top_titlebar();
 
@@ -173,9 +205,15 @@ pub(super) fn render_settings_sidebar(
     .on_click(move |_, window, cx| {
         search_in_back.update(cx, |i, cx| i.set_value("", window, cx));
         st_back.update(cx, |s, cx| {
+            let leaving_models = s.store.primary_mode == PrimaryMode::Resources
+                || (s.store.primary_mode == PrimaryMode::Settings
+                    && s.store.settings_tab == SettingsTab::ModelProviders);
             s.store.settings_search_query.clear();
             if s.store.navigate_page_back().is_none() {
                 s.store.primary_mode = PrimaryMode::Workspace;
+            }
+            if leaving_models && s.store.http_client.gateway_config().is_some() {
+                s.refresh_gateway_providers(cx);
             }
             cx.notify();
         });
@@ -230,12 +268,14 @@ pub(super) fn render_settings_sidebar(
             v_flex()
                 .px_3()
                 .pt_1()
-                .pb_2p5()
-                .gap_2()
+                .pb_3()
+                .gap_2p5()
+                .border_b_1()
+                .border_color(palette.border_subtle)
                 .child(
                     div()
                         .px_1()
-                        .text_size(palette.fonts.body)
+                        .text_size(palette.fonts.lg)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(settings_mode_title),
@@ -258,6 +298,7 @@ pub(super) fn render_settings_sidebar(
                 .min_h_0()
                 .w_full()
                 .px_3()
+                .pt_3()
                 .pb_4()
                 .gap_3p5()
                 .overflow_y_scrollbar()
@@ -287,13 +328,59 @@ pub(super) fn render_settings_sidebar(
                                 .px_2p5()
                                 .py_1()
                                 .text_size(palette.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_muted)
                                 .child(group_title),
                         )
                         .children(items.into_iter().map(|(tab, icon, label)| {
                             let selected = tab == active_tab;
                             let st_tab = app_state.clone();
+                            let trailing_badge: Option<AnyElement> = match tab {
+                                SettingsTab::ModelProviders if provider_count > 0 => Some(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(if selected {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.bg_surface
+                                        })
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(if selected {
+                                            palette.accent
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .child(provider_count.to_string())
+                                        .into_any_element(),
+                                ),
+                                SettingsTab::Environment if env_blocking > 0 || env_warnings > 0 => {
+                                    Some(
+                                        div()
+                                            .flex_shrink_0()
+                                            .size(px(6.5))
+                                            .rounded_full()
+                                            .bg(if env_blocking > 0 {
+                                                palette.danger
+                                            } else {
+                                                palette.warning
+                                            })
+                                            .into_any_element(),
+                                    )
+                                }
+                                SettingsTab::Models if remote_hub_live => Some(
+                                    div()
+                                        .flex_shrink_0()
+                                        .size(px(6.5))
+                                        .rounded_full()
+                                        .bg(palette.success)
+                                        .into_any_element(),
+                                ),
+                                _ => None,
+                            };
+
                             h_flex()
                                 .id(ElementId::Name(
                                     format!("subnav-{settings_mode_title}-{label}").into(),
@@ -301,11 +388,12 @@ pub(super) fn render_settings_sidebar(
                                 .cursor_pointer()
                                 .w_full()
                                 .min_w_0()
-                                .h(px(32.0))
+                                .h(px(34.0))
                                 .px_2p5()
-                                .gap_2p5()
-                                .rounded_md()
+                                .gap_2()
+                                .rounded_lg()
                                 .items_center()
+                                .justify_between()
                                 .bg(if selected {
                                     palette.bg_row_active
                                 } else {
@@ -320,48 +408,82 @@ pub(super) fn render_settings_sidebar(
                                 })
                                 .on_click(move |_, _, cx| {
                                     st_tab.update(cx, |s, cx| {
+                                        s.store.primary_mode = PrimaryMode::Settings;
                                         s.store.settings_tab = tab;
-                                        if tab == SettingsTab::Environment {
-                                            s.refresh_env_self_check(cx);
-                                        }
-                                        if matches!(
-                                            tab,
+                                        match tab {
+                                            SettingsTab::ModelProviders => {
+                                                s.scan_local_credentials(cx);
+                                                if s.store.http_client.gateway_config().is_some() {
+                                                    s.refresh_gateway_providers(cx);
+                                                    s.refresh_gateway_control(cx);
+                                                }
+                                            }
+                                            SettingsTab::Extensions
+                                                if s.store.http_client.gateway_config().is_some() =>
+                                            {
+                                                s.refresh_gateway_integrations(cx);
+                                            }
+                                            SettingsTab::Environment => {
+                                                s.refresh_env_self_check(cx);
+                                            }
                                             SettingsTab::Gateway
-                                                | SettingsTab::Models
-                                                | SettingsTab::StorageToml
-                                        ) && s.store.http_client.gateway_config().is_some()
-                                        {
-                                            s.refresh_gateway_control(cx);
+                                            | SettingsTab::Models
+                                            | SettingsTab::StorageToml
+                                                if s.store.http_client.gateway_config().is_some() =>
+                                            {
+                                                s.refresh_gateway_control(cx);
+                                            }
+                                            _ => {}
                                         }
                                         cx.notify();
                                     });
                                 })
                                 .child(
-                                    Icon::new(icon)
-                                        .size(palette.icon(15.0))
-                                        .text_color(if selected {
-                                            palette.accent
-                                        } else {
-                                            palette.text_muted
-                                        }),
-                                )
-                                .child(
-                                    div()
+                                    h_flex()
+                                        .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_size(palette.fonts.sm)
-                                        .font_weight(if selected {
-                                            gpui_kit::FontWeight::MEDIUM
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(if selected {
-                                            palette.text_primary
-                                        } else {
-                                            palette.text_secondary
-                                        })
-                                        .child(label),
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(3.0))
+                                                .h(px(14.0))
+                                                .rounded_full()
+                                                .bg(if selected {
+                                                    palette.accent
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                }),
+                                        )
+                                        .child(
+                                            Icon::new(icon)
+                                                .size(palette.icon(15.0))
+                                                .text_color(if selected {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_muted
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(palette.fonts.sm)
+                                                .font_weight(if selected {
+                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(if selected {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .child(label),
+                                        ),
                                 )
+                                .when_some(trailing_badge, gpui_kit::ParentElement::child)
                                 .test_support()
                         }))
                 })),
