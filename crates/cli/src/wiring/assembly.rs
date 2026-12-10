@@ -390,6 +390,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     },
                     Arc::clone(&blackboard),
                 );
+                if m04.enable_frontier_matrix {
+                    plugin = plugin.with_ledger_options(
+                        qioqio_plugins::m04_state_blackboard::BlackboardLedgerOptions::default()
+                            .with_expose_ledger_tools(true),
+                    );
+                }
                 if is_hosted {
                     plugin = plugin.with_evidence_review_footer();
                 }

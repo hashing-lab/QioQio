@@ -10,6 +10,9 @@ unlock_tools:
   - bb_write
   - bb_read
   - bb_list
+  - bb_record_fact
+  - bb_record_deliverable
+  - bb_record_attempt
   - seed_code_surfaces
 forbid_cmd_regex:
   - '(?m)(?:^|[;&|]\s*)gdb(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
