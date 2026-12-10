@@ -519,18 +519,45 @@ async fn run_attach_tui(
     Ok(())
 }
 
-/// Runs `qioqio-harness attach <target>` using `qioqio-daemon::attach_session` + `--ui tui|plain`.
+/// Runs `qioqio-harness attach <target>` using `qioqio-daemon::attach_session` (or persistent
+/// multiplexed `qioqio-remote-server` when `--remote-server` is passed on `ssh://` targets) +
+/// `--ui tui|plain`.
 pub async fn exec_attach(args: AttachArgs, _log_sink: SharedLogSink) -> anyhow::Result<()> {
-    let target = parse_attach_target(&args.target, args.ssh_remote_cmd.as_deref())?;
-    let session = attach_session(
-        target,
-        AttachOptions {
-            auth_token: args.token,
-            subscribe_from_seq: args.from_seq,
-            ..AttachOptions::default()
-        },
-    )
-    .await?;
+    let options = AttachOptions {
+        auth_token: args.token,
+        subscribe_from_seq: args.from_seq,
+        ..AttachOptions::default()
+    };
+
+    // Keep the persistent Mux v2 remote host client alive for the duration of the attach session.
+    let _remote_host_guard;
+    let session = if args.remote_server && args.target.trim().starts_with("ssh://") {
+        let parsed = qioqio_daemon::SshTarget::parse(args.target.trim())?;
+        let host = qioqio_daemon::SshHostSpec::from_ssh_target(&parsed);
+        let cfg = qioqio_daemon::SshBootstrapConfig {
+            remote_binary_override: args.ssh_remote_cmd.clone(),
+            ..qioqio_daemon::SshBootstrapConfig::default()
+        };
+        let remote_client = qioqio_daemon::RemoteHostClient::connect_or_bootstrap(
+            &host,
+            &cfg,
+            &qioqio_daemon::RemoteInstallStrategy::AutoPushLocal,
+        )
+        .await?;
+        let attached = remote_client
+            .attach_remote_session(
+                None,
+                Some(qioqio_daemon::RemotePath::from(parsed.workdir)),
+                options,
+            )
+            .await?;
+        _remote_host_guard = Some(remote_client);
+        attached
+    } else {
+        _remote_host_guard = None;
+        let target = parse_attach_target(&args.target, args.ssh_remote_cmd.as_deref())?;
+        attach_session(target, options).await?
+    };
 
     let resolved_ui = resolve_ui_mode(args.ui);
     if resolved_ui == ResolvedUiMode::Tui && !matches!(args.ui, ChatUiMode::Plain) {

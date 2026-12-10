@@ -49,6 +49,8 @@ pub enum Commands {
     Daemon(Box<DaemonArgs>),
     /// Attach to a running daemon session (local session ID/socket, ssh://, or ws://|wss://)
     Attach(Box<AttachArgs>),
+    /// Manage remote SSH host probing, Mobile/Browser Remote Hub, and zero-knowledge E2EE Relay
+    Remote(RemoteArgs),
     /// Headless curator: scan .agents/skills/ and reversibly archive rotten skills
     Curate(CurateArgs),
     /// Run a non-interactive prioritized code review against uncommitted changes, a base ref, or a commit

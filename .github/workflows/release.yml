@@ -98,10 +98,114 @@ jobs:
             dist/QioQio-*.tar.gz
             dist/SHA256SUMS-*.txt
 
+  build-remote-server:
+    name: Build Remote Server (${{ matrix.target }})
+    needs: [verify-version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_name: qioqio-remote-server
+            rustflags: ""
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive_ext: tar.gz
+            bin_name: qioqio-remote-server
+            rustflags: ""
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive_ext: tar.gz
+            bin_name: qioqio-remote-server
+            rustflags: ""
+          - target: x86_64-apple-darwin
+            os: macos-15
+            archive_ext: tar.gz
+            bin_name: qioqio-remote-server
+            rustflags: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_name: qioqio-remote-server.exe
+            rustflags: "-C target-feature=+crt-static"
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_name: qioqio-remote-server.exe
+            rustflags: "-C target-feature=+crt-static"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux musl toolchain
+        if: contains(matrix.target, 'linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Install pinned toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: remote-server-${{ matrix.target }}
+      - name: Build headless qioqio-remote-server
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          cargo build --release --locked -p qioqio-remote-server --target "${{ matrix.target }}"
+      - name: Package remote-server archive and manifest metadata (Unix)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          LABEL="${{ inputs.tag_label || github.ref_name }}"
+          LABEL="${LABEL#refs/tags/}"
+          VER="${LABEL#v}"
+          ARCHIVE="qioqio-remote-server-v${VER}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist/stage
+          cp -p "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/stage/${{ matrix.bin_name }}"
+          chmod 755 "dist/stage/${{ matrix.bin_name }}"
+          tar -C dist/stage -czf "dist/${ARCHIVE}" "${{ matrix.bin_name }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA="$(sha256sum "dist/${ARCHIVE}" | awk '{print $1}')"
+          else
+            SHA="$(shasum -a 256 "dist/${ARCHIVE}" | awk '{print $1}')"
+          fi
+          SIZE="$(wc -c < "dist/${ARCHIVE}" | tr -d ' ')"
+          printf '%s  %s\n' "$SHA" "$ARCHIVE" > "dist/SHA256SUMS-remote-${{ matrix.target }}.txt"
+          printf '{"target":"%s","filename":"%s","sha256":"%s","size_bytes":%s}\n' \
+            "${{ matrix.target }}" "$ARCHIVE" "$SHA" "$SIZE" > "dist/remote-asset-${{ matrix.target }}.json"
+      - name: Package remote-server archive and manifest metadata (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $rawLabel = "${{ inputs.tag_label || github.ref_name }}"
+          $label = $rawLabel -replace '^refs/tags/', ''
+          $ver = $label -replace '^v', ''
+          $archive = "qioqio-remote-server-v${ver}-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item -Force "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/stage/${{ matrix.bin_name }}"
+          Compress-Archive -Path "dist/stage/${{ matrix.bin_name }}" -DestinationPath "dist/${archive}" -Force
+          $sha = (Get-FileHash -Algorithm SHA256 "dist/${archive}").Hash.ToLowerInvariant()
+          $size = (Get-Item "dist/${archive}").Length
+          Set-Content -Path "dist/SHA256SUMS-remote-${{ matrix.target }}.txt" -Value "$sha  $archive"
+          $meta = @{ target = "${{ matrix.target }}"; filename = $archive; sha256 = $sha; size_bytes = $size } | ConvertTo-Json -Compress
+          Set-Content -Path "dist/remote-asset-${{ matrix.target }}.json" -Value $meta
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qioqio-remote-server-${{ matrix.target }}
+          path: |
+            dist/qioqio-remote-server-*
+            dist/SHA256SUMS-remote-*.txt
+            dist/remote-asset-*.json
+
   publish-release:
     name: Attach Artifacts to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [verify-version, build-macos-arm64, build-linux-x86_64]
+    needs: [verify-version, build-macos-arm64, build-linux-x86_64, build-remote-server]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -109,6 +213,26 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - name: Assemble remote-server-manifest.json
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          tag = os.environ.get("GITHUB_REF_NAME", "v0.8.0")
+          ver = tag.lstrip("v")
+          assets = []
+          for path in sorted(glob.glob("release-assets/remote-asset-*.json")):
+              with open(path, "r", encoding="utf-8") as fh:
+                  assets.append(json.load(fh))
+              os.remove(path)
+          manifest = {
+              "version": ver,
+              "protocol_version": 2,
+              "assets": assets,
+          }
+          with open("release-assets/remote-server-manifest.json", "w", encoding="utf-8") as out:
+              json.dump(manifest, out, indent=2)
+              out.write("\n")
+          PY
       - name: Extract CHANGELOG release notes
         id: notes
         run: |

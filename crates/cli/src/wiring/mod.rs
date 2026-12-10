@@ -20,6 +20,7 @@ pub mod llm;
 pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;
+pub mod remote_cmd;
 mod stream_json;
 
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub use commands::{
 };
 pub use daemon_attach::{exec_attach, parse_attach_target};
 pub use daemon_bridge::exec_daemon;
+pub use remote_cmd::exec_remote;
 pub use compact_cmd::exec_compact;
 pub(crate) use debate::run_coordinated_group_debate;
 pub use eval_cmd::exec_eval;

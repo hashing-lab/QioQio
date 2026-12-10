@@ -28,6 +28,10 @@ pub struct AttachArgs {
     /// Optional remote command override for `ssh://` targets
     #[arg(long)]
     pub ssh_remote_cmd: Option<String>,
+
+    /// Connect to `ssh://` targets via the persistent multiplexed `qioqio-remote-server` proxy
+    #[arg(long)]
+    pub remote_server: bool,
 }
 
 #[derive(Debug, Args)]
@@ -343,4 +347,37 @@ pub struct AuthMigrateGatewayArgs {
     /// Emit structured JSON to stdout
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RemoteArgs {
+    #[command(subcommand)]
+    pub command: RemoteSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteSubcommand {
+    /// Start the opt-in Mobile/Browser HTTP+WebSocket Remote Hub (serves embedded PWA + pairing)
+    Hub {
+        /// Bind address (defaults to loopback 127.0.0.1:8788; use Tailscale/LAN IP explicitly)
+        #[arg(long, default_value = "127.0.0.1:8788")]
+        bind: String,
+        /// Immediately generate and print a 180s QR/6-digit pairing challenge on startup
+        #[arg(long)]
+        pair: bool,
+    },
+    /// Start a standalone zero-knowledge E2EE WebSocket Relay server (`qioqio-relay`)
+    Relay {
+        /// Bind address (e.g. 0.0.0.0:9443 or 127.0.0.1:9443)
+        #[arg(long, default_value = "127.0.0.1:9443")]
+        bind: String,
+    },
+    /// Probe an SSH target host across Linux, macOS, and Windows for qioqio-remote-server readiness
+    Probe {
+        /// Target `[user@]host[:port]` or `ssh://[user@]host[:port]`
+        host: String,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }

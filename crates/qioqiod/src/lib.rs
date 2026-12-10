@@ -12,6 +12,7 @@
 //!   graceful shutdown.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +20,8 @@ use qioqio_core::SessionId;
 use qioqio_daemon::{
     BackendNotification, DaemonError as HarnessDaemonError, DaemonHostConfig, DaemonSessionBackend,
     DaemonSessionHost, HOSTED_SESSIONS_SCHEMA_VERSION, HostedSessionRecord, HostedSessionsSnapshot,
-    IpcEndpoint, IpcListener, ManagedSessionSummary, MultiSessionManager,
+    IpcEndpoint, IpcListener, ManagedSessionSummary, MultiSessionManager, RemoteHubConfig,
+    RemoteHubServer, RemoteHubState,
 };
 use qioqio_gateway_daemon::{
     DaemonError as GatewayDaemonError, DaemonRuntime, ResolvedPorts, ServeOptions,
@@ -70,6 +72,9 @@ pub struct UnifiedDaemonOptions {
     /// Optional path to atomically publish [`HostedSessionsSnapshot`] for local clients
     /// (GPUI Desktop / CLI `attach`). When `None`, no discovery file is written.
     pub session_registry_path: Option<PathBuf>,
+    /// Optional opt-in HTTP+WebSocket Remote Hub bind address for Mobile / Browser companion clients.
+    /// Defaults to `None` (remote access OFF by default).
+    pub remote_hub_bind: Option<SocketAddr>,
 }
 
 /// Errors returned by [`UnifiedDaemonRuntime`] lifecycle operations.
@@ -114,12 +119,19 @@ struct HostedListener {
     task: JoinHandle<qioqio_daemon::DaemonResult<()>>,
 }
 
+struct RunningRemoteHub {
+    addr: SocketAddr,
+    state: Arc<RemoteHubState>,
+    join: JoinHandle<qioqio_daemon::DaemonResult<()>>,
+}
+
 /// Running handle for the unified `qioqiod` service.
 pub struct UnifiedDaemonRuntime {
     mode: SubsystemMode,
     harness: Option<Arc<MultiSessionManager>>,
     hosted_listeners: RwLock<HashMap<SessionId, HostedListener>>,
     gateway: Option<RunningGateway>,
+    remote_hub: Option<RunningRemoteHub>,
     session_registry_path: Option<PathBuf>,
 }
 
@@ -146,11 +158,33 @@ impl UnifiedDaemonRuntime {
             None
         };
 
+        let remote_hub = if let Some(bind_addr) = options.remote_hub_bind {
+            let mgr = harness
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::new(MultiSessionManager::new()));
+            let mut hub_cfg = RemoteHubConfig::loopback(bind_addr.port());
+            hub_cfg.bind_addr = bind_addr;
+            hub_cfg.session_registry_path = options.session_registry_path.clone();
+            let hub_state = RemoteHubState::new(mgr, hub_cfg, None);
+            let server = RemoteHubServer::bind(Arc::clone(&hub_state)).await?;
+            let addr = server.local_addr();
+            let join = tokio::spawn(async move { server.serve().await });
+            Some(RunningRemoteHub {
+                addr,
+                state: hub_state,
+                join,
+            })
+        } else {
+            None
+        };
+
         let rt = Self {
             mode: options.mode,
             harness,
             hosted_listeners: RwLock::new(HashMap::new()),
             gateway,
+            remote_hub,
             session_registry_path: options.session_registry_path,
         };
         rt.sync_session_registry().await;
@@ -305,6 +339,16 @@ impl UnifiedDaemonRuntime {
         self.gateway.as_ref().map(|g| &g.runtime)
     }
 
+    #[must_use]
+    pub fn remote_hub_addr(&self) -> Option<SocketAddr> {
+        self.remote_hub.as_ref().map(|h| h.addr)
+    }
+
+    #[must_use]
+    pub fn remote_hub_state(&self) -> Option<&Arc<RemoteHubState>> {
+        self.remote_hub.as_ref().map(|h| &h.state)
+    }
+
     /// Requests asynchronous graceful shutdown of active subsystems.
     pub fn request_shutdown(&self) {
         if let Some(gw) = &self.gateway {
@@ -328,6 +372,10 @@ impl UnifiedDaemonRuntime {
 
     /// Gracefully shuts down all active subsystems and returns the gateway exit code (`0` if not active).
     pub async fn shutdown(mut self) -> Result<i32, UnifiedDaemonError> {
+        if let Some(hub) = self.remote_hub.take() {
+            hub.state.trigger_shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), hub.join).await;
+        }
         if let Some(harness) = self.harness.take() {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(5),

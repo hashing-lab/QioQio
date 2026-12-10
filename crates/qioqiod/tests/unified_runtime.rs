@@ -33,6 +33,7 @@ async fn harness_only_mode_runs_multi_session_without_gateway() {
         mode: SubsystemMode::HarnessOnly,
         gateway: ServeOptions::default(),
         session_registry_path: None,
+        remote_hub_bind: None,
     })
     .await
     .expect("start harness-only");
@@ -58,6 +59,7 @@ async fn gateway_only_mode_serves_health_without_harness() {
         mode: SubsystemMode::GatewayOnly,
         gateway: isolated_gateway_opts(tmp.path()),
         session_registry_path: None,
+        remote_hub_bind: None,
     })
     .await
     .expect("start gateway-only");
@@ -75,12 +77,44 @@ async fn gateway_only_mode_serves_health_without_harness() {
 }
 
 #[tokio::test]
+async fn unified_daemon_optional_remote_hub_serves_pwa_and_health() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
+        mode: SubsystemMode::HarnessOnly,
+        gateway: ServeOptions::default(),
+        session_registry_path: None,
+        remote_hub_bind: Some("127.0.0.1:0".parse().unwrap()),
+    })
+    .await
+    .expect("start harness with remote hub");
+
+    let addr = rt.remote_hub_addr().expect("remote hub bound");
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    sock.write_all(
+        format!("GET /api/remote/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.unwrap();
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {resp}");
+    assert!(resp.contains("\"ok\":true"), "unexpected body: {resp}");
+
+    let exit_code = rt.shutdown().await.expect("clean shutdown");
+    assert_eq!(exit_code, 0);
+}
+
+#[tokio::test]
 async fn unified_mode_cohosts_harness_unique_owner_and_gateway_control_api() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let rt = UnifiedDaemonRuntime::start(UnifiedDaemonOptions {
         mode: SubsystemMode::Unified,
         gateway: isolated_gateway_opts(tmp.path()),
         session_registry_path: None,
+        remote_hub_bind: None,
     })
     .await
     .expect("start unified runtime");
@@ -134,6 +168,7 @@ async fn host_session_exposes_ipc_endpoint_and_tears_down_cleanly() {
         mode: SubsystemMode::HarnessOnly,
         gateway: ServeOptions::default(),
         session_registry_path: Some(registry_path.clone()),
+        remote_hub_bind: None,
     })
     .await
     .expect("start harness-only");

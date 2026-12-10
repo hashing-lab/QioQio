@@ -7044,11 +7044,13 @@ name = "qioqio-daemon"
 version = "0.8.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "futures",
  "http",
  "qioqio-core",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7283,6 +7285,24 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+]
+
+[[package]]
+name = "qioqio-remote-server"
+version = "0.8.0"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "qioqio-core",
+ "qioqio-daemon",
+ "rightkit-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

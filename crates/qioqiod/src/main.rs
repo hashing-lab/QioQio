@@ -45,6 +45,9 @@ enum Commands {
         /// Use in-memory test keychain for gateway (test/dev use only).
         #[arg(long)]
         insecure_test_keychain: bool,
+        /// Opt-in HTTP+WebSocket bind address for Mobile/Browser Remote Hub (default OFF).
+        #[arg(long)]
+        remote_listen: Option<std::net::SocketAddr>,
     },
     /// Print unified daemon and gateway contract versions and build identity.
     Info {
@@ -154,6 +157,7 @@ async fn main() -> ExitCode {
             mode,
             ephemeral_ports,
             insecure_test_keychain,
+            remote_listen,
         } => {
             let gateway = ServeOptions {
                 ephemeral_ports,
@@ -172,6 +176,7 @@ async fn main() -> ExitCode {
                 mode: mode.into(),
                 gateway,
                 session_registry_path: Some(registry_path),
+                remote_hub_bind: remote_listen,
             };
             let runtime = match UnifiedDaemonRuntime::start(opts).await {
                 Ok(rt) => rt,
@@ -190,6 +195,9 @@ async fn main() -> ExitCode {
             }
             if runtime.harness().is_some() {
                 tracing::info!("harness multi-session manager ready");
+            }
+            if let Some(hub_addr) = runtime.remote_hub_addr() {
+                tracing::info!(remote_hub = %hub_addr, "mobile/browser Remote Hub listening");
             }
 
             #[cfg(unix)]

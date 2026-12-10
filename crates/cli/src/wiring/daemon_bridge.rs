@@ -395,9 +395,28 @@ fn resolve_ipc_endpoint(
     IpcEndpoint::default_for_session(session_key)
 }
 
+/// Expands a leading `~` or `~/` (or `~\` on Windows) against `HOME` / `USERPROFILE` so
+/// `ssh://host/~/repo` tunnels whose shell quotes `'~/repo'` resolve reliably on the remote host.
+fn expand_daemon_workdir(raw: &std::path::Path) -> PathBuf {
+    let text = raw.to_string_lossy();
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok();
+    if let Some(home_dir) = home {
+        if text == "~" {
+            return PathBuf::from(home_dir);
+        }
+        if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+            return PathBuf::from(home_dir).join(rest);
+        }
+    }
+    raw.to_path_buf()
+}
+
 /// Runs `qioqio-harness daemon`, hosting a real [`InteractiveSessionController`] over local IPC,
 /// `--stdio` (`ssh://`), and/or authenticated WebSocket (`--ws`).
-pub async fn exec_daemon(args: DaemonArgs) -> anyhow::Result<()> {
+pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
+    args.workdir = expand_daemon_workdir(&args.workdir);
     if !args.workdir.exists() || !args.workdir.is_dir() {
         anyhow::bail!(
             "daemon workdir '{}' does not exist or is not a directory",

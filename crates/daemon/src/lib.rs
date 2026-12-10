@@ -4,13 +4,21 @@
 pub mod backend;
 pub mod client;
 pub mod cold_replay;
+pub mod e2ee;
 pub mod error;
 pub mod framing;
 pub mod ipc;
+pub mod llm_tunnel;
 pub mod multi_session;
+pub mod mux;
 pub mod protocol;
+pub mod relay;
+pub mod remote_hub;
+pub mod remote_ipc;
+pub mod remote_protocol;
 pub mod server;
 pub mod server_loop;
+pub mod ssh_bootstrap;
 pub mod ssh_tunnel;
 pub mod webhook;
 pub mod ws_transport;
@@ -27,12 +35,22 @@ pub use backend::{
 };
 pub use client::{AttachedSession, DaemonClient, DetachReceipt, WelcomeInfo};
 pub use cold_replay::{count_events_jsonl, count_events_jsonl_sync, read_events_jsonl_range};
+pub use e2ee::{E2EE_VERSION, E2eeChannel, E2eeEnvelope, E2eeKeypair, E2eeRole};
 pub use error::{DaemonError, DaemonResult};
 pub use framing::{FrameReader, FrameWriter, NdjsonFrameReader, NdjsonFrameWriter};
 pub use ipc::{IpcEndpoint, IpcListener, connect_ipc, format_windows_pipe_name, resolve_unix_socket_path};
+pub use llm_tunnel::{
+    LlmTunnelClientPolicy, RemoteLlmTunnelBridge, serve_inbound_llm_tunnel_stream,
+    spawn_local_llm_tunnel_dispatcher,
+};
 pub use multi_session::{
     HOSTED_SESSIONS_SCHEMA_VERSION, HostedSessionRecord, HostedSessionsSnapshot,
     ManagedSessionSummary, MultiSessionManager, default_session_registry_path,
+};
+pub use mux::{
+    MUX_BINARY_PROBE, MUX_DATA_CHUNK_BYTES, MUX_DEFAULT_WINDOW, MUX_MAX_BANNER_BYTES,
+    MUX_SENTINEL_PREFIX, MuxConnection, MuxIncoming, MuxRole, MuxStream, read_mux_preamble,
+    write_mux_preamble,
 };
 pub use protocol::{
     AttachmentRef, ClientFrame, DaemonCompactOutcome, DefaultSecretRedactor, MAX_FRAME_BYTES,
@@ -41,7 +59,31 @@ pub use protocol::{
     encode_client_frame, encode_server_frame, encode_server_frame_inline, is_valid_explicit_secret,
     read_ndjson_line,
 };
+pub use relay::{E2eeRelayPeer, RelayServer};
+pub use remote_hub::{
+    DeviceRole, MAX_PENDING_PAIRINGS, PairChallengeStatus, PairChallengeView, PairPollOutcome,
+    PairedDeviceView, REMOTE_PAIRING_TTL_MS, RemoteHubConfig, RemoteHubServer,
+    RemoteHubSessionView, RemoteHubState, RemotePairingStore, WS_TICKET_TTL_MS,
+};
+pub use remote_ipc::{
+    RawIpcListener, RawIpcStream, RemoteServerPaths, cleanup_old_server_versions, connect_raw_ipc,
+    ipc_client_authenticate, ipc_server_authenticate, read_local_auth_token,
+    spawn_detached_server, write_local_auth_token,
+};
+pub use remote_protocol::{
+    MuxChannelKind, MuxOpenMetadata, PtyFrame, PtyOpenRequest, REMOTE_PROTOCOL_VERSION,
+    RemoteArch, RemoteControlRequest, RemoteControlResponse, RemoteDirEntry, RemoteGitFileEntry,
+    RemoteGitStatus, RemoteOsKind, RemotePath, RemoteServerAsset, RemoteServerInfo,
+    RemoteServerManifest, RemoteSessionSummary, RemoteTargetTriple, sha256_hex, verify_sha256_hex,
+};
 pub use server::{DaemonHostConfig, DaemonSessionHost, LivePush, serve_connection, serve_frame_session};
+pub use ssh_bootstrap::{
+    RemoteHostClient, RemoteInstallStrategy, RemoteProbeResult, ResolvedLocalArtifact,
+    SshBootstrapConfig, SshHostSpec, build_proxy_launch_command, build_stdin_install_command,
+    encode_powershell_command, install_remote_server_via_stdin, parse_probe_output,
+    probe_remote_host, remote_server_cache_dir, resolve_local_remote_server_artifact,
+    unix_probe_script, windows_probe_script,
+};
 pub use ssh_tunnel::{
     SshTarget, SshTunnelConfig, SshTunnelProcess, build_ssh_args, posix_shell_quote,
     serve_process_stdio, serve_stdio,

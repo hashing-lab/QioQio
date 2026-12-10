@@ -171,6 +171,7 @@ async fn boot_unified_daemon_with_session(home: &Path) -> (UnifiedDaemonRuntime,
         session_registry_path: Some(
             qioqio_daemon::default_session_registry_path(Some(home.to_str().unwrap()), None),
         ),
+        remote_hub_bind: None,
     };
     options.gateway.ephemeral_ports = true;
     options.gateway.test_keychain = true;

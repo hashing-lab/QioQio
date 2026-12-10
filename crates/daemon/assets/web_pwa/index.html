@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#15181D" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <title>QioQio Companion</title>
+  <style>
+    :root { --bg:#15181D; --panel:#1D222A; --card:#232934; --border:#313948; --ink:#F3ECE3; --muted:#9BA6B8; --accent:#78B4E5; --ok:#4ADE80; --warn:#FBBF24; --err:#F87171; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); min-height:100dvh; display:flex; flex-direction:column; }
+    header { display:flex; align-items:center; justify-content:space-between; padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10; }
+    header h1 { margin:0; font-size:15px; font-weight:600; display:flex; align-items:center; gap:8px; }
+    .pill { font-size:11px; padding:2px 8px; border-radius:999px; background:var(--card); color:var(--accent); border:1px solid var(--border); }
+    main { flex:1; display:flex; flex-direction:column; max-width:960px; width:100%; margin:0 auto; padding:16px; gap:14px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
+    input, button { font:inherit; border-radius:8px; }
+    input { background:var(--card); color:var(--ink); border:1px solid var(--border); padding:10px 12px; width:100%; }
+    button { background:var(--accent); color:#0E141B; border:none; padding:9px 14px; font-weight:600; cursor:pointer; }
+    button.sec { background:var(--card); color:var(--ink); border:1px solid var(--border); }
+    button.danger { background:var(--err); color:#1B0B0B; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .session-item { padding:10px 12px; border-radius:10px; background:var(--card); border:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; cursor:pointer; }
+    .session-item:hover { border-color:var(--accent); }
+    #timeline { display:flex; flex-direction:column; gap:10px; max-height:56dvh; overflow-y:auto; padding-right:4px; }
+    .msg { padding:10px 12px; border-radius:10px; background:var(--card); border:1px solid var(--border); white-space:pre-wrap; word-break:break-word; font-size:13.5px; line-height:1.5; }
+    .msg.user { border-left:3px solid var(--accent); }
+    .msg.hitl { border-left:3px solid var(--warn); background:#2A2417; }
+    .muted { color:var(--muted); font-size:12px; }
+    .hidden { display:none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>QioQio Companion <span id="conn-pill" class="pill">未配对</span></h1>
+    <div class="row">
+      <button id="btn-refresh" class="sec hidden">刷新会话</button>
+      <button id="btn-logout" class="sec hidden">断开</button>
+    </div>
+  </header>
+  <main>
+    <section id="pair-view" class="card">
+      <strong>配对连接到 Desktop / CLI (qioqiod)</strong>
+      <div class="muted">扫描终端/桌面端配对二维码或输入配对 ID，批准后将获取仅限本设备的短期票据会话。</div>
+      <input id="in-pair-id" placeholder="配对 ID (例如 pair-a1b2c3d4e5f6)" />
+      <input id="in-device-name" placeholder="设备名称 (例如 iPhone / iPad Safari)" />
+      <div class="row">
+        <button id="btn-pair">发起配对</button>
+        <span id="pair-status" class="muted"></span>
+      </div>
+    </section>
+
+    <section id="sessions-view" class="card hidden">
+      <div class="row" style="justify-content:space-between;">
+        <strong>在线会话（Desktop + CLI + SSH）</strong>
+        <span id="role-pill" class="pill"></span>
+      </div>
+      <div id="sessions-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+    </section>
+
+    <section id="chat-view" class="card hidden">
+      <div class="row" style="justify-content:space-between;">
+        <div class="row">
+          <button id="btn-back" class="sec">← 返回</button>
+          <strong id="active-session-title"></strong>
+        </div>
+        <div class="row">
+          <button id="btn-compact" class="sec">压缩上下文</button>
+          <button id="btn-cancel" class="danger">中止回合</button>
+        </div>
+      </div>
+      <div id="timeline"></div>
+      <div id="hitl-slot"></div>
+      <div class="row">
+        <input id="in-prompt" placeholder="发送追问或纠偏指令..." style="flex:1;" />
+        <button id="btn-send">发送</button>
+      </div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
