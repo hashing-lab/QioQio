@@ -21,7 +21,7 @@ pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;
 pub mod remote_cmd;
-mod stream_json;
+pub(crate) mod stream_json;
 
 #[cfg(test)]
 mod tests;

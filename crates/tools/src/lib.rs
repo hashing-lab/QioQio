@@ -1,5 +1,6 @@
 //! Atomic tools, read-parallel/write-barrier scheduler, deferred ToolSearch, and CodeMode.
 
+pub mod approved_write_scope;
 pub mod bash_pty;
 pub mod codemode;
 pub mod deferred;

@@ -5,7 +5,7 @@ use crate::i18n::{Locale, tr};
 
 pub use super::modules_catalog::{
     HOT_PLUG_MODULES, ModuleDurability, ModuleFilter, ModuleKvImpact, ModulePreset, ModuleScope,
-    ModuleSpec, find_module_spec, is_cli_minimal_baseline_enabled, is_known_module_id,
+    ModuleSpec, find_module_spec, is_known_module_id,
     is_minimal_default_enabled,
 };
 
@@ -168,10 +168,6 @@ pub fn count_scope_override_deltas(overrides: &BTreeMap<String, bool>) -> (usize
 
 /// Builds a `qioqio-profiles` Layer-6 TOML overlay using `[plugins.enabled]` `$append` / `$unset`
 /// array-patch directives (plus `disable_scaffolds` when `m12_temporary_scaffolds` is overridden).
-///
-/// Desktop enables subagent orchestration (`m11_multi_agent_orchestrator`) by default even when no
-/// user overrides exist across `Global -> Project -> Session`; users can still disable it in any
-/// scope, in which case `$unset` takes precedence.
 #[must_use]
 pub fn render_desktop_modules_overlay_toml(
     global: &BTreeMap<String, bool>,
@@ -188,8 +184,6 @@ pub fn render_desktop_modules_overlay_toml(
             } else {
                 unset_ids.push(toml::Value::String(spec.id.to_owned()));
             }
-        } else if spec.default_enabled && !is_cli_minimal_baseline_enabled(spec.id) {
-            append_ids.push(toml::Value::String(spec.id.to_owned()));
         }
     }
     if append_ids.is_empty() && unset_ids.is_empty() {
@@ -482,11 +476,11 @@ enabled = ["m02_progressive_skills", "m05_context_hygiene", "m06_sandbox_isolati
         assert!(eff.contains(&"m08_clean_critic".to_owned()));
         assert!(eff.contains(&"m13_output_compressor".to_owned()));
         assert!(eff.contains(&"m10_safety_guard".to_owned()));
-        assert!(eff.contains(&"m11_multi_agent_orchestrator".to_owned()));
+        assert!(!eff.contains(&"m11_multi_agent_orchestrator".to_owned()));
     }
 
     #[test]
-    fn desktop_default_enables_subagent_orchestrator_and_allows_explicit_opt_out() {
+    fn desktop_uses_cli_minimal_default_and_allows_explicit_opt_out() {
         let empty = BTreeMap::new();
         let resolved = resolve_all_modules(ModuleScope::Global, &empty, None, None);
         let m11 = resolved
@@ -494,42 +488,10 @@ enabled = ["m02_progressive_skills", "m05_context_hygiene", "m06_sandbox_isolati
             .find(|m| m.spec.id == "m11_multi_agent_orchestrator")
             .copied()
             .expect("m11 in catalog");
-        assert!(m11.effective, "Desktop default must enable M11 subagent orchestrator");
+        assert!(!m11.effective);
         assert_eq!(m11.origin, ModuleValueOrigin::Default);
-        assert_eq!(
-            resolved.iter().filter(|m| m.effective).count(),
-            6,
-            "Desktop default baseline has 6 enabled modules (5 CLI minimal + M11)"
-        );
-
-        let minimal_src = ProfileSource::inline(
-            "minimal.toml",
-            r#"
-[plugins]
-enabled = ["m02_progressive_skills", "m05_context_hygiene", "m06_sandbox_isolation", "m10_safety_guard", "m13_output_compressor"]
-"#,
-        );
-
-        // Zero user overrides -> overlay still appends M11 over CLI minimal baseline
-        let default_overlay_toml = render_desktop_modules_overlay_toml(&empty, None, None)
-            .expect("Desktop default must emit M11 overlay");
-        assert!(default_overlay_toml.contains("m11_multi_agent_orchestrator"));
-        let default_overlay_src =
-            ProfileSource::inline("desktop-modules-overlay.toml", default_overlay_toml);
-        let loaded_default = ProfileLoader::load_five_layer(&FiveLayerSources {
-            scenario: Some(&minimal_src),
-            cli_overlays: &[default_overlay_src],
-            ..FiveLayerSources::default()
-        })
-        .expect("load Desktop default overlay over minimal");
-        assert!(
-            loaded_default
-                .profile
-                .plugins
-                .effective_enabled()
-                .iter()
-                .any(|id| id == "m11_multi_agent_orchestrator")
-        );
+        assert_eq!(resolved.iter().filter(|m| m.effective).count(), 5);
+        assert!(render_desktop_modules_overlay_toml(&empty, None, None).is_none());
 
         // Explicit user opt-out disables M11 via $unset even over software-dev
         let mut opt_out = BTreeMap::new();

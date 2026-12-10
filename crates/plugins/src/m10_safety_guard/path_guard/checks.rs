@@ -262,7 +262,9 @@ pub fn check_structured_tool_paths_with_options(
                 &format!("access to sensitive file '{raw}' is forbidden"),
             )));
         }
-        if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+        let approved_write = is_write
+            && qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon);
+        if !approved_write && !allowed_roots.iter().any(|r| canon.starts_with(r)) {
             return Err(CoreError::SafetyViolation(format_harness_policy_block(
                 &format!(
                     "path '{raw}' (resolved '{}') escapes allowed scope",
@@ -281,7 +283,7 @@ pub fn check_structured_tool_paths_with_options(
                 &format!("access to AI-ignored path '{raw}' is forbidden"),
             )));
         }
-        if is_write
+        if is_write && !approved_write
             && let Some(ref w_roots) = writable_roots
             && !w_roots.iter().any(|r| canon.starts_with(r))
         {

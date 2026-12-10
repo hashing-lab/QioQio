@@ -35,6 +35,10 @@ pub fn render_status_bar(
     );
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
+    let scenario_badge = store.active_thread()
+        .and_then(|thread| thread.scenario_id.as_deref())
+        .filter(|id| *id != crate::domain::DEFAULT_DESKTOP_SCENARIO_ID)
+        .map(|id| format!("[{}]", crate::domain::scenario_short_badge(id, locale)));
     let gw_live = store.http_client.gateway_config().is_some();
     let silent_upgrading = store.runtime_consistency_silent_upgrading;
     let dev_open = store.right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
@@ -211,6 +215,14 @@ pub fn render_status_bar(
             h_flex()
                 .items_center()
                 .gap_3()
+                .when_some(scenario_badge, |row, badge| {
+                    row.child(
+                        div().id("sb-session-scenario").test_support().child(
+                            inline_label(badge, palette.fonts.micro, palette)
+                                .text_color(palette.text_secondary),
+                        ),
+                    )
+                })
                 .when(show_dev_entry, |row| {
                     row.child(
                         h_flex()

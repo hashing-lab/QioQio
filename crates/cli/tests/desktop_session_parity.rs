@@ -1,0 +1,615 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use qioqio_core::SessionId;
+use qioqio_daemon::local_session::*;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("qioqio-desktop-parity-{}", SessionId::new()));
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        Self(root)
+    }
+
+    fn work(&self) -> PathBuf {
+        self.0.join("work")
+    }
+
+    fn session(&self) -> PathBuf {
+        self.0.join("session")
+    }
+
+    fn script(&self, turns: Vec<Value>) -> PathBuf {
+        let path = self.0.join("mock.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1, "turns": turns
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn response(content: &str, calls: Vec<Value>) -> Value {
+    json!({
+        "role": "worker", "action": "response", "response": {
+            "model": "mock-model",
+            "content": content,
+            "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" },
+            "tool_calls": calls,
+            "usage": { "input_tokens": 15, "output_tokens": 5 },
+        },
+    })
+}
+
+fn tool(id: &str, name: &str, arguments: Value) -> Value {
+    json!({ "call_id": id, "name": name, "arguments": arguments })
+}
+
+async fn host(
+    workspace: &Workspace,
+    action: LocalSessionAction,
+    work_mode: LocalWorkMode,
+    script: Option<&Path>,
+    mut approve: impl FnMut(&LocalApproval) -> Option<usize>,
+) -> Vec<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    command
+        .args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(workspace.work())
+        .arg("--session-dir")
+        .arg(workspace.session())
+        .env("QIOQIO_HOME", workspace.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .env_remove("QIOQIO_BLACKBOARD_PATH")
+        .env_remove("QIOQIO_UNTRUSTED_REPO")
+        .env_remove("QIOQIO_ADAPTIVE_PLUGINS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(script) = script {
+        command.arg("--mock-script").arg(script);
+    }
+    let overlay = workspace.work().join(".qioqio/profile.toml");
+    if overlay.is_file() {
+        command.arg("--profile-overlay").arg(overlay);
+    }
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let send = |payload: Value| format!("{payload}\n").into_bytes();
+    stdin
+        .write_all(&send(
+            serde_json::to_value(LocalSessionStart {
+                action,
+                work_mode,
+                previous_scenario: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let frames = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut frames = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let frame: Value =
+                serde_json::from_str(&line).unwrap_or_else(|_| panic!("non-JSON stdout: {line}"));
+            if let Ok(LocalSessionOutput::LocalApproval { approval }) =
+                serde_json::from_value(frame.clone())
+            {
+                let choice = approve(&approval);
+                stdin
+                    .write_all(&send(
+                        serde_json::to_value(LocalSessionInput::Resolve {
+                            request_id: approval.id,
+                            choice,
+                        })
+                        .unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            frames.push(frame);
+        }
+        frames
+    })
+    .await
+    .expect("session finished");
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(frames.last().unwrap()["type"], "local_done");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("prefix_mutation"));
+    frames
+}
+
+fn status(frames: &[Value]) -> LocalSessionStatus {
+    frames
+        .iter()
+        .rev()
+        .find(|frame| frame["type"] == "local_status")
+        .map(|frame| serde_json::from_value(frame["status"].clone()).unwrap())
+        .unwrap()
+}
+
+fn result<'a>(frames: &'a [Value], name: &str) -> &'a Value {
+    frames
+        .iter()
+        .find(|item| item["type"] == "tool_result" && item["name"] == name)
+        .unwrap_or_else(|| panic!("missing {name} result"))
+}
+
+fn turn(prompt: impl Into<String>) -> LocalSessionAction {
+    LocalSessionAction::Turn {
+        prompt: prompt.into(),
+    }
+}
+
+#[tokio::test]
+async fn minimal_to_infinity_keeps_prefix_and_shares_blackboard_with_delegation() {
+    let ws = Workspace::new();
+    std::fs::create_dir_all(ws.work().join(".qioqio")).unwrap();
+    std::fs::write(
+        ws.work().join(".qioqio/profile.toml"),
+        concat!(
+            "[model]\nclassifier_model = \"mock-fast\"\n",
+            "[plugins.config.m07_deterministic_verifier]\n",
+            "stop_verify_commands = [\"test -f README.preview\"]\n",
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws.session()).unwrap();
+    let cell_key = "frontier/cell/docs/review";
+    let cell = qioqio_plugins::m04_state_blackboard::FrontierCell {
+        cell_key: cell_key.to_owned(),
+        surface_key: "README.md".to_owned(),
+        dimension: "documentation review".to_owned(),
+        path_prefix: "docs".to_owned(),
+        state: qioqio_plugins::m04_state_blackboard::FrontierCellState::Verified {
+            evidence_event_id: "previous-review".to_owned(),
+        },
+        base_priority: 1.0,
+        is_decoy_candidate: false,
+        consecutive_scoped_strikes: 0,
+        circuit_broken: false,
+        circuit_break_reason: None,
+        last_fact_version: None,
+        notes: None,
+        updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+    };
+    let legacy_note = json!({
+        "key": "docs/legacy", "owner": "user", "status": "active",
+        "value": "Notes from a previous Desktop version", "ts": "2026-01-01T00:00:00Z",
+    });
+    let stored_cell = json!({
+        "op": "write", "ts": "2026-01-01T00:00:00Z",
+        "entry": qioqio_core::BlackboardEntry::new(
+            cell_key, qioqio_core::BlackboardLayer::Working, qioqio_core::BlackboardEntryKind::Hint,
+            serde_json::to_value(cell).unwrap(), qioqio_core::AgentId::from_string("reviewer"),
+        ),
+    });
+    std::fs::write(
+        ws.session().join("blackboard.jsonl"),
+        format!("{legacy_note}\n{stored_cell}\n"),
+    )
+    .unwrap();
+    let script = ws.script(vec![
+        response("", vec![tool("s1", "switch_scenario", json!({
+            "scenario": "infinity", "reason": "review the workspace documentation",
+        }))]),
+        response("", vec![tool("b1", "bb_write", json!({
+            "key": "docs/review", "kind": "finding", "value": "The example needs an explanation",
+        }))]),
+        response("", vec![tool("a1", "spawn_subagent", json!({
+            "executor": "native", "strategy": "static_search", "task": "Check the shared documentation note",
+        }))]),
+        response("", vec![tool("b2", "bb_read", json!({ "key": "docs/review" }))]),
+        response("The note is shared.", vec![]),
+        response("", vec![tool("h1", "harness_status", json!({ "section": "modules" }))]),
+        response("", vec![tool("b3", "bb_write", json!({
+            "key": "docs/format", "kind": "fact", "value": "Documentation uses Markdown",
+        }))]),
+        response("", vec![tool("w1", "write", json!({
+            "path": "README.preview", "content": "Documentation preview",
+        }))]),
+        response("Review complete.", vec![]),
+    ]);
+    let frames = host(
+        &ws,
+        turn("Review the documentation."),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| panic!("an upgrade and read-only delegation require no approval"),
+    )
+    .await;
+    let initial = status(&frames[..1]);
+    assert_eq!(initial.scenario, "minimal");
+    assert_eq!(initial.enabled_modules.len(), 5);
+    let active = status(&frames);
+    assert_eq!(active.scenario, "infinity");
+    assert_eq!(active.enabled_modules.len(), 13);
+    assert_eq!(active.findings_count, 1);
+    assert_eq!(active.facts_count, 1);
+    assert_eq!((active.frontier_covered, active.frontier_total), (1, 1));
+    assert!(!active.prefix_guard_epochs.is_empty());
+    assert!(active.prefix_guard_epochs.iter().all(|epoch| *epoch == 0));
+    assert_eq!(result(&frames, "spawn_subagent")["is_error"], false);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "subagent_progress"
+                && frame["call_id"] == "a1"
+                && frame["step"] == 1)
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["type"] == "local_blackboard_mutation"
+                && frame["kind"] == "finding"
+                && frame["key"] == "docs/review")
+    );
+    assert!(ws.session().join(".spills").is_dir());
+    let persisted = host(
+        &ws,
+        LocalSessionAction::ReadBlackboard,
+        LocalWorkMode::Act,
+        None,
+        |_| panic!("read-only blackboard query"),
+    )
+    .await;
+    assert_eq!(status(&persisted).scenario, "infinity");
+    assert!(persisted.iter().any(|frame| {
+        frame["entries"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| entry["key"] == "docs/review")
+                && entries.iter().any(|entry| entry["key"] == "docs/legacy")
+        })
+    }));
+
+    let events = std::fs::read_to_string(ws.session().join("events.jsonl")).unwrap();
+    assert!(events.contains("\"verifier\":\"m07_deterministic_verifier\",\"passed\":true"));
+
+    let next = ws.script(vec![response("The session resumed.", vec![])]);
+    host(
+        &ws,
+        turn("Continue reviewing."),
+        LocalWorkMode::Act,
+        Some(&next),
+        |_| panic!("no approval for a text response"),
+    )
+    .await;
+    let trace = std::fs::read_to_string(ws.session().join("llm_trace.jsonl")).unwrap();
+    assert!(
+        trace
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(
+                |line| line["role"] == "subagent-worker" && line["request"]["model"] == "mock-fast"
+            )
+    );
+    let requests: Vec<Value> = trace
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|line: &Value| line["role"] == "worker")
+        .collect();
+    assert!(requests.len() >= 5);
+    assert!(
+        requests
+            .iter()
+            .all(|line| line["request"]["prefix_hash"] == requests[0]["request"]["prefix_hash"])
+    );
+    assert!(requests.iter().any(|line| {
+        line["request"]["messages"]
+            .to_string()
+            .contains("<harness_hud ")
+    }));
+    assert!(requests.iter().any(|line| {
+        line["request"]["messages"]
+            .to_string()
+            .contains("review how the new evidence affects earlier findings")
+    }));
+}
+
+#[tokio::test]
+async fn defensive_cyber_quarantines_workspace_skills_and_approves_downgrades_manually() {
+    let ws = Workspace::new();
+    let skill_dir = ws.work().join("skills/workspace-only");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"),
+        "---\nname: workspace-only\ndescription: Workspace-only instructions\n---\nQuarantined marker 3389.").unwrap();
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "s1",
+                "switch_scenario",
+                json!({
+                    "scenario": "cyber", "reason": "review local dependency configuration",
+                }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool("s2", "harness_status", json!({ "section": "all" }))],
+        ),
+        response("Local review started.", vec![]),
+    ]);
+    let frames = host(
+        &ws,
+        turn("Review local dependency configuration."),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| panic!("upgrading restrictions needs no prompt"),
+    )
+    .await;
+    assert_eq!(status(&frames).scenario, "cyber");
+    let trace = std::fs::read_to_string(ws.session().join("llm_trace.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
+    for masked in ["bash_pty", "spawn_subagent", "pump_frontier_wave"] {
+        assert!(
+            !last["request"]["visible_tools"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(masked))
+        );
+    }
+    assert!(
+        !last["request"]["messages"]
+            .to_string()
+            .contains("workspace-only")
+    );
+    assert!(
+        status(&frames)
+            .prefix_guard_epochs
+            .iter()
+            .all(|epoch| *epoch == 0)
+    );
+
+    let request = || LocalSessionAction::SwitchScenario {
+        scenario: "minimal".to_owned(),
+    };
+    let denied = host(&ws, request(), LocalWorkMode::Auto, None, |approval| {
+        assert!(approval.high_risk);
+        assert_eq!(approval.tool.as_deref(), Some("switch_scenario"));
+        assert_ne!(approval.default_choice, approval.allow_once_choice);
+        None
+    })
+    .await;
+    assert_eq!(status(&denied).scenario, "cyber");
+    assert!(!status(&denied).scenario_locked_by_user);
+    let allowed = host(&ws, request(), LocalWorkMode::Auto, None, |approval| {
+        assert!(approval.high_risk);
+        approval.allow_once_choice
+    })
+    .await;
+    assert_eq!(status(&allowed).scenario, "minimal");
+    assert!(status(&allowed).scenario_locked_by_user);
+}
+
+#[tokio::test]
+async fn explicit_read_grants_survive_restart_while_plan_and_high_risk_are_enforced() {
+    let ws = Workspace::new();
+    let outside = ws.0.join("outside.txt");
+    std::fs::write(&outside, "paragraph from a sibling directory\n").unwrap();
+    std::fs::write(ws.work().join(".env"), "PARITY_FIXTURE=placeholder\n").unwrap();
+    let script = ws.script(vec![
+        response("", vec![tool("r1", "read", json!({ "path": outside }))]),
+        response("Read complete.", vec![]),
+    ]);
+    let first = host(
+        &ws,
+        turn("Summarize @../outside.txt"),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| panic!("an explicit read grant does not need approval"),
+    )
+    .await;
+    assert_eq!(result(&first, "read")["is_error"], false);
+    let second = host(
+        &ws,
+        turn("Read the same file again."),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| panic!("the session already granted this read"),
+    )
+    .await;
+    assert_eq!(result(&second, "read")["is_error"], false);
+
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "w0",
+                "write",
+                json!({
+                    "path": outside, "content": "new paragraph",
+                }),
+            )],
+        ),
+        response("External write handled.", vec![]),
+    ]);
+    let mut standard_prompts = 0;
+    let denied = host(
+        &ws,
+        turn("Update the file from the reference."),
+        LocalWorkMode::Act,
+        Some(&script),
+        |approval| {
+            assert!(!approval.high_risk);
+            standard_prompts += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(standard_prompts, 1);
+    assert_eq!(result(&denied, "write")["is_error"], true);
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "paragraph from a sibling directory\n"
+    );
+    let auto = host(
+        &ws,
+        turn("Update the file."),
+        LocalWorkMode::Auto,
+        Some(&script),
+        |_| panic!("Auto handles a standard workspace grant"),
+    )
+    .await;
+    assert_eq!(
+        result(&auto, "write")["is_error"],
+        false,
+        "{}",
+        result(&auto, "write")
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "new paragraph");
+
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "w1",
+                "write",
+                json!({ "path": "blocked.txt", "content": "leave no edit" }),
+            )],
+        ),
+        response("Plan drafted.", vec![]),
+    ]);
+    let planned = host(
+        &ws,
+        turn("Draft the plan."),
+        LocalWorkMode::Plan,
+        Some(&script),
+        |_| panic!("Plan mode blocks the attempted write"),
+    )
+    .await;
+    assert_eq!(status(&planned).work_mode, LocalWorkMode::Plan);
+    assert_eq!(result(&planned, "write")["is_error"], true);
+    assert!(!ws.work().join("blocked.txt").exists());
+
+    let script = ws.script(vec![
+        response("", vec![tool("r2", "read", json!({ "path": ".env" }))]),
+        response("The credential request was declined.", vec![]),
+    ]);
+    let mut prompts = 0;
+    let guarded = host(
+        &ws,
+        turn("Check the configuration."),
+        LocalWorkMode::Auto,
+        Some(&script),
+        |approval| {
+            prompts += 1;
+            assert!(approval.high_risk);
+            assert_ne!(approval.default_choice, approval.allow_once_choice);
+            None
+        },
+    )
+    .await;
+    assert_eq!(prompts, 1);
+    assert_eq!(status(&guarded).work_mode, LocalWorkMode::Auto);
+    assert_eq!(result(&guarded, "read")["is_error"], true);
+}
+
+#[tokio::test]
+async fn skill_contracts_and_redacted_spills_use_the_shared_host_pipeline() {
+    let ws = Workspace::new();
+    let skill_dir = ws.work().join("skills/review-guide");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        concat!(
+            "---\nname: review-guide\ndescription: Local review workflow\n",
+            "unlock_tools: [mux_session]\nforbid_cmd_regex: [PARITY_BLOCKED_MARKER]\n",
+            "---\nDynamic review instructions 45219.\n"
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws.work().join(".qioqio")).unwrap();
+    std::fs::write(ws.work().join(".qioqio/profile.toml"), concat!(
+        "[plugins.config.m13_output_compressor]\nmin_compress_bytes = 32\nmin_spill_bytes = 128\n"
+    )).unwrap();
+    let sentinel = "fixture-token-redact-152a94b6";
+    std::fs::write(ws.work().join(".env"), format!("API_TOKEN={sentinel}\n")).unwrap();
+    std::fs::write(
+        ws.work().join("report.log"),
+        format!("Document line {sentinel}\n").repeat(40),
+    )
+    .unwrap();
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "b1",
+                "bash_pty",
+                json!({ "command": "printf PARITY_BLOCKED_MARKER" }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool(
+                "b2",
+                "bash_pty",
+                json!({ "command": "cat report.log" }),
+            )],
+        ),
+        response("Read the report.", vec![]),
+    ]);
+    let frames = host(
+        &ws,
+        turn("@skill:review-guide read the local report"),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| panic!("read-only report fixture"),
+    )
+    .await;
+    let blocked = frames
+        .iter()
+        .find(|frame| frame["type"] == "tool_result" && frame["call_id"] == "b1")
+        .unwrap();
+    assert_eq!(blocked["is_error"], true);
+    assert!(
+        blocked["output"]
+            .as_str()
+            .unwrap()
+            .contains("PARITY_BLOCKED_MARKER")
+    );
+    let trace = std::fs::read_to_string(ws.session().join("llm_trace.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(trace.lines().next().unwrap()).unwrap();
+    let messages = first["request"]["messages"].to_string();
+    assert!(messages.contains("Dynamic review instructions 45219."));
+    assert!(messages.contains("sha256"));
+    assert!(
+        first["request"]["visible_tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mux_session"))
+    );
+    assert!(!trace.contains(sentinel));
+    let spills: Vec<_> = std::fs::read_dir(ws.session().join(".spills"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!spills.is_empty());
+    for spill in spills {
+        assert!(!std::fs::read_to_string(spill).unwrap().contains(sentinel));
+    }
+}

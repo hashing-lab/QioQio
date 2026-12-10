@@ -5,6 +5,7 @@ pub mod code_mode;
 pub mod code_mode_interp;
 pub mod dynamic_plugin;
 pub mod guards;
+pub(crate) mod hosted_tools;
 pub mod introspection;
 pub mod llm_trace;
 pub mod plugins;

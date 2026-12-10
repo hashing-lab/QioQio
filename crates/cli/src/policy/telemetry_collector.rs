@@ -120,6 +120,13 @@ impl HarnessTelemetryCollector {
         }
     }
 
+    pub fn work_mode(&self) -> String {
+        if self.plan_mode.load(Ordering::Relaxed) {
+            return "plan".to_owned();
+        }
+        self.work_mode.read().map(|g| g.clone()).unwrap_or_else(|_| "act".to_owned())
+    }
+
     pub fn set_active_role(&self, role: impl Into<String>) {
         if let Ok(mut g) = self.active_role.write() {
             *g = role.into();
@@ -157,14 +164,7 @@ impl HarnessTelemetryCollector {
             .map(|g| g.clone())
             .unwrap_or_else(|_| "guard".to_owned());
         let plan_mode = self.plan_mode.load(Ordering::Relaxed);
-        let work_mode = if plan_mode {
-            "plan".to_owned()
-        } else {
-            self.work_mode
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_else(|_| "act".to_owned())
-        };
+        let work_mode = self.work_mode();
 
         let enabled_set: BTreeSet<String> = profile.plugins.effective_enabled().into_iter().collect();
         let mut enabled: Vec<String> = enabled_set.iter().cloned().collect();

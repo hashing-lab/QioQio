@@ -250,6 +250,8 @@ pub enum ChatUiMode {
     Auto,
     Tui,
     Plain,
+    #[value(hide = true)]
+    DesktopStdio,
 }
 
 #[derive(Debug, Args)]

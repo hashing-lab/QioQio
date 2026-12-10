@@ -1,0 +1,379 @@
+use qioqio_daemon::local_session::{
+    LocalApproval, LocalSessionAction, LocalSessionOutput, LocalSessionStatus,
+};
+
+use super::*;
+use crate::state::live_turn::spawn_local_harness_action;
+
+impl DesktopStore {
+    pub fn is_local_session_busy(&self, thread_id: &str) -> bool {
+        self.local_sessions.contains_key(thread_id)
+    }
+
+    pub fn active_local_session_status(&self) -> Option<&LocalSessionStatus> {
+        self.active_thread_id
+            .as_ref()
+            .and_then(|id| self.local_session_status.get(id))
+    }
+
+    pub(super) fn apply_local_session_output(
+        &mut self,
+        thread_id: &str,
+        output: LocalSessionOutput,
+    ) {
+        if self.threads.iter().all(|thread| thread.id != thread_id) {
+            return;
+        }
+        match output {
+            LocalSessionOutput::LocalStatus { status } => {
+                self.set_thread_scenario(thread_id, &status.scenario);
+                self.local_session_status
+                    .insert(thread_id.to_owned(), status);
+            }
+            LocalSessionOutput::LocalBlackboard { entries } => {
+                self.local_blackboard.insert(
+                    thread_id.to_owned(),
+                    entries
+                        .into_iter()
+                        .map(|entry| BlackboardEntrySummary {
+                            key: entry.key,
+                            owner: entry.owner,
+                            status: entry.status,
+                            kind: Some(entry.kind),
+                            preview: entry.preview,
+                        })
+                        .collect(),
+                );
+            }
+            LocalSessionOutput::LocalApproval { approval } => {
+                self.register_local_approval(thread_id, approval)
+            }
+            LocalSessionOutput::LocalNotice { message } => {
+                self.push_toast(ToastLevel::Info, message, None);
+            }
+            // The event remains in the session tree, and the following snapshot updates its entries.
+            LocalSessionOutput::LocalBlackboardMutation { .. } | LocalSessionOutput::LocalDone => {}
+        }
+    }
+
+    fn register_local_approval(&mut self, thread_id: &str, approval: LocalApproval) {
+        let id = approval.id.clone();
+        let requires_approval = approval.allow_once_choice.is_some();
+        let item = if requires_approval {
+            TimelineItem::ApprovalCard {
+                id: id.clone(),
+                tier: if approval.high_risk {
+                    ApprovalTier::HighRisk
+                } else {
+                    ApprovalTier::Standard
+                },
+                tool_name: approval
+                    .tool
+                    .clone()
+                    .unwrap_or_else(|| "sandbox".to_owned()),
+                target: approval
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| approval.question.clone()),
+                preview: String::new(),
+                reason: if approval.target.is_some() {
+                    approval.question.clone()
+                } else {
+                    String::new()
+                },
+                resolution: None,
+            }
+        } else {
+            TimelineItem::AskUserCard {
+                id: id.clone(),
+                question: approval.question.clone(),
+                options: approval
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| QuestionOption {
+                        id: index.to_string(),
+                        label: label.clone(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                multi_select: false,
+                selected_ids: approval
+                    .default_choice
+                    .map(|value| value.to_string())
+                    .into_iter()
+                    .collect(),
+                custom_note: String::new(),
+                submitted: false,
+            }
+        };
+        self.local_approvals
+            .insert(id, (thread_id.to_owned(), approval));
+        self.timelines
+            .entry(thread_id.to_owned())
+            .or_default()
+            .push(item);
+        self.refresh_local_approval_status(thread_id);
+        if requires_approval {
+            self.approvals_drawer_open = true;
+        }
+    }
+
+    pub(super) fn resolve_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
+        let Some((thread_id, approval)) = self.local_approvals.get(card_id) else {
+            return;
+        };
+        let Some(handle) = self.local_sessions.get(thread_id) else {
+            return;
+        };
+        let choice = match decision {
+            ApprovalDecision::AllowOnce => approval.allow_once_choice,
+            ApprovalDecision::Deny => None,
+            ApprovalDecision::AllowSession => return,
+        };
+        if handle.resolve(card_id, choice) {
+            self.close_local_approval(card_id, decision);
+        }
+    }
+
+    pub(super) fn submit_local_answer(&mut self, card_id: &str) {
+        let Some((thread_id, _)) = self.local_approvals.get(card_id) else {
+            return;
+        };
+        let choice = self.timelines.get(thread_id).and_then(|items| {
+            items.iter().find_map(|item| {
+                if let TimelineItem::AskUserCard {
+                    id, selected_ids, ..
+                } = item
+                    && id == card_id
+                {
+                    return selected_ids.first().and_then(|id| id.parse().ok());
+                }
+                None
+            })
+        });
+        if self
+            .local_sessions
+            .get(thread_id)
+            .is_some_and(|handle| handle.resolve(card_id, choice))
+        {
+            self.close_local_approval(card_id, ApprovalDecision::AllowOnce);
+        }
+    }
+
+    fn close_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
+        let Some((thread_id, _)) = self.local_approvals.remove(card_id) else {
+            return;
+        };
+        if let Some(items) = self.timelines.get_mut(&thread_id) {
+            for item in items.iter_mut().filter(|item| item.id() == card_id) {
+                match item {
+                    TimelineItem::ApprovalCard { resolution, .. } => *resolution = Some(decision),
+                    TimelineItem::AskUserCard { submitted, .. } => *submitted = true,
+                    _ => (),
+                }
+            }
+        }
+        self.refresh_local_approval_status(&thread_id);
+    }
+
+    fn refresh_local_approval_status(&mut self, thread_id: &str) {
+        let mut status = if self
+            .local_sessions
+            .get(thread_id)
+            .is_some_and(|handle| handle.is_turn)
+        {
+            SessionStatus::RunningTools
+        } else {
+            SessionStatus::Idle
+        };
+        for (owner, approval) in self.local_approvals.values() {
+            if owner != thread_id {
+                continue;
+            }
+            if approval.allow_once_choice.is_some() {
+                status = SessionStatus::PendingApproval;
+                break;
+            }
+            status = SessionStatus::WaitingUserInput;
+        }
+        if let Some(thread) = self
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+        {
+            thread.status = status;
+        }
+    }
+
+    pub(super) fn finish_local_session(&mut self, thread_id: &str, operation_id: &str) {
+        if !self
+            .local_sessions
+            .get(thread_id)
+            .is_some_and(|handle| handle.turn_id == operation_id)
+        {
+            return;
+        }
+        self.local_sessions.remove(thread_id);
+        let pending: Vec<_> = self
+            .local_approvals
+            .iter()
+            .filter(|(_, (owner, _))| owner == thread_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in pending {
+            self.close_local_approval(&id, ApprovalDecision::Deny);
+        }
+    }
+}
+
+impl AppState {
+    pub fn switch_local_scenario(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let Some(scenario) = qioqio_profiles::canonical_scenario_alias(raw) else {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "Unknown session scenario",
+                Some(raw.to_owned()),
+            );
+            cx.notify();
+            return;
+        };
+        self.start_local_action(
+            LocalSessionAction::SwitchScenario {
+                scenario: scenario.to_owned(),
+            },
+            cx,
+        );
+    }
+
+    pub fn refresh_local_blackboard(&mut self, cx: &mut Context<Self>) {
+        if self.store.active_harness_bridge.is_none()
+            && self.store.active_thread_id.as_ref().is_some_and(|id| {
+                !self.store.is_local_session_busy(id)
+                    && self
+                        .store
+                        .thread_session_dir(id)
+                        .join("events.jsonl")
+                        .is_file()
+            })
+        {
+            self.start_local_action(LocalSessionAction::ReadBlackboard, cx);
+        }
+    }
+
+    pub fn add_local_blackboard_note(&mut self, raw: &str, cx: &mut Context<Self>) -> bool {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        let (key, value) = raw
+            .split_once('=')
+            .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+            .unwrap_or_else(|| (format!("note/{}", Uuid::new_v4()), raw.to_owned()));
+        if key.is_empty() || key.len() > 256 {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "Blackboard key must contain between 1 and 256 bytes",
+                None,
+            );
+            cx.notify();
+            return false;
+        }
+        self.start_local_action(LocalSessionAction::WriteBlackboard { key, value }, cx)
+    }
+
+    fn start_local_action(&mut self, action: LocalSessionAction, cx: &mut Context<Self>) -> bool {
+        let Some(thread) = self.store.active_thread() else {
+            return false;
+        };
+        let thread_id = thread.id.clone();
+        let mode = thread.work_mode;
+        let scenario_id = thread.scenario_id.clone();
+
+        if self.store.active_harness_bridge.is_some() {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                "The attached session owns its runtime settings",
+                None,
+            );
+            cx.notify();
+            return false;
+        }
+        if self.store.is_local_session_busy(&thread_id)
+            || self.store.compaction_in_flight.as_deref() == Some(thread_id.as_str())
+        {
+            self.store.push_toast(
+                ToastLevel::Info,
+                "Wait for the active session operation",
+                None,
+            );
+            cx.notify();
+            return false;
+        }
+        let Some(harness_bin) = self
+            .store
+            .resolved_harness_bin_override
+            .clone()
+            .filter(|path| path.is_file())
+            .or_else(find_qioqio_harness_bin)
+        else {
+            self.store
+                .push_toast(ToastLevel::Warning, "Local Harness is unavailable", None);
+            cx.notify();
+            return false;
+        };
+        let workdir = self.store.active_workdir().unwrap_or_else(|| {
+            DesktopConfig::ensure_session_scratch_dir(&thread_id)
+                .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
+        });
+        let session_dir = self.store.thread_session_dir(&thread_id);
+        let profile_overlays = self
+            .store
+            .materialize_thread_module_overlay(&thread_id)
+            .into_iter()
+            .collect();
+        let req = LiveTurnRequest {
+            harness_bin,
+            workdir,
+            thread_id: thread_id.clone(),
+            turn_id: format!("local-action-{}", Uuid::new_v4()),
+            prompt: String::new(),
+            provider: None,
+            model_id: None,
+            effort: None,
+            executor: None,
+            scenario_id,
+            session_dir: Some(session_dir),
+            profile_overlays,
+            mock_script: None,
+            adaptive_plugins: false,
+            extra_env: self.store.live_turn_env_overrides.clone(),
+        };
+        let (handle, mut events) =
+            spawn_local_harness_action(&self.store.runtime, req, mode, action);
+        self.store.local_sessions.insert(thread_id.clone(), handle);
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            while let Some(event) = events.recv().await {
+                let done = matches!(event, LiveTurnEvent::SessionActionFinished { .. });
+                if weak
+                    .update(cx, |this, cx| {
+                        this.store.apply_live_turn_event(event);
+                        if done
+                            && this.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                            && let Some(next) = this.store.pop_next_queued_message(&thread_id)
+                        {
+                            this.submit_prompt_and_stream(next, cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        true
+    }
+}

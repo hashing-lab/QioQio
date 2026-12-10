@@ -155,22 +155,22 @@ fn loads_blackboard_jsonl_entries_with_latest_key_winning() {
     assert_eq!(entries[1].status, "done");
     assert_eq!(entries[1].preview, "verified");
 
-    let written = append_workspace_blackboard_entry(
-        None,
-        Some(dir.path()),
-        "note/review",
-        "Check macOS keychain roundtrip",
-    )
-    .expect("append bb");
-    assert_eq!(written, bb_path);
+    std::fs::write(
+        &bb_path,
+        concat!(
+            r#"{"op":"write","entry":{"key":"note/review","layer":"working","kind":"hint","value":"Check documentation","author":"user"}}"#,
+            "\n",
+            r#"{"op":"write","entry":{"key":"obsolete","layer":"core","kind":"fact","value":"outdated"}}"#,
+            "\n",
+            r#"{"op":"delete","key":"obsolete"}"#,
+            "\n"
+        ),
+    ).expect("write canonical records");
     let after = load_workspace_blackboard_entries(None, Some(dir.path()));
-    assert_eq!(after.len(), 3);
-    let note = after
-        .iter()
-        .find(|e| e.key == "note/review")
-        .expect("appended note");
-    assert_eq!(note.owner, "user");
-    assert_eq!(note.preview, "Check macOS keychain roundtrip");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].key, "note/review");
+    assert_eq!(after[0].owner, "user");
+    assert_eq!(after[0].preview, "Check documentation");
 }
 
 #[test]

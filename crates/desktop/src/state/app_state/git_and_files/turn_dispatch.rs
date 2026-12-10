@@ -1,0 +1,660 @@
+use super::*;
+
+impl AppState {
+    pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
+        self.store.close_workspace_shelf_popovers();
+        if let Some(tid) = self.store.active_thread_id.clone() {
+            self.store.invalidate_composer_suggestion(&tid);
+        }
+        let trimmed = raw_text.trim();
+        if let Some(cmd) = trimmed.split_whitespace().next() {
+            match cmd {
+                "/compare" => {
+                    let arg = trimmed.strip_prefix("/compare").unwrap_or("").trim().to_owned();
+                    self.spawn_parallel_worktree_compare(arg, cx);
+                    return;
+                }
+                "/spawn" => {
+                    let arg = trimmed.strip_prefix("/spawn").unwrap_or("").trim();
+                    let locale = self.store.active_locale();
+                    let parsed = match super::parse_spawn_slash_args(arg) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            let usage = crate::i18n::tr(
+                                locale,
+                                "Usage: /spawn [--role <role>] [--exec] [--executor <native|acp:...|cli:...>] [--steps <1..=12>] <task>",
+                                "用法：/spawn [--role <角色>] [--exec] [--executor <native|acp:...|cli:...>] [--steps <1..=12>] <子任务>",
+                            );
+                            let detail = if reason == "missing task" {
+                                usage.to_owned()
+                            } else {
+                                format!("{reason} · {usage}")
+                            };
+                            self.store.push_toast(
+                                ToastLevel::Warning,
+                                crate::i18n::tr(
+                                    locale,
+                                    "Spawn Subagent",
+                                    "创建子代理 (/spawn)",
+                                ),
+                                Some(detail),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let active_tid = self.store.active_thread_id.clone();
+                    let m11_enabled = self
+                        .store
+                        .resolve_modules_for_context(
+                            crate::domain::ModuleScope::Session,
+                            None,
+                            active_tid.as_deref(),
+                        )
+                        .into_iter()
+                        .find(|m| m.spec.id == "m11_multi_agent_orchestrator")
+                        .is_none_or(|m| m.effective);
+                    if !m11_enabled {
+                        self.store.push_toast(
+                            ToastLevel::Warning,
+                            crate::i18n::tr(
+                                locale,
+                                "Subagent module (M11) is disabled",
+                                "子代理模块（M11）已在当前会话中关闭",
+                            ),
+                            Some(
+                                crate::i18n::tr(
+                                    locale,
+                                    "Re-enable M11 Multi-Agent Orchestrator in Settings → Modules or right-click this thread → Modules.",
+                                    "请在「设置 → 模块」或右键当前会话 →「模块」中重新开启 M11 多智能体协同编排。",
+                                )
+                                .to_owned(),
+                            ),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    let active_work_mode = self
+                        .store
+                        .active_thread()
+                        .map(|t| t.work_mode)
+                        .unwrap_or(self.store.config.default_work_mode);
+                    if active_work_mode == WorkMode::Plan && parsed.strategy == "compile_exec" {
+                        self.store.push_toast(
+                            ToastLevel::Warning,
+                            crate::i18n::tr(
+                                locale,
+                                "Plan mode is read-only",
+                                "规划模式为只读模式",
+                            ),
+                            Some(
+                                crate::i18n::tr(
+                                    locale,
+                                    "Omit --exec for a read-only subagent, or switch to Act/Auto mode first.",
+                                    "请去掉 --exec 以只读方式创建子代理，或先切换至 Act / Auto 模式。",
+                                )
+                                .to_owned(),
+                            ),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    let agent_prompt = super::build_spawn_subagent_prompt(&parsed);
+                    let maybe_job = self
+                        .store
+                        .submit_composer_text_with_prompt_override(trimmed, Some(&agent_prompt));
+                    cx.notify();
+                    if let Some(job) = maybe_job {
+                        self.dispatch_turn_job(job, cx);
+                    }
+                    return;
+                }
+                "/distill" => {
+                    let arg = trimmed.strip_prefix("/distill").unwrap_or("").trim().to_owned();
+                    if let Err(err) = self.store.distill_active_thread_to_skill(&arg) {
+                        self.store.push_toast(
+                            ToastLevel::Warning,
+                            "Skill Distill",
+                            Some(err),
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                "/checkpoint" => {
+                    self.create_checkpoint_live(cx);
+                    return;
+                }
+                "/agent" => {
+                    let arg = trimmed.strip_prefix("/agent").unwrap_or("").trim();
+                    if let Some(backend) = AgentBackend::from_alias(arg) {
+                        if self.store.request_agent_backend_switch(backend) {
+                            self.probe_acp_models_for_backend(backend, false, cx);
+                        }
+                    } else {
+                        self.store.push_toast(
+                            ToastLevel::Info,
+                            format!(
+                                "Current agent: {}",
+                                self.store.active_agent_backend.display_name()
+                            ),
+                            Some(
+                                "Usage: /agent native|claude|codex|antigravity|zcode|pi"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                "/daemon" => {
+                    self.start_or_connect_qioqiod(cx);
+                    return;
+                }
+                "/scenario" => {
+                    let target = trimmed.trim_start_matches("/scenario").trim();
+                    if target.is_empty() {
+                        if let Some(summary) = self.store.active_thread_summary() {
+                            self.store.push_toast(ToastLevel::Info, summary.scenario_id, None);
+                        }
+                    } else {
+                        self.switch_local_scenario(target, cx);
+                    }
+                    return;
+                }
+                "/compact" => {
+                    let arg = trimmed.strip_prefix("/compact").unwrap_or("").trim();
+                    let target_tokens = if arg.is_empty() {
+                        None
+                    } else {
+                        match arg.parse::<usize>().ok().filter(|n| *n > 0) {
+                            Some(n) => Some(n),
+                            None => {
+                                let locale = self.store.active_locale();
+                                self.store.push_toast(
+                                    ToastLevel::Warning,
+                                    crate::i18n::tr(
+                                        locale,
+                                        "Invalid /compact token budget",
+                                        "/compact 目标 token 预算无效",
+                                    ),
+                                    Some(
+                                        crate::i18n::tr(
+                                            locale,
+                                            "Usage: /compact [positive_integer_tokens]",
+                                            "用法：/compact [正整数 tokens]",
+                                        )
+                                        .to_owned(),
+                                    ),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    };
+                    self.request_context_compaction(target_tokens, cx);
+                    return;
+                }
+                "/doctor" | "/check" => {
+                    self.store.primary_mode = PrimaryMode::Settings;
+                    self.store.settings_tab = SettingsTab::Environment;
+                    self.refresh_env_self_check(cx);
+                    cx.notify();
+                    return;
+                }
+                "/status" => {
+                    self.refresh_live_git_diff(cx);
+                    self.store.refresh_discovered_sessions();
+                    if self.store.http_client.gateway_config().is_some() {
+                        self.refresh_gateway_control(cx);
+                    }
+                    let branch = self
+                        .store
+                        .active_project()
+                        .map(|p| p.default_branch.clone())
+                        .unwrap_or_else(|| "none".to_string());
+                    let gw = if self.store.http_client.gateway_config().is_some() {
+                        "Gateway connected"
+                    } else {
+                        "Gateway offline"
+                    };
+                    self.store.push_toast(
+                        ToastLevel::Info,
+                        format!("Workspace status · {branch}"),
+                        Some(format!(
+                            "{gw} · {} diff file(s) · {} hosted session(s)",
+                            self.store.active_diffs().len(),
+                            self.store.discovered_sessions.len()
+                        )),
+                    );
+                    cx.notify();
+                    return;
+                }
+                "/commit" => {
+                    let msg = trimmed.strip_prefix("/commit").unwrap_or("").trim();
+                    if msg.is_empty() {
+                        self.store.git_modal_open = true;
+                        self.refresh_live_git_diff(cx);
+                        cx.notify();
+                    } else {
+                        self.commit_active_project_live(msg.to_string(), cx);
+                    }
+                    return;
+                }
+                "/schedule" => {
+                    let arg = trimmed.strip_prefix("/schedule").unwrap_or("").trim().to_owned();
+                    self.handle_schedule_slash(&arg, cx);
+                    return;
+                }
+                "/task" => {
+                    let arg = trimmed.strip_prefix("/task").unwrap_or("").trim().to_owned();
+                    self.handle_task_slash(&arg, cx);
+                    return;
+                }
+                "/milestone" => {
+                    let arg = trimmed.strip_prefix("/milestone").unwrap_or("").trim().to_owned();
+                    self.handle_milestone_slash(&arg, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !trimmed.starts_with('/') && self.store.active_agent_backend == AgentBackend::Native {
+            let active_model_id = self
+                .store
+                .active_thread()
+                .map(|t| t.model_id.clone())
+                .unwrap_or_else(|| self.store.config.default_model_id.clone());
+            if !self.store.has_gateway_pool_model(&active_model_id)
+                && let Some(owner_acp) = self.store.find_cross_acp_model_owner(&active_model_id)
+            {
+                let locale = self.store.active_locale();
+                let agent_name = owner_acp.short_label();
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("该模型仅支持在 {agent_name} Agent 中使用")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("This model requires the {agent_name} agent")
+                        }
+                    },
+                    Some(match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("请先切换到 {agent_name} Agent，或在模型列表中选择 QioQio 可用的模型。")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("Switch to the {agent_name} agent first, or select a model available in QioQio.")
+                        }
+                    }),
+                );
+                cx.notify();
+                return;
+            }
+        }
+
+        let maybe_job = self.store.submit_composer_text(&raw_text);
+        if matches!(trimmed.split_whitespace().next(), Some("/diff"))
+            && self.store.right_dock_open
+            && self.store.right_dock_tab == RightDockTab::Diff
+        {
+            self.refresh_live_git_diff(cx);
+        }
+        if matches!(
+            trimmed.split_whitespace().next(),
+            Some("/terminal" | "/term")
+        ) && self.store.terminal_open
+        {
+            self.ensure_active_terminal_pty(cx);
+        }
+        cx.notify();
+
+        if let Some(job) = maybe_job {
+            self.dispatch_turn_job(job, cx);
+        }
+    }
+
+    /// Immediately sends a specific queued message: refuses during in-flight context compaction,
+    /// quietly cancels any active streaming/tool turn, restores the queued item's attachments,
+    /// and dispatches it right away while preserving the remaining queue order.
+    pub fn send_queued_message_now(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if self.store.compaction_in_flight.as_deref() == Some(tid.as_str()) {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(
+                    locale,
+                    "Waiting for context compaction to finish",
+                    "请等待上下文压缩完成后再发送",
+                ),
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        let Some(qm) = self.store.take_queued_message(&msg_id) else {
+            return;
+        };
+        if let Some(handle) = self.store.local_sessions.get(&tid) {
+            handle.cancel();
+            self.store.queued_messages.entry(tid).or_default().insert(0, qm);
+            cx.notify();
+            return;
+        }
+        if self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .is_some_and(|t| t.status.is_active_work())
+        {
+            self.store.stop_thread_quietly(&tid);
+        }
+        let existing_chips = std::mem::take(&mut self.store.composer_chips);
+        self.store.composer_chips = qm.chips;
+        self.submit_prompt_and_stream(qm.text, cx);
+        if !existing_chips.is_empty() {
+            self.store.restore_queued_chips(existing_chips);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dispatch_turn_job(&mut self, job: (String, String, String), cx: &mut Context<Self>) {
+        let (thread_id, turn_id, prompt) = job;
+        {
+            // Priority 1: Attached live `qioqiod` HarnessSessionBridge IPC
+            if let Some(bridge) = self.store.active_harness_bridge.clone() {
+                if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
+                    self.store.push_toast(
+                        ToastLevel::Error,
+                        "Harness Follow-Up Failed",
+                        Some(err.to_string()),
+                    );
+                    cx.notify();
+                }
+                return;
+            }
+
+            // Priority 2: Real local `qioqio-harness` subprocess (never silently fall back to mock
+            // replies for real users; when no local project is open yet, run in a real scratch dir).
+            let use_mock_only = self.store.config.use_in_memory_db
+                && std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_err();
+            if !use_mock_only {
+                let harness_bin = self
+                    .store
+                    .resolved_harness_bin_override
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .or_else(find_qioqio_harness_bin);
+                if let Some(harness_bin) = harness_bin {
+                    let workdir = self.store.active_workdir().unwrap_or_else(|| {
+                        DesktopConfig::ensure_session_scratch_dir(&thread_id)
+                            .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
+                    });
+                    if !workdir.exists() {
+                        let _ = std::fs::create_dir_all(&workdir);
+                    }
+                    let rt = self.store.runtime.clone();
+                    let (raw_model_id, work_mode, active_effort) = self
+                        .store
+                        .active_thread()
+                        .map(|t| (t.model_id.clone(), t.work_mode, t.reasoning_effort))
+                        .unwrap_or_else(|| {
+                            (
+                                self.store.config.default_model_id.clone(),
+                                self.store.config.default_work_mode,
+                                self.store.config.default_reasoning_effort,
+                            )
+                        });
+                    // Resolve provider, model, and supported reasoning effort for Native (`QioQio`) vs ACP turns:
+                    // - Native: prefer the ready Gateway provider matching the chosen model (or any
+                    //   ready Keychain/local Gateway provider when on the untouched default), and only
+                    //   forward `--effort` when `supported_reasoning_efforts` confirms support.
+                    // - ACP: only forward `--model` when it belongs to the active ACP adapter's live
+                    //   model list, and omit `--provider` / Native `--effort`.
+                    let active_backend = self.store.active_agent_backend;
+                    if active_backend == AgentBackend::Native
+                        && !self.store.has_gateway_pool_model(&raw_model_id)
+                        && let Some(owner_acp) =
+                            self.store.find_cross_acp_model_owner(&raw_model_id)
+                    {
+                        let locale = self.store.active_locale();
+                        let agent_name = owner_acp.short_label();
+                        let msg = match locale {
+                            crate::i18n::Locale::ZhCn => {
+                                format!(
+                                    "当前模型仅支持在 {agent_name} Agent 中使用，请先切换到 {agent_name} 或更换 QioQio 可用模型。"
+                                )
+                            }
+                            crate::i18n::Locale::EnUs => {
+                                format!(
+                                    "This model requires the {agent_name} agent. Switch to {agent_name} or pick a QioQio-compatible model."
+                                )
+                            }
+                        };
+                        self.store.apply_live_turn_event(LiveTurnEvent::TurnError {
+                            thread_id,
+                            turn_id,
+                            message: msg,
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    let (effective_backend, provider, model_id, effort, mut extra_env) =
+                        if active_backend == AgentBackend::Native {
+                            let route = self.store.resolve_native_harness_route(&raw_model_id);
+                            let eff = supported_reasoning_efforts(
+                                active_backend,
+                                route.model_id.as_deref().unwrap_or(&raw_model_id),
+                                &[],
+                            )
+                            .map(|sup| {
+                                let chosen = if sup.levels.contains(&active_effort) {
+                                    active_effort
+                                } else {
+                                    sup.default
+                                };
+                                chosen.as_cli_arg().to_owned()
+                            });
+                            (
+                                active_backend,
+                                route.provider,
+                                route.model_id,
+                                eff,
+                                route.extra_env,
+                            )
+                        } else {
+                            let route = self
+                                .store
+                                .resolve_acp_harness_route(active_backend, &raw_model_id);
+                            (active_backend, None, route.model_id, None, route.extra_env)
+                        };
+                    extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
+                    let session_dir = self.store.thread_session_dir(&thread_id);
+                    if let Some(proj) = self.store.active_project() {
+                        extra_env.push((
+                            "QIOQIO_SCHEDULE_PROJECT_ID".to_owned(),
+                            proj.id.clone(),
+                        ));
+                    }
+                    extra_env.push((
+                        "QIOQIO_SCHEDULE_THREAD_ID".to_owned(),
+                        thread_id.clone(),
+                    ));
+                    extra_env.push((
+                        "QIOQIO_SCHEDULE_SESSION_DIR".to_owned(),
+                        session_dir.display().to_string(),
+                    ));
+                    extra_env.push((
+                        "QIOQIO_SCHEDULE_WORK_MODE".to_owned(),
+                        match work_mode {
+                            WorkMode::Plan => "plan",
+                            WorkMode::Act => "act",
+                            WorkMode::Auto => "auto",
+                        }
+                        .to_owned(),
+                    ));
+                    if let Some(gw) = self.store.http_client.gateway_config() {
+                        extra_env.push(("QIOQIO_GATEWAY_BASE_URL".to_owned(), gw.base_url));
+                        if let Some(tok) = gw.bearer_token {
+                            extra_env.push(("QIOQIO_GATEWAY_TOKEN".to_owned(), tok));
+                        }
+                    }
+                    let executor = effective_backend.executor_flag().map(str::to_string);
+                    if self.store.config.auto_checkpoint
+                        && detect_git_branch(&workdir).is_some()
+                        && let Ok(cp) = git_create_checkpoint(&workdir)
+                    {
+                        let turn_idx = self
+                            .store
+                            .timelines
+                            .get(&thread_id)
+                            .map(|v| {
+                                v.iter()
+                                    .filter(|i| matches!(i, TimelineItem::CheckpointMarker { .. }))
+                                    .count()
+                                    + 1
+                            })
+                            .unwrap_or(1);
+                        let marker = TimelineItem::CheckpointMarker {
+                            id: format!("cp-{}", Uuid::new_v4()),
+                            turn_index: turn_idx,
+                            git_ref: cp.git_ref,
+                            files_changed: cp.files_changed,
+                            added: cp.added,
+                            removed: cp.removed,
+                            summary: String::new(),
+                        };
+                        if let Some(items) = self.store.timelines.get_mut(&thread_id) {
+                            let insert_pos = items.len().saturating_sub(2);
+                            items.insert(insert_pos, marker);
+                        }
+                    }
+                    let adaptive_plugins = self.store.config.adaptive_plugin_routing;
+                    let scenario_id = self
+                        .store
+                        .threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .and_then(|t| t.scenario_id.clone());
+                    let profile_overlays: Vec<PathBuf> = self
+                        .store
+                        .materialize_thread_module_overlay(&thread_id)
+                        .into_iter()
+                        .collect();
+                    let completed_tid = thread_id.clone();
+                    let (handle, mut rx) = crate::state::live_turn::spawn_live_harness_turn_in_mode(
+                        &rt,
+                        LiveTurnRequest {
+                            harness_bin,
+                            workdir,
+                            thread_id,
+                            turn_id,
+                            prompt,
+                            provider,
+                            model_id,
+                            effort,
+                            executor,
+                            scenario_id,
+                            session_dir: Some(session_dir),
+                            profile_overlays,
+                            mock_script: None,
+                            adaptive_plugins,
+                            extra_env,
+                        },
+                        work_mode,
+                    );
+                    self.store.local_sessions.insert(completed_tid.clone(), handle);
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        while let Some(ev) = rx.recv().await {
+                            let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
+                            let is_cancelled = matches!(ev, LiveTurnEvent::TurnCancelled { .. });
+                            let schedule_updated =
+                                matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
+                            let ok = weak.update(cx, |this, cx| {
+                                this.store.apply_live_turn_event(ev);
+                                if schedule_updated {
+                                    this.refresh_schedules_from_daemon(cx);
+                                }
+                                if is_complete || is_cancelled {
+                                    this.refresh_live_git_diff(cx);
+                                    if this.store.active_thread_id.as_deref()
+                                        == Some(completed_tid.as_str())
+                                        && let Some(next_prompt) =
+                                            this.store.pop_next_queued_message(&completed_tid)
+                                    {
+                                        this.submit_prompt_and_stream(next_prompt, cx);
+                                        return;
+                                    }
+                                    if is_complete {
+                                        this.schedule_next_step_suggestion(&completed_tid, cx);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            if ok.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    return;
+                } else if !DesktopConfig::dev_mock_enabled() {
+                    self.store.apply_live_turn_event(LiveTurnEvent::TurnError {
+                        thread_id,
+                        turn_id,
+                        message: "qioqio-harness binary not found next to QioQio.app or on PATH. Rebuild with ./gateway/packaging/build-app.sh or set QIOQIO_HARNESS_BIN.".to_owned(),
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+
+            // Priority 3: Deterministic offline mock stream (ONLY for QIOQIO_DEV_MOCK=1 or in-memory tests)
+            let (rt, generation, delay_ms) = (
+                self.store.runtime.clone(),
+                self.store.sim_generation,
+                self.store.config.mock_stream_delay_ms,
+            );
+            let mock_tid = thread_id.clone();
+            let mut rx = spawn_mock_turn_stream(
+                &rt,
+                generation,
+                thread_id,
+                turn_id,
+                prompt,
+                delay_ms,
+            );
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                while let Some(delta) = rx.recv().await {
+                    let is_complete = matches!(delta, crate::state::MockStreamDelta::TurnComplete { .. });
+                    let ok = weak.update(cx, |this, cx| {
+                        this.store.apply_stream_delta(delta);
+                        if is_complete {
+                            if this.store.active_thread_id.as_deref() == Some(mock_tid.as_str())
+                                && let Some(next_prompt) =
+                                    this.store.pop_next_queued_message(&mock_tid)
+                            {
+                                this.submit_prompt_and_stream(next_prompt, cx);
+                                return;
+                            }
+                            this.schedule_next_step_suggestion(&mock_tid, cx);
+                        }
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+}

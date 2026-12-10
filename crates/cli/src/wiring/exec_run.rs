@@ -314,6 +314,7 @@ pub(super) async fn exec_run_inner(
         run_stop_without_writes,
         None,
         Some(&llm_trace),
+        None,
     )?;
     if redact_enabled && let Some(m10) = &assembled.safety_guard {
         m10.redactor()

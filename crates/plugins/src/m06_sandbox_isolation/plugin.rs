@@ -352,14 +352,14 @@ impl SandboxIsolationPlugin {
         ctx: &PluginContext,
         tool_ctx: &ToolContext,
         call: &ToolCallSpec,
-    ) -> CoreResult<(Option<CoreError>, Vec<PathBuf>)> {
+    ) -> CoreResult<(Option<CoreError>, Vec<PathBuf>, Vec<PathBuf>)> {
         // 0. Cloud-metadata targets: red-alert approval before anything executes.
         if let Some(meta_target) = metadata_target_in_args(&call.arguments)
             && !self
                 .escalate_metadata(ctx, &call.name, &meta_target)
                 .await?
         {
-            return Ok((Some(Self::deny_message(&call.name, &meta_target)), Vec::new()));
+            return Ok((Some(Self::deny_message(&call.name, &meta_target)), Vec::new(), Vec::new()));
         }
 
         let workspace = &ctx.workspace_root;
@@ -382,12 +382,15 @@ impl SandboxIsolationPlugin {
 
         let is_write = WRITE_INTENT_TOOLS.contains(&call.name.as_str());
         let mut once_grants: Vec<PathBuf> = Vec::new();
+        let mut approved_writes = Vec::new();
 
         for raw in extract_candidate_paths(&call.arguments) {
             if raw.trim().is_empty() {
                 continue;
             }
-            let candidate = resolve_candidate(&raw, &tool_ctx.work_dir);
+            let path = resolve_candidate(&raw, &tool_ctx.work_dir);
+            let candidate = crate::m10_safety_guard::path_guard::canonicalize_with_nonexistent_tail(&path)
+                .unwrap_or(path);
 
             // 1. Session grants (HITL choice 2 / `/sandbox allow`) pass everything first,
             //    including credential paths — zero hard blocks in interactive sessions.
@@ -429,6 +432,7 @@ impl SandboxIsolationPlugin {
                     return Ok((
                         Some(Self::deny_message(&call.name, &candidate.display().to_string())),
                         once_grants,
+                        Vec::new(),
                     ));
                 }
                 if !session_granted {
@@ -477,7 +481,11 @@ impl SandboxIsolationPlugin {
                     return Ok((
                         Some(Self::deny_message(&call.name, &candidate.display().to_string())),
                         once_grants,
+                        Vec::new(),
                     ));
+                }
+                if matches!(tier, RiskTier::Standard) {
+                    approved_writes.push(candidate.clone());
                 }
                 if !session_granted {
                     let parent = candidate
@@ -488,7 +496,7 @@ impl SandboxIsolationPlugin {
                 }
             }
         }
-        Ok((None, once_grants))
+        Ok((None, once_grants, approved_writes))
     }
 }
 
@@ -677,13 +685,17 @@ impl HarnessPlugin for SandboxIsolationPlugin {
         match current_mode {
             SandboxMode::Off => return next.call(call).await,
             SandboxMode::Guard => {
-                let (denial, once_grants) = self
+                let (denial, once_grants, approved_writes) = self
                     .guard_write_check(ctx, tool_ctx, &call)
                     .await?;
-                if let Some(err) = denial {
-                    return Err(err);
-                }
-                let outcome = next.call(call).await;
+                let outcome = match denial {
+                    Some(err) => Err(err),
+                    None => qioqio_tools::approved_write_scope::with_approved_write_scope(
+                        &ctx.session_id,
+                        approved_writes,
+                        next.call(call),
+                    ).await,
+                };
                 // "Allow once" grants apply to this call only; session grants recorded by
                 // escalate_write stay in the runtime state and are not revoked here.
                 let handle_id = tool_ctx

@@ -228,6 +228,7 @@ async fn native_streaming_reaches_ui_before_done_and_recovers_after_cancel() {
             role,
             (Arc::new(pool) as Arc<dyn LlmProvider>, Some(guarded)),
         )]),
+        None,
     )
     .await
     .unwrap();

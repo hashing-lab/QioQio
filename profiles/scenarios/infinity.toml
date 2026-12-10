@@ -1,0 +1,42 @@
+schema_version = 1
+profile_name = "infinity"
+description = "Full harness modules for software development and design"
+
+[scenario]
+id = "infinity"
+topology = "single"
+default_role = "worker"
+verification_required = true
+
+[sandbox]
+kind = "local"
+mode = "guard"
+writable_paths = ["."]
+
+[plugins]
+enabled = [
+  "m01_exact_search",
+  "m02_progressive_skills",
+  "m03_deferred_tools",
+  "m04_state_blackboard",
+  "m05_context_hygiene",
+  "m06_sandbox_isolation",
+  "m07_deterministic_verifier",
+  "m08_clean_critic",
+  "m09_model_router",
+  "m10_safety_guard",
+  "m11_multi_agent_orchestrator",
+  "m12_temporary_scaffolds",
+  "m13_output_compressor",
+]
+
+[plugins.config.m01_exact_search]
+enable_ast_grep = true
+
+[plugins.config.m08_clean_critic]
+verify_citations = true
+
+[plugins.config.m10_safety_guard]
+require_hitl_for_high_risk = true
+enable_ask_user = true
+redact_secrets_in_output = true

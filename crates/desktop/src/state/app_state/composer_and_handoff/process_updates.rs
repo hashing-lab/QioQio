@@ -7,6 +7,19 @@ impl DesktopStore {
     /// Applies a live streaming event from a real local `qioqio-harness` subprocess turn.
     pub fn apply_live_turn_event(&mut self, ev: LiveTurnEvent) {
         match ev {
+            LiveTurnEvent::LocalOutput { thread_id, output } => {
+                self.apply_local_session_output(&thread_id, output);
+            }
+            LiveTurnEvent::SessionActionFinished { thread_id, turn_id, error } => {
+                self.finish_local_session(&thread_id, &turn_id);
+                if let Some(message) = error {
+                    self.push_toast(ToastLevel::Error, "Harness session action failed", Some(message));
+                }
+            }
+            LiveTurnEvent::TurnCancelled { thread_id, turn_id } => {
+                self.finish_local_session(&thread_id, &turn_id);
+                self.stop_thread_quietly(&thread_id);
+            }
             LiveTurnEvent::ThinkingDelta {
                 thread_id,
                 turn_id,
@@ -133,6 +146,23 @@ impl DesktopStore {
             } => {
                 self.record_acp_capabilities(&executor_id, options);
             }
+            LiveTurnEvent::DelegationProgress {
+                thread_id, turn_id, call_id, step,
+            } => {
+                let label = tr(self.active_locale(), "Subagent step", "子代理步骤");
+                if let Some(items) = self.timelines.get_mut(&thread_id)
+                    && let Some(entry) = items.iter_mut().find_map(|item| {
+                        match item {
+                            TimelineItem::AssistantTurn { id, work_log, .. } if *id == turn_id => {
+                                work_log.iter_mut().find(|entry| entry.id == call_id && entry.status == ToolStatus::Running)
+                            }
+                            _ => None,
+                        }
+                    })
+                {
+                    entry.summary = format!("{label} {step}");
+                }
+            }
             LiveTurnEvent::TurnComplete {
                 thread_id,
                 turn_id,
@@ -140,7 +170,7 @@ impl DesktopStore {
                 tokens_in,
                 tokens_out,
             } => {
-                self.active_live_turn = None;
+                self.finish_local_session(&thread_id, &turn_id);
                 let mut timing = self.active_turn_timings.remove(&turn_id);
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
@@ -168,12 +198,19 @@ impl DesktopStore {
                                 collapse_active_thinking(thinking, segments, Some(think_ms));
                             }
                             finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
-                            if markdown.trim().is_empty()
-                                && let Some(txt) = final_text
-                            {
-                                *markdown = txt.clone();
-                                if !segments.is_empty() && !txt.trim().is_empty() {
-                                    append_markdown_segment(segments, &txt);
+                            if let Some(text) = final_text {
+                                let streamed_tail = match segments.last() {
+                                    Some(TurnSegment::Markdown { text, .. }) => text.as_str(),
+                                    Some(_) => "",
+                                    None => markdown.as_str(),
+                                };
+                                if let Some(missing) = text.strip_prefix(streamed_tail)
+                                    && !missing.is_empty()
+                                {
+                                    markdown.push_str(missing);
+                                    if !segments.is_empty() {
+                                        append_markdown_segment(segments, missing);
+                                    }
                                 }
                             }
                             if tokens_in > 0 {
@@ -236,7 +273,7 @@ impl DesktopStore {
                 turn_id,
                 message,
             } => {
-                self.active_live_turn = None;
+                self.finish_local_session(&thread_id, &turn_id);
                 let mut timing = self.active_turn_timings.remove(&turn_id);
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {

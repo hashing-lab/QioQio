@@ -3,7 +3,9 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use anyhow::Result;
-use qioqio_core::{AgentRunOutcome, EventPayload, LlmStreamChunk, ModelStreamUpdate, SessionState};
+use qioqio_core::{
+    AgentRunOutcome, EventId, EventPayload, LlmStreamChunk, ModelStreamUpdate, SessionState,
+};
 use qioqio_plugins::m10_safety_guard::{Redactor, redaction::is_sensitive_env_key};
 use qioqio_profiles::ProfileConfig;
 use serde_json::{Value, json};
@@ -35,7 +37,8 @@ async fn exec_run_stream_json_inner(
     let (started_tx, started_rx) = oneshot::channel();
     let (finished_tx, finished_rx) = oneshot::channel();
     let run = async {
-        let outcome = exec_run_inner(args, resume_log, Some(started_tx), run_stop_without_writes).await;
+        let outcome =
+            exec_run_inner(args, resume_log, Some(started_tx), run_stop_without_writes).await;
         let _ = finished_tx.send(());
         outcome
     };
@@ -109,140 +112,10 @@ impl StreamJson {
                 finished,
                 &redactor,
                 &safety_redactor,
-                |request_id, update| {
-                    let ModelStreamUpdate::Delta(chunk) = update else {
-                        *attempts.entry(request_id).or_insert(0u64) += 1;
-                        return Ok(());
-                    };
-                    let request = request_id.as_str();
-                    let attempt = attempts.get(&request_id).copied().unwrap_or(0);
-                    let line = match chunk {
-                        LlmStreamChunk::TextDelta(delta) => json!({
-                            "type": "text_delta", "request_id": request, "attempt": attempt, "delta": delta,
-                        }),
-                        LlmStreamChunk::ReasoningDelta(delta) => json!({
-                            "type": "reasoning_delta", "request_id": request, "attempt": attempt, "delta": delta,
-                        }),
-                        LlmStreamChunk::ToolCallDelta { index, call_id, name, .. } => json!({
-                            "type": "tool_call_delta", "request_id": request, "attempt": attempt,
-                            "index": index, "call_id": call_id, "name": name,
-                        }),
-                        LlmStreamChunk::Done(_) => return Ok(()),
-                    };
-                    write_line(&line)
-                },
+                |request_id, update| write_model_update(&mut attempts, request_id, update),
                 |env| {
-                    match env.payload {
-                        EventPayload::ExternalAgentOutput {
-                            executor_id,
-                            stream,
-                            content,
-                            ..
-                        } => match stream.as_str() {
-                            "stdout" if !content.is_empty() => {
-                                let delta = redactor.redact_str(&content);
-                                write_line(&json!({
-                                    "type": "text_delta",
-                                    "request_id": executor_id,
-                                    "attempt": 0,
-                                    "delta": delta,
-                                }))?;
-                            }
-                            "thought" if !content.is_empty() => {
-                                let delta = redactor.redact_str(&content);
-                                write_line(&json!({
-                                    "type": "reasoning_delta",
-                                    "request_id": executor_id,
-                                    "attempt": 0,
-                                    "delta": delta,
-                                }))?;
-                            }
-                            "capability" => {
-                                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
-                                    let caps = redactor.redact_value(raw_val);
-                                    write_line(&json!({
-                                        "type": "acp_capabilities",
-                                        "executor_id": executor_id,
-                                        "capabilities": caps,
-                                    }))?;
-                                }
-                            }
-                            "plan" | "plan_update" => {
-                                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
-                                    let plan = redactor.redact_value(raw_val);
-                                    write_line(&json!({
-                                        "type": "plan_update",
-                                        "source": "acp",
-                                        "executor_id": executor_id,
-                                        "plan": plan,
-                                    }))?;
-                                }
-                            }
-                            _ => {}
-                        },
-                        EventPayload::ToolCall {
-                            call_id,
-                            tool_name,
-                            arguments,
-                        } => {
-                            let redacted_args = redactor.redact_value(arguments);
-                            write_line(&json!({
-                                "type": "tool_call",
-                                "call_id": call_id.as_str(),
-                                "name": tool_name,
-                                "arguments": redacted_args,
-                            }))?;
-                        }
-                        EventPayload::ToolResult {
-                            call_id,
-                            tool_name,
-                            output,
-                            duration_ms,
-                        } => {
-                            let redacted_out = redactor.redact_str(&output.content);
-                            let bounded = truncate_stream_tool_output(&redacted_out, 16 * 1024);
-                            write_line(&json!({
-                                "type": "tool_result",
-                                "call_id": call_id.as_str(),
-                                "name": tool_name,
-                                "is_error": output.is_error,
-                                "duration_ms": duration_ms,
-                                "output": bounded,
-                            }))?;
-                            if !output.is_error && tool_name == "update_plan"
-                                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
-                            {
-                                write_line(&json!({
-                                    "type": "plan_update",
-                                    "source": "native",
-                                    "plan": raw_val,
-                                }))?;
-                            }
-                            if !output.is_error && tool_name == "schedule"
-                                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
-                            {
-                                write_line(&json!({
-                                    "type": "schedule_update",
-                                    "payload": raw_val,
-                                }))?;
-                            }
-                            if !output.is_error && tool_name == "switch_scenario"
-                                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
-                                && let Some(next_scenario) = raw_val
-                                    .get("to")
-                                    .or_else(|| raw_val.get("scenario"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                            {
-                                active_scenario = next_scenario.to_owned();
-                                write_line(&json!({
-                                    "type": "scenario_update",
-                                    "scenario": next_scenario,
-                                }))?;
-                            }
-                        }
-                        _ => {}
+                    if let Some(scenario) = write_persisted_event(env.payload, &redactor, true)? {
+                        active_scenario = scenario;
                     }
                     Ok(())
                 },
@@ -250,6 +123,170 @@ impl StreamJson {
             .await?;
         Ok((redactor, safety_redactor, active_scenario))
     }
+}
+
+pub(crate) fn write_model_update(
+    attempts: &mut HashMap<EventId, u64>,
+    request_id: EventId,
+    update: ModelStreamUpdate,
+) -> Result<()> {
+    let ModelStreamUpdate::Delta(chunk) = update else {
+        *attempts.entry(request_id).or_insert(0u64) += 1;
+        return Ok(());
+    };
+    let request = request_id.as_str();
+    let attempt = attempts.get(&request_id).copied().unwrap_or(0);
+    let line = match chunk {
+        LlmStreamChunk::TextDelta(delta) => json!({
+            "type": "text_delta", "request_id": request, "attempt": attempt, "delta": delta,
+        }),
+        LlmStreamChunk::ReasoningDelta(delta) => json!({
+            "type": "reasoning_delta", "request_id": request, "attempt": attempt, "delta": delta,
+        }),
+        LlmStreamChunk::ToolCallDelta {
+            index,
+            call_id,
+            name,
+            ..
+        } => json!({
+            "type": "tool_call_delta", "request_id": request, "attempt": attempt,
+            "index": index, "call_id": call_id, "name": name,
+        }),
+        LlmStreamChunk::Done(_) => return Ok(()),
+    };
+    write_line(&line)
+}
+
+pub(crate) fn write_persisted_event(
+    payload: EventPayload,
+    redactor: &SecretRedactor,
+    emit_tool_scenario: bool,
+) -> Result<Option<String>> {
+    let mut scenario = None;
+    match payload {
+        EventPayload::ExternalAgentOutput {
+            executor_id,
+            stream,
+            content,
+            ..
+        } => match stream.as_str() {
+            "stdout" if !content.is_empty() => {
+                let delta = redactor.redact_str(&content);
+                write_line(&json!({
+                    "type": "text_delta",
+                    "request_id": executor_id,
+                    "attempt": 0,
+                    "delta": delta,
+                }))?;
+            }
+            "thought" if !content.is_empty() => {
+                let delta = redactor.redact_str(&content);
+                write_line(&json!({
+                    "type": "reasoning_delta",
+                    "request_id": executor_id,
+                    "attempt": 0,
+                    "delta": delta,
+                }))?;
+            }
+            "subagent_progress" => {
+                if let Ok(step) = content.parse::<usize>() {
+                    write_line(&json!({
+                        "type": "subagent_progress", "call_id": executor_id, "step": step,
+                    }))?;
+                }
+            }
+            "capability" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let caps = redactor.redact_value(raw_val);
+                    write_line(&json!({
+                        "type": "acp_capabilities",
+                        "executor_id": executor_id,
+                        "capabilities": caps,
+                    }))?;
+                }
+            }
+            "plan" | "plan_update" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let plan = redactor.redact_value(raw_val);
+                    write_line(&json!({
+                        "type": "plan_update",
+                        "source": "acp",
+                        "executor_id": executor_id,
+                        "plan": plan,
+                    }))?;
+                }
+            }
+            _ => {}
+        },
+        EventPayload::ToolCall {
+            call_id,
+            tool_name,
+            arguments,
+        } => {
+            let redacted_args = redactor.redact_value(arguments);
+            write_line(&json!({
+                "type": "tool_call",
+                "call_id": call_id.as_str(),
+                "name": tool_name,
+                "arguments": redacted_args,
+            }))?;
+        }
+        EventPayload::ToolResult {
+            call_id,
+            tool_name,
+            output,
+            duration_ms,
+        } => {
+            let redacted_out = redactor.redact_str(&output.content);
+            let bounded = truncate_stream_tool_output(&redacted_out, 16 * 1024);
+            write_line(&json!({
+                "type": "tool_result",
+                "call_id": call_id.as_str(),
+                "name": tool_name,
+                "is_error": output.is_error,
+                "duration_ms": duration_ms,
+                "output": bounded,
+            }))?;
+            if !output.is_error
+                && tool_name == "update_plan"
+                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+            {
+                write_line(&json!({
+                    "type": "plan_update",
+                    "source": "native",
+                    "plan": raw_val,
+                }))?;
+            }
+            if !output.is_error
+                && tool_name == "schedule"
+                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+            {
+                write_line(&json!({
+                    "type": "schedule_update",
+                    "payload": raw_val,
+                }))?;
+            }
+            if !output.is_error
+                && emit_tool_scenario
+                && tool_name == "switch_scenario"
+                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+                && let Some(next_scenario) = raw_val
+                    .get("to")
+                    .or_else(|| raw_val.get("scenario"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                scenario = Some(next_scenario.to_owned());
+                write_line(&json!({
+                    "type": "scenario_update",
+                    "scenario": next_scenario,
+                }))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(scenario)
 }
 
 fn truncate_stream_tool_output(raw: &str, max_bytes: usize) -> String {
@@ -264,7 +301,7 @@ fn truncate_stream_tool_output(raw: &str, max_bytes: usize) -> String {
     format!("{}\n… ({omitted} bytes omitted)", &raw[..end])
 }
 
-fn write_line(event: &Value) -> Result<()> {
+pub(crate) fn write_line(event: &impl serde::Serialize) -> Result<()> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, event)?;
     stdout.write_all(b"\n")?;

@@ -301,6 +301,10 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
             p.sandbox.read_only_rootfs = false;
             p.sandbox.writable_paths = vec![".".to_owned()];
         }
+        "infinity" => {
+            p.plugins.enabled = qioqio_profiles::default_plugins_for_scenario("infinity");
+            p.sandbox.writable_paths = vec![".".to_owned()];
+        }
         _ => {
             p.scenario.id = "software-dev".to_owned();
             p.scenario.topology = TopologyKind::Single;
@@ -331,7 +335,10 @@ pub fn load_scenario_preset_profile(scenario_id: &str) -> ProfileConfig {
 /// role `visible_tools` masks (clearing stale minimal masks when upgrading), and
 /// sandbox/safety policies.
 pub fn apply_scenario_overlay_preserving_prefix(target: &mut ProfileConfig, scenario_id: &str) {
-    let preset = load_scenario_preset_profile(scenario_id);
+    apply_scenario_profile_preserving_prefix(target, load_scenario_preset_profile(scenario_id));
+}
+
+pub(crate) fn apply_scenario_profile_preserving_prefix(target: &mut ProfileConfig, preset: ProfileConfig) {
     target.profile_name = preset.profile_name;
     target.description = preset.description;
     target.scenario = preset.scenario;

@@ -519,6 +519,13 @@ async fn finish_active_turn(
         Ok(Ok(outcome)) => (Some(outcome.verified), outcome.steps),
         _ => (None, 0),
     };
+    let hosted_finish = state.scenario_switch.hosted_state().is_some().then(|| {
+        match &done {
+            Ok(Ok(outcome)) => Ok(outcome.clone()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err("Turn task terminated unexpectedly.".to_owned()),
+        }
+    });
     match done {
         Ok(Ok(outcome)) => {
             // A completed turn (verified or not) ends any pending self-heal cycle and
@@ -573,6 +580,9 @@ async fn finish_active_turn(
         }
     }
     state.emit(ControllerEvent::MetricsUpdated(state.metrics.clone()));
+    if let Some(finish) = hosted_finish {
+        state.emit(ControllerEvent::HostedTurnFinished(finish));
+    }
     state.emit(ControllerEvent::StatusChanged(RunUiState::Idle));
     state.record_turn_skill_telemetry(telemetry_verified, telemetry_steps).await;
     state.maybe_emit_curate_hint().await;
@@ -653,6 +663,14 @@ async fn handle_actor_msg(
     msg: ActorMessage,
 ) -> bool {
     match msg {
+        ActorMessage::HostedPrompt(prompt) => {
+            if active_turn.is_none() && state.scenario_switch.hosted_state().is_some() {
+                state.capture_turn_spawn_state(&prompt).await;
+                state.emit(ControllerEvent::StatusChanged(RunUiState::Running));
+                *active_turn = Some(state.spawn_turn(prompt));
+            }
+            false
+        }
         ActorMessage::Slash { cmd, reply } => {
             let res = match cmd {
                 SlashCommand::Plan(arg) => {

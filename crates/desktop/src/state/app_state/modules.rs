@@ -128,7 +128,22 @@ impl DesktopStore {
             .as_deref()
             .and_then(|tid| self.thread_module_overrides(tid));
 
-        resolve_all_modules(scope, &self.config.module_overrides, proj_ov, sess_ov)
+        let mut modules = resolve_all_modules(scope, &self.config.module_overrides, proj_ov, sess_ov);
+        if let Some(tid) = resolved_thread_id.as_deref()
+            && let Some(thread) = self.threads.iter().find(|thread| thread.id == tid)
+        {
+            let scenario = thread.scenario_id.as_ref()
+                .or_else(|| self.project_default_scenarios.get(&thread.project_id));
+            if let Some(scenario) = scenario {
+                let enabled = qioqio_profiles::default_plugins_for_scenario(scenario);
+                for module in &mut modules {
+                    if module.origin == crate::domain::ModuleValueOrigin::Default {
+                        module.effective = enabled.iter().any(|id| id == module.spec.id);
+                    }
+                }
+            }
+        }
+        modules
     }
 
     /// Hydrates empty SQLite project overrides and cached default scenarios from
@@ -385,12 +400,10 @@ impl DesktopStore {
         }
     }
 
-    /// Materializes `<session_dir>/desktop-modules-overlay.toml` for `thread_id` combining
-    /// Desktop default-enabled modules (including `m11_multi_agent_orchestrator`) with effective
-    /// overrides across `Global -> Project -> Session`.
+    /// Materializes the explicit Global, Project and Session overrides for this thread.
     ///
     /// Returns `Some(overlay_path)` to pass via `--profile-overlay`, or `None` when no runtime
-    /// delta exists against the CLI `minimal` baseline (removing any stale overlay file).
+    /// override exists (removing any stale overlay file).
     #[must_use]
     pub fn materialize_thread_module_overlay(&self, thread_id: &str) -> Option<PathBuf> {
         let thread = self.threads.iter().find(|t| t.id == thread_id);

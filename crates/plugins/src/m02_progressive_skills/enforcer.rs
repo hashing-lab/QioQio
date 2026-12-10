@@ -66,6 +66,12 @@ impl SessionContractStore {
     pub fn clear_session(&mut self, session_id: &SessionId) {
         self.sessions.remove(session_id);
     }
+
+    pub(super) fn retain_catalogued(&mut self, session_id: &SessionId, catalog: &SkillCatalog) {
+        if let Some(contracts) = self.sessions.get_mut(session_id) {
+            contracts.retain(|name, _| catalog.skills.contains_key(name));
+        }
+    }
 }
 
 fn re_fenced_code() -> &'static Regex {
@@ -77,7 +83,7 @@ fn re_embedded_file_block() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?is)<(?:file_content|file|tool_output|pasted|attachment|untrusted_data)\b[^>]*>.*?</(?:file_content|file|tool_output|pasted|attachment|untrusted_data)>",
+            r"(?is)<(?:file_content|referenced_file|file|tool_output|pasted|attachment|untrusted_data)\b[^>]*>.*?</(?:file_content|referenced_file|file|tool_output|pasted|attachment|untrusted_data)>",
         )
         .expect("embedded block re")
     })

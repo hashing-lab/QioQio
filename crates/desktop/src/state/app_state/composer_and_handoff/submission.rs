@@ -115,7 +115,9 @@ impl DesktopStore {
         // race with an in-flight context compaction on the same session log.
         let compacting_this_thread =
             self.compaction_in_flight.as_deref() == Some(thread_id.as_str());
-        if self.active_thread().is_some_and(|t| t.status.is_active_work()) || compacting_this_thread
+        if self.active_thread().is_some_and(|t| t.status.is_active_work())
+            || self.is_local_session_busy(&thread_id)
+            || compacting_this_thread
         {
             let queued_chips = std::mem::take(&mut self.composer_chips);
             self.queued_messages
@@ -162,11 +164,7 @@ impl DesktopStore {
                     }
                     ContextChipKind::Skill => {
                         let name = c.label.trim_start_matches('$');
-                        if c.detail.is_empty() {
-                            format!("Skill ${name}")
-                        } else {
-                            format!("Skill ${name} (read instructions from {})", c.detail)
-                        }
+                        format!("@skill:{name}")
                     }
                     _ => {
                         let clean = c.label.trim_start_matches('@');
@@ -174,9 +172,9 @@ impl DesktopStore {
                             || c.detail == clean
                             || c.detail == "Workspace file"
                         {
-                            clean.to_string()
+                            format!("@{clean}")
                         } else {
-                            format!("{clean} ({})", c.detail)
+                            format!("@{clean} ({})", c.detail)
                         }
                     }
                 })

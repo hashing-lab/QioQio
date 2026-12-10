@@ -85,6 +85,7 @@ pub struct StateBlackboardPlugin {
     meta: PluginMetadata,
     config: BlackboardPluginConfig,
     lease_invalidation_enabled: AtomicBool,
+    evidence_review_footer: bool,
     fallback_store: Arc<dyn BlackboardStore>,
     ledger_options: BlackboardLedgerOptions,
     ledger_mutex: Arc<AsyncMutex<()>>,
@@ -106,6 +107,7 @@ impl StateBlackboardPlugin {
             },
             config,
             lease_invalidation_enabled,
+            evidence_review_footer: false,
             fallback_store,
             ledger_options: BlackboardLedgerOptions::default(),
             ledger_mutex: Arc::new(AsyncMutex::new(())),
@@ -118,6 +120,19 @@ impl StateBlackboardPlugin {
     pub fn set_lease_invalidation_enabled(&self, enabled: bool) {
         self.lease_invalidation_enabled
             .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn with_evidence_review_footer(mut self) -> Self {
+        self.evidence_review_footer = true;
+        self
+    }
+
+    fn synthesis_footer(&self, facts: usize) -> String {
+        if self.evidence_review_footer {
+            format!("[Blackboard +{facts} verified facts: review how the new evidence affects earlier findings.]")
+        } else {
+            format_synthesis_footer(facts)
+        }
     }
 
     pub fn record_verified_fact_signal(&self, session_id: &SessionId, delta: usize) {
@@ -471,10 +486,19 @@ impl HarnessPlugin for StateBlackboardPlugin {
             .ok()
             .and_then(|mut g| g.remove(&ctx.session_id))
             .unwrap_or(0);
+        let pending_facts = if self.evidence_review_footer {
+            pending_facts.saturating_add(
+                self.wave_verified_facts.lock().ok()
+                    .and_then(|current| current.get(&ctx.session_id).copied())
+                    .unwrap_or(0),
+            )
+        } else {
+            pending_facts
+        };
 
         if core.is_empty() && working.is_empty() && archive.is_empty() && intents.is_empty() {
             if pending_facts > 0 {
-                let footer = format_synthesis_footer(pending_facts);
+                let footer = self.synthesis_footer(pending_facts);
                 attach_dynamic_tail(model_ctx.messages, &footer);
             }
             return Ok(HookDecision::Continue);
@@ -514,7 +538,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
         let rendered = truncate_chars_safe(&blocks.join("\n\n"), self.config.max_projection_chars);
         model_ctx.messages.insert(0, ChatMessage::system(rendered));
         if pending_facts > 0 {
-            let footer = format_synthesis_footer(pending_facts);
+            let footer = self.synthesis_footer(pending_facts);
             attach_dynamic_tail(model_ctx.messages, &footer);
         }
         Ok(HookDecision::Continue)
@@ -757,7 +781,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
             if let Ok(mut pending) = self.pending_synthesis_footer.lock() {
                 *pending.entry(ctx.session_id.clone()).or_insert(0) += wave_facts;
             }
-            let note = format_synthesis_footer(wave_facts);
+            let note = self.synthesis_footer(wave_facts);
             if !outcome.final_output.contains(&note) {
                 if !outcome.final_output.is_empty() {
                     outcome.final_output.push('\n');

@@ -20,6 +20,7 @@ use super::guards::{
     policy_normalize_rule_path, policy_path_within_writable,
 };
 use super::redactor::SecretRedactor;
+use super::hosted_tools::HostedTools;
 
 pub type ActivePluginContexts = Arc<RwLock<BTreeMap<(SessionId, String), PluginContext>>>;
 pub type ActiveMasksMap = Arc<RwLock<BTreeMap<(SessionId, String), Option<BTreeSet<String>>>>>;
@@ -37,6 +38,7 @@ pub struct RuntimePolicyPlugin {
     active_contexts: ActivePluginContexts,
     redactor: SecretRedactor,
     progressive_skills: RwLock<Option<Arc<ProgressiveSkillsPlugin>>>,
+    hosted_tools: Option<HostedTools>,
 }
 
 impl RuntimePolicyPlugin {
@@ -75,7 +77,17 @@ impl RuntimePolicyPlugin {
             active_contexts,
             redactor,
             progressive_skills: RwLock::new(None),
+            hosted_tools: None,
         }
+    }
+
+    pub(crate) fn with_hosted_tools(mut self, tools: HostedTools) -> Self {
+        self.hosted_tools = Some(tools);
+        self
+    }
+
+    pub(crate) fn hosted_tools(&self) -> Option<&HostedTools> {
+        self.hosted_tools.as_ref()
     }
 
     pub fn bind_progressive_skills(&self, m02: Arc<ProgressiveSkillsPlugin>) {
@@ -347,6 +359,19 @@ impl HarnessPlugin for RuntimePolicyPlugin {
             }
         }
 
+        if let Some(tools) = &self.hosted_tools {
+            let current = model_ctx.visible_tool_mask.take();
+            let allowed: BTreeSet<String> =
+                model_ctx.tools.iter()
+                    .filter(|spec| current.as_ref().map_or(!spec.deferred, |mask| mask.contains(&spec.name)))
+                    .filter(|spec| tools.visible(&profile, spec))
+                    .map(|spec| spec.name.clone())
+                    .collect();
+            if allowed.contains("mux_session") {
+                model_ctx.messages.push(ChatMessage::user(qioqio_tools::INTERACTIVE_TERMINAL_RULE));
+            }
+            *model_ctx.visible_tool_mask = Some(allowed);
+        }
         let snapshot = model_ctx.visible_tool_mask.clone();
         if let Ok(mut guard) = self.active_masks.write() {
             guard.insert(

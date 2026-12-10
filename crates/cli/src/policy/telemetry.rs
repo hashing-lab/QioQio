@@ -281,7 +281,7 @@ pub fn format_harness_hud_tag(snap: &HarnessTelemetrySnapshot) -> String {
         snap.skills.available_count,
     );
     if scenario_str == "minimal" {
-        out.push_str("\n[Minimal triage mode: answer simple questions directly without switching; once the user clearly starts coding/bugfixing (software-dev), code security auditing (code-audit), authorized cyber/pentest/CTF (cyber), or multi-party design/proposal (general-collab-proposal), call switch_scenario immediately.]");
+        out.push_str("\n[Minimal triage mode: answer simple questions directly. Use switch_scenario for software development, local code and configuration review, collaborative design, or the full development toolset.]");
     }
     if mode_str == "plan" {
         out.push_str("\n[Plan mode: read-only planning active — file edits and side-effect execution tools are blocked; inspect/search and outline a plan.]");

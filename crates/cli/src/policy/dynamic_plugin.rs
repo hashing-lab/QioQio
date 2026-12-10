@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentRunOutcome, AgentStartContext, CoreResult, HarnessPlugin, HookDecision, LlmRequest,
+    AgentRunOutcome, AgentStartContext, CompactContext, CoreResult, HarnessPlugin, HookDecision, LlmRequest,
     LlmResponse, ModelCallNext, ModelHookContext, PluginContext, PluginMetadata, StopContext, Tool,
     ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
@@ -119,8 +119,23 @@ impl HarnessPlugin for DynamicEnabledPlugin {
         ctx: &PluginContext,
         stop_ctx: &StopContext,
     ) -> CoreResult<HookDecision> {
-        if self.is_enabled() {
+        if self.is_enabled()
+            && !(self.inner.metadata().id == "m07_deterministic_verifier"
+                && self.runtime_policy.hosted_tools().is_some_and(|tools| tools.plan.is_active()))
+        {
             self.inner.on_stop(ctx, stop_ctx).await
+        } else {
+            Ok(HookDecision::Continue)
+        }
+    }
+
+    async fn pre_compact(
+        &self,
+        ctx: &PluginContext,
+        compact_ctx: &mut CompactContext,
+    ) -> CoreResult<HookDecision> {
+        if self.is_enabled() {
+            self.inner.pre_compact(ctx, compact_ctx).await
         } else {
             Ok(HookDecision::Continue)
         }

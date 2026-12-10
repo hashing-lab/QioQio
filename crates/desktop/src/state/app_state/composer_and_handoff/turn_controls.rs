@@ -103,7 +103,7 @@ impl DesktopStore {
 
         if self.active_thread().is_some_and(|t| t.status.is_active_work()) {
             self.sim_generation += 1;
-            if let Some(handle) = self.active_live_turn.take() {
+            if let Some(handle) = self.local_sessions.get(&tid) {
                 handle.cancel();
             }
             if let Some(bridge) = &self.active_harness_bridge {
@@ -208,7 +208,7 @@ impl DesktopStore {
 
     fn stop_thread_inner(&mut self, thread_id: &str, notify_toast: bool) {
         self.sim_generation += 1;
-        if let Some(handle) = self.active_live_turn.take() {
+        if let Some(handle) = self.local_sessions.get(thread_id) {
             handle.cancel();
         }
         if let Some(bridge) = &self.active_harness_bridge {

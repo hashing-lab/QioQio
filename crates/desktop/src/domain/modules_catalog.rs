@@ -414,7 +414,7 @@ pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
         detail_zh: "编排多个原生与外部 ACP 子智能体并行协作，并通过状态黑板汇总阶段成果。",
         durability: ModuleDurability::Capability,
         kv_impact: ModuleKvImpact::ResetPrefix,
-        default_enabled: true,
+        default_enabled: false,
     },
     ModuleSpec {
         code: "M12",
@@ -457,11 +457,10 @@ pub fn is_cli_minimal_baseline_enabled(module_id: &str) -> bool {
     )
 }
 
-/// Returns `true` when `module_id` is enabled in Desktop's default baseline
-/// (CLI `minimal` baseline plus `m11_multi_agent_orchestrator` for out-of-the-box subagents).
+/// Returns whether the module is enabled by the shared minimal scenario.
 #[must_use]
 pub fn is_minimal_default_enabled(module_id: &str) -> bool {
-    is_cli_minimal_baseline_enabled(module_id) || module_id == "m11_multi_agent_orchestrator"
+    is_cli_minimal_baseline_enabled(module_id)
 }
 
 #[must_use]

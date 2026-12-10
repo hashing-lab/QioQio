@@ -101,6 +101,7 @@ pub fn render_surface_picker(
                                         "diff" => s.store.right_dock_tab = RightDockTab::Diff,
                                         "tree" => {
                                             s.store.right_dock_tab = RightDockTab::SessionTree;
+                                            s.refresh_local_blackboard(cx);
                                         }
                                         "terminal" => {
                                             s.store.terminal_open = true;

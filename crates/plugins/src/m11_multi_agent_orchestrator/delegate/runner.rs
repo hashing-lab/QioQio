@@ -213,7 +213,13 @@ impl OrchestratorSubagentDelegate {
             static_system_prefix: self.config.default_static_prefix.clone(),
             model: self.config.default_model.clone(),
             budget: sub_budget,
-            metadata: BTreeMap::new(),
+            metadata: if rt.route_read_only_to_fast_model
+                && req.strategy == SubagentStrategy::StaticSearch
+            {
+                BTreeMap::from([("tier".to_owned(), serde_json::json!("fast"))])
+            } else {
+                BTreeMap::new()
+            },
         };
 
         let engine = HarnessEngine::with_default_dispatcher(

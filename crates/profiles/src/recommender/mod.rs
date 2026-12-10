@@ -23,6 +23,7 @@ pub const CANONICAL_SCENARIOS: &[&str] = &[
     "code-audit",
     "cyber",
     "general-collab-proposal",
+    "infinity",
 ];
 
 /// Resolves legacy or shorthand scenario aliases (`"pentest-ctf"`, `"ctf"`, `"pentest"`)
@@ -34,6 +35,7 @@ pub fn canonical_scenario_alias(raw: &str) -> Option<&'static str> {
         "code-audit" | "audit" => Some("code-audit"),
         "cyber" | "pentest-ctf" | "ctf" | "pentest" => Some("cyber"),
         "general-collab-proposal" | "collab" => Some("general-collab-proposal"),
+        "infinity" => Some("infinity"),
         _ => None,
     }
 }
@@ -537,6 +539,14 @@ fn build_compact_classifier_prompt(input: &RecommendInput) -> String {
 pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
     let normalized = normalize_scenario_name(scenario_profile);
     let ids: &[&str] = match normalized.as_str() {
+        "infinity" => crate::schema::KNOWN_PLUGIN_IDS,
+        "minimal" => &[
+            "m02_progressive_skills",
+            "m05_context_hygiene",
+            "m06_sandbox_isolation",
+            "m10_safety_guard",
+            "m13_output_compressor",
+        ],
         "cyber" => &[
             "m01_exact_search",
             "m02_progressive_skills",
@@ -571,6 +581,7 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m10_safety_guard",
             "m11_multi_agent_orchestrator",
             "m12_temporary_scaffolds",
+            "m13_output_compressor",
         ],
         _ => &[
             "m01_exact_search",
@@ -584,6 +595,7 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m10_safety_guard",
             "m11_multi_agent_orchestrator",
             "m12_temporary_scaffolds",
+            "m13_output_compressor",
         ],
     };
     ids.iter().map(|id| (*id).to_owned()).collect()

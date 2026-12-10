@@ -175,11 +175,13 @@ pub enum ControllerEvent {
     TodoProgressUpdated(Option<(usize, usize)>),
     SystemNotice(String),
     ErrorNotice(String),
+    HostedTurnFinished(Result<qioqio_core::AgentRunOutcome, String>),
     ShutdownComplete,
 }
 
 pub(super) enum ActorMessage {
     Command(ControllerCommand),
+    HostedPrompt(String),
     Slash { cmd: SlashCommand, reply: oneshot::Sender<Result<SlashOutcome>> },
     CompactStructured {
         target_tokens: Option<usize>,
@@ -222,6 +224,7 @@ pub struct InteractiveSessionController {
     pub(super) shared_compaction_supported: Arc<AtomicBool>,
     pub(super) shared_context_window: Arc<StdRwLock<Option<u64>>>,
     pub(super) shared_write_lock: Arc<StdRwLock<Option<Arc<qioqio_core::SessionWriteLock>>>>,
+    pub(super) hosted_scenario_switch: Option<Arc<ScenarioSwitchController>>,
     pub(super) qioqio_home: PathBuf,
     pub(super) workdir: PathBuf,
 }

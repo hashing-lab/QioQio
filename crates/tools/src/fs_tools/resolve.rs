@@ -298,6 +298,8 @@ pub fn resolve_workspace_path(
 
     let resolved = canonicalize_nearest_existing(&cur)?;
     let explicit_read_exempt = !is_write && is_session_read_granted(&ctx.session_id, &resolved);
+    let approved_write = is_write
+        && crate::approved_write_scope::is_write_approved(&ctx.session_id, &resolved);
     let write_boundary = if is_write
         && ctx
             .sandbox_handle
@@ -308,7 +310,7 @@ pub fn resolve_workspace_path(
     } else {
         &effective_root
     };
-    if !explicit_read_exempt && !resolved.starts_with(write_boundary) {
+    if !explicit_read_exempt && !approved_write && !resolved.starts_with(write_boundary) {
         return Err(ToolError::PathTraversal {
             tool: tool.to_owned(),
             path: PathBuf::from(raw_path),
@@ -350,7 +352,7 @@ pub fn resolve_workspace_path(
                 action: "write inside read-only sandbox".to_owned(),
             });
         }
-        if is_write && !handle.writable_paths.is_empty() {
+        if is_write && !approved_write && !handle.writable_paths.is_empty() {
             let allowed = handle.writable_paths.iter().any(|wp| {
                 let wp_resolved = normalize_sandbox_rule_path(wp, rule_base);
                 resolved.starts_with(&wp_resolved)

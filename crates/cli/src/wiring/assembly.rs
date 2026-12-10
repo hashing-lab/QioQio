@@ -18,7 +18,6 @@ use qioqio_plugins::m05_context_hygiene::{ContextHygieneConfig, ContextHygienePl
 use qioqio_plugins::m06_sandbox_isolation::SandboxIsolationPlugin;
 use qioqio_plugins::m07_deterministic_verifier::{
     DeterministicVerifierConfig, DeterministicVerifierOptions, DeterministicVerifierPlugin,
-    VerifierCommand,
 };
 use qioqio_plugins::m08_clean_critic::{CleanCriticPlugin, CriticPanelMember};
 use qioqio_plugins::m09_model_router::ModelRouterPlugin;
@@ -40,7 +39,10 @@ use qioqio_tools::{
     WriteTool,
 };
 
+use crate::interactive::hosted_state::HostedSessionState;
+use crate::interactive::plan_lease::PlanModePlugin;
 use crate::mock_script::ScriptedMockLlm;
+use crate::policy::hosted_tools::{HostedDelegationProgress, HostedToolGate, HostedTools};
 use crate::policy::{
     ActivePluginContexts, AuditedRgBridgeTool, ConditionalCleanCriticPlugin, DeferredToolWrapper,
     DynamicEnabledPlugin, HarnessIntrospectionPlugin, HarnessStatusTool, HarnessTelemetryCollector,
@@ -51,7 +53,7 @@ use crate::policy::{
 use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
 use super::plugin_configs::{
-    build_m06_sandbox_config, build_m07_stop_checklist, build_m08_config, build_m09_config,
+    build_m06_sandbox_config, build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
     build_m11_runtime_options, build_m13_plugin, regex_escape_pattern,
 };
 use super::profile::resolve_builtin_skills_dir;
@@ -70,6 +72,12 @@ fn wrap_tool_deferred(registry: &mut ToolRegistry, name: &str) -> Result<()> {
         None => registry.register_builtin(wrapped)?,
     }
     Ok(())
+}
+
+pub(crate) struct HostedAssembly {
+    pub state: Arc<HostedSessionState>,
+    pub plan: Arc<PlanModePlugin>,
+    pub catalog: qioqio_profiles::schema::PluginConfigs,
 }
 
 pub(crate) struct AssembledPlugins {
@@ -119,6 +127,7 @@ pub(crate) fn assemble_plugins_and_tools(
         run_stop_without_writes,
         sandbox_plugin_override,
         None,
+        None,
     )?;
     Ok((assembled.plugins, assembled.tool_registry))
 }
@@ -141,7 +150,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     run_stop_without_writes: bool,
     mut sandbox_plugin_override: Option<Arc<dyn HarnessPlugin>>,
     llm_trace: Option<&Arc<LlmTraceSink>>,
+    hosted: Option<HostedAssembly>,
 ) -> Result<AssembledPlugins> {
+    let is_hosted = hosted.is_some();
+    let catalog_config = hosted.as_ref().map_or(&profile.plugins.config, |host| &host.catalog);
     let enabled_ids = profile.plugins.effective_enabled();
     let effective_max_stop_retries = if enabled_ids
         .iter()
@@ -177,7 +189,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
 
     let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
     let active_contexts: ActivePluginContexts = Arc::new(RwLock::new(BTreeMap::new()));
-    if profile.plugins.config.m03_deferred_tools.enable_codemode {
+    if catalog_config.m03_deferred_tools.enable_codemode {
         reg.register_builtin(Arc::new(PolicyGuardedCodeModeTool::new(
             Arc::downgrade(&pm),
             Arc::clone(&shared_reg),
@@ -195,6 +207,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut blackboard_plugin_opt: Option<Arc<StateBlackboardPlugin>> = None;
     let mut deterministic_verifier_opt: Option<Arc<DeterministicVerifierPlugin>> = None;
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
+    let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
     let mut output_compressor_opt: Option<Arc<OutputCompressorPlugin>> = None;
     let rate_limit_tracker = Arc::new(RateLimitTracker::new());
     let effective_untrusted = crate::interactive::mode_switch::is_untrusted_env()
@@ -211,11 +224,21 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         }
         None => SecretRedactor::from_profile(profile, secret_literals.clone()),
     };
-    let runtime_policy = Arc::new(RuntimePolicyPlugin::with_shared_redactor(
+    let policy = RuntimePolicyPlugin::with_shared_redactor(
         profile.clone(),
         active_contexts,
         runtime_redactor.clone(),
-    ));
+    );
+    let runtime_policy = if let Some(hosted) = &hosted {
+        let policy = Arc::new(policy.with_hosted_tools(HostedTools::new(
+            &shared_reg,
+            Arc::clone(&hosted.plan),
+        )));
+        pm.mount(Arc::new(HostedToolGate::new(Arc::clone(&policy))), &mut reg)?;
+        policy
+    } else {
+        Arc::new(policy)
+    };
 
     // In the default `minimal` preset, pre-mount hot-switchable scenario plugins in dormant
     // standby mode so `ToolRegistry` stays frozen across `switch_scenario` (zero KV-cache
@@ -234,12 +257,20 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     } else {
         Vec::new()
     };
-    let mount_plan: Vec<(String, bool)> = enabled_ids
+    let mut mount_plan: Vec<(String, bool)> = enabled_ids
         .iter()
         .cloned()
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
+    if is_hosted {
+        // M13 must see tool output after M10 redacts it, including spill contents.
+        mount_plan = std::iter::once("m13_output_compressor")
+            .chain(crate::policy::telemetry::KNOWN_MODULE_IDS.iter().copied()
+                .filter(|id| *id != "m13_output_compressor"))
+            .map(|id| (id.to_owned(), !enabled_ids.iter().any(|enabled| enabled == id)))
+            .collect();
+    }
 
     let mount_maybe_standby =
         |pm: &PluginManager,
@@ -247,7 +278,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
          plugin: Arc<dyn HarnessPlugin>,
          is_standby: bool|
          -> Result<()> {
-            if is_standby {
+            if is_standby || is_hosted {
                 pm.mount(
                     Arc::new(DynamicEnabledPlugin::new(
                         plugin,
@@ -265,20 +296,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         let is_standby = *is_standby;
         match plugin_id.as_str() {
             "m01_exact_search" => {
-                let m01 = &profile.plugins.config.m01_exact_search;
+                let m01 = &catalog_config.m01_exact_search;
                 let plugin: Arc<dyn HarnessPlugin> = Arc::new(ExactSearchPlugin::new(ExactSearchConfig {
                     rg_binary: PathBuf::from(&m01.rg_binary),
                     ast_grep_binary: m01
                         .enable_ast_grep
                         .then(|| PathBuf::from(&m01.ast_grep_binary)),
                     enable_ast_grep: m01.enable_ast_grep,
-                    enable_surface_seed: is_standby
-                        || profile
-                            .plugins
-                            .config
-                            .m04_state_blackboard
-                            .enable_frontier_matrix
-                        || matches!(profile.scenario.id.as_str(), "cyber" | "code-audit"),
+                    enable_surface_seed: !is_hosted
+                        && (is_standby || profile.plugins.config.m04_state_blackboard.enable_frontier_matrix
+                            || matches!(profile.scenario.id.as_str(), "cyber" | "code-audit")),
                     default_max_results: m01.max_results,
                     timeout_ms: 15_000,
                     allow_outside_workdir: false,
@@ -289,13 +316,21 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let m02 = &profile.plugins.config.m02_progressive_skills;
                 let mut skill_roots: Vec<PathBuf> =
                     m02.skills_dirs.iter().map(PathBuf::from).collect();
-                let builtin_skills = resolve_builtin_skills_dir();
+                let builtin_skills = resolve_builtin_skills_dir().and_then(|root| {
+                    if is_hosted {
+                        let desktop = root.join("qioqio-desktop-ui");
+                        desktop.is_dir().then_some(desktop)
+                    } else {
+                        Some(root)
+                    }
+                });
                 if let Some(ref builtin_dir) = builtin_skills
                     && !skill_roots.contains(builtin_dir)
                 {
                     skill_roots.push(builtin_dir.clone());
                 }
                 let policy_opts = M02PolicyOptions::default()
+                    .with_interactive_terminal_rule(!is_hosted)
                     .with_untrusted_repo(effective_untrusted)
                     .with_force_enable(m02.force_enable.clone())
                     .with_quarantine_workspace_skills(m02.quarantine_workspace_skills);
@@ -313,10 +348,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     plugin.set_builtin_skill_roots(vec![builtin_dir]);
                 }
                 progressive_skills_opt = Some(Arc::clone(&plugin));
-                pm.mount(plugin, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m03_deferred_tools" => {
-                let m03 = &profile.plugins.config.m03_deferred_tools;
+                let m03 = &catalog_config.m03_deferred_tools;
                 let plugin = Arc::new(
                     DeferredToolsPlugin::new(DeferredToolsConfig {
                         enable_codemode: m03.enable_codemode,
@@ -325,7 +360,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .with_tool_registry(Arc::clone(&shared_reg)),
                 );
                 deferred_plugin_opt = Some(Arc::clone(&plugin));
-                pm.mount(plugin, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m04_state_blackboard" => {
                 let m04 = &profile.plugins.config.m04_state_blackboard;
@@ -333,7 +368,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 for raw_layer in &m04.auto_project_layers {
                     auto_project_layers.push(parse_bb_layer(raw_layer)?);
                 }
-                let plugin = Arc::new(StateBlackboardPlugin::new(
+                let mut plugin = StateBlackboardPlugin::new(
                     BlackboardPluginConfig {
                         core_top_k: m04.top_k,
                         working_top_k: m04.top_k,
@@ -348,7 +383,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         isomorphic_damping_threshold: m04.isomorphic_damping_threshold,
                     },
                     Arc::clone(&blackboard),
-                ));
+                );
+                if is_hosted {
+                    plugin = plugin.with_evidence_review_footer();
+                }
+                let plugin = Arc::new(plugin);
                 blackboard_plugin_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
@@ -370,7 +409,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 if !m05.pin_safety_rules {
                     cfg.policy_constraint_patterns.clear();
                 }
-                pm.mount(Arc::new(ContextHygienePlugin::new(cfg)), &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, Arc::new(ContextHygienePlugin::new(cfg)), is_standby)?;
             }
             "m06_sandbox_isolation" => {
                 if let Some(plugin) = sandbox_plugin_override.take() {
@@ -390,22 +429,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             }
             "m07_deterministic_verifier" => {
                 let m07 = &profile.plugins.config.m07_deterministic_verifier;
-                let post_tool_commands = m07
-                    .post_tool_commands
-                    .iter()
-                    .enumerate()
-                    .map(|(i, cmd)| {
-                        let mut vc = VerifierCommand::new(
-                            format!("post_tool_{i}"),
-                            "sh",
-                            vec!["-c".to_owned(), cmd.clone()],
-                        );
-                        vc.env
-                            .insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
-                        vc
-                    })
-                    .collect();
-                let stop_checklist = if is_standby {
+                let post_tool_commands = build_m07_post_checks(m07);
+                let stop_checklist = if is_standby && !is_hosted {
                     Vec::new()
                 } else {
                     build_m07_stop_checklist(m07)
@@ -422,17 +447,23 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let verifier_opts = DeterministicVerifierOptions::default()
                     .with_enforce_frontier_completeness(m07.enforce_frontier_completeness)
                     .with_target_flags(m07.target_flags);
-                let verifier = Arc::new(
-                    DeterministicVerifierPlugin::new(cfg)
-                        .with_options(verifier_opts)
-                        .with_mux_manager(Arc::clone(&mux_manager))
-                        .with_hitl(Arc::clone(&hitl)),
-                );
+                let mut verifier = DeterministicVerifierPlugin::new(cfg)
+                    .with_options(verifier_opts)
+                    .with_mux_manager(Arc::clone(&mux_manager))
+                    .with_hitl(Arc::clone(&hitl));
+                if is_hosted {
+                    verifier = verifier.without_frontier_gate();
+                }
+                let verifier = Arc::new(verifier);
                 deterministic_verifier_opt = Some(Arc::clone(&verifier));
                 mount_maybe_standby(&pm, &mut reg, verifier, is_standby)?;
             }
             "m08_clean_critic" => {
-                let cfg = build_m08_config(profile);
+                let mut cfg = build_m08_config(profile);
+                if is_hosted {
+                    cfg.verify_on_stop = true;
+                    cfg.verify_citations_on_stop = true;
+                }
                 let panel = match &reviewer_llm {
                     Some(provider) => vec![CriticPanelMember {
                         critic_id: "clean-critic-reviewer".to_owned(),
@@ -455,11 +486,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     verify_citations,
                     strict_citations,
                 ));
-                pm.mount(wrapper, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, wrapper, is_standby)?;
             }
             "m09_model_router" => {
                 let cfg = build_m09_config(profile);
-                pm.mount(Arc::new(ModelRouterPlugin::new(cfg)), &mut reg)?;
+                let router = Arc::new(ModelRouterPlugin::new(cfg));
+                model_router_opt = Some(Arc::clone(&router));
+                mount_maybe_standby(&pm, &mut reg, router, is_standby)?;
             }
             "m10_safety_guard" => {
                 let m10 = &profile.plugins.config.m10_safety_guard;
@@ -598,7 +631,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     projection_top_k: 12,
                     default_lease_secs: profile.plugins.config.m04_state_blackboard.default_lease_secs,
                 };
-                let rt_opts = build_m11_runtime_options(
+                let mut rt_opts = build_m11_runtime_options(
                     profile,
                     Arc::clone(&session),
                     sandbox_provider.clone(),
@@ -607,8 +640,21 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     Arc::clone(&shared_reg),
                     mock_script,
                     llm_trace,
-                    is_standby,
+                    is_standby && !is_hosted,
                 );
+                if is_hosted && let Some(runtime) = &mut rt_opts.native_runtime {
+                    runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(Arc::clone(&session))));
+                    if let Some(guard) = &safety_guard_opt {
+                        runtime.base_plugins.push(Arc::clone(guard) as Arc<dyn HarnessPlugin>);
+                    }
+                    if let Some(router) = &model_router_opt {
+                        runtime.route_read_only_to_fast_model = true;
+                        runtime.base_plugins.push(Arc::new(DynamicEnabledPlugin::new(
+                            Arc::clone(router) as Arc<dyn HarnessPlugin>,
+                            Arc::clone(&runtime_policy),
+                        )));
+                    }
+                }
                 let plugin = Arc::new(
                     MultiAgentOrchestratorPlugin::new(
                         cfg,
@@ -633,12 +679,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     TemporaryScaffoldsPlugin::new(cfg),
                     mock_script.is_some(),
                 ));
-                pm.mount(wrapper, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, wrapper, is_standby)?;
             }
             "m13_output_compressor" => {
                 let plugin = build_m13_plugin(profile);
                 output_compressor_opt = Some(Arc::clone(&plugin));
-                pm.mount(plugin, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             _ => {}
         }
@@ -658,11 +704,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     } else {
         reg.register_builtin(Arc::new(AuditedRgBridgeTool::new(profile)))?;
     }
-    if enabled_ids.iter().any(|id| id == "m01_exact_search")
-        && profile.plugins.config.m01_exact_search.enable_ast_grep
+    if (is_hosted || enabled_ids.iter().any(|id| id == "m01_exact_search"))
+        && catalog_config.m01_exact_search.enable_ast_grep
         && !reg.contains("ast_grep_wrapper")
     {
-        reg.register_builtin(Arc::new(AstGrepWrapperTool::new()))?;
+        reg.register_for_plugin("m01_exact_search", Arc::new(AstGrepWrapperTool::new()))?;
     }
     if !reg.contains("tool_search") {
         let mask = Arc::new(DeferredToolMask::new());
@@ -680,8 +726,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
 
     // Mark ast_grep_wrapper as deferred when M03 defer_by_default is enabled
     // (core apply_patch remains non-deferred and directly visible).
-    if enabled_ids.iter().any(|id| id == "m03_deferred_tools")
-        && profile.plugins.config.m03_deferred_tools.defer_by_default
+    if (is_hosted || enabled_ids.iter().any(|id| id == "m03_deferred_tools"))
+        && catalog_config.m03_deferred_tools.defer_by_default
     {
         wrap_tool_deferred(&mut reg, "ast_grep_wrapper")?;
     }
@@ -705,11 +751,15 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         progressive_skills_opt.clone(),
         runtime_policy.active_masks(),
     ));
-    let scenario_switch = Arc::new(ScenarioSwitchController::new(
+    let mut switch = ScenarioSwitchController::new(
         Arc::clone(&runtime_policy),
         Arc::clone(&telemetry),
         Arc::clone(&hitl),
-    ));
+    );
+    if let Some(hosted) = hosted {
+        switch = switch.with_hosted_state(hosted.state);
+    }
+    let scenario_switch = Arc::new(switch);
     scenario_switch.bind_live_plugins(
         progressive_skills_opt.clone(),
         output_compressor_opt.clone(),

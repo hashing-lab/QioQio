@@ -9,6 +9,7 @@ pub mod error;
 pub mod framing;
 pub mod ipc;
 pub mod llm_tunnel;
+pub mod local_session;
 pub mod multi_session;
 pub mod mux;
 pub mod protocol;

@@ -1,0 +1,208 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use qioqio_core::SessionId;
+use qioqio_daemon::local_session::LocalWorkMode;
+use qioqio_profiles::{NetworkPolicy, ProfileConfig, TopologyKind};
+use serde::{Deserialize, Serialize};
+
+use super::mode_switch::{
+    InteractionMode, apply_scenario_profile_preserving_prefix, is_untrusted_profile,
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct HostedSessionOptions {
+    pub work_mode: LocalWorkMode,
+    pub previous_scenario: Option<String>,
+    pub profiles: BTreeMap<String, ProfileConfig>,
+}
+
+/// Written by the current events.jsonl owner. Frontends cannot apply a scenario by changing
+/// a badge or launching a new process with a different startup profile.
+pub(crate) struct HostedSessionState {
+    path: PathBuf,
+    settings: Mutex<SessionSettings>,
+    profiles: BTreeMap<String, ProfileConfig>,
+    untrusted: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SessionSettings {
+    pub scenario: String,
+    pub locked: bool,
+    #[serde(default)]
+    pub read_grants: BTreeSet<PathBuf>,
+}
+
+impl HostedSessionState {
+    pub fn open(
+        session_dir: &Path,
+        fallback_scenario: &str,
+        locked: bool,
+        profiles: BTreeMap<String, ProfileConfig>,
+        untrusted: bool,
+    ) -> Result<Self> {
+        let path = session_dir.join("desktop-session.json");
+        let settings = match fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw).context("read Desktop session state")?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => SessionSettings {
+                scenario: fallback_scenario.to_owned(),
+                locked,
+                read_grants: BTreeSet::new(),
+            },
+            Err(err) => return Err(err).context("open Desktop session state"),
+        };
+        Ok(Self {
+            path,
+            settings: Mutex::new(settings),
+            profiles,
+            untrusted,
+        })
+    }
+
+    pub fn explicit_untrusted(&self) -> bool {
+        self.untrusted
+    }
+
+    pub fn apply_scenario(&self, profile: &mut ProfileConfig, target: &str) -> Result<()> {
+        let mut preset = self
+            .profiles
+            .get(target)
+            .cloned()
+            .with_context(|| format!("unknown Desktop scenario '{target}'"))?;
+        let backend = profile.plugins.config.m04_state_blackboard.backend;
+        self.constrain_profile(&mut preset)?;
+        // The five-layer preset includes user role instructions. Drop the previous scenario's
+        // instructions before applying the new policy so its dynamic message stays current.
+        for binding in profile.roles.values_mut() {
+            binding.role_prompt = None;
+        }
+        apply_scenario_profile_preserving_prefix(profile, preset);
+        profile.plugins.config.m04_state_blackboard.backend = backend;
+        Ok(())
+    }
+
+    pub fn constrain_profile(&self, profile: &mut ProfileConfig) -> Result<()> {
+        constrain_hosted_profile(profile, self.untrusted);
+        let spill_dir = self.path.with_file_name(".spills");
+        fs::create_dir_all(&spill_dir).context("initialize Desktop spill directory")?;
+        let spill_dir = spill_dir.to_string_lossy().into_owned();
+        profile.plugins.config.m05_context_hygiene.spill_dir = spill_dir.clone();
+        profile.plugins.config.m13_output_compressor.spill_dir = spill_dir;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Result<SessionSettings> {
+        self.settings
+            .lock()
+            .map(|state| state.clone())
+            .map_err(|_| anyhow::anyhow!("Desktop session state lock poisoned"))
+    }
+
+    pub fn save_scenario(&self, scenario: &str, locked: bool) -> Result<()> {
+        self.update(|settings| {
+            settings.scenario = scenario.to_owned();
+            settings.locked = locked;
+        })
+    }
+
+    pub fn save_read_grants(&self, paths: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+        self.update(|settings| settings.read_grants.extend(paths))
+    }
+
+    fn update(&self, update: impl FnOnce(&mut SessionSettings)) -> Result<()> {
+        let mut guard = self
+            .settings
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Desktop session state lock poisoned"))?;
+        let mut next = guard.clone();
+        update(&mut next);
+        let contents = serde_json::to_vec(&next)?;
+        let temporary = self
+            .path
+            .with_extension(format!("tmp-{}", SessionId::new()));
+        let result = (|| -> Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&temporary)?;
+            file.write_all(&contents)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &self.path).context("replace Desktop session state")
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result?;
+        *guard = next;
+        Ok(())
+    }
+}
+
+pub(crate) fn hosted_interaction_mode(
+    mode: LocalWorkMode,
+    profile: &ProfileConfig,
+) -> InteractionMode {
+    if profile.scenario.id == "general-collab-proposal" {
+        return InteractionMode::PlanMode;
+    }
+    match mode {
+        LocalWorkMode::Act => InteractionMode::Normal,
+        LocalWorkMode::Plan => InteractionMode::PlanMode,
+        LocalWorkMode::Auto => InteractionMode::Auto,
+    }
+}
+
+pub(crate) fn constrain_hosted_profile(profile: &mut ProfileConfig, untrusted: bool) {
+    let cyber = profile.scenario.id == "cyber";
+    let isolated = untrusted || is_untrusted_profile(profile);
+    for required in ["m06_sandbox_isolation", "m10_safety_guard"] {
+        if !profile.plugins.enabled.iter().any(|id| id == required) {
+            profile.plugins.enabled.push(required.to_owned());
+        }
+    }
+    let config = &mut profile.plugins.config;
+    config.m10_safety_guard.enable_ask_user = true;
+    config.m10_safety_guard.require_hitl_for_high_risk = true;
+    config.m10_safety_guard.redact_secrets_in_output = true;
+    config.m02_progressive_skills.quarantine_workspace_skills |= isolated;
+    config.m11_multi_agent_orchestrator.enable_frontier_pump = false;
+    config
+        .m07_deterministic_verifier
+        .enforce_frontier_completeness = false;
+    config.m07_deterministic_verifier.poc_replay_command = None;
+    config.m13_output_compressor.enable_http_dom_strip = false;
+    if isolated {
+        config.m07_deterministic_verifier.post_tool_commands.clear();
+        config
+            .m07_deterministic_verifier
+            .stop_verify_commands
+            .clear();
+    }
+    if cyber {
+        profile.scenario.topology = TopologyKind::Single;
+        profile.scenario.default_role = "worker".to_owned();
+        profile.sandbox.network_allowed = false;
+        profile.sandbox.read_only_rootfs = true;
+        profile.sandbox.writable_paths.clear();
+        profile.safety.network_mode = NetworkPolicy::Offline;
+        profile.safety.allowed_cidrs.clear();
+        profile.safety.allowed_domains.clear();
+        profile.safety.pinned_constraints = vec![
+            "Review local source and document evidence and remediation. Keep workspace files read-only.".to_owned(),
+        ];
+        config.m02_progressive_skills.force_enable.clear();
+        for binding in profile.roles.values_mut() {
+            binding.role_prompt = None;
+        }
+    }
+}

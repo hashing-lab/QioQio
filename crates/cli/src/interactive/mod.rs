@@ -21,6 +21,8 @@ pub mod file_picker;
 pub mod git_diff;
 pub mod history;
 pub mod hitl;
+mod hosted_session;
+pub(crate) mod hosted_state;
 pub mod hud;
 pub mod inspect_catalog;
 pub mod interception;
@@ -137,7 +139,7 @@ pub fn resolve_ui_mode_with(
 ) -> ResolvedUiMode {
     match mode {
         ChatUiMode::Tui => ResolvedUiMode::Tui,
-        ChatUiMode::Plain => ResolvedUiMode::Plain,
+        ChatUiMode::Plain | ChatUiMode::DesktopStdio => ResolvedUiMode::Plain,
         ChatUiMode::Auto => {
             if stdin_is_tty && stdout_is_tty {
                 ResolvedUiMode::Tui
@@ -228,22 +230,22 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     };
     let explicit_profile = has_explicit_cli_profile_arg()
         || args.profile != "minimal"
-        || !args.profile_overlays.is_empty();
+        || (args.ui != ChatUiMode::DesktopStdio && !args.profile_overlays.is_empty());
     let preferred_scenario = if !explicit_profile {
         mode_switch::read_project_default_scenario(&args.workdir)
     } else {
         None
     };
     let effective_scenario = preferred_scenario.as_deref().unwrap_or(&args.profile);
-    let (loaded_profile, user_aux, has_overlays) = match crate::wiring::load_effective_profile_5layer(
+    let load_scenario = |scenario: &str| match crate::wiring::load_effective_profile_5layer(
         &profiles_dir,
         &args.workdir,
         args.model_profile.as_deref(),
-        Some(effective_scenario),
+        Some(scenario),
         &args.profile_overlays,
         Some(&overrides),
     ) {
-        Ok((loaded, has_ov)) => (loaded.profile, loaded.user_aux, has_ov),
+        Ok((loaded, has_ov)) => Ok((loaded.profile, loaded.user_aux, has_ov)),
         Err(err) if mode_switch::is_project_profile_corrupt(&args.workdir) => {
             tracing::warn!(
                 error = %err,
@@ -252,14 +254,15 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
             let p = crate::wiring::load_effective_profile(
                 &profiles_dir,
                 args.model_profile.as_deref(),
-                Some(effective_scenario),
+                Some(scenario),
                 &args.profile_overlays,
                 Some(&overrides),
             )?;
-            (p, qioqio_profiles::UserAuxConfig::default(), !args.profile_overlays.is_empty())
+            Ok((p, qioqio_profiles::UserAuxConfig::default(), !args.profile_overlays.is_empty()))
         }
-        Err(err) => return Err(err),
+        Err(err) => Err(err),
     };
+    let (loaded_profile, user_aux, has_overlays) = load_scenario(effective_scenario)?;
     let mut profile = loaded_profile;
     if let Some(raw_effort) = args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let norm = match raw_effort.to_ascii_lowercase().as_str() {
@@ -379,6 +382,15 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         add_dirs: args.add_dirs.clone(),
         ..controller::ControllerSpawnOptions::default()
     };
+    if args.ui == ChatUiMode::DesktopStdio {
+        let mut profiles = std::collections::BTreeMap::new();
+        for &scenario in qioqio_profiles::CANONICAL_SCENARIOS {
+            let (mut scenario_profile, _, _) = load_scenario(scenario)?;
+            scenario_profile.scenario.id = scenario.to_owned();
+            profiles.insert(scenario.to_owned(), scenario_profile);
+        }
+        return hosted_session::serve(cfg, spawn_opts, profiles).await;
+    }
     let (controller, event_rx, hitl_rx) =
         InteractiveSessionController::spawn_with_options(cfg, spawn_opts).await?;
     if let Some(title) = args.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

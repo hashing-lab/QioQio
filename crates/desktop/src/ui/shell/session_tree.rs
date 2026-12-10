@@ -10,6 +10,9 @@ pub(super) fn render_session_tree_panel(
     let locale = store.active_locale();
     let events = store.active_thread_session_events();
     let bb_entries = store.active_blackboard_entries();
+    let frontier = store.active_local_session_status().and_then(|status| {
+        (status.frontier_total > 0).then(|| format!("{}/{}", status.frontier_covered, status.frontier_total))
+    });
     let is_worktree = store
         .active_thread()
         .is_some_and(|t| t.workspace_strategy.is_worktree());
@@ -72,11 +75,12 @@ pub(super) fn render_session_tree_panel(
                             )
                             .tooltip(tr(
                                 locale,
-                                "Reload events.jsonl and blackboard.jsonl",
-                                "重新加载 events.jsonl 和 blackboard.jsonl",
+                                "Refresh session events and blackboard",
+                                "刷新会话事件与黑板",
                             ))
                             .on_click(move |_, _, cx| {
-                                st_refresh.update(cx, |_, cx| {
+                                st_refresh.update(cx, |s, cx| {
+                                    s.refresh_local_blackboard(cx);
                                     cx.notify();
                                 });
                             }),
@@ -267,7 +271,7 @@ pub(super) fn render_session_tree_panel(
                         )
                 })),
         )
-        // Shared BlackboardStore entries (blackboard.jsonl)
+        // Shared BlackboardStore entries
         .child(
             v_flex()
                 .gap_1p5()
@@ -285,12 +289,12 @@ pub(super) fn render_session_tree_panel(
                                     Locale::ZhCn => format!("共享黑板 ({})", bb_entries.len()),
                                 }),
                         )
-                        .child(
+                        .when_some(frontier, |row, progress| row.child(
                             div()
-                                .text_size(palette.fs(10.5))
+                                .text_size(palette.fonts.micro)
                                 .text_color(palette.text_muted)
-                                .child("blackboard.jsonl"),
-                        ),
+                                .child(format!("{} {progress}", tr(locale, "Frontier", "覆盖进度"))),
+                        )),
                 )
                 .child(
                     h_flex()
@@ -316,11 +320,9 @@ pub(super) fn render_session_tree_panel(
                                 if raw.trim().is_empty() {
                                     return;
                                 }
-                                bb_in_submit.update(cx, |i, cx| i.set_value("", window, cx));
-                                st_bb_add.update(cx, |s, cx| {
-                                    s.store.add_blackboard_note(&raw);
-                                    cx.notify();
-                                });
+                                if st_bb_add.update(cx, |s, cx| s.add_local_blackboard_note(&raw, cx)) {
+                                    bb_in_submit.update(cx, |i, cx| i.set_value("", window, cx));
+                                }
                             }),
                         ),
                 )
@@ -332,12 +334,22 @@ pub(super) fn render_session_tree_panel(
                             .text_color(palette.text_muted)
                             .child(tr(
                                 locale,
-                                "No Blackboard entries found in session or .qioqio/blackboard.jsonl.",
-                                "当前会话或 .qioqio/blackboard.jsonl 中暂无黑板记录。",
+                                "The session blackboard is empty.",
+                                "当前会话黑板暂无记录。",
                             )),
                     )
                 })
                 .children(bb_entries.into_iter().take(24).map(|entry| {
+                    let state = match entry.kind {
+                        Some(qioqio_core::BlackboardEntryKind::Fact) => tr(locale, "Fact", "事实"),
+                        Some(qioqio_core::BlackboardEntryKind::Finding) => tr(locale, "Finding", "发现"),
+                        _ => "",
+                    };
+                    let metadata = if state.is_empty() {
+                        format!("{} · {}", entry.owner, entry.status)
+                    } else {
+                        format!("{state} · {} · {}", entry.owner, entry.status)
+                    };
                     v_flex()
                         .py_1p5()
                         .px_2()
@@ -364,7 +376,7 @@ pub(super) fn render_session_tree_panel(
                                         .flex_shrink_0()
                                         .text_size(palette.fs(10.0))
                                         .text_color(palette.text_muted)
-                                        .child(format!("{} · {}", entry.owner, entry.status)),
+                                        .child(metadata),
                                 ),
                         )
                         .when(!entry.preview.is_empty(), |card| {

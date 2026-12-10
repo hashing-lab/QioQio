@@ -1,0 +1,496 @@
+//! The Desktop stdio adapter for the same interactive runtime used by CLI chat.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead as _, Read as _};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+use qioqio_core::{
+    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardOp, BlackboardQuery,
+    EventEnvelope, EventPayload, ExecutorKind, ExecutorKindTag, SessionId,
+};
+use qioqio_daemon::local_session::{
+    LocalApproval, LocalBlackboardEntry, LocalSessionAction, LocalSessionInput, LocalSessionOutput,
+    LocalSessionStart, LocalSessionStatus, LocalWorkMode,
+};
+use qioqio_plugins::m04_state_blackboard::is_entry_stale;
+use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::policy::{ScenarioSwitchController, SecretRedactor};
+use crate::ui_core::{ApprovalTier, classify_approval_tier};
+use crate::wiring::stream_json::{write_line, write_model_update, write_persisted_event};
+
+use super::controller::{
+    ActorMessage, ControllerConfig, ControllerEvent, ControllerSpawnOptions,
+    InteractiveSessionController,
+};
+use super::controller_spawn::spawn_hosted_controller;
+use super::file_picker::extract_and_expand_at_references;
+use super::hitl::HitlUiRequest;
+use super::hosted_state::HostedSessionOptions;
+
+pub(super) async fn serve(
+    mut config: ControllerConfig,
+    options: ControllerSpawnOptions,
+    profiles: BTreeMap<String, qioqio_profiles::ProfileConfig>,
+) -> Result<()> {
+    let mut input = read_stdio();
+    let start: LocalSessionStart = next_message(&mut input)
+        .await?
+        .context("Desktop session start frame missing")?;
+    let Some(session_dir) = &config.session_dir else {
+        bail!("Desktop sessions require --session-dir");
+    };
+    if config.resume.is_none() && session_dir.join("events.jsonl").is_file() {
+        config.resume = Some(session_dir.join("events.jsonl"));
+    }
+    config.initial_prompt = None;
+    let hosted = HostedSessionOptions {
+        work_mode: start.work_mode,
+        previous_scenario: start.previous_scenario,
+        profiles,
+    };
+    let (controller, events, hitl) = spawn_hosted_controller(config, options, hosted).await?;
+    let switch = controller
+        .hosted_scenario_switch
+        .clone()
+        .context("Desktop scenario controller missing")?;
+    let redactor = controller.secret_redactor();
+    let mut host = LocalHost {
+        controller,
+        switch,
+        redactor,
+        events,
+        hitl,
+        input,
+    };
+    let result = host.run(start.action).await;
+    // Closing approval replies before shutdown also releases callers suspended in M06.
+    host.hitl.close();
+    while host.hitl.try_recv().is_ok() {}
+    host.controller.shutdown().await?;
+    qioqio_tools::explicit_read_grants::clear_session_read_grants(host.controller.session_id());
+    result?;
+    write_line(&LocalSessionOutput::LocalDone)
+}
+
+struct LocalHost {
+    controller: InteractiveSessionController,
+    switch: Arc<ScenarioSwitchController>,
+    redactor: SecretRedactor,
+    events: mpsc::UnboundedReceiver<ControllerEvent>,
+    hitl: mpsc::Receiver<HitlUiRequest>,
+    input: mpsc::Receiver<Result<String>>,
+}
+
+impl LocalHost {
+    async fn run(&mut self, action: LocalSessionAction) -> Result<()> {
+        self.write_status().await?;
+        match action {
+            LocalSessionAction::Turn { prompt } => self.run_turn(prompt).await,
+            LocalSessionAction::SwitchScenario { scenario } => self.select_scenario(scenario).await,
+            LocalSessionAction::ReadBlackboard => self.write_blackboard().await,
+            LocalSessionAction::WriteBlackboard { key, value } => {
+                self.save_user_note(key, value).await?;
+                self.write_blackboard().await?;
+                self.write_status().await
+            }
+        }
+    }
+
+    async fn select_scenario(&mut self, scenario: String) -> Result<()> {
+        let switch = Arc::clone(&self.switch);
+        let session_id = self.controller.session_id().clone();
+        let change = switch.switch_by_user(&scenario, &session_id);
+        tokio::pin!(change);
+        let mut approvals = HashMap::new();
+        loop {
+            tokio::select! {
+                result = &mut change => {
+                    if let Err(message) = result {
+                        write_line(&LocalSessionOutput::LocalNotice {
+                            message: self.redactor.redact_str(&message),
+                        })?;
+                    }
+                    return self.write_status().await;
+                }
+                Some(req) = self.hitl.recv() => self.show_approval(req, &mut approvals)?,
+                control = next_message(&mut self.input) => {
+                    if resolve_control(control?, &mut approvals) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_turn(&mut self, prompt: String) -> Result<()> {
+        if prompt.trim().is_empty() {
+            bail!("Desktop turn prompt is empty");
+        }
+        self.switch.route_hosted_plugins(&prompt);
+        self.write_status().await?;
+        let profile = self.switch.current_profile();
+        if (self.controller.is_plan_mode() || profile.sandbox.read_only_rootfs)
+            && profile
+                .roles
+                .values()
+                .any(|role| role.executor != ExecutorKindTag::Native)
+        {
+            bail!("Select the native backend to run a read-only Desktop session");
+        }
+        let session_id = self.controller.session_id();
+        let expanded = extract_and_expand_at_references(self.controller.workdir(), &prompt);
+        if !expanded.references.is_empty() {
+            let paths: Vec<_> = expanded
+                .references
+                .iter()
+                .map(|r| r.canonical_path.clone())
+                .collect();
+            self.switch
+                .hosted_state()
+                .context("Desktop session state missing")?
+                .save_read_grants(paths.iter().cloned())?;
+            qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, paths);
+        }
+        self.write_blackboard().await?;
+        self.controller
+            .actor_tx
+            .send(ActorMessage::HostedPrompt(
+                self.redactor.redact_str(&expanded.expanded_prompt),
+            ))
+            .map_err(|_| anyhow!("Desktop session controller stopped"))?;
+
+        let mut approvals = HashMap::new();
+        let mut attempts = HashMap::new();
+        loop {
+            tokio::select! {
+                event = self.events.recv() => match event.context("Desktop session controller stopped")? {
+                    ControllerEvent::ModelStream { request_id, update } => {
+                        write_model_update(&mut attempts, request_id, update)?;
+                    }
+                    ControllerEvent::EventObserved(event) => {
+                        if let EventPayload::BlackboardMutation { key, op, .. } = &event.payload {
+                            let kind = self.controller.blackboard().read(key).await?.map(|entry| entry.kind);
+                            write_line(&LocalSessionOutput::LocalBlackboardMutation {
+                                key: self.redactor.redact_str(key),
+                                kind,
+                                op: *op,
+                            })?;
+                            self.write_blackboard().await?;
+                            self.write_status().await?;
+                        }
+                        write_persisted_event(event.payload, &self.redactor, false)?;
+                    }
+                    ControllerEvent::ScenarioSwitched { .. } => self.write_status().await?,
+                    ControllerEvent::HostedTurnFinished(result) => {
+                        self.write_blackboard().await?;
+                        self.write_status().await?;
+                        let outcome = result.map_err(|message| anyhow!("{}", self.redactor.redact_str(&message)))?;
+                        let redacted = self.redactor.redact_value(serde_json::to_value(outcome)?);
+                        return write_line(&json!({ "type": "final_result", "result": redacted }));
+                    }
+                    ControllerEvent::SystemNotice(message) | ControllerEvent::ErrorNotice(message) => {
+                        write_line(&LocalSessionOutput::LocalNotice {
+                            message: self.redactor.redact_str(&message),
+                        })?;
+                    }
+                    _ => (),
+                },
+                request = self.hitl.recv() => {
+                    self.show_approval(request.context("Desktop approval channel closed")?, &mut approvals)?;
+                }
+                control = next_message(&mut self.input) => {
+                    if resolve_control(control?, &mut approvals) {
+                        self.controller.cancel_turn().await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn write_status(&self) -> Result<()> {
+        let snapshot = self.controller.collect_telemetry().await;
+        let progress = snapshot.modules.frontier_progress;
+        let facts_count = self
+            .controller
+            .blackboard()
+            .list(BlackboardQuery {
+                kind: Some(BlackboardEntryKind::Fact),
+                top_k: 256,
+                ..Default::default()
+            })
+            .await?
+            .len();
+        write_line(&LocalSessionOutput::LocalStatus {
+            status: LocalSessionStatus {
+                scenario: snapshot.modules.scenario,
+                scenario_locked_by_user: self.switch.is_user_locked(),
+                work_mode: self.work_mode(),
+                enabled_modules: snapshot.modules.enabled,
+                context_used_tokens: snapshot.context.used_tokens,
+                context_window_tokens: snapshot.context.window_tokens,
+                prefix_guard_epochs: snapshot.context.prefix_guard_epochs,
+                frontier_covered: progress.as_ref().map_or(0, |p| p.covered),
+                frontier_total: progress.map_or(0, |p| p.total),
+                facts_count,
+                findings_count: snapshot.modules.blackboard_findings_count,
+            },
+        })
+    }
+
+    fn work_mode(&self) -> LocalWorkMode {
+        if self.controller.is_plan_mode() {
+            return LocalWorkMode::Plan;
+        }
+        match self.controller.interaction_mode() {
+            super::mode_switch::InteractionMode::Auto => LocalWorkMode::Auto,
+            _ => LocalWorkMode::Act,
+        }
+    }
+
+    async fn write_blackboard(&self) -> Result<()> {
+        let entries = self
+            .controller
+            .blackboard()
+            .list(BlackboardQuery {
+                top_k: 64,
+                ..Default::default()
+            })
+            .await?;
+        let entries = entries
+            .into_iter()
+            .map(|entry| {
+                let stale = is_entry_stale(&entry);
+                let preview = entry
+                    .value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| entry.value.to_string());
+                LocalBlackboardEntry {
+                    key: self.redactor.redact_str(&entry.key),
+                    owner: self.redactor.redact_str(entry.author.as_str()),
+                    status: if stale {
+                        "stale".to_owned()
+                    } else {
+                        match entry.layer {
+                            BlackboardLayer::Core => "core",
+                            BlackboardLayer::Working => "working",
+                            BlackboardLayer::Archive => "archive",
+                        }
+                        .to_owned()
+                    },
+                    kind: entry.kind,
+                    preview: self
+                        .redactor
+                        .redact_str(&preview)
+                        .chars()
+                        .take(160)
+                        .collect(),
+                }
+            })
+            .collect();
+        write_line(&LocalSessionOutput::LocalBlackboard { entries })
+    }
+
+    async fn save_user_note(&self, key: String, value: String) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() || key.len() > 256 {
+            bail!("Blackboard key must contain between 1 and 256 bytes");
+        }
+        let layer = BlackboardLayer::Working;
+        let kind = BlackboardEntryKind::Hint;
+        let author = AgentId::from_string("user");
+        self.controller
+            .blackboard()
+            .write(BlackboardEntry::new(
+                key,
+                layer,
+                kind,
+                Value::String(self.redactor.redact_str(value.trim())),
+                author.clone(),
+            ))
+            .await?;
+        self.controller
+            .session()
+            .append_event(EventEnvelope::new(
+                None,
+                author.clone(),
+                ExecutorKind::Native,
+                EventPayload::BlackboardMutation {
+                    op: BlackboardOp::Write,
+                    key: key.to_owned(),
+                    layer,
+                    author,
+                },
+            ))
+            .await?;
+        write_line(&LocalSessionOutput::LocalBlackboardMutation {
+            key: self.redactor.redact_str(key),
+            kind: Some(kind),
+            op: BlackboardOp::Write,
+        })
+    }
+
+    fn show_approval(
+        &self,
+        request: HitlUiRequest,
+        pending: &mut HashMap<String, PendingReply>,
+    ) -> Result<()> {
+        let auto = self.work_mode() == LocalWorkMode::Auto;
+        let id = format!("local-hitl-{}", SessionId::new());
+        let (approval, reply) = match request {
+            HitlUiRequest::Approve { request, reply } => {
+                let high_risk = classify_approval_tier(&request.tool_name, &request.arguments)
+                    == ApprovalTier::HighRisk
+                    || request.arguments.get("downgrade").and_then(Value::as_bool) == Some(true)
+                    || request.reason.starts_with("High-risk action")
+                    || request.reason.starts_with("protect_existing_tests:")
+                    || request.tool_name == "sandbox_bypass";
+                if auto && !high_risk && request.tool_name != "switch_scenario" {
+                    let _ = reply.send(ApprovalResponse {
+                        approved: true,
+                        note: Some("auto-mode-standard".to_owned()),
+                    });
+                    return Ok(());
+                }
+                let target = crate::ui_core::semantic_blocks::summarize_tool_target(
+                    &request.tool_name,
+                    &request.arguments,
+                );
+                (
+                    LocalApproval {
+                        id,
+                        high_risk,
+                        tool: Some(request.tool_name),
+                        question: self.redactor.redact_str(&request.reason),
+                        target: Some(self.redactor.redact_str(&target)),
+                        options: vec!["Allow once".to_owned(), "Deny".to_owned()],
+                        default_choice: Some(1),
+                        allow_once_choice: Some(0),
+                    },
+                    PendingReply::Approval(reply),
+                )
+            }
+            HitlUiRequest::AskUser { request, reply } => {
+                let sandbox = request.question.starts_with("Sandbox ")
+                    && request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "1) Allow once");
+                let high_risk_confirmation = request.high_risk
+                    && request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "y) Confirm Allow");
+                if auto && sandbox && !request.high_risk {
+                    let _ = reply.send(AskUserResponse {
+                        answered: true,
+                        answer: request.options[0].clone(),
+                    });
+                    return Ok(());
+                }
+                let default_choice = request.default_option.as_ref().and_then(|default| {
+                    request.options.iter().position(|option| option == default)
+                });
+                (
+                    LocalApproval {
+                        id,
+                        high_risk: request.high_risk,
+                        tool: (sandbox || high_risk_confirmation).then(|| "sandbox".to_owned()),
+                        question: self.redactor.redact_str(&request.question),
+                        target: None,
+                        options: request
+                            .options
+                            .iter()
+                            .map(|s| self.redactor.redact_str(s))
+                            .collect(),
+                        default_choice,
+                        allow_once_choice: (sandbox || high_risk_confirmation).then_some(0),
+                    },
+                    PendingReply::Question {
+                        reply,
+                        options: request.options,
+                    },
+                )
+            }
+        };
+        pending.insert(approval.id.clone(), reply);
+        write_line(&LocalSessionOutput::LocalApproval { approval })
+    }
+}
+
+enum PendingReply {
+    Approval(oneshot::Sender<ApprovalResponse>),
+    Question {
+        reply: oneshot::Sender<AskUserResponse>,
+        options: Vec<String>,
+    },
+}
+
+fn resolve_control(
+    input: Option<LocalSessionInput>,
+    pending: &mut HashMap<String, PendingReply>,
+) -> bool {
+    match input {
+        Some(LocalSessionInput::Resolve { request_id, choice }) => {
+            if let Some(reply) = pending.remove(&request_id) {
+                match reply {
+                    PendingReply::Approval(reply) => {
+                        let _ = reply.send(ApprovalResponse {
+                            approved: choice == Some(0),
+                            note: None,
+                        });
+                    }
+                    PendingReply::Question { reply, options } => {
+                        let answer = choice.and_then(|idx| options.get(idx)).cloned();
+                        let _ = reply.send(AskUserResponse {
+                            answered: answer.is_some(),
+                            answer: answer.unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+            false
+        }
+        Some(LocalSessionInput::Cancel) | None => {
+            pending.clear();
+            true
+        }
+    }
+}
+
+fn read_stdio() -> mpsc::Receiver<Result<String>> {
+    let (tx, rx) = mpsc::channel(4);
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            let max = qioqio_daemon::MAX_FRAME_BYTES;
+            let mut line = String::new();
+            let frame = match stdin.by_ref().take((max + 1) as u64).read_line(&mut line) {
+                Ok(0) => break,
+                Ok(bytes) if bytes <= max => Ok(line),
+                Ok(_) => Err(anyhow!("Desktop stdin frame is too large")),
+                Err(err) => Err(err.into()),
+            };
+            let stop = frame.is_err();
+            if tx.blocking_send(frame).is_err() || stop {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+async fn next_message<T: serde::de::DeserializeOwned>(
+    input: &mut mpsc::Receiver<Result<String>>,
+) -> Result<Option<T>> {
+    input
+        .recv()
+        .await
+        .map(|frame| serde_json::from_str(&frame?).context("invalid Desktop stdin frame"))
+        .transpose()
+}

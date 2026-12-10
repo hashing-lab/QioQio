@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use crate::interactive::mode_switch::{
     apply_scenario_overlay_preserving_prefix, is_untrusted_profile,
 };
+use crate::interactive::hosted_state::HostedSessionState;
 use crate::interactive::plan_lease::PlanModePlugin;
 
 use super::runtime_policy::RuntimePolicyPlugin;
@@ -63,7 +64,7 @@ pub struct ScenarioSwitchOutcome {
 pub fn scenario_restriction_rank(scenario: &str) -> u8 {
     match normalize_scenario_name(scenario).as_str() {
         "minimal" => 0,
-        "software-dev" | "general-collab-proposal" => 1,
+        "software-dev" | "general-collab-proposal" | "infinity" => 1,
         "code-audit" => 2,
         "cyber" => 3,
         _ => 1,
@@ -78,6 +79,7 @@ pub fn scenario_short_badge(scenario: &str) -> Option<&'static str> {
         "code-audit" => Some("[audit]"),
         "cyber" => Some("[cyber]"),
         "general-collab-proposal" => Some("[collab]"),
+        "infinity" => Some("[∞]"),
         _ => None,
     }
 }
@@ -101,6 +103,7 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
         "general-collab-proposal" => {
             "Collaborative proposal & architecture design mode active (Plan read-only mode linked, multi-round critique enabled): explore distinct alternatives, surface concrete trade-offs, preserve minority dissent, and synthesize an actionable proposal."
         }
+        "infinity" => "All software-development and design modules are available.",
         _ => "Scenario active.",
     }
 }
@@ -124,6 +127,7 @@ pub struct ScenarioSwitchController {
     user_locked: AtomicBool,
     plan_auto_enabled_by_collab: AtomicBool,
     event_tx: RwLock<Option<mpsc::UnboundedSender<ScenarioSwitchEvent>>>,
+    hosted: Option<Arc<HostedSessionState>>,
 }
 
 impl ScenarioSwitchController {
@@ -141,7 +145,28 @@ impl ScenarioSwitchController {
             user_locked: AtomicBool::new(false),
             plan_auto_enabled_by_collab: AtomicBool::new(false),
             event_tx: RwLock::new(None),
+            hosted: None,
         }
+    }
+
+    pub(crate) fn with_hosted_state(mut self, state: Arc<HostedSessionState>) -> Self {
+        self.hosted = Some(state);
+        self
+    }
+
+    pub(crate) fn hosted_state(&self) -> Option<&HostedSessionState> {
+        self.hosted.as_deref()
+    }
+
+    pub(crate) fn guidelines(&self, target: &str) -> &'static str {
+        if self.hosted.is_some() {
+            return match target {
+                "minimal" => "Answer everyday questions concisely. Switch scenarios for software development, code review, or design.",
+                "cyber" | "code-audit" => "Review local code and configuration. Record evidence, risks, and remediations using read-only workspace tools.",
+                _ => scenario_guidelines(target),
+            };
+        }
+        scenario_guidelines(target)
     }
 
     pub fn bind_live_plugins(
@@ -170,7 +195,7 @@ impl ScenarioSwitchController {
             m02.sync_scenario_policy(
                 cfg.force_enable.clone(),
                 cfg.quarantine_workspace_skills,
-                is_untrusted_profile(profile),
+                is_untrusted_profile(profile) || self.hosted_state().is_some_and(HostedSessionState::explicit_untrusted),
             );
         }
         if let Some(m13) = &g.output_compressor {
@@ -188,6 +213,13 @@ impl ScenarioSwitchController {
         if let Some(m07) = &g.deterministic_verifier {
             let cfg = &profile.plugins.config.m07_deterministic_verifier;
             m07.sync_frontier_options(cfg.enforce_frontier_completeness, cfg.target_flags);
+            if self.hosted.is_some() {
+                m07.sync_commands(
+                    crate::wiring::plugin_configs::build_m07_stop_checklist(cfg),
+                    crate::wiring::plugin_configs::build_m07_post_checks(cfg),
+                    cfg.fail_on_missing_verifier,
+                );
+            }
         }
     }
 
@@ -219,6 +251,24 @@ impl ScenarioSwitchController {
         self.runtime_policy.profile_snapshot()
     }
 
+    fn scenario_visible_tools(&self, profile: &ProfileConfig) -> Option<Vec<String>> {
+        if let Some(tools) = self.runtime_policy.hosted_tools() {
+            return Some(tools.scenario_mask(profile));
+        }
+        profile.roles.get(&profile.scenario.default_role).and_then(|role| role.visible_tools.clone())
+    }
+
+    pub(crate) fn route_hosted_plugins(&self, prompt: &str) {
+        let mut profile = self.current_profile();
+        let adaptive_env = std::env::var("QIOQIO_ADAPTIVE_PLUGINS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+        if profile.plugins.adaptive_routing || adaptive_env {
+            profile.plugins.enabled = qioqio_profiles::plan_adaptive_plugins(prompt, &profile.plugins).active_plugins;
+            self.runtime_policy.sync_profile(profile.clone());
+            self.telemetry.sync_profile(profile);
+        }
+    }
+
     /// Hot-switches the active scenario in-place without mutating `static_system_prefix`
     /// or `ToolRegistry` membership/order.
     pub fn apply_hot_switch(
@@ -238,6 +288,17 @@ impl ScenarioSwitchController {
 
         let mut profile = self.runtime_policy.profile_snapshot();
         let from = profile.scenario.id.clone();
+        if from != target {
+            if let Some(hosted) = self.hosted_state() {
+                hosted.apply_scenario(&mut profile, target).map_err(|err| err.to_string())?;
+            } else {
+                apply_scenario_overlay_preserving_prefix(&mut profile, target);
+            }
+        }
+        if let Some(hosted) = self.hosted_state() {
+            hosted.save_scenario(target, by_user || self.is_user_locked())
+                .map_err(|err| err.to_string())?;
+        }
         if by_user {
             self.set_user_locked(true);
         }
@@ -249,16 +310,7 @@ impl ScenarioSwitchController {
                 .iter()
                 .map(|id| short_module_id(id))
                 .collect();
-            let visible_tools = profile
-                .roles
-                .get(&profile.scenario.default_role)
-                .and_then(|r| r.visible_tools.clone());
-            let plan_active = self
-                .plan_plugin
-                .read()
-                .ok()
-                .and_then(|g| g.as_ref().map(|p| p.is_active()))
-                .unwrap_or(false);
+            let visible_tools = self.scenario_visible_tools(&profile);
             return Ok(ScenarioSwitchOutcome {
                 switched: false,
                 from: from.clone(),
@@ -266,18 +318,16 @@ impl ScenarioSwitchController {
                 reason: reason.to_owned(),
                 active_modules,
                 visible_tools,
-                work_mode: if plan_active { "plan" } else { "act" }.to_owned(),
+                work_mode: self.telemetry.work_mode(),
                 sandbox_mode: if profile.sandbox.read_only_rootfs {
                     "strict"
                 } else {
                     "guard"
                 }
                 .to_owned(),
-                guidelines: scenario_guidelines(target),
+                guidelines: self.guidelines(target),
             });
         }
-
-        apply_scenario_overlay_preserving_prefix(&mut profile, target);
 
         // Link `general-collab-proposal` with `plan` work mode; restore `act` when
         // leaving collab if plan mode was auto-enabled by the collab scenario.
@@ -321,10 +371,7 @@ impl ScenarioSwitchController {
             .iter()
             .map(|id| short_module_id(id))
             .collect();
-        let visible_tools = profile
-            .roles
-            .get(&profile.scenario.default_role)
-            .and_then(|r| r.visible_tools.clone());
+        let visible_tools = self.scenario_visible_tools(&profile);
 
         // Update live policy, plugin toggles & telemetry without touching static_system_prefix or ToolRegistry.
         self.runtime_policy.sync_profile(profile.clone());
@@ -362,10 +409,34 @@ impl ScenarioSwitchController {
             reason: reason.to_owned(),
             active_modules,
             visible_tools,
-            work_mode: if plan_active { "plan" } else { "act" }.to_owned(),
+            work_mode: self.telemetry.work_mode(),
             sandbox_mode: sandbox_mode.to_owned(),
-            guidelines: scenario_guidelines(target),
+            guidelines: self.guidelines(target),
         })
+    }
+
+    pub(crate) async fn switch_by_user(
+        &self,
+        target: &str,
+        session_id: &qioqio_core::SessionId,
+    ) -> Result<ScenarioSwitchOutcome, String> {
+        let target = normalize_scenario_name(target);
+        let current = self.current_scenario();
+        if CANONICAL_SCENARIOS.contains(&target.as_str())
+            && scenario_restriction_rank(&target) < scenario_restriction_rank(&current)
+        {
+            let response = self.hitl.request_approval(ApprovalRequest {
+                session_id: session_id.clone(),
+                agent_id: qioqio_core::AgentId::from_string("user"),
+                tool_name: "switch_scenario".to_owned(),
+                arguments: json!({ "from": current, "scenario": target, "downgrade": true }),
+                reason: format!("Switching from '{current}' to '{target}' relaxes the session's restrictions."),
+            }).await.map_err(|err| err.to_string())?;
+            if !response.approved {
+                return Err("Scenario change declined.".to_owned());
+            }
+        }
+        self.apply_hot_switch(&target, "user selection", true)
     }
 }
 
@@ -403,11 +474,12 @@ impl Tool for SwitchScenarioTool {
         schema.insert("required".to_owned(), json!(["scenario", "reason"]));
         schema.insert("additionalProperties".to_owned(), json!(false));
 
-        ToolSpec::new(
-            "switch_scenario",
-            "Hot-switches the active harness scenario (modules, visible tool mask, sandbox/safety policy) without breaking KV-cache prefix stability. Use from 'minimal' when the user starts software development, code/security auditing, authorized cyber/pentest/CTF work, or collaborative proposal design.",
-            schema,
-        )
+        let description = if self.controller.hosted.is_some() {
+            "Switch the active session scenario and tool mask. Use for software development, defensive code review, or collaborative design."
+        } else {
+            "Hot-switches the active harness scenario (modules, visible tool mask, sandbox/safety policy) without breaking KV-cache prefix stability. Use from 'minimal' when the user starts software development, code/security auditing, authorized cyber/pentest/CTF work, or collaborative proposal design."
+        };
+        ToolSpec::new("switch_scenario", description, schema)
         .with_read_only(true)
         .with_tags(vec!["scenario".to_owned(), "harness".to_owned()])
     }

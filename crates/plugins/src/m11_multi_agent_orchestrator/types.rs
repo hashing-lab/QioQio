@@ -167,6 +167,7 @@ pub struct NativeSubagentRuntime {
     pub tool_registry: Arc<RwLock<ToolRegistry>>,
     pub base_plugins: Vec<Arc<dyn HarnessPlugin>>,
     pub engine_config: EngineConfig,
+    pub route_read_only_to_fast_model: bool,
 }
 
 impl NativeSubagentRuntime {
@@ -179,6 +180,7 @@ impl NativeSubagentRuntime {
             tool_registry,
             base_plugins: Vec::new(),
             engine_config: EngineConfig::default(),
+            route_read_only_to_fast_model: false,
         }
     }
 

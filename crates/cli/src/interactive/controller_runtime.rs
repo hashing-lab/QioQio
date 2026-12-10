@@ -437,6 +437,7 @@ impl ActorState {
                 self.run_stop_without_writes,
                 Some(Arc::clone(&self.persistent_sandbox) as Arc<dyn HarnessPlugin>),
                 Some(&self.llm_trace),
+                None,
             )?;
             let plugins = assembled.plugins;
             let tool_registry = assembled.tool_registry;

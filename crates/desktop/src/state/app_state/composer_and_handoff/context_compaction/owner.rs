@@ -12,8 +12,9 @@ impl DesktopStore {
         let locale = self.active_locale();
         let active_th = self.active_thread();
         let in_flight = self.compaction_in_flight.is_some();
-        let is_streaming = self.active_live_turn.is_some()
-            || active_th.is_some_and(|t| t.status.is_active_work());
+        let is_streaming = active_th.is_some_and(|t| {
+            t.status.is_active_work() || self.is_local_session_busy(&t.id)
+        });
 
         if let Some(bridge) = &self.active_harness_bridge {
             return match bridge.compaction_capability() {

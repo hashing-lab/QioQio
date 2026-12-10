@@ -753,7 +753,8 @@ impl BridgeState {
             | ControllerEvent::Turn05AutoSwitched(None)
             | ControllerEvent::CurateHint(None)
             | ControllerEvent::NotifyIdle(_)
-            | ControllerEvent::Osc52Sequence(_) => {}
+            | ControllerEvent::Osc52Sequence(_)
+            | ControllerEvent::HostedTurnFinished(_) => {}
         }
     }
 

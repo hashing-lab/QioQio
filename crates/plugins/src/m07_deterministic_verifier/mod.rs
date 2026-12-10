@@ -6,7 +6,7 @@ pub mod types;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -41,11 +41,20 @@ pub struct DeterministicVerifierPlugin {
     config: DeterministicVerifierConfig,
     options: DeterministicVerifierOptions,
     enforce_frontier_live: AtomicBool,
+    frontier_gate_enabled: bool,
+    live_commands: RwLock<Option<VerifierCommands>>,
     target_flags_live: AtomicUsize,
     hitl: Option<Arc<dyn HitlApprover>>,
     mux_liveness: Option<MuxLivenessChecker>,
     mux_manager: Option<Arc<MuxSessionManager>>,
     writes_observed: Mutex<HashSet<(SessionId, AgentId)>>,
+}
+
+#[derive(Clone)]
+struct VerifierCommands {
+    stop: Vec<VerifierCommand>,
+    post_tool: Vec<VerifierCommand>,
+    fail_on_missing: bool,
 }
 
 impl DeterministicVerifierPlugin {
@@ -61,6 +70,8 @@ impl DeterministicVerifierPlugin {
             },
             config,
             enforce_frontier_live: AtomicBool::new(options.enforce_frontier_completeness),
+            frontier_gate_enabled: true,
+            live_commands: RwLock::new(None),
             target_flags_live: AtomicUsize::new(options.target_flags),
             options,
             hitl: None,
@@ -92,6 +103,32 @@ impl DeterministicVerifierPlugin {
             .store(options.target_flags, Ordering::Relaxed);
         self.options = options;
         self
+    }
+
+    pub fn without_frontier_gate(mut self) -> Self {
+        self.frontier_gate_enabled = false;
+        self
+    }
+
+    pub fn sync_commands(
+        &self,
+        stop: Vec<VerifierCommand>,
+        post_tool: Vec<VerifierCommand>,
+        fail_on_missing: bool,
+    ) {
+        if let Ok(mut commands) = self.live_commands.write() {
+            *commands = Some(VerifierCommands { stop, post_tool, fail_on_missing });
+        }
+    }
+
+    fn commands(&self) -> VerifierCommands {
+        self.live_commands.read().ok().and_then(|current| current.clone()).unwrap_or_else(|| {
+            VerifierCommands {
+                stop: self.config.stop_checklist.clone(),
+                post_tool: self.config.post_tool_commands.clone(),
+                fail_on_missing: self.config.fail_on_missing_verifier,
+            }
+        })
     }
 
     pub fn sync_frontier_options(&self, enforce_frontier_completeness: bool, target_flags: usize) {
@@ -127,10 +164,11 @@ impl DeterministicVerifierPlugin {
         sandbox: Option<&Arc<dyn SandboxProvider>>,
         sandbox_handle: Option<&SandboxHandle>,
     ) -> VerificationReport {
+        let commands = self.commands();
         run_commands_report_with_options(
-            &self.config.stop_checklist,
+            &commands.stop,
             self.config.require_all_stop_checks_pass,
-            self.config.fail_on_missing_verifier,
+            commands.fail_on_missing,
             work_dir,
             sandbox,
             sandbox_handle,
@@ -229,7 +267,7 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
             }
         }
 
-        for cmd in &self.config.post_tool_commands {
+        for cmd in &self.commands().post_tool {
             let outcome = run_verifier_command_with_hitl(
                 cmd,
                 &tool_ctx.work_dir,
@@ -287,7 +325,8 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
             return Ok(HookDecision::Continue);
         }
 
-        let checklist_should_run = if self.config.stop_checklist.is_empty() {
+        let commands = self.commands();
+        let checklist_should_run = if commands.stop.is_empty() {
             false
         } else if !self.config.run_stop_without_writes {
             let guard = self.writes_observed.lock().map_err(|_| {
@@ -305,9 +344,9 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
                 .as_ref()
                 .map(|h| (h, &ctx.session_id, &ctx.agent_id));
             let report = run_commands_report_with_options(
-                &self.config.stop_checklist,
+                &commands.stop,
                 self.config.require_all_stop_checks_pass,
-                self.config.fail_on_missing_verifier,
+                commands.fail_on_missing,
                 &stop_ctx.work_dir,
                 ctx.sandbox.as_ref(),
                 ctx.sandbox_handle.as_ref(),
@@ -370,7 +409,9 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
             });
         }
 
-        if let Some(reason) = evaluate_frontier_completeness(ctx, &effective_opts).await? {
+        if self.frontier_gate_enabled
+            && let Some(reason) = evaluate_frontier_completeness(ctx, &effective_opts).await?
+        {
             ctx.session
                 .append_event(EventEnvelope::new(
                     None,

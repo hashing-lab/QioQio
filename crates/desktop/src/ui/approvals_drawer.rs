@@ -125,6 +125,7 @@ pub fn render_approvals_drawer(
                 .children(harness_items.into_iter().map(
                     |(tid, cid, tier, tool_name, target, cmd, reason)| {
                         let is_high = tier == ApprovalTier::HighRisk;
+                        let allow_session = !cid.starts_with("local-hitl-");
                         let confirming = confirm_id.as_deref() == Some(cid.as_str());
                         let cid_allow = cid.clone();
                         let cid_sess = cid.clone();
@@ -404,7 +405,7 @@ pub fn render_approvals_drawer(
                                             });
                                         }),
                                     )
-                                    .child(
+                                    .when(allow_session, |row| row.child(
                                         action_button(
                                             ElementId::Name(
                                                 format!("drw-h-sess-{cid}").into(),
@@ -424,7 +425,7 @@ pub fn render_approvals_drawer(
                                                 cx.notify();
                                             });
                                         }),
-                                    )
+                                    ))
                                     .child(
                                         action_button(
                                             ElementId::Name(

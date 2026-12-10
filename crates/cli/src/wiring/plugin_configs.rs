@@ -455,6 +455,18 @@ pub(crate) fn build_m07_stop_checklist(m07: &M07DeterministicVerifierConfig) -> 
     stop_checklist
 }
 
+pub(crate) fn build_m07_post_checks(m07: &M07DeterministicVerifierConfig) -> Vec<VerifierCommand> {
+    m07.post_tool_commands.iter().enumerate().map(|(i, command)| {
+        let mut verifier = VerifierCommand::new(
+            format!("post_tool_{i}"),
+            "sh",
+            vec!["-c".to_owned(), command.clone()],
+        );
+        verifier.env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
+        verifier
+    }).collect()
+}
+
 pub(crate) fn regex_escape_pattern(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() * 2);
     for ch in raw.chars() {

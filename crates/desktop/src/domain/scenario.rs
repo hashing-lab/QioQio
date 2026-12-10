@@ -7,24 +7,17 @@ use crate::i18n::{Locale, tr};
 pub const DEFAULT_DESKTOP_SCENARIO_ID: &str = "minimal";
 
 /// Built-in canonical Harness scenarios in display order.
-pub const CANONICAL_DESKTOP_SCENARIOS: [&str; 5] = [
-    "minimal",
-    "software-dev",
-    "code-audit",
-    "cyber",
-    "general-collab-proposal",
-];
+pub const CANONICAL_DESKTOP_SCENARIOS: &[&str] = qioqio_profiles::CANONICAL_SCENARIOS;
 
 /// Normalizes a raw scenario identifier (trims whitespace, lowercases, maps legacy aliases).
 /// Unknown custom slugs are preserved in normalized lowercase so custom profiles still display truthfully.
 #[must_use]
 pub fn normalize_desktop_scenario_id(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
-        "" => DEFAULT_DESKTOP_SCENARIO_ID.to_owned(),
-        "pentest-ctf" | "ctf" | "pentest" => "cyber".to_owned(),
-        other => other.to_owned(),
+    if trimmed.is_empty() {
+        return DEFAULT_DESKTOP_SCENARIO_ID.to_owned();
     }
+    qioqio_profiles::canonical_scenario_alias(&trimmed).map_or(trimmed.clone(), str::to_owned)
 }
 
 /// Concise single-concept display label for the Summary Card & scenario switcher menu.
@@ -37,6 +30,7 @@ pub fn scenario_display_label(id: &str, locale: Locale) -> String {
         "code-audit" => tr(locale, "Code Audit", "代码审计").to_owned(),
         "cyber" => tr(locale, "Cyber", "安全研究").to_owned(),
         "general-collab-proposal" => tr(locale, "Collab", "协同设计").to_owned(),
+        "infinity" => tr(locale, "Infinity", "全量").to_owned(),
         _ => normalized,
     }
 }
@@ -51,6 +45,7 @@ pub fn scenario_short_badge(id: &str, locale: Locale) -> String {
         "code-audit" => tr(locale, "audit", "审计").to_owned(),
         "cyber" => tr(locale, "cyber", "安全").to_owned(),
         "general-collab-proposal" => tr(locale, "collab", "协作").to_owned(),
+        "infinity" => "∞".to_owned(),
         _ => normalized,
     }
 }
@@ -76,14 +71,15 @@ pub fn scenario_description(id: &str, locale: Locale) -> &'static str {
         ),
         "cyber" => tr(
             locale,
-            "Authorized security research & CTF · isolated execution policy",
-            "授权安全研究场景 · 隔离执行与边界策略",
+            "Offline defensive review of local code and configuration",
+            "离线审计本地代码与配置",
         ),
         "general-collab-proposal" => tr(
             locale,
             "Collaborative proposal & architecture design",
             "协同设计场景 · 方案评审与架构推演",
         ),
+        "infinity" => tr(locale, "All development and design modules", "全部研发与设计模块"),
         _ => tr(locale, "Custom Harness scenario profile", "自定义 Harness 场景配置"),
     }
 }

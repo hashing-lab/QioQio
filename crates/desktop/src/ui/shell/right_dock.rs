@@ -124,6 +124,7 @@ impl DesktopShell {
                                     st_dock_tree.update(cx, |s, cx| {
                                         s.store.right_dock_tab = RightDockTab::SessionTree;
                                         s.store.diff_review_expanded = false;
+                                        s.refresh_local_blackboard(cx);
                                         cx.notify();
                                     });
                                 }),

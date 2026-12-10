@@ -9,7 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use qioqio_core::{
-    AgentId, BlackboardEntry, BlackboardQuery, BlackboardStore, CoreError, CoreResult, IntentClaim,
+    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
+    BlackboardStore, CoreError, CoreResult, IntentClaim,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -56,6 +57,39 @@ enum JsonlRecord {
         owner: AgentId,
         ts: DateTime<Utc>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyDesktopNote {
+    key: String,
+    owner: String,
+    status: String,
+    value: String,
+    ts: DateTime<Utc>,
+}
+
+fn decode_record(line: &str) -> Result<JsonlRecord, serde_json::Error> {
+    match serde_json::from_str::<JsonlRecord>(line) {
+        Ok(record) => Ok(record),
+        Err(err) => {
+            let Ok(note) = serde_json::from_str::<LegacyDesktopNote>(line) else {
+                return Err(err);
+            };
+            if note.owner != "user" || note.status != "active" || note.key.trim().is_empty() {
+                return Err(err);
+            }
+            let mut entry = BlackboardEntry::new(
+                note.key,
+                BlackboardLayer::Working,
+                BlackboardEntryKind::Hint,
+                serde_json::Value::String(note.value),
+                AgentId::from_string(note.owner),
+            );
+            entry.updated_at = note.ts;
+            Ok(JsonlRecord::Write { entry, ts: note.ts })
+        }
+    }
 }
 
 #[derive(Default)]
@@ -172,7 +206,7 @@ fn sync_jsonl_state(path: &Path, state: &mut JsonlState) -> CoreResult<()> {
         })?;
         let trimmed = line_str.trim();
         if !trimmed.is_empty() {
-            let rec: JsonlRecord = serde_json::from_str(trimmed).map_err(|e| {
+            let rec = decode_record(trimmed).map_err(|e| {
                 CoreError::Blackboard(format!("corrupt delta record in blackboard jsonl: {e}"))
             })?;
             state.apply_record(rec);
@@ -341,7 +375,7 @@ impl JsonlGitStore {
                     continue;
                 }
 
-                match serde_json::from_str::<JsonlRecord>(trimmed) {
+                match decode_record(trimmed) {
                     Ok(rec) => {
                         state.apply_record(rec);
                         last_valid_end = next_pos;

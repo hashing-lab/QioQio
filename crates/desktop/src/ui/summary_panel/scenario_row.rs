@@ -14,10 +14,10 @@ use crate::domain::{
     scenario_description, scenario_display_label, scenario_short_badge,
 };
 use crate::i18n::{Locale, tr};
-use crate::ui::controls::inline_label;
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
+use crate::ui::controls::inline_label;
 
 pub(super) fn scenario_icon(scenario_id: &str) -> LucideIcon {
     match normalize_desktop_scenario_id(scenario_id).as_str() {
@@ -40,7 +40,7 @@ fn build_scenario_menu(
         "Session Scenario",
         "会话场景",
     ));
-    for &sc in &CANONICAL_DESKTOP_SCENARIOS {
+    for &sc in CANONICAL_DESKTOP_SCENARIOS {
         let st = app_state.clone();
         let target = sc.to_owned();
         let checked = active_norm == sc;
@@ -55,8 +55,7 @@ fn build_scenario_menu(
             move |_, cx| {
                 let next = target.clone();
                 st.update(cx, |s, cx| {
-                    s.store.set_active_thread_scenario(&next);
-                    cx.notify();
+                    s.switch_local_scenario(&next, cx);
                 });
             },
         );

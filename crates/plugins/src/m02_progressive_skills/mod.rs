@@ -559,6 +559,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.policy_options.force_enable.clone());
         let mut contracts_guard = self.contracts.write().await;
+        contracts_guard.retain_catalogued(&ctx.session_id, &guard);
         enforcer::enforce_skills_before_model(
             ctx,
             &guard,

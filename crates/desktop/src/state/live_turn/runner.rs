@@ -1,0 +1,243 @@
+use super::*;
+use crate::domain::WorkMode;
+
+pub fn spawn_live_harness_turn(
+    rt: &Arc<tokio::runtime::Runtime>,
+    req: LiveTurnRequest,
+) -> (LiveTurnHandle, mpsc::UnboundedReceiver<LiveTurnEvent>) {
+    spawn_live_harness_turn_in_mode(rt, req, WorkMode::Act)
+}
+
+pub fn spawn_live_harness_turn_in_mode(
+    rt: &Arc<tokio::runtime::Runtime>,
+    mut req: LiveTurnRequest,
+    mode: WorkMode,
+) -> (LiveTurnHandle, mpsc::UnboundedReceiver<LiveTurnEvent>) {
+    let prompt = std::mem::take(&mut req.prompt);
+    spawn_local_harness_action(rt, req, mode, LocalSessionAction::Turn { prompt })
+}
+
+pub fn spawn_local_harness_action(
+    rt: &Arc<tokio::runtime::Runtime>,
+    req: LiveTurnRequest,
+    mode: WorkMode,
+    action: LocalSessionAction,
+) -> (LiveTurnHandle, mpsc::UnboundedReceiver<LiveTurnEvent>) {
+    let (input, input_rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let is_turn = matches!(action, LocalSessionAction::Turn { .. });
+    let handle = LiveTurnHandle {
+        input,
+        turn_id: req.turn_id.clone(),
+        is_turn,
+    };
+    rt.spawn(async move {
+        let thread_id = req.thread_id.clone();
+        let turn_id = req.turn_id.clone();
+        let finish = match run_host(req, mode, action, input_rx, &tx).await {
+            Ok(HostFinish::Turn(event)) => *event,
+            Ok(HostFinish::Cancelled) if is_turn => {
+                LiveTurnEvent::TurnCancelled { thread_id, turn_id }
+            }
+            Ok(HostFinish::Action | HostFinish::Cancelled) => {
+                LiveTurnEvent::SessionActionFinished {
+                    thread_id,
+                    turn_id,
+                    error: None,
+                }
+            }
+            Err(message) if is_turn => LiveTurnEvent::TurnError {
+                thread_id,
+                turn_id,
+                message,
+            },
+            Err(message) => LiveTurnEvent::SessionActionFinished {
+                thread_id,
+                turn_id,
+                error: Some(message),
+            },
+        };
+        let _ = tx.send(finish);
+    });
+    (handle, rx)
+}
+
+enum HostFinish {
+    Turn(Box<LiveTurnEvent>),
+    Action,
+    Cancelled,
+}
+
+async fn run_host(
+    req: LiveTurnRequest,
+    mode: WorkMode,
+    action: LocalSessionAction,
+    mut input: mpsc::UnboundedReceiver<LocalSessionInput>,
+    tx: &mpsc::UnboundedSender<LiveTurnEvent>,
+) -> Result<HostFinish, String> {
+    let mut cmd = Command::new(&req.harness_bin);
+    let default_session = || {
+        let safe_id: String = req
+            .thread_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        req.workdir
+            .join(".qioqio")
+            .join("sessions")
+            .join(format!("desktop-{safe_id}"))
+    };
+    let session_dir = req.session_dir.unwrap_or_else(default_session);
+    cmd.env("PATH", enriched_gui_path())
+        .arg("chat")
+        .args(["--ui", "desktop-stdio", "--workdir"])
+        .arg(&req.workdir)
+        .arg("--session-dir")
+        .arg(session_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for overlay in &req.profile_overlays {
+        cmd.arg("--profile-overlay").arg(overlay);
+    }
+    for (flag, value) in [
+        ("--provider", req.provider.as_deref()),
+        ("--model", req.model_id.as_deref()),
+        ("--effort", req.effort.as_deref()),
+        ("--executor", req.executor.as_deref()),
+    ] {
+        if let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg(flag).arg(value);
+        }
+    }
+    if let Some(script) = req
+        .mock_script
+        .or_else(|| {
+            req.extra_env
+                .iter()
+                .rev()
+                .find(|(key, value)| {
+                    key == "QIOQIO_DESKTOP_HARNESS_MOCK_SCRIPT" && !value.is_empty()
+                })
+                .map(|(_, value)| PathBuf::from(value))
+        })
+        .or_else(|| {
+            std::env::var_os("QIOQIO_DESKTOP_HARNESS_MOCK_SCRIPT")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
+    {
+        cmd.arg("--mock-script").arg(script);
+    }
+    if req.adaptive_plugins {
+        cmd.env("QIOQIO_ADAPTIVE_PLUGINS", "1");
+    }
+    cmd.envs(req.extra_env);
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed launching {}: {err}", req.harness_bin.display()))?;
+    let mut stdin = child.stdin.take().ok_or("Harness stdin is unavailable")?;
+    let stdout = child.stdout.take().ok_or("Harness stdout is unavailable")?;
+    let stderr = child.stderr.take().ok_or("Harness stderr is unavailable")?;
+    let stderr_task = tokio::spawn(async move {
+        let mut out = String::new();
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if out.len() < 4096 {
+                out.extend(line.chars().take(4096 - out.len()));
+                out.push('\n');
+            }
+        }
+        out
+    });
+    let is_turn = matches!(action, LocalSessionAction::Turn { .. });
+    let start = LocalSessionStart {
+        work_mode: match mode {
+            WorkMode::Act => LocalWorkMode::Act,
+            WorkMode::Plan => LocalWorkMode::Plan,
+            WorkMode::Auto => LocalWorkMode::Auto,
+        },
+        previous_scenario: req.scenario_id,
+        action,
+    };
+    let mut saw_done = false;
+    let mut final_event = None;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut cancelled_at = None;
+    let start_sent = write_frame(&mut stdin, &start).await.is_ok();
+    loop {
+        tokio::select! {
+            command = input.recv(), if start_sent && cancelled_at.is_none() => {
+                let command = command.unwrap_or(LocalSessionInput::Cancel);
+                if matches!(command, LocalSessionInput::Cancel) {
+                    cancelled_at = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                }
+                if write_frame(&mut stdin, &command).await.is_err() {
+                    cancelled_at.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(3));
+                }
+            }
+            _ = tokio::time::sleep_until(cancelled_at.unwrap_or_else(tokio::time::Instant::now)), if cancelled_at.is_some() => {
+                let _ = child.kill().await;
+                break;
+            }
+            line = lines.next_line() => {
+                let Some(line) = line.map_err(|err| err.to_string())? else { break };
+                if let Ok(output) = serde_json::from_str::<LocalSessionOutput>(&line) {
+                    if matches!(output, LocalSessionOutput::LocalDone) {
+                        saw_done = true;
+                        break;
+                    }
+                    if cancelled_at.is_none() {
+                        tx.send(LiveTurnEvent::LocalOutput {
+                            thread_id: req.thread_id.clone(),
+                            output,
+                        }).map_err(|_| "Desktop session receiver closed".to_owned())?;
+                    }
+                } else if cancelled_at.is_none()
+                    && let Some(event) = parse_stream_json_line(&line, &req.thread_id, &req.turn_id)
+                {
+                    if matches!(event, LiveTurnEvent::TurnComplete { .. }) {
+                        final_event = Some(event);
+                    } else {
+                        tx.send(event).map_err(|_| "Desktop session receiver closed".to_owned())?;
+                    }
+                }
+            }
+        }
+    }
+    drop(stdin);
+    let status = child.wait().await.map_err(|err| err.to_string())?;
+    let stderr = stderr_task.await.unwrap_or_default();
+    if cancelled_at.is_some() {
+        return Ok(HostFinish::Cancelled);
+    }
+    if !saw_done || !status.success() {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "Harness session protocol ended before completion ({status}). Rebuild Desktop and qioqio-harness together."
+            )
+        } else {
+            detail.to_owned()
+        });
+    }
+    match (is_turn, final_event) {
+        (true, Some(event)) => Ok(HostFinish::Turn(Box::new(event))),
+        (false, _) => Ok(HostFinish::Action),
+        (true, None) => Err("Harness session finished without a turn result".to_owned()),
+    }
+}
+
+async fn write_frame(
+    stdin: &mut tokio::process::ChildStdin,
+    value: &impl serde::Serialize,
+) -> Result<(), String> {
+    let mut line = serde_json::to_vec(value).map_err(|err| err.to_string())?;
+    line.push(b'\n');
+    stdin
+        .write_all(&line)
+        .await
+        .map_err(|err| err.to_string())?;
+    stdin.flush().await.map_err(|err| err.to_string())
+}
