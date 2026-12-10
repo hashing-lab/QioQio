@@ -325,7 +325,83 @@ fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_undamped_prefix_stats(entry: &BlackboardEntry) -> bool {
+    if !entry.key.starts_with(PREFIX_DAMPING_KEY_PREFIX) {
+        return false;
+    }
+    serde_json::from_value::<PrefixDampingRecord>(entry.value.clone())
+        .is_ok_and(|rec| !rec.damped)
+}
+
+fn format_frontier_state_label(state: &FrontierCellState) -> String {
+    match state {
+        FrontierCellState::Uncovered => "uncovered".to_owned(),
+        FrontierCellState::InProgress { .. } => "in_progress".to_owned(),
+        FrontierCellState::Verified { .. } => "verified".to_owned(),
+        FrontierCellState::HardClosed { .. } => "hard_closed".to_owned(),
+        FrontierCellState::ScopedTried { scopes, attempts, .. } => {
+            if scopes.is_empty() {
+                format!("scoped_tried({attempts})")
+            } else {
+                let s: Vec<&str> = scopes.iter().map(String::as_str).collect();
+                format!("scoped_tried({};{})", s.join(","), attempts)
+            }
+        }
+        FrontierCellState::EnvError { retries, .. } => format!("env_error({retries})"),
+        FrontierCellState::ReopenCandidate { reason, .. } => {
+            format!("reopen({})", truncate_chars_safe(reason, 48))
+        }
+    }
+}
+
 fn format_entry_line(entry: &BlackboardEntry) -> String {
+    if entry.key.starts_with(FRONTIER_CELL_PREFIX)
+        && let Ok(cell) = serde_json::from_value::<FrontierCell>(entry.value.clone())
+    {
+        let mut flags = Vec::new();
+        if cell.is_decoy_candidate {
+            flags.push("decoy");
+        }
+        if cell.circuit_broken {
+            flags.push("circuit_broken");
+        }
+        let flag_suffix = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(","))
+        };
+        let note_suffix = cell
+            .notes
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| format!(" — {}", truncate_chars_safe(n.trim(), 80)))
+            .unwrap_or_default();
+        return format!(
+            "- frontier: {} [{}] state={} prio={:.2}{}{}",
+            cell.surface_key,
+            cell.dimension,
+            format_frontier_state_label(&cell.state),
+            cell.base_priority,
+            flag_suffix,
+            note_suffix
+        );
+    }
+    if entry.key.starts_with(ASSET_LEASE_KEY_PREFIX)
+        && let Ok(asset) = serde_json::from_value::<AssetLeaseRecord>(entry.value.clone())
+    {
+        return format!(
+            "- asset[{}]: {} = {} ({:?})",
+            asset.kind, asset.id, asset.handle, asset.status
+        );
+    }
+    if entry.key.starts_with(PREFIX_DAMPING_KEY_PREFIX)
+        && let Ok(rec) = serde_json::from_value::<PrefixDampingRecord>(entry.value.clone())
+    {
+        return format!(
+            "- prefix_damped: {} (repeats={}, weight={:.2}x)",
+            rec.path_prefix, rec.consecutive_identical_count, rec.weight_multiplier
+        );
+    }
     let val_str = serde_json::to_string(&entry.value).unwrap_or_else(|_| "null".to_owned());
     let summary = truncate_chars_safe(&val_str, 240);
     format!(
@@ -457,7 +533,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
         } else {
             Vec::new()
         };
-        working.retain(|e| !is_entry_stale(e));
+        working.retain(|e| !is_entry_stale(e) && !is_undamped_prefix_stats(e));
 
         let archive = if project_archive && self.config.archive_top_k > 0 {
             ctx.blackboard
@@ -505,6 +581,19 @@ impl HarnessPlugin for StateBlackboardPlugin {
         }
 
         let mut blocks = vec!["[Shared Blackboard Projection]".to_owned()];
+        if self.config.enable_frontier_matrix {
+            let dispatchable = working
+                .iter()
+                .filter(|e| e.key.starts_with(FRONTIER_CELL_PREFIX))
+                .filter_map(|e| serde_json::from_value::<FrontierCell>(e.value.clone()).ok())
+                .filter(|c| !c.is_decoy_candidate && !c.circuit_broken && c.state.is_dispatchable())
+                .count();
+            if dispatchable > 0 {
+                blocks.push(format!(
+                    "[Frontier Status] {dispatchable} high-priority uncovered/reopenable cell(s); call `pump_frontier_wave` for parallel probes or `bb_record_fact` / `bb_record_deliverable` to commit verified findings."
+                ));
+            }
+        }
         if !core.is_empty() {
             let mut lines = vec!["[Core]".to_owned()];
             lines.extend(core.iter().map(format_entry_line));

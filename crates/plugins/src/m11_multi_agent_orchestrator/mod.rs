@@ -291,11 +291,15 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
         }
         let mut lines = vec!["[Multi-Agent Blackboard Context]".to_owned()];
         for e in core.iter().chain(working.iter()) {
-            lines.push(format!("- {}: {}", e.key, e.value));
+            let val_str = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
+            let clipped: String = val_str.chars().take(240).collect();
+            lines.push(format!("- {}: {}", e.key, clipped));
         }
-        model_ctx
-            .messages
-            .insert(0, ChatMessage::system(lines.join("\n")));
+        let mut rendered = lines.join("\n");
+        if rendered.chars().count() > 8_192 {
+            rendered = format!("{}\n... [truncated]", rendered.chars().take(8_192).collect::<String>());
+        }
+        model_ctx.messages.insert(0, ChatMessage::system(rendered));
         Ok(HookDecision::Continue)
     }
 

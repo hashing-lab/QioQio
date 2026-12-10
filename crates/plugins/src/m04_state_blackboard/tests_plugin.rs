@@ -306,3 +306,69 @@ fn m04_expose_ledger_tools_opt_in_preserves_default_6_tools() {
     assert!(names.contains(&"bb_record_deliverable".to_owned()));
     assert!(names.contains(&"bb_export_dag_html".to_owned()));
 }
+
+#[tokio::test]
+async fn m04_projection_compacts_frontier_cells_and_skips_undamped_prefix_stats() {
+    let store: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let author = AgentId::from_string("planner");
+    super::FrontierMatrix::register_surface(
+        store.as_ref(),
+        "GET /login.php",
+        &["auth:unauth", "auth:role_a"],
+        1.0,
+        false,
+        &author,
+    )
+    .await
+    .unwrap();
+    super::observe_prefix_response(store.as_ref(), "/login.php", "h1", false, 5, &author)
+        .await
+        .unwrap();
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let sess = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = PluginContext {
+        session_id: sess.session_id().clone(),
+        agent_id: author,
+        executor_kind: qioqio_core::ExecutorKind::Native,
+        workspace_root: PathBuf::from("."),
+        work_dir: PathBuf::from("."),
+        session: sess,
+        event_log: log,
+        blackboard: Arc::clone(&store),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let plugin = StateBlackboardPlugin::new(
+        BlackboardPluginConfig {
+            enable_frontier_matrix: true,
+            ..BlackboardPluginConfig::default()
+        },
+        store,
+    );
+    let mut messages = vec![ChatMessage::user("audit")];
+    let mut mask = None;
+    let pinned = Vec::new();
+    let mut mctx = ModelHookContext {
+        step: 0,
+        static_system_prefix: "STATIC",
+        messages: &mut messages,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &pinned,
+        role: "planner",
+    };
+    plugin.before_model(&pctx, &mut mctx).await.unwrap();
+    assert_eq!(messages.len(), 2);
+    let proj = &messages[0].content;
+    assert!(proj.contains("[Frontier Status] 2 high-priority"), "got:\n{proj}");
+    assert!(proj.contains("frontier: GET /login.php [auth:unauth] state=uncovered"), "got:\n{proj}");
+    assert!(!proj.contains("frontier/prefix_stats/"), "undamped prefix_stats should not bloat projection:\n{proj}");
+    assert!(!proj.contains("\"cell_key\""), "raw cell JSON should be compacted:\n{proj}");
+}

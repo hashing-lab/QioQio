@@ -634,7 +634,14 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         .clone()
                         .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned()),
                     default_budget: profile.safety.budget.to_budget_limits(),
-                    multi_agent_projection: true,
+                    // Avoid duplicate blackboard injection when M04 is already projecting active layers.
+                    multi_agent_projection: blackboard_plugin_opt.is_none()
+                        || profile
+                            .plugins
+                            .config
+                            .m04_state_blackboard
+                            .auto_project_layers
+                            .is_empty(),
                     projection_top_k: 12,
                     default_lease_secs: profile.plugins.config.m04_state_blackboard.default_lease_secs,
                 };
