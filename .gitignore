@@ -6,6 +6,7 @@ crates/desktop/target/
 /qa-output/
 infra/cyber-docker/.build/
 infra/cyber-docker/.cache/
+infra/cyber-docker/.tsec-data/
 
 # Agent tooling session state
 .zcode/
