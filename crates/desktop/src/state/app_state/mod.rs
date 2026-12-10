@@ -564,6 +564,9 @@ pub struct DesktopStore {
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
     pub diff_review_expanded: bool,
+    pub blackboard_expanded: bool,
+    pub blackboard_ui: BlackboardUiState,
+    pub focused_event_id: Option<String>,
     pub dev_panel_tab: DevPanelTab,
     pub terminal_open: bool,
     pub diff_view_mode: DiffViewMode,
@@ -796,6 +799,7 @@ pub struct AppState {
 }
 
 
+mod blackboard;
 mod bootstrap;
 mod call_trace;
 mod composer_and_handoff;
@@ -814,6 +818,7 @@ mod turn_projection;
 pub(crate) use turn_projection::*;
 pub use turn_projection::sanitize_thinking_text;
 
+pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
 pub use composer_and_handoff::{
     SpawnSlashArgs, build_spawn_subagent_prompt, parse_spawn_slash_args,

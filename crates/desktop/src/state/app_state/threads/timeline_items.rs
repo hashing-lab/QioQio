@@ -2,17 +2,23 @@ use super::*;
 
 impl DesktopStore {
     pub fn toggle_terminal_drawer(&mut self) {
-        let leaving_review = std::mem::take(&mut self.diff_review_expanded);
+        let leaving_review = std::mem::take(&mut self.diff_review_expanded)
+            || std::mem::take(&mut self.blackboard_expanded);
         self.terminal_open = leaving_review || !self.terminal_open;
     }
 
     pub fn toggle_right_dock(&mut self, tab: RightDockTab) {
         self.diff_review_expanded = false;
+        self.blackboard_expanded = false;
         if self.right_dock_open && self.right_dock_tab == tab {
             self.right_dock_open = false;
         } else {
             self.right_dock_open = true;
             self.right_dock_tab = tab;
+            if tab == RightDockTab::Blackboard {
+                self.blackboard_ui.clear_unread();
+                self.blackboard_ui.invalidate();
+            }
         }
     }
 

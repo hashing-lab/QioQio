@@ -1,10 +1,10 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState, TextareaState};
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, ElementId, Entity, ExternalPaths, FocusHandle, Focusable,
@@ -106,6 +106,8 @@ pub struct DesktopShell {
     remote_ws_url_input: Entity<InputState>,
     remote_ws_token_input: Entity<InputState>,
     blackboard_note_input: Entity<InputState>,
+    blackboard_value_input: Entity<InputState>,
+    blackboard_search_input: Entity<InputState>,
     model_search_input: Entity<InputState>,
     project_search_input: Entity<InputState>,
     branch_search_input: Entity<InputState>,
@@ -162,6 +164,21 @@ impl DesktopShell {
     }
 
     #[must_use]
+    pub fn blackboard_key_input(&self) -> Entity<InputState> {
+        self.blackboard_note_input.clone()
+    }
+
+    #[must_use]
+    pub fn blackboard_value_input(&self) -> Entity<InputState> {
+        self.blackboard_value_input.clone()
+    }
+
+    #[must_use]
+    pub fn blackboard_search_input(&self) -> Entity<InputState> {
+        self.blackboard_search_input.clone()
+    }
+
+    #[must_use]
     pub fn schedule_title_input(&self) -> Entity<InputState> {
         self.schedule_title_input.clone()
     }
@@ -213,6 +230,13 @@ impl Render for DesktopShell {
             && right_dock_tab == RightDockTab::Diff
             && !store.approvals_drawer_open
             && store.diff_review_expanded;
+        let blackboard_expanded = primary_mode == PrimaryMode::Workspace
+            && right_dock_open
+            && right_dock_tab == RightDockTab::Blackboard
+            && !store.approvals_drawer_open
+            && store.blackboard_expanded;
+        let dock_review_expanded = diff_review_expanded || blackboard_expanded;
+        let blackboard_unread = store.blackboard_ui.unread_mutations;
         let show_dev_tools = store.dev_mock_mode
             || store.config.show_developer_tools
             || right_dock_tab == RightDockTab::DevPanel;
@@ -249,6 +273,8 @@ impl Render for DesktopShell {
                 right_dock_tab,
                 show_dev_tools,
                 diff_review_expanded,
+                blackboard_expanded,
+                blackboard_unread,
                 locale,
             },
             &palette,
@@ -391,7 +417,7 @@ impl Render for DesktopShell {
         };
 
         let primary_surface: gpui_kit::AnyElement = match primary_mode {
-            PrimaryMode::Workspace if diff_review_expanded => right_dock.into_any_element(),
+            PrimaryMode::Workspace if dock_review_expanded => right_dock.into_any_element(),
             PrimaryMode::Workspace if right_dock_open && !approvals_drawer_open => {
                 h_resizable("ws-chat-dock-split")
                     .child(
@@ -621,7 +647,7 @@ impl Render for DesktopShell {
             .text_color(palette.text_primary)
             .track_focus(&self.focus_handle)
             .key_context("DesktopShell");
-        let root_shell = with_shell_actions(root_shell, diff_review_expanded, cx)
+        let root_shell = with_shell_actions(root_shell, dock_review_expanded, cx)
             .when(unified_top, |this| {
                 this.child(
                     div()
@@ -652,7 +678,7 @@ impl Render for DesktopShell {
             let right_chrome_w = if primary_mode == PrimaryMode::Workspace {
                 if approvals_drawer_open {
                     380.0
-                } else if right_dock_open && !diff_review_expanded {
+                } else if right_dock_open && !dock_review_expanded {
                     410.0
                 } else {
                     0.0

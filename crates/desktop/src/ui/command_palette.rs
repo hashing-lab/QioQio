@@ -62,6 +62,7 @@ enum QuickSearchAction {
     FoldSummaryToPill,
     ManageSchedules,
     ToggleTerminal,
+    ToggleBlackboard,
     ToggleEventTree,
     ToggleTheme,
     SwitchLang(LanguagePreference),
@@ -345,6 +346,19 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         ),
         (
             QuickSearchEntry {
+                id: "act-blackboard".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Database),
+                title: tr(locale, "Toggle blackboard", "切换共享黑板").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::ToggleBlackboard,
+            },
+            "blackboard m04 ledger frontier dag matrix 黑板 账本 矩阵 因果",
+            false,
+        ),
+        (
+            QuickSearchEntry {
                 id: "act-tree".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::GitBranch),
@@ -353,7 +367,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 trailing_is_shortcut: false,
                 action: QuickSearchAction::ToggleEventTree,
             },
-            "event tree blackboard rewind 事件树 黑板",
+            "event tree rewind 事件树 回溯",
             false,
         ),
         (
@@ -689,6 +703,14 @@ fn execute_quick_search_action(
                 if s.store.terminal_open {
                     s.ensure_active_terminal_pty(cx);
                 }
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleBlackboard => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.toggle_right_dock(RightDockTab::Blackboard);
                 cx.notify();
             });
         }

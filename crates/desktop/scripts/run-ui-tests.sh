@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==> [1/2] Headless GPUI UI interaction & layout tests"
-cargo test -p qioqio-desktop --test ui_interactions
+cargo test -p qioqio-desktop --test ui_interactions --test ui_blackboard
 
 echo "==> [2/2] Unified typography audit (zero hardcoded font sizes)"
 if rg -n "\.text_(2?xs|sm|base|lg|xl|2xl|3xl)\(\)|\.text_size\(px\(" crates/desktop/src/ui/; then
@@ -31,7 +31,7 @@ if [[ "${1:-}" == "--all" || "${2:-}" == "--all" ]]; then
     cargo clippy --no-deps -p qioqio-desktop --all-targets -- -D warnings
     cargo build --locked -p qioqio-cli --bin qioqio-harness
     QIOQIO_REQUIRE_REAL_HARNESS_E2E=1 QIOQIO_HARNESS_BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/qioqio-harness" \
-        cargo test --locked -p qioqio-desktop --lib --test live_workspace_e2e --test qioqiod_wiring --test ui_interactions --test persistence_regressions
+        cargo test --locked -p qioqio-desktop --lib --test live_workspace_e2e --test qioqiod_wiring --test ui_interactions --test ui_blackboard --test persistence_regressions
 fi
 
 echo "PASS: QioQio Desktop UI automation checks succeeded."

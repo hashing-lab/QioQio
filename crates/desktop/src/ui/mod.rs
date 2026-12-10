@@ -1,5 +1,6 @@
 pub mod approvals_drawer;
 pub mod attachment_preview;
+pub mod blackboard;
 pub mod brand_icons;
 pub mod call_trace_view;
 pub mod chat_header;

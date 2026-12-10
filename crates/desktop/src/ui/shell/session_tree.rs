@@ -2,16 +2,18 @@ use super::*;
 
 pub(super) fn render_session_tree_panel(
     app_state: &Entity<AppState>,
-    blackboard_note_input: &Entity<InputState>,
     palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let events = store.active_thread_session_events();
-    let bb_entries = store.active_blackboard_entries();
-    let frontier = store.active_local_session_status().and_then(|status| {
-        (status.frontier_total > 0).then(|| format!("{}/{}", status.frontier_covered, status.frontier_total))
+    let focused_event_id = store.focused_event_id.clone();
+    let bb_snap = store.active_blackboard_snapshot();
+    let bb_total = bb_snap.entries.len() + bb_snap.intents.len();
+    let frontier_progress = store.active_local_session_status().and_then(|status| {
+        (status.frontier_total > 0)
+            .then(|| format!("{}/{}", status.frontier_covered, status.frontier_total))
     });
     let is_worktree = store
         .active_thread()
@@ -35,9 +37,7 @@ pub(super) fn render_session_tree_panel(
     let st_refresh = app_state.clone();
     let st_wt_merge = app_state.clone();
     let st_wt_clean = app_state.clone();
-    let st_bb_add = app_state.clone();
-    let bb_in = blackboard_note_input.clone();
-    let bb_in_submit = blackboard_note_input.clone();
+    let st_open_bb = app_state.clone();
 
     v_flex()
         .size_full()
@@ -185,15 +185,22 @@ pub(super) fn render_session_tree_panel(
                     let short_id: String = ev.event_id.chars().take(8).collect();
                     let indent_px = (ev.depth.min(4) as f32) * 10.0;
                     let is_head = ev.is_head;
+                    let is_focused = focused_event_id.as_deref() == Some(ev.event_id.as_str());
                     let st_rw = app_state.clone();
                     h_flex()
+                        .id(ElementId::Name(format!("dock-ev-card-{}", ev.event_id).into()))
+                        .test_support()
                         .ml(px(indent_px))
                         .py_1p5()
                         .px_2()
                         .rounded_md()
-                        .bg(palette.bg_surface)
+                        .bg(if is_focused {
+                            palette.accent_soft
+                        } else {
+                            palette.bg_surface
+                        })
                         .border_1()
-                        .border_color(if is_head {
+                        .border_color(if is_focused || is_head {
                             palette.border_focus
                         } else {
                             palette.border_subtle
@@ -234,6 +241,19 @@ pub(super) fn render_session_tree_panel(
                                                     .child("HEAD"),
                                             )
                                         })
+                                        .when(is_focused, |row| {
+                                            row.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(palette.purple_soft)
+                                                    .text_size(palette.fs(9.5))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.purple)
+                                                    .child(tr(locale, "Evidence", "证据定位")),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_size(palette.fs(10.0))
@@ -271,124 +291,74 @@ pub(super) fn render_session_tree_panel(
                         )
                 })),
         )
-        // Shared BlackboardStore entries
+        // Quick jump footer to dedicated Blackboard panel
         .child(
-            v_flex()
-                .gap_1p5()
+            h_flex()
+                .id("tree-jump-blackboard")
+                .test_support()
+                .cursor_pointer()
+                .w_full()
+                .p_2p5()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .on_click(move |_, _, cx| {
+                    st_open_bb.update(cx, |s, cx| {
+                        s.store.open_blackboard_panel();
+                        s.refresh_local_blackboard(cx);
+                        cx.notify();
+                    });
+                })
                 .child(
                     h_flex()
-                        .justify_between()
                         .items_center()
+                        .gap_2()
+                        .min_w_0()
                         .child(
-                            div()
-                                .text_size(palette.fs(12.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(match locale {
-                                    Locale::EnUs => format!("Blackboard ({})", bb_entries.len()),
-                                    Locale::ZhCn => format!("共享黑板 ({})", bb_entries.len()),
-                                }),
+                            Icon::new(LucideIcon::Database)
+                                .size(palette.icon(13.5))
+                                .text_color(palette.accent),
                         )
-                        .when_some(frontier, |row, progress| row.child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
-                                .child(format!("{} {progress}", tr(locale, "Frontier", "覆盖进度"))),
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(div().flex_1().min_w_0().child(
-                            crate::ui::context_menu::with_input_edit_context_menu(
-                                Input::new(&bb_in).small(),
-                                &bb_in,
-                                app_state,
-                            ),
-                        ))
                         .child(
-                            action_button(
-                                "dock-bb-add",
-                                tr(locale, "Add", "添加"),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, window, cx| {
-                                let raw = bb_in_submit.read(cx).value().to_string();
-                                if raw.trim().is_empty() {
-                                    return;
-                                }
-                                if st_bb_add.update(cx, |s, cx| s.add_local_blackboard_note(&raw, cx)) {
-                                    bb_in_submit.update(cx, |i, cx| i.set_value("", window, cx));
-                                }
-                            }),
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .truncate()
+                                .child(match (locale, frontier_progress.as_deref()) {
+                                    (Locale::EnUs, Some(p)) => {
+                                        format!("Shared Blackboard ({bb_total}) · Frontier {p}")
+                                    }
+                                    (Locale::ZhCn, Some(p)) => {
+                                        format!("共享黑板 ({bb_total}) · 覆盖 {p}")
+                                    }
+                                    (Locale::EnUs, None) => format!("Shared Blackboard ({bb_total})"),
+                                    (Locale::ZhCn, None) => format!("共享黑板 ({bb_total})"),
+                                }),
                         ),
                 )
-                .when(bb_entries.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .py_2()
-                            .text_size(palette.fs(11.5))
-                            .text_color(palette.text_muted)
-                            .child(tr(
-                                locale,
-                                "The session blackboard is empty.",
-                                "当前会话黑板暂无记录。",
-                            )),
-                    )
-                })
-                .children(bb_entries.into_iter().take(24).map(|entry| {
-                    let state = match entry.kind {
-                        Some(qioqio_core::BlackboardEntryKind::Fact) => tr(locale, "Fact", "事实"),
-                        Some(qioqio_core::BlackboardEntryKind::Finding) => tr(locale, "Finding", "发现"),
-                        _ => "",
-                    };
-                    let metadata = if state.is_empty() {
-                        format!("{} · {}", entry.owner, entry.status)
-                    } else {
-                        format!("{state} · {} · {}", entry.owner, entry.status)
-                    };
-                    v_flex()
-                        .py_1p5()
-                        .px_2()
-                        .gap_0p5()
-                        .rounded_md()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
                         .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(palette.fs(11.5))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .truncate()
-                                        .child(entry.key),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(palette.fs(10.0))
-                                        .text_color(palette.text_muted)
-                                        .child(metadata),
-                                ),
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.accent)
+                                .child(tr(locale, "Open panel", "打开面板")),
                         )
-                        .when(!entry.preview.is_empty(), |card| {
-                            card.child(
-                                div()
-                                    .text_size(palette.fs(11.0))
-                                    .text_color(palette.text_secondary)
-                                    .truncate()
-                                    .child(entry.preview),
-                            )
-                        })
-                })),
+                        .child(
+                            Icon::new(LucideIcon::ArrowRight)
+                                .size(palette.icon(11.5))
+                                .text_color(palette.accent),
+                        ),
+                ),
         )
 }
 

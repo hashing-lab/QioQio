@@ -31,6 +31,9 @@ pub(crate) fn summarize_tool_group(
                 (Locale::ZhCn, ToolKind::Edit | ToolKind::Write) if !target.is_empty() => {
                     format!("正在编辑 {target}…")
                 }
+                (Locale::ZhCn, ToolKind::Blackboard) if !target.is_empty() => {
+                    format!("正在更新黑板 {target}…")
+                }
                 (Locale::ZhCn, _) => format!("正在执行 {}…", short_str(&active.title, 36)),
                 (Locale::EnUs, ToolKind::Bash) if !target.is_empty() => {
                     format!("Running {target}…")
@@ -43,6 +46,9 @@ pub(crate) fn summarize_tool_group(
                 }
                 (Locale::EnUs, ToolKind::Edit | ToolKind::Write) if !target.is_empty() => {
                     format!("Editing {target}…")
+                }
+                (Locale::EnUs, ToolKind::Blackboard) if !target.is_empty() => {
+                    format!("Updating blackboard {target}…")
                 }
                 (Locale::EnUs, _) => format!("Running {}…", short_str(&active.title, 36)),
             }
@@ -60,6 +66,7 @@ pub(crate) fn summarize_tool_group(
     let mut edits = 0usize;
     let mut commands = 0usize;
     let mut subagents = 0usize;
+    let mut blackboard_ops = 0usize;
     let mut tools = 0usize;
     for entry in entries {
         match entry.kind {
@@ -68,6 +75,7 @@ pub(crate) fn summarize_tool_group(
             ToolKind::Edit | ToolKind::Write => edits += 1,
             ToolKind::Bash => commands += 1,
             ToolKind::SubAgent => subagents += 1,
+            ToolKind::Blackboard => blackboard_ops += 1,
             ToolKind::Mcp => tools += 1,
         }
     }
@@ -90,6 +98,9 @@ pub(crate) fn summarize_tool_group(
             }
             if subagents > 0 {
                 parts.push(format!("委派了 {subagents} 个子任务"));
+            }
+            if blackboard_ops > 0 {
+                parts.push(format!("更新了 {blackboard_ops} 条黑板"));
             }
             if tools > 0 {
                 parts.push(format!("调用了 {tools} 个工具"));
@@ -144,6 +155,19 @@ pub(crate) fn summarize_tool_group(
                     format!("Delegated {subagents}")
                 } else {
                     format!("delegated {subagents}")
+                });
+            }
+            if blackboard_ops == 1 {
+                parts.push(if parts.is_empty() {
+                    "Updated blackboard".to_owned()
+                } else {
+                    "updated blackboard".to_owned()
+                });
+            } else if blackboard_ops > 1 {
+                parts.push(if parts.is_empty() {
+                    format!("Updated blackboard {blackboard_ops}×")
+                } else {
+                    format!("updated blackboard {blackboard_ops}×")
                 });
             }
             if tools == 1 {
@@ -249,6 +273,8 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         (Locale::ZhCn, ToolKind::Bash, false) => "已运行",
         (Locale::ZhCn, ToolKind::SubAgent, true) => "正在委派",
         (Locale::ZhCn, ToolKind::SubAgent, false) => "已委派",
+        (Locale::ZhCn, ToolKind::Blackboard, true) => "正在操作黑板",
+        (Locale::ZhCn, ToolKind::Blackboard, false) => "黑板记录",
         (Locale::ZhCn, ToolKind::Mcp, true) => "正在调用",
         (Locale::ZhCn, ToolKind::Mcp, false) => "已调用",
         (Locale::EnUs, ToolKind::Read, true) => "Reading",
@@ -263,6 +289,8 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         (Locale::EnUs, ToolKind::Bash, false) => "Ran",
         (Locale::EnUs, ToolKind::SubAgent, true) => "Delegating",
         (Locale::EnUs, ToolKind::SubAgent, false) => "Delegated",
+        (Locale::EnUs, ToolKind::Blackboard, true) => "Updating board",
+        (Locale::EnUs, ToolKind::Blackboard, false) => "Blackboard",
         (Locale::EnUs, ToolKind::Mcp, true) => "Calling",
         (Locale::EnUs, ToolKind::Mcp, false) => "Called",
     };
@@ -310,7 +338,7 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         ToolKind::SubAgent => {
             strip_leading_action_prefix(raw_title, &["delegated ", "delegate ", "已委派 ", "委派 "])
         }
-        ToolKind::Mcp => None,
+        ToolKind::Blackboard | ToolKind::Mcp => None,
     };
 
     let target = if let Some(rest) = stripped_title {
@@ -353,6 +381,7 @@ fn tool_icon(kind: ToolKind) -> LucideIcon {
         ToolKind::Edit => LucideIcon::FilePenLine,
         ToolKind::Write => LucideIcon::FilePlus,
         ToolKind::SubAgent => LucideIcon::Layers,
+        ToolKind::Blackboard => LucideIcon::Database,
         ToolKind::Mcp => LucideIcon::Wrench,
     }
 }
@@ -360,6 +389,8 @@ fn tool_icon(kind: ToolKind) -> LucideIcon {
 fn group_header_icon(entries: &[&WorkLogEntry]) -> LucideIcon {
     if entries.iter().all(|e| e.kind == ToolKind::Bash) {
         LucideIcon::SquareTerminal
+    } else if entries.iter().all(|e| e.kind == ToolKind::Blackboard) {
+        LucideIcon::Database
     } else if entries
         .iter()
         .all(|e| matches!(e.kind, ToolKind::Edit | ToolKind::Write))
@@ -581,6 +612,9 @@ fn render_tool_step_row(
     let eid = entry.id.clone();
     let st = app_state.clone();
     let st_diff = app_state.clone();
+    let st_bb = app_state.clone();
+    let is_blackboard = entry.kind == ToolKind::Blackboard;
+    let bb_target_key = entry.target.trim().to_owned();
     let parts = step_row_parts(&entry, locale);
     let is_running = entry.status == ToolStatus::Running;
     let is_failed = entry.status == ToolStatus::Failed;
@@ -845,6 +879,29 @@ fn render_tool_step_row(
                                     locale,
                                     palette,
                                 )),
+                        )
+                    })
+                    .when(is_blackboard, |card| {
+                        let key_jump = bb_target_key.clone();
+                        card.child(
+                            h_flex().pt_0p5().justify_end().child(
+                                action_button(
+                                    ElementId::Name(format!("wl-open-bb-{}", entry.id).into()),
+                                    tr(locale, "Open in Blackboard", "在黑板中查看"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::Database))
+                                .on_click(move |_, _, cx| {
+                                    let opt_key =
+                                        (!key_jump.is_empty()).then_some(key_jump.as_str());
+                                    st_bb.update(cx, |s, cx| {
+                                        s.store.open_blackboard_at_key(opt_key);
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
                         )
                     })
                     .when(entry.diff_stats.is_some(), |card| {

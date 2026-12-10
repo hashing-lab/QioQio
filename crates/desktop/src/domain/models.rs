@@ -693,17 +693,19 @@ pub enum ToolKind {
     Write,
     Bash,
     SubAgent,
+    Blackboard,
     Mcp,
 }
 
 impl ToolKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Read,
         Self::Search,
         Self::Edit,
         Self::Write,
         Self::Bash,
         Self::SubAgent,
+        Self::Blackboard,
         Self::Mcp,
     ];
 
@@ -719,6 +721,7 @@ impl ToolKind {
             Self::Write => tr(locale, "Write", "写入"),
             Self::Bash => tr(locale, "Terminal", "终端"),
             Self::SubAgent => tr(locale, "Sub-Agent", "子智能体"),
+            Self::Blackboard => tr(locale, "Blackboard", "共享黑板"),
             Self::Mcp => tr(locale, "MCP Tool", "MCP 工具"),
         }
     }
@@ -1189,6 +1192,7 @@ pub enum RightDockTab {
     Files,
     #[default]
     Diff,
+    Blackboard,
     SessionTree,
     DevPanel,
 }

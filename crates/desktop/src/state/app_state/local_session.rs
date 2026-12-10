@@ -44,6 +44,9 @@ impl DesktopStore {
                         })
                         .collect(),
                 );
+                if self.active_thread_id.as_deref() == Some(thread_id) {
+                    self.blackboard_ui.invalidate();
+                }
             }
             LocalSessionOutput::LocalApproval { approval } => {
                 self.register_local_approval(thread_id, approval)
@@ -51,8 +54,10 @@ impl DesktopStore {
             LocalSessionOutput::LocalNotice { message } => {
                 self.push_toast(ToastLevel::Info, message, None);
             }
-            // The event remains in the session tree, and the following snapshot updates its entries.
-            LocalSessionOutput::LocalBlackboardMutation { .. } | LocalSessionOutput::LocalDone => {}
+            LocalSessionOutput::LocalBlackboardMutation { key, .. } => {
+                self.record_blackboard_mutation(thread_id, Some(key));
+            }
+            LocalSessionOutput::LocalDone => {}
         }
     }
 

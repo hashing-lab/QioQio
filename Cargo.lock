@@ -7079,6 +7079,7 @@ dependencies = [
  "qioqio-daemon",
  "qioqio-gateway-daemon",
  "qioqio-platform",
+ "qioqio-plugins",
  "qioqio-profiles",
  "qioqiod",
  "reqwest",

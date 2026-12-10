@@ -7,6 +7,9 @@ impl DesktopStore {
             return;
         }
         self.diff_review_expanded = false;
+        self.blackboard_expanded = false;
+        self.blackboard_ui.reset_thread_transient();
+        self.focused_event_id = None;
         let prev = std::mem::replace(&mut self.active_thread_id, next.clone());
         let chips = std::mem::take(&mut self.composer_chips);
         if !chips.is_empty()

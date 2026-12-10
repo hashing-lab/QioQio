@@ -104,6 +104,10 @@ impl DesktopStore {
                 turn_id,
                 entry,
             } => {
+                if entry.kind == ToolKind::Blackboard && entry.status == ToolStatus::Success {
+                    let bb_key = (!entry.target.trim().is_empty()).then(|| entry.target.clone());
+                    self.record_blackboard_mutation(&thread_id, bb_key);
+                }
                 if entry.title == "switch_scenario"
                     && entry.status == ToolStatus::Success
                     && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)

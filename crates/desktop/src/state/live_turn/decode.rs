@@ -255,7 +255,13 @@ pub fn extract_final_result_scenario(line: &str) -> Option<String> {
 
 fn tool_kind_from_name(name: &str) -> ToolKind {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("read") || lower.contains("view_file") || lower.contains("list_dir") || lower.contains("glob") {
+    if lower.starts_with("bb_") || lower.contains("blackboard") {
+        ToolKind::Blackboard
+    } else if lower.contains("read")
+        || lower.contains("view_file")
+        || lower.contains("list_dir")
+        || lower.contains("glob")
+    {
         ToolKind::Read
     } else if lower.contains("write") || lower.contains("create_file") {
         ToolKind::Write
@@ -289,6 +295,10 @@ fn tool_kind_from_name(name: &str) -> ToolKind {
 }
 
 fn tool_kind_from_call(name: &str, args: &Value) -> ToolKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("bb_") || lower.contains("blackboard") {
+        return ToolKind::Blackboard;
+    }
     if let Some(acp_kind) = args.get("_acp_kind").and_then(Value::as_str) {
         match acp_kind {
             "read" => return ToolKind::Read,
@@ -386,6 +396,9 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
                 (None, None) => String::new(),
             }
         }
+        ToolKind::Blackboard => arg_str(args, &["key", "prefix", "id", "name", "target"])
+            .map(|s| s.chars().take(80).collect())
+            .unwrap_or_default(),
         ToolKind::Mcp => arg_str(args, &["url", "query", "path", "key", "command", "_acp_title"])
             .map(|s| s.chars().take(80).collect())
             .or_else(|| first_acp_location(args).map(str::to_owned))

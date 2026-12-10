@@ -117,8 +117,22 @@ impl DesktopShell {
         let blackboard_note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "key=value (append Blackboard note)",
-                "key=value（追加黑板记录）",
+                "e.g. auth/strategy or fact/api_schema",
+                "例如 auth/strategy 或 fact/api_schema",
+            ))
+        });
+        let blackboard_value_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Plain text or JSON payload...",
+                "输入纯文本或 JSON 载荷…",
+            ))
+        });
+        let blackboard_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Filter keys, values, or authors...",
+                "搜索键名、内容或写入者…",
             ))
         });
         let model_search_input = cx.new(|cx| {
@@ -278,6 +292,21 @@ impl DesktopShell {
                     let val = input.read(cx).value().to_string();
                     st_ft_search.update(cx, |s, cx| {
                         s.store.file_tree_search = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_bb_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &blackboard_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_bb_search.update(cx, |s, cx| {
+                        s.store.blackboard_ui.search_query = val;
                         cx.notify();
                     });
                 }
@@ -478,6 +507,8 @@ impl DesktopShell {
             remote_ws_url_input,
             remote_ws_token_input,
             blackboard_note_input,
+            blackboard_value_input,
+            blackboard_search_input,
             model_search_input,
             project_search_input,
             branch_search_input,

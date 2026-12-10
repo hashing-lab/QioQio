@@ -19,12 +19,18 @@ pub fn render_surface_picker(
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();
-    let entries: [(&str, LucideIcon, &str, &str); 8] = [
+    let entries: [(&str, LucideIcon, &str, &str); 9] = [
         ("diff", LucideIcon::Diff, t(locale, UiText::HeaderDiff), "D"),
+        (
+            "blackboard",
+            LucideIcon::Database,
+            tr(locale, "Shared Blackboard", "共享黑板"),
+            "K",
+        ),
         (
             "tree",
             LucideIcon::GitBranch,
-            tr(locale, "Event Tree & Blackboard", "事件树与共享黑板"),
+            tr(locale, "Event Tree", "事件树"),
             "E",
         ),
         (
@@ -99,6 +105,10 @@ pub fn render_surface_picker(
                                 st.update(cx, |s, cx| {
                                     match action {
                                         "diff" => s.store.right_dock_tab = RightDockTab::Diff,
+                                        "blackboard" => {
+                                            s.store.open_blackboard_panel();
+                                            s.refresh_local_blackboard(cx);
+                                        }
                                         "tree" => {
                                             s.store.right_dock_tab = RightDockTab::SessionTree;
                                             s.refresh_local_blackboard(cx);
