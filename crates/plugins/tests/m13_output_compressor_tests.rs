@@ -111,6 +111,13 @@ async fn m13_dehydrates_cargo_and_spills_raw_log_with_exit_fidelity() {
     assert!(out_ok.content.contains("14 passed, 0 failed"));
     assert!(out_ok.content.contains(".qioqio/spills/call-cargo-ok.raw.log"));
     let spill_file = dir.path().join(".qioqio/spills/call-cargo-ok.raw.log");
+    let expected_abs = spill_file.to_string_lossy().replace('\\', "/");
+    assert!(
+        out_ok.content.contains(&expected_abs),
+        "spill pointer must emit absolute path so reads work after cd: {}",
+        out_ok.content
+    );
+    assert_eq!(out_ok.metadata.get("m13_spill_abs_path"), Some(&json!(expected_abs)));
     assert!(spill_file.is_file());
     assert!(std::fs::read_to_string(&spill_file)
         .unwrap()

@@ -375,11 +375,13 @@ impl HarnessPlugin for OutputCompressorPlugin {
             );
 
             let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
+            let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
             let pointer = format!(
-                "\n[raw spill: {rel_disp} (lines 1..={total_lines}, {raw_len} bytes) — inspect with read(path=\"{rel_disp}\", offset=1, limit=200)]"
+                "\n[raw spill: {abs_disp} (lines 1..={total_lines}, {raw_len} bytes) — inspect with read(path=\"{abs_disp}\", offset=1, limit=200)]"
             );
             out.offloaded_path = Some(spill_abs_path);
             out.metadata.insert("m13_spill_path".to_owned(), json!(rel_disp));
+            out.metadata.insert("m13_spill_abs_path".to_owned(), json!(abs_disp));
             spill_note = Some(pointer);
         }
 
