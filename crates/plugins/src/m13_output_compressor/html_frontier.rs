@@ -191,21 +191,138 @@ fn re_command_url() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"https?://[^\s'"]+"#).expect("cmd url re"))
 }
 
-/// Returns `true` when `raw` looks like an HTTP response or HTML payload.
+fn looks_like_html_body(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() || !trimmed.starts_with('<') {
+        return false;
+    }
+    let lower = trimmed.chars().take(1024).collect::<String>().to_ascii_lowercase();
+    if lower.starts_with("<?xml") || lower.starts_with("<?php") {
+        return false;
+    }
+    lower.contains("<!doctype html")
+        || lower.contains("<html")
+        || (lower.contains("<head") && lower.contains("<body"))
+        || lower.contains("<form ")
+        || lower.contains("<svg")
+}
+
+/// Returns `true` when `raw` looks like an HTTP HTML response (or header-only redirect)
+/// or standalone HTML document, while explicitly leaving XML/JSON/plain-text API responses
+/// and mixed multi-command shell stdout untouched.
 pub fn looks_like_http_or_html(raw: &str) -> bool {
     let trimmed = raw.trim_start();
     if trimmed.is_empty() {
         return false;
     }
     if re_status_line().is_match(trimmed) {
-        return true;
+        let split_pos = trimmed
+            .find("\r\n\r\n")
+            .map(|i| (i, 4))
+            .or_else(|| trimmed.find("\n\n").map(|i| (i, 2)));
+        let (header_block, body) = match split_pos {
+            Some((idx, sep)) => (&trimmed[..idx], &trimmed[idx + sep..]),
+            None => (trimmed, ""),
+        };
+        let mut content_type: Option<String> = None;
+        let mut has_location = false;
+        for line in header_block.lines().skip(1) {
+            if let Some((name, val)) = line.split_once(':') {
+                let n = name.trim().to_ascii_lowercase();
+                if n == "content-type" {
+                    content_type = Some(val.trim().to_ascii_lowercase());
+                } else if n == "location" {
+                    has_location = true;
+                }
+            }
+        }
+        if let Some(ct) = content_type {
+            if ct.contains("html") || ct.contains("xhtml") {
+                return true;
+            }
+            // Non-HTML MIME types (application/xml, application/json, text/plain, ...) must
+            // NEVER be HTML-stripped, except header-only redirects with an empty body.
+            return has_location && body.trim().is_empty();
+        }
+        // Without a Content-Type header, strip only header-only redirects or real HTML bodies.
+        return (has_location && body.trim().is_empty()) || looks_like_html_body(body);
     }
-    let lower = trimmed.chars().take(1024).collect::<String>().to_ascii_lowercase();
-    lower.contains("<!doctype html")
-        || lower.contains("<html")
-        || (lower.contains("<head") && lower.contains("<body"))
-        || lower.contains("<form ")
-        || lower.contains("<svg")
+    looks_like_html_body(trimmed)
+}
+
+fn split_shell_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('\\') => cur.push(c),
+            Some(_) => {
+                if c == '\\' && quote == Some('"') && let Some(next) = chars.next() {
+                    cur.push(next);
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn extract_command_target_url(cmd: &str) -> Option<String> {
+    let tokens = split_shell_tokens(cmd);
+    let mut skip_next = false;
+    for tok in &tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "-h" | "--header"
+                | "-a"
+                | "--user-agent"
+                | "-e"
+                | "--referer"
+                | "-x"
+                | "--proxy"
+                | "-d"
+                | "--data"
+                | "--data-raw"
+                | "--data-urlencode"
+                | "--data-binary"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if lower.starts_with("--header=")
+            || lower.starts_with("--user-agent=")
+            || lower.starts_with("--referer=")
+            || lower.starts_with("--proxy=")
+            || lower.starts_with("--data")
+        {
+            continue;
+        }
+        if let Some(m) = re_command_url().find(tok) {
+            return Some(m.as_str().to_owned());
+        }
+    }
+    None
 }
 
 fn extract_url_origin(raw: &str) -> Option<String> {
@@ -222,7 +339,12 @@ fn extract_url_origin(raw: &str) -> Option<String> {
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    Some(format!("{scheme_lower}://{authority}"))
+    let normalized_authority = match scheme_lower.as_str() {
+        "http" => authority.strip_suffix(":80").unwrap_or(authority),
+        "https" => authority.strip_suffix(":443").unwrap_or(authority),
+        _ => authority,
+    };
+    Some(format!("{scheme_lower}://{normalized_authority}"))
 }
 
 fn normalize_route_path(raw: &str) -> Option<String> {
@@ -573,11 +695,12 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
     }
 
     let skeleton_hash = extract_tag_skeleton_hash(status_code, &stripped_html);
-    let command_url = command_hint.and_then(|cmd| re_command_url().find(cmd).map(|m| m.as_str()));
+    let command_url = command_hint.and_then(extract_command_target_url);
     let request_path_prefix = command_url
+        .as_deref()
         .and_then(normalize_route_path)
         .map(|p| derive_path_prefix(&p));
-    let request_origin = command_url.and_then(extract_url_origin);
+    let request_origin = command_url.as_deref().and_then(extract_url_origin);
 
     HttpHtmlDehydration {
         dehydrated_text: out.join("\n"),

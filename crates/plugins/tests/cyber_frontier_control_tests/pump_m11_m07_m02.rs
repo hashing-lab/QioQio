@@ -930,3 +930,34 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
     assert!(slice.contains("verified_facts:"), "slice missing verified_facts:\n{slice}");
     assert!(slice.contains("cred/employee"), "slice missing core fact:\n{slice}");
 }
+
+#[test]
+fn m13_skips_non_html_and_mixed_stdout_and_normalizes_target_origin() {
+    use qioqio_plugins::m13_output_compressor::{dehydrate_http_html, looks_like_http_or_html};
+
+    // Non-HTML HTTP responses (S3 XML, JSON API, plain text) must NOT be HTML-stripped.
+    let s3_xml = "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\n\r\n<?xml version=\"1.0\"?><ListBucketResult><Contents><Key>flag.txt</Key></Contents></ListBucketResult>";
+    assert!(!looks_like_http_or_html(s3_xml));
+
+    let json_api = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"service\":\"hugegraph\",\"version\":\"1.0\"}";
+    assert!(!looks_like_http_or_html(json_api));
+
+    // Mixed multi-command shell stdout that merely echoes HTML later must NOT be stripped.
+    let mixed_stdout = "===RAW php filter===\nerror\n===HTML===\n<!DOCTYPE html><html><body>hi</body></html>";
+    assert!(!looks_like_http_or_html(mixed_stdout));
+
+    // Real HTML HTTP responses and header-only 302 redirects MUST still trigger dehydration.
+    let real_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<!DOCTYPE html><html><body><a href=\"/admin\">Admin</a></body></html>";
+    assert!(looks_like_http_or_html(real_html));
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: /login.php\r\nContent-Length: 0\r\n\r\n";
+    assert!(looks_like_http_or_html(redirect));
+
+    // Target origin ignores -A / -H URLs (e.g. Googlebot UA) and normalizes :80 / :443.
+    let res_http80 = dehydrate_http_html(
+        real_html,
+        Some("curl -s -A 'Mozilla/5.0 (+https://www.google.com/bot.html)' -H 'Referer: https://evil.example/' http://10.0.189.8:80/login.php"),
+    );
+    assert_eq!(res_http80.request_origin.as_deref(), Some("http://10.0.189.8"));
+    let res_https443 = dehydrate_http_html(real_html, Some("curl -s https://target.local:443/app"));
+    assert_eq!(res_https443.request_origin.as_deref(), Some("https://target.local"));
+}
