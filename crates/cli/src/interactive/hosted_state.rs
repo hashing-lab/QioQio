@@ -36,6 +36,10 @@ pub(crate) struct SessionSettings {
     pub locked: bool,
     #[serde(default)]
     pub read_grants: BTreeSet<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_plan_mode: Option<String>,
 }
 
 impl HostedSessionState {
@@ -46,15 +50,30 @@ impl HostedSessionState {
         profiles: BTreeMap<String, ProfileConfig>,
         untrusted: bool,
     ) -> Result<Self> {
-        let path = session_dir.join("desktop-session.json");
+        Self::open_at(session_dir.join("desktop-session.json"), fallback_scenario, locked, profiles, untrusted)
+    }
+
+    pub fn open_cli(session_dir: &Path, fallback_scenario: &str, locked: bool) -> Result<Self> {
+        Self::open_at(session_dir.join("session-runtime.json"), fallback_scenario, locked, BTreeMap::new(), false)
+    }
+
+    fn open_at(
+        path: PathBuf,
+        fallback_scenario: &str,
+        locked: bool,
+        profiles: BTreeMap<String, ProfileConfig>,
+        untrusted: bool,
+    ) -> Result<Self> {
         let settings = match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw).context("read Desktop session state")?,
+            Ok(raw) => serde_json::from_slice(&raw).context("read session runtime settings")?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => SessionSettings {
                 scenario: fallback_scenario.to_owned(),
                 locked,
                 read_grants: BTreeSet::new(),
+                mode: None,
+                pre_plan_mode: None,
             },
-            Err(err) => return Err(err).context("open Desktop session state"),
+            Err(err) => return Err(err).context("open session runtime settings"),
         };
         Ok(Self {
             path,
@@ -114,11 +133,26 @@ impl HostedSessionState {
         self.update(|settings| settings.read_grants.extend(paths))
     }
 
+    pub fn save_runtime(
+        &self,
+        scenario: &str,
+        locked: bool,
+        mode: &InteractionMode,
+        pre_plan_mode: &InteractionMode,
+    ) -> Result<()> {
+        self.update(|settings| {
+            settings.scenario = scenario.to_owned();
+            settings.locked = locked;
+            settings.mode = Some(mode.cli_token());
+            settings.pre_plan_mode = Some(pre_plan_mode.cli_token());
+        })
+    }
+
     fn update(&self, update: impl FnOnce(&mut SessionSettings)) -> Result<()> {
         let mut guard = self
             .settings
             .lock()
-            .map_err(|_| anyhow::anyhow!("Desktop session state lock poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("session runtime settings lock poisoned"))?;
         let mut next = guard.clone();
         update(&mut next);
         let contents = serde_json::to_vec(&next)?;
@@ -137,7 +171,7 @@ impl HostedSessionState {
             file.write_all(&contents)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, &self.path).context("replace Desktop session state")
+            fs::rename(&temporary, &self.path).context("replace session runtime settings")
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);

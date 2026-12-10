@@ -422,6 +422,11 @@ async fn controller_single_cancel_turn_cancels_active_turn_without_exiting() {
                                     "command": "python3 -c \"import pathlib,time; pathlib.Path('.turn_started').write_text('1'); time.sleep(10)\"",
                                     "timeout_ms": 15000
                                 }
+                            },
+                            {
+                                "call_id": "pending_read",
+                                "name": "read",
+                                "arguments": { "path": "never-needed.txt" }
                             }
                         ],
                         "usage": { "input_tokens": 100, "output_tokens": 20, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0 },
@@ -466,7 +471,21 @@ async fn controller_single_cancel_turn_cancels_active_turn_without_exiting() {
     assert!(!ev1.iter().any(|e| matches!(e, ControllerEvent::ShutdownComplete)));
 
     let hist = ctrl.active_history_snapshot().await;
-    assert!(hist.iter().any(|m| m.content.contains("[cancelled before tool completion]")));
+    let closures: BTreeSet<_> = hist.iter().filter_map(|message| {
+        (message.content == "[Cancelled by user]").then_some(message.tool_call_id.as_ref()?)
+            .map(|id| id.as_str())
+    }).collect();
+    assert_eq!(closures, BTreeSet::from(["slow_bash", "pending_read"]));
+    let persisted = ctrl.event_log().all_events().await.unwrap();
+    for id in closures {
+        assert_eq!(persisted.iter().filter(|event| matches!(
+            &event.payload,
+            EventPayload::ToolResult { call_id, output, .. }
+                if call_id.as_str() == id && output.is_error
+                    && output.content == "[Cancelled by user]"
+                    && output.metadata["cancelled"] == true
+        )).count(), 1);
+    }
 
     ctrl.submit_input("Proceed with next turn").await.expect("turn 2");
     let ev2 = collect_until_idle(&mut event_rx, 10).await;

@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::policy::{ScenarioSwitchController, SecretRedactor};
-use crate::ui_core::{ApprovalTier, classify_approval_tier};
+use crate::ui_core::ApprovalTier;
+use crate::ui_core::semantic_blocks::classify_hitl_approval;
 use crate::wiring::stream_json::{write_line, write_model_update, write_persisted_event};
 
 use super::controller::{
@@ -165,6 +166,7 @@ impl LocalHost {
 
         let mut approvals = HashMap::new();
         let mut attempts = HashMap::new();
+        let mut cancelled = false;
         loop {
             tokio::select! {
                 event = self.events.recv() => match event.context("Desktop session controller stopped")? {
@@ -182,12 +184,15 @@ impl LocalHost {
                             self.write_blackboard().await?;
                             self.write_status().await?;
                         }
-                        write_persisted_event(event.payload, &self.redactor, false)?;
+                        write_persisted_event(event.payload, &self.redactor, false, 512 * 1024)?;
                     }
                     ControllerEvent::ScenarioSwitched { .. } => self.write_status().await?,
                     ControllerEvent::HostedTurnFinished(result) => {
                         self.write_blackboard().await?;
                         self.write_status().await?;
+                        if cancelled {
+                            return Ok(());
+                        }
                         let outcome = result.map_err(|message| anyhow!("{}", self.redactor.redact_str(&message)))?;
                         let redacted = self.redactor.redact_value(serde_json::to_value(outcome)?);
                         return write_line(&json!({ "type": "final_result", "result": redacted }));
@@ -200,12 +205,14 @@ impl LocalHost {
                     _ => (),
                 },
                 request = self.hitl.recv() => {
-                    self.show_approval(request.context("Desktop approval channel closed")?, &mut approvals)?;
+                    if !cancelled {
+                        self.show_approval(request.context("Desktop approval channel closed")?, &mut approvals)?;
+                    }
                 }
-                control = next_message(&mut self.input) => {
+                control = next_message(&mut self.input), if !cancelled => {
                     if resolve_control(control?, &mut approvals) {
+                        cancelled = true;
                         self.controller.cancel_turn().await?;
-                        return Ok(());
                     }
                 }
             }
@@ -214,6 +221,11 @@ impl LocalHost {
 
     async fn write_status(&self) -> Result<()> {
         let snapshot = self.controller.collect_telemetry().await;
+        let context = crate::ui_core::ContextInspectorData::from_telemetry(&snapshot);
+        let mut context_breakdown: Vec<_> = context.cost_rows().iter().map(
+            |(label, tokens, pct)| format!("{label} · {tokens} tokens ({pct:.1}%)"),
+        ).collect();
+        context_breakdown.push(format!(".spills saved {} bytes", context.spill_saved_bytes));
         let progress = snapshot.modules.frontier_progress;
         let facts_count = self
             .controller
@@ -233,6 +245,7 @@ impl LocalHost {
                 enabled_modules: snapshot.modules.enabled,
                 context_used_tokens: snapshot.context.used_tokens,
                 context_window_tokens: snapshot.context.window_tokens,
+                context_breakdown,
                 prefix_guard_epochs: snapshot.context.prefix_guard_epochs,
                 frontier_covered: progress.as_ref().map_or(0, |p| p.covered),
                 frontier_total: progress.map_or(0, |p| p.total),
@@ -344,12 +357,7 @@ impl LocalHost {
         let id = format!("local-hitl-{}", SessionId::new());
         let (approval, reply) = match request {
             HitlUiRequest::Approve { request, reply } => {
-                let high_risk = classify_approval_tier(&request.tool_name, &request.arguments)
-                    == ApprovalTier::HighRisk
-                    || request.arguments.get("downgrade").and_then(Value::as_bool) == Some(true)
-                    || request.reason.starts_with("High-risk action")
-                    || request.reason.starts_with("protect_existing_tests:")
-                    || request.tool_name == "sandbox_bypass";
+                let high_risk = classify_hitl_approval(&request) == ApprovalTier::HighRisk;
                 if auto && !high_risk && request.tool_name != "switch_scenario" {
                     let _ = reply.send(ApprovalResponse {
                         approved: true,
@@ -369,7 +377,7 @@ impl LocalHost {
                         question: self.redactor.redact_str(&request.reason),
                         target: Some(self.redactor.redact_str(&target)),
                         options: vec!["Allow once".to_owned(), "Deny".to_owned()],
-                        default_choice: Some(1),
+                        default_choice: Some(usize::from(high_risk)),
                         allow_once_choice: Some(0),
                     },
                     PendingReply::Approval(reply),
@@ -442,7 +450,7 @@ fn resolve_control(
                     PendingReply::Approval(reply) => {
                         let _ = reply.send(ApprovalResponse {
                             approved: choice == Some(0),
-                            note: None,
+                            note: (choice != Some(0)).then(|| "denied by operator".to_owned()),
                         });
                     }
                     PendingReply::Question { reply, options } => {
@@ -457,7 +465,6 @@ fn resolve_control(
             false
         }
         Some(LocalSessionInput::Cancel) | None => {
-            pending.clear();
             true
         }
     }

@@ -27,6 +27,7 @@ impl ActorState {
     /// Records the effective prompt and pre-turn event-log head of a freshly spawned turn,
     /// feeding the self-heal re-drive and policy-repair rollback paths.
     pub(super) async fn capture_turn_spawn_state(&mut self, effective_prompt: &str) {
+        self.maybe_compact_before_turn(effective_prompt).await;
         self.last_turn_prompt = Some(effective_prompt.to_owned());
         self.pre_turn_head = self.base_ctx.event_log.head().await.ok().flatten();
     }
@@ -458,6 +459,7 @@ pub(super) async fn run_actor(
     }
 
     state.drain_observed(&mut obs_rx).await;
+    qioqio_tools::explicit_read_grants::clear_session_read_grants(&state.session_id);
     if let Err(err) = state.persistent_sandbox.teardown_session(true).await {
         state.emit(ControllerEvent::ErrorNotice(format!(
             "Sandbox teardown error: {err}"

@@ -194,9 +194,13 @@ async fn run_host(
                             output,
                         }).map_err(|_| "Desktop session receiver closed".to_owned())?;
                     }
-                } else if cancelled_at.is_none()
-                    && let Some(event) = parse_stream_json_line(&line, &req.thread_id, &req.turn_id)
-                {
+                } else if let Some(event) = parse_stream_json_line(&line, &req.thread_id, &req.turn_id) {
+                    if cancelled_at.is_some() && !matches!(&event,
+                        LiveTurnEvent::ToolUpdate { entry, .. }
+                            if entry.status != crate::domain::ToolStatus::Running
+                    ) {
+                        continue;
+                    }
                     if matches!(event, LiveTurnEvent::TurnComplete { .. }) {
                         final_event = Some(event);
                     } else {

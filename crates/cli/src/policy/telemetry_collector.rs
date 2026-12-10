@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::wiring::DEFAULT_STATIC_PREFIX;
 
 use super::telemetry::{
-    ContextBreakdown, DEFAULT_AUTOCOMPACT_TRIGGER_PCT, DEFAULT_CONTEXT_WINDOW_TOKENS,
+    ContextBreakdown, DEFAULT_CONTEXT_WINDOW_TOKENS, autocompact_threshold,
     FrontierHudProgress, HarnessTelemetrySnapshot, KNOWN_MODULE_IDS, McpServerTelemetry,
     ModulesStatus, SharedActiveMasks, SkillTelemetryEntry, SkillsStatus, ToolTelemetryEntry,
     ToolTokenEntry, ToolsMcpStatus, detect_mcp_server_name, estimate_text_tokens,
@@ -230,7 +230,7 @@ impl HarnessTelemetryCollector {
             self.collect_tools_and_mcp(&active_role, live_req).await;
         let tools_mcp_tokens = builtin_tools_tokens.saturating_add(mcp_tools_tokens);
 
-        let (user_assistant_tokens, tool_io_tokens, compaction_message_count) =
+        let (user_assistant_tokens, tool_io_tokens, compaction_message_count, spill_saved_bytes) =
             self.collect_messages_io(live_req).await;
         let messages_io_tokens = user_assistant_tokens.saturating_add(tool_io_tokens);
 
@@ -260,9 +260,10 @@ impl HarnessTelemetryCollector {
                 (tier, "adaptive".to_owned())
             };
 
-        let autocompact_trigger_pct = DEFAULT_AUTOCOMPACT_TRIGGER_PCT;
         let autocompact_trigger_tokens =
-            window_tokens.saturating_mul(u64::from(autocompact_trigger_pct)) / 100;
+            autocompact_threshold(window_tokens, profile.model.compaction_token_threshold);
+        let autocompact_trigger_pct =
+            (u128::from(autocompact_trigger_tokens) * 100 / u128::from(window_tokens)).min(100) as u8;
         let headroom_to_autocompact_tokens =
             autocompact_trigger_tokens.saturating_sub(used_tokens);
 
@@ -298,6 +299,7 @@ impl HarnessTelemetryCollector {
                 messages_io_tokens,
                 user_assistant_tokens,
                 tool_io_tokens,
+                spill_saved_bytes,
             },
             modules: ModulesStatus {
                 scenario: profile.scenario.id.clone(),
@@ -587,7 +589,7 @@ impl HarnessTelemetryCollector {
         )
     }
 
-    async fn collect_messages_io(&self, live_req: Option<&LlmRequest>) -> (u64, u64, usize) {
+    async fn collect_messages_io(&self, live_req: Option<&LlmRequest>) -> (u64, u64, usize, u64) {
         if let Some(req) = live_req {
             let mut user_asst = 0u64;
             let mut tool_io = 0u64;
@@ -624,17 +626,17 @@ impl HarnessTelemetryCollector {
                     }
                 }
             }
-            return (user_asst, tool_io, msg_count);
+            return (user_asst, tool_io, msg_count, 0);
         }
 
         let Ok(head) = self.event_log.head().await else {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         };
         let Some(head_id) = head else {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         };
         let Ok(lineage) = self.event_log.lineage(&head_id).await else {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         };
 
         let start_idx = lineage
@@ -696,6 +698,15 @@ impl HarnessTelemetryCollector {
                 _ => {}
             }
         }
-        (user_asst, tool_io, msg_count)
+        let spill_saved_bytes = lineage.iter().filter_map(|event| {
+            let EventPayload::ToolResult { output, .. } = &event.payload else {
+                return None;
+            };
+            output.offloaded_path.as_ref()?;
+            let raw_bytes = output.metadata.get("offloaded_bytes")
+                .or_else(|| output.metadata.get("m13_raw_bytes"))?.as_u64()?;
+            Some(raw_bytes.saturating_sub(output.content.len() as u64))
+        }).fold(0u64, u64::saturating_add);
+        (user_asst, tool_io, msg_count, spill_saved_bytes)
     }
 }

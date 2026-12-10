@@ -93,6 +93,7 @@ pub struct ContextInspectorData {
     pub blackboard_facts_count: usize,
     pub user_assistant_tokens: u64,
     pub tool_io_tokens: u64,
+    pub spill_saved_bytes: u64,
     pub compaction_message_count: usize,
     pub compaction_message_threshold: Option<usize>,
     pub autocompact_trigger_pct: u8,
@@ -188,6 +189,7 @@ impl ContextInspectorData {
             blackboard_facts_count: snap.modules.blackboard_facts_count,
             user_assistant_tokens: ctx.user_assistant_tokens,
             tool_io_tokens: ctx.tool_io_tokens,
+            spill_saved_bytes: ctx.spill_saved_bytes,
             compaction_message_count: ctx.compaction_message_count,
             compaction_message_threshold: ctx.compaction_message_threshold,
             autocompact_trigger_pct: ctx.autocompact_trigger_pct,
@@ -195,6 +197,21 @@ impl ContextInspectorData {
             headroom_to_autocompact_tokens: ctx.headroom_to_autocompact_tokens,
             compaction_target_tokens: ctx.compaction_target_tokens,
         }
+    }
+
+    pub fn cost_rows(&self) -> [(&'static str, u64, f64); 4] {
+        let prefix_label = if self.prefix_cache_stable {
+            "Static System Prefix (cache stable)"
+        } else {
+            "Static System Prefix"
+        };
+        [
+            (prefix_label, self.static_system_prefix_tokens),
+            ("Active Skills & Tools", self.skill_index_tokens + self.loaded_skills_tokens
+                + self.builtin_tools_tokens + self.mcp_tools_tokens),
+            ("Conversation History", self.user_assistant_tokens + self.tool_io_tokens),
+            ("Blackboard / Frontier Summary", self.blackboard_projection_tokens),
+        ].map(|(label, tokens)| (label, tokens, tokens as f64 * 100.0 / self.window_tokens.max(1) as f64))
     }
 }
 
@@ -301,6 +318,10 @@ pub fn format_context_inspector_plain(data: &ContextInspectorData) -> String {
             seg.pct,
         );
     }
+    for (label, tokens, pct) in data.cost_rows() {
+        let _ = writeln!(out, "  {label:<34} {:>10} tokens ({pct:>5.1}%)", format_thousands(tokens));
+    }
+    let _ = writeln!(out, "  .spills saved {} bytes of tool output this session", format_thousands(data.spill_saved_bytes));
 
     let cache_lbl = if data.prefix_cache_stable {
         "stable (0 resets)"

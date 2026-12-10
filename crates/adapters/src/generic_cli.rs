@@ -12,6 +12,7 @@ use qioqio_sandbox::{LocalSandboxConfig, SandboxPolicyInputs, run_confined_strea
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenericCliConfig {
@@ -222,17 +223,17 @@ impl AgentExecutor for GenericCliAdapter {
 
         let (cancel_watch_tx, cancel_watch_rx) = tokio::sync::watch::channel(task_token.is_cancelled());
         let watch_token = task_token.clone();
-        let watch_bridge = tokio::spawn(async move {
+        let watch_bridge = AbortOnDropHandle::new(tokio::spawn(async move {
             watch_token.cancelled().await;
             let _ = cancel_watch_tx.send(true);
-        });
+        }));
 
         let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         let stream_session = Arc::clone(&ctx.session);
         let stream_agent_id = ctx.agent_id.clone();
         let stream_kind = executor_kind.clone();
         let stream_exec_id = executor_id.clone();
-        let stream_task = tokio::spawn(async move {
+        let stream_task = AbortOnDropHandle::new(tokio::spawn(async move {
             while let Some((stream, content)) = line_rx.recv().await {
                 let _ = stream_session
                     .append_event(EventEnvelope::new(
@@ -248,7 +249,7 @@ impl AgentExecutor for GenericCliAdapter {
                     ))
                     .await;
             }
-        });
+        }));
 
         let writable_paths = ctx
             .sandbox_handle

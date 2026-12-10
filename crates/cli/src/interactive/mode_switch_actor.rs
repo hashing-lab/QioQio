@@ -19,6 +19,36 @@ impl ActorState {
         if let Ok(mut guard) = self.shared_mode.write() {
             *guard = self.interaction_mode.clone();
         }
+        if let Err(err) = self.persist_cli_runtime() {
+            self.emit(ControllerEvent::ErrorNotice(err.to_string()));
+        }
+    }
+
+    pub(super) fn persist_cli_runtime(&self) -> Result<()> {
+        if let Some(settings) = &self.cli_settings {
+            settings.save_runtime(
+                &self.profile.scenario.id,
+                self.scenario_switch.is_user_locked(),
+                &self.interaction_mode,
+                &self.pre_plan_mode,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn grant_prompt_reads(
+        &self,
+        references: &[crate::interactive::file_picker::ResolvedAtReference],
+    ) -> Result<()> {
+        if references.is_empty() {
+            return Ok(());
+        }
+        let paths = references.iter().map(|reference| reference.canonical_path.clone());
+        if let Some(settings) = &self.cli_settings {
+            settings.save_read_grants(paths.clone())?;
+        }
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(&self.session_id, paths);
+        Ok(())
     }
 
     pub(super) fn emit_mode_changed(&self) {
@@ -126,6 +156,8 @@ impl ActorState {
                         tr(self.locale, TextKey::ModeUsage)
                     );
                 }
+                self.scenario_switch.switch_by_user(&normalized, &self.session_id)
+                    .await.map_err(anyhow::Error::msg)?;
                 self.plan_plugin.set_active(false);
                 self.telemetry.set_plan_mode(false);
                 self.telemetry.set_work_mode("act");
@@ -160,11 +192,10 @@ impl ActorState {
         if ev.plan_mode_active && self.interaction_mode != InteractionMode::PlanMode {
             self.pre_plan_mode = self.interaction_mode.clone();
             self.interaction_mode = InteractionMode::PlanMode;
-            self.sync_shared_mode();
         } else if !ev.plan_mode_active && self.interaction_mode == InteractionMode::PlanMode {
             self.interaction_mode = self.pre_plan_mode.clone();
-            self.sync_shared_mode();
         }
+        self.sync_shared_mode();
         self.emit(ControllerEvent::MetricsUpdated(self.metrics.clone()));
         self.emit(ControllerEvent::ScenarioSwitched {
             from: ev.from,
@@ -201,7 +232,8 @@ impl ActorState {
         }
         let outcome = self
             .scenario_switch
-            .apply_hot_switch(&target, "user /scenario", true)
+            .switch_by_user(&target, &self.session_id)
+            .await
             .map_err(|e| anyhow::anyhow!(e))?;
         self.mode_manually_selected = true;
         self.profile = self.scenario_switch.current_profile();
@@ -209,6 +241,7 @@ impl ActorState {
         self.sync_untrusted_repo();
         self.scenario_switch.sync_live_plugins(&self.profile);
         self.sync_metrics_snapshot();
+        self.persist_cli_runtime()?;
         if let Err(err) = persist_project_default_scenario(&self.workdir, &outcome.to) {
             tracing::warn!(error = %err, "failed to persist default_scenario to .qioqio/profile.toml");
         }
@@ -417,16 +450,7 @@ impl ActorState {
                 let raw_prompt = trimmed.unwrap_or_default();
                 self.enter_plan_mode();
                 let at_exp = extract_and_expand_at_references(&self.workdir, raw_prompt);
-                if !at_exp.references.is_empty() {
-                    let grants = at_exp
-                        .references
-                        .iter()
-                        .flat_map(|r| [r.canonical_path.clone(), r.resolved_path.clone()]);
-                    qioqio_tools::explicit_read_grants::grant_session_read_paths(
-                        &self.session_id,
-                        grants,
-                    );
-                }
+                self.grant_prompt_reads(&at_exp.references)?;
                 let with_files = at_exp.expanded_prompt;
                 let effective_prompt = if self.pending_bang_outputs.is_empty() {
                     with_files
@@ -434,6 +458,7 @@ impl ActorState {
                     let prefix = std::mem::take(&mut self.pending_bang_outputs).join("\n\n");
                     format!("{prefix}\n\n{with_files}")
                 };
+                self.capture_turn_spawn_state(&effective_prompt).await;
                 self.emit(ControllerEvent::StatusChanged(RunUiState::Running));
                 *active_turn = Some(self.spawn_turn(effective_prompt));
                 Ok(SlashOutcome::Output(

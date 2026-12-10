@@ -248,6 +248,33 @@ fn funnel_prefers_explicit_then_learned_then_protocol_defaults() {
 }
 
 #[test]
+fn unknown_model_rejection_is_retried_and_reloaded_from_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = || LearnedLimitCache::open(directory.path(), DEFAULT_TTL);
+    let endpoint = EndpointInfo::new("openai", Some("https://gw.example.com/v1"));
+    let request = plain_request("unlisted-text-model", "Local fixture");
+    let ceiling = OutputCeiling::isolated(OutputCeilingPolicy::default(), cache());
+    let first = ceiling.plan(&request, &endpoint);
+    assert_eq!(first.max_tokens, Some(TIER_DEFAULT_TOKENS));
+    let action = ceiling.on_rejection(
+        &first,
+        &super::RejectionFacts {
+            http_status: Some(400),
+            text: "max_tokens must be <= 12288".to_owned(),
+            truncated_tool_calls: None,
+            usage: (0, 0),
+            estimated_input_tokens: None,
+        },
+        &mut super::ProbeBudget::new(3),
+    );
+    assert!(matches!(action, super::RejectionAction::Retry(plan) if plan.max_tokens == Some(12_288)));
+    assert!(directory.path().join(super::LEARNED_LIMITS_FILE).is_file());
+    let reopened = OutputCeiling::isolated(OutputCeilingPolicy::default(), cache());
+    let reused = reopened.plan(&request, &endpoint);
+    assert_eq!((reused.source, reused.max_tokens), (CeilingSource::Learned, Some(12_288)));
+}
+
+#[test]
 fn probe_and_raise_math_is_monotonic_and_bounded() {
     assert_eq!(next_probe_value(32_768, Some(12_288)), Some(12_288));
     assert_eq!(next_probe_value(32_768, None), Some(16_384));
@@ -353,4 +380,11 @@ fn truncated_calls_are_replaced_by_the_structured_hint() {
     assert!(resp.content.contains("tools=write"));
     assert!(resp.content.contains("raised_to=64000"));
     assert_eq!(resp.finish_reason, FinishReason::Length);
+
+    resp.tool_calls.clear();
+    resp.content = "Partial answer.".to_owned();
+    isolated(OutputCeilingPolicy::default()).observe_response(&plan, &mut resp);
+    assert!(resp.content.starts_with("Partial answer."));
+    assert!(resp.content.contains("Response truncated at the model's output limit"));
+    assert!(resp.tool_calls.is_empty());
 }

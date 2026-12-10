@@ -518,19 +518,39 @@ async fn rebind_actor_session(
     if restore_existing {
         validate_event_log_integrity(event_log.as_ref(), &log_path).await?;
     }
+    let cli_settings = if state.cli_settings.is_some() {
+        Some(super::hosted_state::HostedSessionState::open_cli(
+            &session_dir, &state.profile.scenario.id, state.explicit_profile,
+        )?)
+    } else {
+        None
+    };
+    let saved = cli_settings.as_ref().map(super::hosted_state::HostedSessionState::snapshot).transpose()?;
+    let mut profile = state.profile.clone();
+    if let Some(saved) = &saved
+        && saved.scenario != profile.scenario.id
+    {
+        super::mode_switch::apply_scenario_overlay_preserving_prefix(&mut profile, &saved.scenario);
+    }
+    let (bb_path, bb_backend) = restore_existing
+        .then(|| crate::wiring::blackboard::existing_session_blackboard(&session_dir, &bb_path))
+        .flatten()
+        .unwrap_or((bb_path, state.bb_backend));
+    profile.plugins.config.m04_state_blackboard.backend = bb_backend;
+    let effective_role = super::turn_exec::resolve_effective_default_role(&profile, state.mock_script.as_ref());
     let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         session_id.clone(),
         Arc::clone(&event_log),
-        state.profile.safety.budget.to_budget_limits(),
-        state.profile.safety.pinned_constraints.clone(),
+        profile.safety.budget.to_budget_limits(),
+        profile.safety.pinned_constraints.clone(),
     ));
 
     let (history, metrics, turn_index, timeline) = if restore_existing {
         let r = restore_session_from_log(
             event_log.as_ref(),
             base_session.as_ref(),
-            &state.profile.scenario.id,
-            &state.effective_default_role,
+            &profile.scenario.id,
+            &effective_role,
             &state.default_model,
         )
         .await?;
@@ -545,8 +565,8 @@ async fn rebind_actor_session(
     } else {
         state.turn_snapshots.clear();
         let m = SessionMetrics {
-            profile_id: state.profile.scenario.id.clone(),
-            role: state.effective_default_role.clone(),
+            profile_id: profile.scenario.id.clone(),
+            role: effective_role.clone(),
             model: state.default_model.clone(),
             ..SessionMetrics::default()
         };
@@ -557,8 +577,8 @@ async fn rebind_actor_session(
     let enriching_session = Arc::new(
         EventEnrichingSession::new(
             base_session,
-            &state.profile,
-            &state.effective_default_role,
+            &profile,
+            &effective_role,
             secrets,
         ),
     );
@@ -566,10 +586,10 @@ async fn rebind_actor_session(
         enriching_session.clone(),
         state.obs_tx.clone(),
     ));
-    let blackboard = open_blackboard_store(state.bb_backend, &bb_path)?;
+    let blackboard = open_blackboard_store(bb_backend, &bb_path)?;
     let persistent_sandbox = Arc::new(
         PersistentSandboxPlugin::new(
-            build_m06_sandbox_config(&state.profile, &state.workdir, false),
+            build_m06_sandbox_config(&profile, &state.workdir, false),
             state.base_ctx.sandbox.clone(),
             state.merge_queue.clone(),
         )
@@ -581,6 +601,16 @@ async fn rebind_actor_session(
     );
 
     qioqio_tools::explicit_read_grants::clear_session_read_grants(&state.session_id);
+    if let Some(saved) = &saved {
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(
+            &session_id, saved.read_grants.iter().cloned(),
+        );
+        state.scenario_switch.set_user_locked(saved.locked);
+    }
+    state.cli_settings = cli_settings;
+    state.profile = profile;
+    state.effective_default_role = effective_role;
+    state.bb_backend = bb_backend;
     state.session_id = session_id.clone();
     state.session_dir = session_dir;
     state.bb_path = bb_path.clone();
@@ -617,11 +647,14 @@ async fn rebind_actor_session(
         .env
         .insert("QIOQIO_BLACKBOARD_PATH".to_owned(), bb_path.display().to_string());
 
-    state.plan_plugin.set_active(false);
     let _ = state.lease_manager.revoke_all().await;
-    if state.interaction_mode == crate::interactive::mode_switch::InteractionMode::PlanMode {
-        state.interaction_mode = state.pre_plan_mode.clone();
-    }
+    use super::mode_switch::InteractionMode;
+    let fallback = InteractionMode::from_scenario_id(&state.profile.scenario.id);
+    state.interaction_mode = saved.as_ref().and_then(|settings| settings.mode.as_deref())
+        .and_then(InteractionMode::parse).unwrap_or_else(|| fallback.clone());
+    state.pre_plan_mode = saved.as_ref().and_then(|settings| settings.pre_plan_mode.as_deref())
+        .and_then(InteractionMode::parse).unwrap_or(fallback);
+    state.plan_plugin.set_active(state.interaction_mode == InteractionMode::PlanMode);
     state.sync_shared_mode();
     state.turn05_attempted = restore_existing;
     state.turn05_snapshot = None;
@@ -631,6 +664,7 @@ async fn rebind_actor_session(
     state
         .rebuild_runtime_handles(true, true, false, true, true)
         .await?;
+    state.telemetry.set_work_mode(state.interaction_mode.to_work_mode().as_str());
     state.emit(crate::interactive::controller::ControllerEvent::Turn05AutoSwitched(None));
     state.emit_mode_changed();
     state.refresh_hud_from_blackboard().await;

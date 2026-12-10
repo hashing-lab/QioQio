@@ -409,7 +409,11 @@ pub struct AskUserCardState {
 
 impl AskUserCardState {
     pub fn new(prompt: AskUserPrompt) -> Self {
-        let selected_option = (!prompt.options.is_empty()).then_some(0);
+        let selected_option = match &prompt.default_option {
+            Some(default) => prompt.options.iter().position(|option| option == default),
+            None if prompt.high_risk => None,
+            None => (!prompt.options.is_empty()).then_some(0),
+        };
         Self {
             prompt,
             answer: String::new(),
@@ -421,6 +425,32 @@ impl AskUserCardState {
     pub fn handle_key(&mut self, key: &KeyEvent) -> Option<Option<String>> {
         if key.kind == KeyEventKind::Release {
             return None;
+        }
+        let sandbox = self.prompt.question.starts_with("Sandbox ")
+            && self.prompt.options.first().is_some_and(|option| option == "1) Allow once");
+        let deny = if sandbox {
+            self.prompt.options.get(2)
+        } else if self.prompt.high_risk {
+            self.prompt.default_option.as_ref()
+        } else {
+            None
+        };
+        if let Some(deny) = deny
+            && matches!(key.code, KeyCode::Esc | KeyCode::Char('n'))
+            && key.modifiers.is_empty()
+        {
+            return Some(Some(deny.clone()));
+        }
+        if sandbox && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('y') if !self.prompt.high_risk => {
+                    return Some(self.prompt.options.first().cloned());
+                }
+                KeyCode::Char('a') if !self.prompt.high_risk => {
+                    return Some(self.prompt.options.get(1).cloned());
+                }
+                _ => {}
+            }
         }
         match key.code {
             KeyCode::Esc => Some(None),
@@ -469,8 +499,10 @@ pub fn render_ask_user_card(state: &AskUserCardState, width: usize) -> AnyElemen
     let w = width.max(20);
     let rule = hairline(w);
     let question = sanitize_terminal_text(&state.prompt.question);
+    let accent = if state.prompt.high_risk { COLOR_ERROR } else { ACCENT_CODE };
+    let title = if state.prompt.high_risk { "High risk · " } else { "Agent Question: " };
     let question_rows =
-        render_accent_labeled_rows(ACCENT_CODE, "Agent Question: ", &question, COLOR_TEXT, true, w, 3);
+        render_accent_labeled_rows(accent, title, &question, COLOR_TEXT, true, w, 3);
 
     let option_rows: Vec<AnyElement<'static>> = state
         .prompt
@@ -495,7 +527,7 @@ pub fn render_ask_user_card(state: &AskUserCardState, width: usize) -> AnyElemen
                     MixedText(
                         wrap: TextWrap::NoWrap,
                         contents: vec![
-                            MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(ACCENT_CODE),
+                            MixedTextContent::new(format!("{LEFT_ACCENT_BAR} ")).color(accent),
                             if selected { seg.weight(Weight::Bold) } else { seg },
                         ],
                     )
@@ -508,7 +540,7 @@ pub fn render_ask_user_card(state: &AskUserCardState, width: usize) -> AnyElemen
     let answer_txt = format!("{}█", sanitize_terminal_text(&state.answer));
     element! {
         View(flex_direction: FlexDirection::Column, width: w as u32) {
-            Text(content: rule.clone(), color: ACCENT_CODE, wrap: TextWrap::NoWrap)
+            Text(content: rule.clone(), color: accent, wrap: TextWrap::NoWrap)
             #(question_rows)
             #(option_rows)
             View(width: w as u32) {
@@ -520,7 +552,7 @@ pub fn render_ask_user_card(state: &AskUserCardState, width: usize) -> AnyElemen
                     ],
                 )
             }
-            Text(content: rule, color: ACCENT_CODE, wrap: TextWrap::NoWrap)
+            Text(content: rule, color: accent, wrap: TextWrap::NoWrap)
         }
     }
     .into_any()

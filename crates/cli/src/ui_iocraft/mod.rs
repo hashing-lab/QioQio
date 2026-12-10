@@ -417,6 +417,18 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
         if let TerminalEvent::Key(ref key) = event
             && key.kind != KeyEventKind::Release
         {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
+                && {
+                    let state = ui_state.read();
+                    state.approval.is_some() || state.ask_user.is_some()
+                }
+            {
+                if let Some(tx) = &action_tx_for_events {
+                    let _ = tx.send(UiAction::CancelActiveTurn);
+                }
+                return;
+            }
             let mut resolved_approval: Option<(u64, crate::ui_core::ApprovalDecision)> = None;
             let mut handled_modal = false;
             {

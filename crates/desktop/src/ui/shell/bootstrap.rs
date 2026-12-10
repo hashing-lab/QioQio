@@ -42,9 +42,9 @@ impl DesktopShell {
             let draft = app_state
                 .read(cx)
                 .store
-                .composer_draft_text(composer_thread_id.as_deref())
-                .to_owned();
-            if !draft.is_empty() {
+                .composer_draft_content(composer_thread_id.as_deref())
+                .cloned();
+            if let Some(draft) = draft {
                 input.set_value(draft, window, cx);
             }
             input
@@ -228,8 +228,8 @@ impl DesktopShell {
             if store.active_thread_id != this.composer_thread_id {
                 this.composer_thread_id = store.active_thread_id.clone();
                 let draft = store
-                    .composer_draft_text(this.composer_thread_id.as_deref())
-                    .to_owned();
+                    .composer_draft_content(this.composer_thread_id.as_deref())
+                    .cloned().unwrap_or_else(|| gpui_kit::base::input::InputContent::new(""));
                 // set_value also clears undo history so Ctrl+Z in the new session cannot expose a
                 // previous session's draft, even when the current text happens to be blank.
                 this.composer_input

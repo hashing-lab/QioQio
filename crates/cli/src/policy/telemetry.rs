@@ -19,6 +19,12 @@ pub use super::telemetry_collector::HarnessTelemetryCollector;
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
 /// Default autocompact trigger percentage of context window.
 pub const DEFAULT_AUTOCOMPACT_TRIGGER_PCT: u8 = 80;
+
+pub(crate) fn autocompact_threshold(window_tokens: u64, configured: Option<u64>) -> u64 {
+    configured.unwrap_or_else(|| {
+        (u128::from(window_tokens) * u128::from(DEFAULT_AUTOCOMPACT_TRIGGER_PCT) / 100) as u64
+    })
+}
 /// Context occupancy percentage above which `<harness_hud>` appends a warning.
 pub const HUD_HIGH_WATERMARK_PCT: f64 = 75.0;
 
@@ -80,6 +86,8 @@ pub struct ContextBreakdown {
     pub messages_io_tokens: u64,
     pub user_assistant_tokens: u64,
     pub tool_io_tokens: u64,
+    #[serde(default)]
+    pub spill_saved_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

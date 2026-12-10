@@ -435,6 +435,11 @@ impl OutputCeiling {
         let raised_to = self.learn_from_length(plan);
         if !resp.tool_calls.is_empty() {
             replace_truncated_calls(plan, resp, raised_to);
+        } else {
+            if !resp.content.is_empty() {
+                resp.content.push_str("\n\n");
+            }
+            resp.content.push_str("[Response truncated at the model's output limit. Ask to continue from here.]");
         }
     }
 

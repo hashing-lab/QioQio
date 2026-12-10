@@ -27,7 +27,8 @@ use crate::interactive::distill::PendingDistillSkill;
 use crate::interactive::distill_patch::PendingSkillPatch;
 pub use crate::interactive::history::{RunUiState, SessionMetrics, TranscriptEntry, TranscriptKind};
 use crate::interactive::history::{
-    InteractiveHistoryPlugin, PersistentSandboxPlugin, ProxyObserverTx, event_to_transcript_entry,
+    InteractiveHistoryPlugin, PersistentSandboxPlugin, ProxyObserverTx, close_interrupted_tools,
+    event_to_transcript_entry,
 };
 use crate::interactive::hitl::HitlUiRequest;
 use crate::interactive::hud::SwarmHudState;
@@ -419,6 +420,7 @@ pub(super) struct ActorState {
     pub(super) shared_locale: Arc<StdRwLock<Locale>>,
     pub(super) interaction_mode: InteractionMode,
     pub(super) pre_plan_mode: InteractionMode,
+    pub(super) cli_settings: Option<super::hosted_state::HostedSessionState>,
     pub(super) shared_mode: Arc<StdRwLock<InteractionMode>>,
     pub(super) explicit_profile: bool,
     pub(super) mode_manually_selected: bool,
@@ -614,8 +616,21 @@ impl ActorState {
         };
         let history_handle = self.history_plugin.history_handle();
         tokio::spawn(async move {
-            let history_snapshot = history_handle.read().await.clone();
-            let _ = done_tx.send(execute_turn_once(&rt, prompt, is_followup, &history_snapshot).await);
+            let session = rt.base_ctx.session.as_ref();
+            let result = async {
+                let before_turn = session.head_event().await?;
+                let history_snapshot = history_handle.read().await.clone();
+                let outcome = execute_turn_once(&rt, prompt, is_followup, &history_snapshot).await;
+                let cancelled = rt.base_ctx.is_cancelled() || match &outcome {
+                    Ok(outcome) => matches!(outcome.termination, qioqio_core::RunTermination::Cancelled),
+                    Err(err) => matches!(err.downcast_ref(), Some(qioqio_core::CoreError::Cancelled)),
+                };
+                if outcome.is_err() || cancelled {
+                    close_interrupted_tools(session, before_turn.as_ref(), cancelled).await?;
+                }
+                outcome
+            }.await;
+            let _ = done_tx.send(result);
         });
         ActiveTurn { cancel_tx, done_rx }
     }

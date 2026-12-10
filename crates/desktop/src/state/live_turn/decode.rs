@@ -20,6 +20,12 @@ pub fn parse_stream_json_line(
             call_id: val.get("call_id")?.as_str()?.to_owned(),
             step: val.get("step")?.as_u64()?,
         }),
+        "subagent_settled" => Some(LiveTurnEvent::DelegationSettled {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            call_id: val.get("call_id")?.as_str()?.to_owned(),
+            failed: val.get("failed")?.as_bool()?,
+        }),
         "reasoning_delta" => {
             let delta = val.get("delta")?.as_str()?.to_string();
             Some(LiveTurnEvent::ThinkingDelta {
@@ -118,7 +124,7 @@ pub fn parse_stream_json_line(
                 .get("duration_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let output = val
+            let mut output = val
                 .get("output")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
@@ -129,6 +135,11 @@ pub fn parse_stream_json_line(
             } else {
                 String::new()
             };
+            if let Some(path) = val.get("spill_path").and_then(Value::as_str)
+                && !output.contains(path)
+            {
+                output.push_str(&format!("\n\nFull output · {path}"));
+            }
             Some(LiveTurnEvent::ToolUpdate {
                 thread_id: thread_id.to_owned(),
                 turn_id: turn_id.to_owned(),

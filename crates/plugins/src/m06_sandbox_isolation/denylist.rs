@@ -75,30 +75,17 @@ pub(crate) fn resolve_candidate(raw: &str, work_dir: &Path) -> PathBuf {
 
 /// Extracts candidate filesystem paths from tool arguments, including unified-diff and
 /// `*** Add/Update/Delete File:` targets emitted by `apply_patch`.
-pub(crate) fn extract_candidate_paths(args: &Value) -> Vec<String> {
+pub(crate) fn extract_candidate_paths(tool_name: &str, args: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["path", "file_path", "target", "cwd", "dir", "file"] {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
             out.push(s.to_owned());
         }
     }
-    if let Some(patch) = args.get("patch").and_then(Value::as_str) {
-        for line in patch.lines() {
-            let trimmed = line.trim_start();
-            if let Some(rest) = trimmed
-                .strip_prefix("*** Update File: ")
-                .or_else(|| trimmed.strip_prefix("*** Add File: "))
-                .or_else(|| trimmed.strip_prefix("*** Delete File: "))
-            {
-                out.push(rest.trim().to_owned());
-            } else if let Some(rest) = trimmed.strip_prefix("+++ ") {
-                let target = rest.split_whitespace().next().unwrap_or("").trim();
-                let clean = target.strip_prefix("b/").unwrap_or(target);
-                if !clean.is_empty() && clean != "/dev/null" && !clean.starts_with('/') {
-                    out.push(clean.to_owned());
-                }
-            }
-        }
+    if tool_name == "apply_patch" {
+        out.extend(crate::m10_safety_guard::path_guard::extract_structured_tool_paths(tool_name, args));
+        out.sort();
+        out.dedup();
     }
     out
 }

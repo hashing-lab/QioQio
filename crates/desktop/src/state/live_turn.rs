@@ -43,6 +43,12 @@ pub enum LiveTurnEvent {
         call_id: String,
         step: u64,
     },
+    DelegationSettled {
+        thread_id: String,
+        turn_id: String,
+        call_id: String,
+        failed: bool,
+    },
     LocalOutput {
         thread_id: String,
         output: LocalSessionOutput,

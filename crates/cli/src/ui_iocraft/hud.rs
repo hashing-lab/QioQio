@@ -137,8 +137,13 @@ pub fn render_hud_bar_with_state(
             .subagent_activity
             .len()
             .saturating_sub(MAX_HUD_SUBAGENT_ROWS);
-        for sub in &snapshot.subagent_activity[start..] {
-            rows.push(render_subagent_row(sub, spinner, max_w));
+        let total = snapshot.subagent_activity.len();
+        let done = snapshot.subagent_activity.iter().filter(|agent| !agent.running).count();
+        let group = (total > 1).then(|| format!("Subagents {done}/{total} done · "));
+        for (idx, sub) in snapshot.subagent_activity[start..].iter().enumerate() {
+            rows.push(render_subagent_row(
+                sub, spinner, max_w, if idx == 0 { group.as_deref() } else { None },
+            ));
         }
     }
 
@@ -378,6 +383,7 @@ fn render_subagent_row(
     sub: &HudSubagentActivity,
     spinner: &str,
     max_w: usize,
+    group: Option<&str>,
 ) -> AnyElement<'static> {
     let (glyph, glyph_color) = if sub.running {
         (spinner, ACCENT_PRIMARY)
@@ -386,14 +392,18 @@ fn render_subagent_row(
     } else {
         ("✓", COLOR_SUCCESS)
     };
-    let name = sanitize_terminal_text(&sub.name);
+    let name = format!("{}{}", group.unwrap_or_default(), sanitize_terminal_text(&sub.name));
     let dur = sub
         .elapsed_ms
         .map(|ms| format!(" ({})", format_elapsed_ms(ms)))
         .unwrap_or_default();
     let fixed_w = glyph.width() + 1 + name.width() + 2 + dur.width();
     let summary_cap = max_w.saturating_sub(fixed_w).max(6);
-    let summary = clip_width(&sanitize_terminal_text(&sub.summary), summary_cap);
+    let summary = sub.step.filter(|_| sub.running).map_or_else(
+        || sub.summary.clone(),
+        |step| format!("step {step} · {}", sub.summary),
+    );
+    let summary = clip_width(&sanitize_terminal_text(&summary), summary_cap);
 
     let mut spans = vec![
         MixedTextContent::new(format!("{glyph} ")).color(glyph_color),

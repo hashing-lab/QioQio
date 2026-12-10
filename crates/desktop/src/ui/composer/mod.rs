@@ -1,8 +1,8 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::input::Position;
+use gpui_kit::base::input::{InputContent, Position};
 use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -33,12 +33,15 @@ pub(crate) mod attachments;
 mod context_ring;
 mod model_catalog;
 mod model_picker;
+mod paste;
 mod pickers;
 mod popup_fuzzy;
 pub(crate) mod popup_items;
 mod popups;
 mod queue_tray;
 mod workspace_shelf;
+
+pub(crate) use paste::expanded_paste_text;
 use attachments::render_composer_attachments;
 use context_ring::*;
 pub use model_catalog::{
@@ -244,6 +247,7 @@ pub fn render_composer(
     let input_for_send = composer_input.clone();
     let inp_up = composer_input.clone();
     let inp_down = composer_input.clone();
+    let inp_paste = composer_input.clone();
 
     let draft = composer_input.read(cx).value();
     let can_send = !draft.trim().is_empty() || !chips.is_empty();
@@ -330,6 +334,9 @@ pub fn render_composer(
         ctx_popover_open,
         ctx_usage,
         compaction_cap,
+        store.active_local_session_status()
+            .map(|status| status.context_breakdown.clone())
+            .unwrap_or_default(),
         locale,
         *palette,
     );
@@ -468,6 +475,19 @@ pub fn render_composer(
                                 .id("cmp-textarea-wrap")
                                 .relative()
                                 .w_full()
+                                .capture_action(move |_: &Paste, window, cx| {
+                                    let Some(token) = cx.read_from_clipboard()
+                                        .and_then(|item| item.text())
+                                        .and_then(|text| paste::paste_token(&text))
+                                    else {
+                                        return;
+                                    };
+                                    if inp_paste.update(cx, |input, cx| {
+                                        input.replace_with_token(token, window, cx)
+                                    }).is_ok() {
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .capture_action(move |_: &MoveUp, window, cx| {
                                     if st_up.read(cx).store.composer_popup.is_some() {
                                         cx.stop_propagation();
@@ -475,13 +495,13 @@ pub fn render_composer(
                                     }
                                     let (cur_val, cur_line) = {
                                         let r = inp_up.read(cx);
-                                        (r.value().to_string(), r.cursor_position().line)
+                                        (r.content(), r.cursor_position().line)
                                     };
                                     if cur_line != 0 {
                                         return;
                                     }
                                     let prev = st_up.update(cx, |s, cx| {
-                                        let res = s.store.prompt_history_prev_with_draft(&cur_val);
+                                        let res = s.store.prompt_history_prev_with_content(cur_val);
                                         if res.is_some() {
                                             cx.notify();
                                         }
@@ -514,7 +534,7 @@ pub fn render_composer(
                                         return;
                                     }
                                     let next = st_down.update(cx, |s, cx| {
-                                        let res = s.store.prompt_history_next();
+                                        let res = s.store.prompt_history_next_content();
                                         if res.is_some() {
                                             cx.notify();
                                         }
@@ -783,7 +803,7 @@ pub fn render_composer(
                                                     .accessibility_label(send_label)
                                                     .tooltip(send_tip)
                                                     .on_click(move |_, window, cx| {
-                                                        let raw = input_for_send.read(cx).value().to_string();
+                                                        let raw = expanded_paste_text(&input_for_send.read(cx).content());
                                                         if raw.trim().is_empty()
                                                             && st_send.read(cx).store.composer_chips.is_empty()
                                                         {
@@ -838,10 +858,12 @@ fn set_textarea_history_start(
 
 fn set_textarea_history_end(
     inp: &mut TextareaState,
-    text: String,
+    content: impl Into<InputContent>,
     window: &mut Window,
     cx: &mut gpui_kit::Context<TextareaState>,
 ) {
+    let content = content.into();
+    let text = content.text();
     let last_line = text.bytes().filter(|&b| b == b'\n').count() as u32;
     let last_col = text
         .rsplit('\n')
@@ -849,7 +871,7 @@ fn set_textarea_history_end(
         .unwrap_or("")
         .encode_utf16()
         .count() as u32;
-    inp.set_value(text, window, cx);
+    inp.set_value(content, window, cx);
     inp.set_cursor_position(Position::new(last_line, last_col), window, cx);
 }
 

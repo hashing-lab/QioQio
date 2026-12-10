@@ -15,7 +15,7 @@ use super::runtime_policy::RuntimePolicyPlugin;
 use super::telemetry::KNOWN_MODULE_IDS;
 
 tokio::task_local! {
-    static DELEGATION_CALL_ID: String;
+    pub(super) static DELEGATION_CALL_ID: String;
 }
 
 pub(crate) struct HostedDelegationProgress {

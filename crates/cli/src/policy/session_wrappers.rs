@@ -428,7 +428,31 @@ impl ToolRunner for SafetyObservingRunner<'_> {
     }
 
     async fn run_tool(&self, call: ToolCallSpec, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        match self.inner.run_tool(call, ctx).await {
+        let result = if call.name == "spawn_subagent" {
+            let call_id = call.call_id.to_string();
+            let result = super::hosted_tools::DELEGATION_CALL_ID
+                .scope(call_id.clone(), self.inner.run_tool(call, ctx)).await;
+            if !ctx.is_cancelled() {
+                let failed = !result.as_ref().is_ok_and(|output| {
+                    !output.is_error && output.metadata.get("aborted").and_then(serde_json::Value::as_bool) != Some(true)
+                });
+                self.session.append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    qioqio_core::ExecutorKind::Native,
+                    EventPayload::ExternalAgentOutput {
+                        executor_id: call_id,
+                        stream: "subagent_settled".to_owned(),
+                        content: if failed { "failed" } else { "completed" }.to_owned(),
+                        is_final: false,
+                    },
+                )).await?;
+            }
+            result
+        } else {
+            self.inner.run_tool(call, ctx).await
+        };
+        match result {
             Ok(out) => Ok(out),
             Err(err @ CoreError::SafetyViolation(_)) => {
                 let reason_str = err.to_string();
@@ -473,6 +497,11 @@ impl ToolRunner for SafetyObservingRunner<'_> {
                             },
                         ))
                         .await;
+                    if *plugin_id == "m06_sandbox_isolation"
+                        && reason.contains("sandbox guard denied")
+                    {
+                        return Ok(ToolOutput::err(reason.clone()));
+                    }
                 }
                 Err(err)
             }

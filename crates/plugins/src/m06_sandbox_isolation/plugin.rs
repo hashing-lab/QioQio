@@ -34,6 +34,26 @@ pub(super) type ActiveSandboxHandles = AsyncRwLock<BTreeMap<SessionId, ActiveSan
 /// flow. `bash_pty` writes are opaque and stay OS-enforced.
 const WRITE_INTENT_TOOLS: [&str; 3] = ["write", "hashline_edit", "apply_patch"];
 
+struct OnceGrants<'a> {
+    runtime: &'a RwLock<SandboxRuntimeState>,
+    handle_id: String,
+    roots: Vec<PathBuf>,
+}
+
+impl Drop for OnceGrants<'_> {
+    fn drop(&mut self) {
+        for root in &self.roots {
+            if self.handle_id.is_empty() {
+                if let Ok(mut runtime) = self.runtime.write() {
+                    runtime.session_allowed_paths.remove(root);
+                }
+            } else {
+                revoke_session_root(&self.handle_id, root);
+            }
+        }
+    }
+}
+
 pub struct SandboxIsolationPlugin {
     meta: PluginMetadata,
     pub(super) config: SandboxIsolationConfig,
@@ -346,45 +366,44 @@ impl SandboxIsolationPlugin {
     }
 
     /// Applies the `guard` tier checks with tiered HITL escalation. Returns the resolved
-    /// denial error (if any) plus the "allow once" grants to revoke after the call.
+    /// denial error (if any) plus the scoped grants owned by the tool call.
     async fn guard_write_check(
         &self,
         ctx: &PluginContext,
         tool_ctx: &ToolContext,
         call: &ToolCallSpec,
-    ) -> CoreResult<(Option<CoreError>, Vec<PathBuf>, Vec<PathBuf>)> {
+    ) -> CoreResult<(Option<CoreError>, OnceGrants<'_>, Vec<PathBuf>)> {
+        let mut once_grants = OnceGrants {
+            runtime: &self.runtime,
+            handle_id: tool_ctx.sandbox_handle.as_ref().map(|handle| handle.id.clone()).unwrap_or_default(),
+            roots: Vec::new(),
+        };
         // 0. Cloud-metadata targets: red-alert approval before anything executes.
         if let Some(meta_target) = metadata_target_in_args(&call.arguments)
             && !self
                 .escalate_metadata(ctx, &call.name, &meta_target)
                 .await?
         {
-            return Ok((Some(Self::deny_message(&call.name, &meta_target)), Vec::new(), Vec::new()));
+            return Ok((Some(Self::deny_message(&call.name, &meta_target)), once_grants, Vec::new()));
         }
 
         let workspace = &ctx.workspace_root;
         let credentials = self.credential_paths(workspace);
         let protected = self.protected_write_paths(workspace);
         let allowed = self.effective_writable_paths(workspace);
-        let handle_id = tool_ctx
-            .sandbox_handle
-            .as_ref()
-            .map(|h| h.id.clone())
-            .unwrap_or_default();
         let mut session_allowed: Vec<PathBuf> = self
             .runtime
             .read()
             .map(|rt| rt.session_allowed_paths.iter().cloned().collect())
             .unwrap_or_default();
-        if !handle_id.is_empty() {
-            session_allowed.extend(lookup_session_roots(&handle_id));
+        if !once_grants.handle_id.is_empty() {
+            session_allowed.extend(lookup_session_roots(&once_grants.handle_id));
         }
 
         let is_write = WRITE_INTENT_TOOLS.contains(&call.name.as_str());
-        let mut once_grants: Vec<PathBuf> = Vec::new();
         let mut approved_writes = Vec::new();
 
-        for raw in extract_candidate_paths(&call.arguments) {
+        for raw in extract_candidate_paths(&call.name, &call.arguments) {
             if raw.trim().is_empty() {
                 continue;
             }
@@ -413,7 +432,7 @@ impl SandboxIsolationPlugin {
             if credentials.iter().any(|c| path_is_under(&candidate, c))
                 || is_denied_path(&raw, &self.config.sensitive_read_paths)
             {
-                let already_pending = once_grants
+                let already_pending = once_grants.roots
                     .iter()
                     .any(|g| path_is_under(&candidate, g));
                 if already_pending {
@@ -424,7 +443,7 @@ impl SandboxIsolationPlugin {
                         ctx,
                         &call.name,
                         &candidate,
-                        &handle_id,
+                        &once_grants.handle_id,
                         RiskTier::HighRisk,
                     )
                     .await?;
@@ -440,7 +459,7 @@ impl SandboxIsolationPlugin {
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| candidate.clone());
-                    once_grants.push(parent);
+                    once_grants.roots.push(parent);
                 }
                 continue;
             }
@@ -463,7 +482,7 @@ impl SandboxIsolationPlugin {
                 .unwrap_or(self.config.cross_workspace_write_prompt);
             let needs_reminder = hit_protected || (!in_allowed && cross_prompt_enabled);
             if needs_reminder {
-                let already_pending = once_grants
+                let already_pending = once_grants.roots
                     .iter()
                     .any(|g| path_is_under(&candidate, g));
                 if already_pending {
@@ -475,7 +494,7 @@ impl SandboxIsolationPlugin {
                     RiskTier::Standard
                 };
                 let (verdict, session_granted) = self
-                    .escalate_write(ctx, &call.name, &candidate, &handle_id, tier)
+                    .escalate_write(ctx, &call.name, &candidate, &once_grants.handle_id, tier)
                     .await?;
                 if !verdict {
                     return Ok((
@@ -492,7 +511,7 @@ impl SandboxIsolationPlugin {
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| candidate.clone());
-                    once_grants.push(parent);
+                    once_grants.roots.push(parent);
                 }
             }
         }
@@ -685,10 +704,10 @@ impl HarnessPlugin for SandboxIsolationPlugin {
         match current_mode {
             SandboxMode::Off => return next.call(call).await,
             SandboxMode::Guard => {
-                let (denial, once_grants, approved_writes) = self
+                let (denial, _once_grants, approved_writes) = self
                     .guard_write_check(ctx, tool_ctx, &call)
                     .await?;
-                let outcome = match denial {
+                return match denial {
                     Some(err) => Err(err),
                     None => qioqio_tools::approved_write_scope::with_approved_write_scope(
                         &ctx.session_id,
@@ -696,22 +715,6 @@ impl HarnessPlugin for SandboxIsolationPlugin {
                         next.call(call),
                     ).await,
                 };
-                // "Allow once" grants apply to this call only; session grants recorded by
-                // escalate_write stay in the runtime state and are not revoked here.
-                let handle_id = tool_ctx
-                    .sandbox_handle
-                    .as_ref()
-                    .map(|h| h.id.clone())
-                    .unwrap_or_default();
-                for grant in &once_grants {
-                    if let Ok(mut rt) = self.runtime.write() {
-                        rt.session_allowed_paths.remove(grant);
-                    }
-                    if !handle_id.is_empty() {
-                        revoke_session_root(&handle_id, grant);
-                    }
-                }
-                return outcome;
             }
             SandboxMode::StrictUntrusted => {}
         }
@@ -729,7 +732,7 @@ impl HarnessPlugin for SandboxIsolationPlugin {
         }
 
         if matches!(current_mode, SandboxMode::StrictUntrusted) {
-            for candidate in extract_candidate_paths(&call.arguments) {
+            for candidate in extract_candidate_paths(&call.name, &call.arguments) {
                 if is_denied_path(&candidate, &self.config.denied_paths) {
                     return Err(CoreError::SafetyViolation(format!(
                         "sandbox denied access to protected path '{candidate}'"

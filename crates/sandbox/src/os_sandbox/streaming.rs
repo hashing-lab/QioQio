@@ -61,6 +61,9 @@ pub async fn run_confined_streaming(
         prepare_confined_command(program, args, cwd, env_map, inputs).await?;
     let fail_closed = inputs.cfg.fail_closed;
     let prog_owned = program.to_owned();
+    // A cancelled executor can drop this future while the blocking worker is
+    // still running. Closing the channel gives that worker its own drop signal.
+    let (_lifetime, mut owner) = tokio::sync::oneshot::channel::<()>();
 
     tokio::task::spawn_blocking(move || -> CoreResult<StreamingExecOutcome> {
         let _pins = pins;
@@ -119,7 +122,9 @@ pub async fn run_confined_streaming(
         let mut timed_out = false;
 
         loop {
-            if *cancel_rx.borrow() {
+            if *cancel_rx.borrow()
+                || !matches!(owner.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+            {
                 cancelled = true;
                 let _ = child.terminate_tree_bounded(Duration::from_millis(500));
                 break;
@@ -131,7 +136,10 @@ pub async fn run_confined_streaming(
                 let _ = child.terminate_tree_bounded(Duration::from_millis(500));
                 break;
             }
-            if child.has_exited().unwrap_or(false) {
+            if child.has_exited().map_err(CoreError::Io)?
+                && out_thread.is_finished()
+                && err_thread.is_finished()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
@@ -160,4 +168,63 @@ pub async fn run_confined_streaming(
     })
     .await
     .map_err(|e| CoreError::Sandbox(format!("confined streaming task failed: {e}")))?
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn aborting_stream_owner_reaps_nonpersistent_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().to_path_buf();
+        let pid_file = work_dir.join("pid");
+        let task = tokio::spawn(async move {
+            let (_unused, cancel) = tokio::sync::watch::channel(false);
+            let (lines, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let config = LocalSandboxConfig::default();
+            let inputs = SandboxPolicyInputs {
+                workspace_root: &work_dir,
+                work_dir: &work_dir,
+                writable_paths: std::slice::from_ref(&work_dir),
+                denied_paths: &[],
+                extra_read_paths: &[],
+                network_allowed: false,
+                read_only_rootfs: false,
+                tmp_dir: None,
+                cfg: &config,
+            };
+            run_confined_streaming(
+                "sh",
+                &["-c".to_owned(), "echo $$ > pid; exec sleep 30".to_owned()],
+                &work_dir,
+                &BTreeMap::new(),
+                None,
+                30,
+                cancel,
+                lines,
+                &inputs,
+            ).await
+        });
+        let pid = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                assert!(!task.is_finished(), "fixture process exited before cancellation");
+                if let Ok(text) = tokio::fs::read_to_string(&pid_file).await
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+        assert!(proc_entry.exists());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while proc_entry.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    }
 }

@@ -246,6 +246,20 @@ pub fn classify_approval_tier(tool_name: &str, args: &serde_json::Value) -> Appr
     ApprovalTier::Standard
 }
 
+pub(crate) fn classify_hitl_approval(
+    request: &qioqio_plugins::m10_safety_guard::ApprovalRequest,
+) -> ApprovalTier {
+    if request.arguments.get("downgrade").and_then(serde_json::Value::as_bool) == Some(true)
+        || request.reason.starts_with("High-risk action")
+        || request.reason.starts_with("protect_existing_tests:")
+        || request.tool_name == "sandbox_bypass"
+    {
+        ApprovalTier::HighRisk
+    } else {
+        classify_approval_tier(&request.tool_name, &request.arguments)
+    }
+}
+
 /// Extracts structured red/green diff blocks for file-modifying tools.
 ///
 /// * `write` — full-content write: every line lands as an addition.

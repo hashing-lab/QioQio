@@ -97,6 +97,8 @@ mod tests_selfheal;
 #[cfg(test)]
 mod tests_sandbox;
 #[cfg(test)]
+mod tests_runtime_resilience;
+#[cfg(test)]
 mod tests_v061_hardening;
 #[cfg(test)]
 mod tests_v071_output_ceiling;

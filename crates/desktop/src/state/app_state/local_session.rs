@@ -134,11 +134,23 @@ impl DesktopStore {
         let choice = match decision {
             ApprovalDecision::AllowOnce => approval.allow_once_choice,
             ApprovalDecision::Deny => None,
-            ApprovalDecision::AllowSession => return,
+            ApprovalDecision::AllowSession => {
+                let Some(choice) = approval.allow_session_choice() else {
+                    return;
+                };
+                Some(choice)
+            }
         };
         if handle.resolve(card_id, choice) {
             self.close_local_approval(card_id, decision);
         }
+    }
+
+    pub fn supports_session_approval(&self, card_id: &str) -> bool {
+        self.local_approvals.get(card_id).map_or(
+            !card_id.starts_with("local-hitl-"),
+            |(_, approval)| approval.allow_session_choice().is_some(),
+        )
     }
 
     pub(super) fn submit_local_answer(&mut self, card_id: &str) {

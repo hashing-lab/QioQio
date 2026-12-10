@@ -113,6 +113,18 @@ pub fn render_context_inspector_block(
 
     // 4. Detailed per-section lines
     let mut detail_rows: Vec<AnyElement<'static>> = Vec::new();
+    for (label, tokens, pct) in data.cost_rows() {
+        detail_rows.push(element! {
+            View(padding_left: 1) {
+                Text(content: format!("{label} · {} tokens ({pct:.1}%)", format_thousands(tokens)), color: COLOR_TEXT, wrap: TextWrap::Wrap)
+            }
+        }.into_any());
+    }
+    detail_rows.push(element! {
+        View(padding_left: 1) {
+            Text(content: format!(".spills saved {} bytes of tool output this session", format_thousands(data.spill_saved_bytes)), color: COLOR_MUTED, wrap: TextWrap::Wrap)
+        }
+    }.into_any());
 
     // System Prefix
     let cache_text = if data.prefix_cache_stable {

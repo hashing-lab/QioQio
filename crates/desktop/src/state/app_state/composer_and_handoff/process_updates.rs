@@ -167,6 +167,20 @@ impl DesktopStore {
                     entry.summary = format!("{label} {step}");
                 }
             }
+            LiveTurnEvent::DelegationSettled { thread_id, turn_id, call_id, failed } => {
+                if let Some(items) = self.timelines.get_mut(&thread_id)
+                    && let Some(entry) = items.iter_mut().find_map(|item| {
+                        match item {
+                            TimelineItem::AssistantTurn { id, work_log, .. } if *id == turn_id => {
+                                work_log.iter_mut().find(|entry| entry.id == call_id && entry.status == ToolStatus::Running)
+                            }
+                            _ => None,
+                        }
+                    })
+                {
+                    entry.status = if failed { ToolStatus::Failed } else { ToolStatus::Success };
+                }
+            }
             LiveTurnEvent::TurnComplete {
                 thread_id,
                 turn_id,

@@ -9,7 +9,7 @@ use qioqio_core::{
     AgentRunOutcome, AgentStartContext, ChatMessage, CoreError, CoreResult, Durability,
     EventEnvelope, EventId, EventLog, EventPayload, HarnessPlugin, HookDecision, ModelHookContext,
     PluginContext, PluginMetadata, Role, SandboxHandle, SandboxKind, SandboxProvider, SessionId,
-    SessionState, TokenUsage, ToolCallId, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    SessionState, TokenUsage, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
     WorktreeMergeQueue,
 };
 use qioqio_plugins::m05_context_hygiene::TreeRollbackHelper;
@@ -95,6 +95,8 @@ pub fn event_to_transcript_entry(env: &EventEnvelope) -> Option<TranscriptEntry>
             TranscriptKind::HookDecision { stage: format!("{stage:?}"), plugin_id: plugin_id.clone(), decision: decision.clone() },
             reason.clone().unwrap_or_default(),
         ),
+        EventPayload::ExternalAgentOutput { stream, .. }
+            if matches!(stream.as_str(), "subagent_progress" | "subagent_settled") => return None,
         EventPayload::ExternalAgentOutput { executor_id, stream, content, .. } => (
             TranscriptKind::ExternalOutput { executor_id: executor_id.clone(), stream: stream.clone() },
             content.clone(),
@@ -526,22 +528,25 @@ pub fn sanitize_unpaired_tool_calls(messages: &mut Vec<ChatMessage>) {
     while i < messages.len() {
         let msg = messages[i].clone();
         if msg.role == Role::Assistant && !msg.tool_calls.is_empty() {
-            let expected = msg.tool_calls.clone();
+            let mut expected = msg.tool_calls.clone();
             sanitized.push(msg);
             i += 1;
-            let mut seen_ids: HashSet<ToolCallId> = HashSet::new();
             while i < messages.len() && messages[i].role == Role::Tool {
-                if let Some(cid) = &messages[i].tool_call_id { seen_ids.insert(cid.clone()); }
-                sanitized.push(messages[i].clone());
+                if let Some(position) = expected.iter().position(|call| {
+                    messages[i].tool_call_id.as_ref() == Some(&call.call_id)
+                }) {
+                    expected.remove(position);
+                    sanitized.push(messages[i].clone());
+                }
                 i += 1;
             }
             for tc in expected {
-                if !seen_ids.contains(&tc.call_id) {
-                    sanitized.push(ChatMessage::tool_result(tc.call_id, tc.name, "[cancelled before tool completion]"));
-                }
+                sanitized.push(ChatMessage::tool_result(tc.call_id, tc.name, tool_closure::CANCELLED_TOOL));
             }
         } else {
-            sanitized.push(msg);
+            if msg.role != Role::Tool {
+                sanitized.push(msg);
+            }
             i += 1;
         }
     }
@@ -622,6 +627,9 @@ pub fn format_external_history_prompt(history: &[ChatMessage], prompt: &str) -> 
 }
 
 mod restore;
+mod tool_closure;
+
+pub(crate) use tool_closure::close_interrupted_tools;
 
 pub use restore::{
     RestoredSessionState, RollbackResult, format_event_tree, resolve_event_id,

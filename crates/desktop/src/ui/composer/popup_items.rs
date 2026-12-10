@@ -216,6 +216,9 @@ fn build_slash_items(query: &str, locale: Locale) -> BuiltPopupCatalog {
             .map(|sc| (sc.command, sc.description, sc.shortcut))
             .collect();
     cmds.extend([
+        ("/context", tr(locale, "Inspect context usage", "查看上下文占用"), None),
+        ("/mode", tr(locale, "Show or change work mode", "查看或切换工作模式"), None),
+        ("/scenario", tr(locale, "Show or change session scenario", "查看或切换会话场景"), None),
         (
             "/compare",
             tr(
@@ -536,8 +539,15 @@ pub(crate) fn commit_composer_popup_item(
             };
             composer_input.update(cx, |i, cx| {
                 let cur = i.value().to_string();
-                let replaced = strip_active_trigger_token(&cur, token_range.as_ref(), fallback_ch);
-                set_textarea_value_and_focus_end(i, replaced, window, cx);
+                if let Some(range) = token_range.as_ref().filter(|range| cur.get((*range).clone()).is_some()) {
+                    i.set_selected_range(range.clone(), cx);
+                    i.replace("", window, cx);
+                    i.focus_handle(cx).focus(window, cx);
+                } else {
+                    let expanded = super::expanded_paste_text(&i.content());
+                    let replaced = strip_active_trigger_token(&expanded, None, fallback_ch);
+                    set_textarea_value_and_focus_end(i, replaced, window, cx);
+                }
             });
             let chip_kind = kind.clone();
             let chip_label = label.clone();
@@ -651,7 +661,7 @@ pub(crate) fn handle_composer_popup_keystroke(
                 app_state,
                 composer_input,
                 &item,
-                key == "tab",
+                true,
                 window,
                 cx,
             );

@@ -137,8 +137,6 @@ async fn spawn_controller_with_role_llms(
         bb_backend,
     )?;
     ensure_session_dir_git_excluded(&workspace_root, &session_dir);
-    let (snapshot_provider, has_real_snapshot_provider) =
-        init_snapshot_provider(&workspace_root, profile.sandbox.kind);
     let turn_snapshots = if is_resumed {
         load_turn_snapshots(&session_dir)
     } else {
@@ -152,7 +150,7 @@ async fn spawn_controller_with_role_llms(
     let log_path = concrete_log.path().to_path_buf();
     let hosted_catalog_config = hosted_options.as_ref().map(|_| profile.plugins.config.clone());
     let hosted = if let Some(host_options) = &mut hosted_options {
-        use qioqio_profiles::{BlackboardBackend, canonical_scenario_alias};
+        use qioqio_profiles::canonical_scenario_alias;
         let fallback = host_options.previous_scenario.as_deref()
             .and_then(canonical_scenario_alias)
             .unwrap_or(&profile.scenario.id);
@@ -174,21 +172,6 @@ async fn spawn_controller_with_role_llms(
         if profile.scenario.id == "cyber" {
             profile.sandbox.kind = qioqio_core::SandboxKind::Local;
         }
-        // Maintain the existing store format when an older Desktop binary chose it by scenario.
-        if !bb_path.exists() && std::env::var_os("QIOQIO_BLACKBOARD_PATH").is_none() {
-            for (existing, backend) in [
-                ("blackboard.sqlite", BlackboardBackend::SqliteWal),
-                ("blackboard.jsonl", BlackboardBackend::JsonlGit),
-            ] {
-                let candidate = session_dir.join(existing);
-                if candidate.is_file() {
-                    bb_backend = backend;
-                    bb_path = candidate;
-                    break;
-                }
-            }
-        }
-        profile.plugins.config.m04_state_blackboard.backend = bb_backend;
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, saved.read_grants);
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, [session_dir.join(".spills")]);
         hosted.save_scenario(&profile.scenario.id, saved.locked)?;
@@ -196,6 +179,29 @@ async fn spawn_controller_with_role_llms(
     } else {
         None
     };
+    let cli_settings = hosted.is_none().then(|| {
+        HostedSessionState::open_cli(&session_dir, &profile.scenario.id, options.explicit_profile)
+    }).transpose()?;
+    let saved_cli = cli_settings.as_ref().map(HostedSessionState::snapshot).transpose()?;
+    if let Some(saved) = &saved_cli {
+        if saved.scenario != profile.scenario.id {
+            apply_scenario_overlay_preserving_prefix(&mut profile, &saved.scenario);
+        }
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(
+            &session_id,
+            saved.read_grants.iter().cloned(),
+        );
+    }
+    if (is_resumed || hosted.is_some())
+        && let Some((path, backend)) =
+            crate::wiring::blackboard::existing_session_blackboard(&session_dir, &bb_path)
+    {
+        bb_path = path;
+        bb_backend = backend;
+    }
+    profile.plugins.config.m04_state_blackboard.backend = bb_backend;
+    let (snapshot_provider, has_real_snapshot_provider) =
+        init_snapshot_provider(&workspace_root, profile.sandbox.kind);
     let shared_write_lock = Arc::new(StdRwLock::new(concrete_log.write_lock().cloned()));
     let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
     if is_resumed {
@@ -326,9 +332,14 @@ async fn spawn_controller_with_role_llms(
 
     let plan_plugin = Arc::new(PlanModePlugin::new());
     let interaction_mode = hosted_options.as_ref().map_or_else(
-        || InteractionMode::from_scenario_id(&profile.scenario.id),
+        || saved_cli.as_ref().and_then(|saved| saved.mode.as_deref())
+            .and_then(InteractionMode::parse)
+            .unwrap_or_else(|| InteractionMode::from_scenario_id(&profile.scenario.id)),
         |hosted| hosted_interaction_mode(hosted.work_mode, &profile),
     );
+    let pre_plan_mode = saved_cli.as_ref().and_then(|saved| saved.pre_plan_mode.as_deref())
+        .and_then(InteractionMode::parse)
+        .unwrap_or_else(|| InteractionMode::from_scenario_id(&profile.scenario.id));
     plan_plugin.set_active(interaction_mode == InteractionMode::PlanMode);
     let assembled = assemble_plugins_and_tools_with_handles(
         &profile,
@@ -390,7 +401,7 @@ async fn spawn_controller_with_role_llms(
     scenario_switch.bind_event_sender(scenario_tx.clone());
     scenario_switch.set_user_locked(match &hosted {
         Some(state) => state.snapshot()?.locked,
-        None => options.explicit_profile,
+        None => saved_cli.as_ref().is_some_and(|saved| saved.locked),
     });
     let hosted_scenario_switch = hosted.as_ref().map(|_| Arc::clone(&scenario_switch));
     let lease_manager = Arc::new(TaskScopedLeaseManager::new());
@@ -567,7 +578,8 @@ async fn spawn_controller_with_role_llms(
         locale: config.locale,
         shared_locale: Arc::clone(&shared_locale),
         interaction_mode: interaction_mode.clone(),
-        pre_plan_mode: interaction_mode,
+        pre_plan_mode,
+        cli_settings,
         shared_mode: Arc::clone(&shared_mode),
         explicit_profile: options.explicit_profile,
         mode_manually_selected: false,
@@ -638,6 +650,7 @@ async fn spawn_controller_with_role_llms(
             detach_tx: None,
         });
     actor_state.sync_shared_guards();
+    actor_state.persist_cli_runtime()?;
     actor_state
         .telemetry
         .set_shared_guards(Arc::clone(&actor_state.shared_guards));

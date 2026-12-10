@@ -52,6 +52,7 @@ pub async fn run_local_sandboxed_pty(
     let args = vec!["-c".to_owned(), command];
     let cmd = prepare_command("bash", &args, &cwd, &eff_env);
     let fail_closed = cfg.fail_closed;
+    let (_lifetime, mut owner) = tokio::sync::oneshot::channel::<()>();
 
     tokio::task::spawn_blocking(move || -> CoreResult<SandboxedPtyOutput> {
         let _tmp = owned_tmp;
@@ -64,7 +65,9 @@ pub async fn run_local_sandboxed_pty(
                 let mut timed_out = false;
                 let mut cancelled = false;
                 let exit_status = loop {
-                    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    if cancel.as_ref().is_some_and(|rx| *rx.borrow())
+                        || !matches!(owner.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+                    {
                         cancelled = true;
                         let _ = session.kill_tree();
                         break None;

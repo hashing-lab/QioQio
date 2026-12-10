@@ -28,6 +28,20 @@ pub(super) fn subscribe_composer(
         if window.window_handle() != my_win_handle {
             return;
         }
+        let mods = ev.keystroke.modifiers;
+        if !mods.control && !mods.platform && !mods.alt && !mods.shift {
+            let handled = st_popup_key.update(cx, |state, cx| {
+                let handled = state.store.resolve_active_approval_key(&ev.keystroke.key);
+                if handled {
+                    cx.notify();
+                }
+                handled
+            });
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
+        }
         let allow_popup_keys = {
             let s = &st_popup_key.read(cx).store;
             s.composer_popup.is_some()
@@ -58,17 +72,18 @@ pub(super) fn subscribe_composer(
     // do not always emit a change event. Only repaint at toolbar state boundaries.
     let composer_draft_kind = std::cell::Cell::new((false, false));
     subs.push(cx.observe(composer_input, move |this, input, cx| {
-        let value = input.read(cx).value();
+        let content = input.read(cx).content();
+        let value = content.text();
         let scope = this.composer_thread_id.clone();
         if this
             .app_state
             .read(cx)
             .store
-            .composer_draft_text(scope.as_deref())
-            != &*value
+            .composer_draft_content(scope.as_deref())
+            != (!value.is_empty()).then_some(&content)
         {
             this.app_state.update(cx, |app, _| {
-                app.store.set_composer_draft_text(scope, value.to_string());
+                app.store.set_composer_draft_content(scope, content.clone());
             });
         }
         let text = value.trim_start();
@@ -138,10 +153,10 @@ pub(super) fn subscribe_composer(
                     })
                 };
                 if let Some(item) = popup_choice {
-                    commit_composer_popup_item(&st_cmp, input, &item, false, window, cx);
+                    commit_composer_popup_item(&st_cmp, input, &item, true, window, cx);
                     return;
                 }
-                let raw = input.read(cx).value().to_string();
+                let raw = crate::ui::composer::expanded_paste_text(&input.read(cx).content());
                 let has_chips = !st_cmp.read(cx).store.composer_chips.is_empty();
                 if raw.trim().is_empty() && !has_chips {
                     return;

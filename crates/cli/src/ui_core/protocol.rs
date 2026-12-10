@@ -170,6 +170,7 @@ pub struct AskUserPrompt {
     pub question: String,
     pub options: Vec<String>,
     pub default_option: Option<String>,
+    pub high_risk: bool,
 }
 
 /// Live phase of the current turn, mirrored into `UiViewSnapshot` and emitted
@@ -222,6 +223,7 @@ pub struct HudSubagentActivity {
     pub call_id: String,
     pub name: String,
     pub summary: String,
+    pub step: Option<u64>,
     pub running: bool,
     pub failed: bool,
     pub elapsed_ms: Option<u64>,

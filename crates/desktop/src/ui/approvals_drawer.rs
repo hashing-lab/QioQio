@@ -27,6 +27,9 @@ pub fn render_approvals_drawer(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let harness_items = store.pending_harness_approvals();
+    let session_approvals: std::collections::HashSet<_> = harness_items.iter()
+        .filter(|(_, id, ..)| store.supports_session_approval(id))
+        .map(|(_, id, ..)| id.clone()).collect();
     let gateway_items = store.live_gateway_approvals.clone();
     let confirm_id = store.high_risk_confirm_id.clone();
     let total = harness_items.len() + gateway_items.len();
@@ -125,7 +128,7 @@ pub fn render_approvals_drawer(
                 .children(harness_items.into_iter().map(
                     |(tid, cid, tier, tool_name, target, cmd, reason)| {
                         let is_high = tier == ApprovalTier::HighRisk;
-                        let allow_session = !cid.starts_with("local-hitl-");
+                        let allow_session = session_approvals.contains(&cid);
                         let confirming = confirm_id.as_deref() == Some(cid.as_str());
                         let cid_allow = cid.clone();
                         let cid_sess = cid.clone();

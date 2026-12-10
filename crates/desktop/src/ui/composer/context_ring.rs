@@ -20,6 +20,7 @@ pub(super) fn build_context_ring_popover(
     is_open: bool,
     usage: ContextUsageView,
     compaction: SessionCompactionCapability,
+    context_breakdown: Vec<String>,
     locale: Locale,
     palette: DesktopPalette,
 ) -> FloatingPopover {
@@ -226,6 +227,11 @@ pub(super) fn build_context_ring_popover(
                                     .test_support(),
                             ),
                     )
+                    .when(!context_breakdown.is_empty(), |col| {
+                        col.child(v_flex().gap_1().children(context_breakdown.iter().cloned().map(|row| {
+                            div().text_size(palette.fonts.xs).text_color(palette.text_secondary).child(row)
+                        })))
+                    })
                     .child(match comp.support {
                         CompactionSupport::Supported => {
                             use gpui_kit::component::Disableable as _;

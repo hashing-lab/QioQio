@@ -414,6 +414,46 @@ async fn ws_allow_once_executes_and_revokes_grant() {
 }
 
 #[tokio::test]
+async fn ws_allow_once_revoked_when_the_tool_future_is_dropped() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("report.md");
+    let (pctx, tctx) = ws_ctx(workspace.path());
+    let approver = ScriptedApprover::with_answers(&["3) Deny", "1) Allow once"]);
+    let plugin = SandboxIsolationPlugin::new(ws_config(), None, None)
+        .with_hitl(Arc::clone(&approver) as Arc<dyn HitlApprover>);
+
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let started = Mutex::new(Some(started));
+    let suspended = qioqio_core::ToolCallNext::new(move |_| {
+        let started = started.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            started.send(()).unwrap();
+            std::future::pending().await
+        })
+    });
+    let mut tool = Box::pin(plugin.wrap_tool_call(
+        &pctx,
+        &tctx,
+        write_call(&target.to_string_lossy()),
+        suspended,
+    ));
+    tokio::select! {
+        res = &mut tool => panic!("Expected a suspended tool, got {res:?}"),
+        res = ready => res.unwrap(),
+    }
+    drop(tool);
+    let denied = plugin.wrap_tool_call(
+        &pctx,
+        &tctx,
+        write_call(&target.to_string_lossy()),
+        next_static(),
+    ).await;
+    assert!(denied.is_err());
+    assert_eq!(approver.asked(), 2);
+}
+
+#[tokio::test]
 async fn ws_allow_for_session_skips_repeated_prompts() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (pctx, mut tctx) = ws_ctx(tmp.path());

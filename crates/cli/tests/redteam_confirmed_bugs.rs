@@ -111,6 +111,7 @@ fn bug_cli_03_ask_user_default_option_does_not_override_highlighted_selection() 
         question: "Deploy to production now?".to_owned(),
         options: vec!["yes".to_owned(), "no".to_owned()],
         default_option: Some("yes".to_owned()),
+        high_risk: false,
     });
     assert_eq!(card.handle_key(&key(KeyCode::Down)), None);
     let resp = card.handle_key(&key(KeyCode::Enter));

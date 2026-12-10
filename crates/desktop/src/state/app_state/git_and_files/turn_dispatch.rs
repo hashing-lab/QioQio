@@ -157,9 +157,40 @@ impl AppState {
                         if let Some(summary) = self.store.active_thread_summary() {
                             self.store.push_toast(ToastLevel::Info, summary.scenario_id, None);
                         }
+                        cx.notify();
                     } else {
                         self.switch_local_scenario(target, cx);
                     }
+                    return;
+                }
+                "/mode" => {
+                    let mode = self.store.active_thread().map(|thread| thread.work_mode)
+                        .unwrap_or(self.store.config.default_work_mode);
+                    let argument = trimmed.strip_prefix("/mode").unwrap_or("").trim();
+                    let next = match argument.to_ascii_lowercase().as_str() {
+                        "" | "status" => {
+                            self.store.push_toast(ToastLevel::Info, format!("Mode · {}", mode.label()), None);
+                            None
+                        }
+                        "act" => Some(WorkMode::Act),
+                        "plan" => Some(WorkMode::Plan),
+                        "auto" => Some(WorkMode::Auto),
+                        "next" => Some(mode.next()),
+                        _ => {
+                            self.store.push_toast(ToastLevel::Warning, "Usage /mode [act|plan|auto|next]", None);
+                            None
+                        }
+                    };
+                    if let Some(next) = next {
+                        self.store.set_active_work_mode(next);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "/context" => {
+                    self.store.context_popover_open = true;
+                    self.refresh_local_blackboard(cx);
+                    cx.notify();
                     return;
                 }
                 "/compact" => {

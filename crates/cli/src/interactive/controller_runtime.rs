@@ -104,6 +104,34 @@ impl LlmProvider for CompactPlaceholderLlm {
 }
 
 impl ActorState {
+    pub(super) async fn maybe_compact_before_turn(&mut self, prompt: &str) {
+        if !self.profile.plugins.effective_enabled().iter().any(|id| id == "m05_context_hygiene") {
+            return;
+        }
+        let history = self.history_plugin.history_handle();
+        let max_keep = {
+            let messages = history.read().await;
+            let Some(first_conversation) = messages.iter().position(|message| {
+                message.role != qioqio_core::Role::System
+            }) else {
+                return;
+            };
+            messages.len().saturating_sub(first_conversation + 1)
+        };
+        // The core's in-turn estimate runs before interactive history is inserted.
+        // The session owner can measure that history before it starts the turn.
+        let context = self.telemetry.collect(None).await.context;
+        let prompt_tokens = crate::policy::telemetry::estimate_text_tokens(prompt);
+        if context.used_tokens.saturating_add(prompt_tokens) < context.autocompact_trigger_tokens {
+            return;
+        }
+        let keep = self.profile.plugins.config.m05_context_hygiene.compaction_keep_recent
+            .min(max_keep);
+        if let Err(err) = self.run_compact_structured(None, Some(keep), None).await {
+            self.emit(ControllerEvent::ErrorNotice(format!("Automatic compaction failed: {err}")));
+        }
+    }
+
     pub(super) fn reset_prefix_guards(&self) {
         for (_, guard_opt) in self.role_llms.values() {
             if let Some(g) = guard_opt {

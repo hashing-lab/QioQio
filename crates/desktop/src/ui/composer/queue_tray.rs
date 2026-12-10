@@ -303,9 +303,8 @@ pub(super) fn render_queue_tray(
                                             Some((qm.text, draft))
                                         });
                                         if let Some((text, draft)) = restored {
-                                            let current = draft.unwrap_or_else(|| {
-                                                inp_restore.read(cx).value().to_string()
-                                            });
+                                            let content = draft.unwrap_or_else(|| inp_restore.read(cx).content());
+                                            let current = super::expanded_paste_text(&content);
                                             let merged = merge_restored_prompt(&current, &text);
                                             inp_restore.update(cx, |inp, cx| {
                                                 set_textarea_history_end(inp, merged, window, cx);

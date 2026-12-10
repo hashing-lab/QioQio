@@ -51,6 +51,23 @@ pub(crate) fn open_blackboard_store(
     }
 }
 
+/// A hot scenario switch keeps the session's existing store. Prefer it when the
+/// launcher selected a different backend and has no explicit path override.
+pub(crate) fn existing_session_blackboard(
+    session_dir: &Path,
+    path: &Path,
+) -> Option<(PathBuf, BlackboardBackend)> {
+    if path.exists() || std::env::var_os("QIOQIO_BLACKBOARD_PATH").is_some() {
+        return None;
+    }
+    [BlackboardBackend::SqliteWal, BlackboardBackend::JsonlGit]
+        .into_iter()
+        .find_map(|backend| {
+            let candidate = resolve_blackboard_path(None, session_dir, backend);
+            candidate.is_file().then_some((candidate, backend))
+        })
+}
+
 fn parse_backend_alias(raw: &str) -> Result<BlackboardBackend> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "jsonl" | "jsonl_git" => Ok(BlackboardBackend::JsonlGit),

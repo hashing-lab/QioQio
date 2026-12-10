@@ -217,6 +217,33 @@ impl DesktopStore {
         );
     }
 
+    pub fn resolve_active_approval_key(&mut self, key: &str) -> bool {
+        if !self.approvals_drawer_open {
+            return false;
+        }
+        let Some((id, tier)) = self.active_timeline().iter().rev().find_map(|item| match item {
+            TimelineItem::ApprovalCard { id, tier, resolution: None, .. } => Some((id.clone(), *tier)),
+            _ => None,
+        }) else {
+            // Repeated Enter after a high-risk denial must stay in the approval
+            // drawer so it cannot submit a draft that was waiting underneath.
+            return key == "enter" && self.active_timeline().iter().rev().find_map(|item| match item {
+                TimelineItem::ApprovalCard { tier, resolution, .. } => Some(
+                    *tier == ApprovalTier::HighRisk && *resolution == Some(ApprovalDecision::Deny),
+                ),
+                _ => None,
+            }).unwrap_or(false);
+        };
+        let decision = match (tier, key) {
+            (_, "escape" | "n") | (ApprovalTier::HighRisk, "enter") => ApprovalDecision::Deny,
+            (ApprovalTier::Standard, "enter" | "y") => ApprovalDecision::AllowOnce,
+            (ApprovalTier::Standard, "a") if self.supports_session_approval(&id) => ApprovalDecision::AllowSession,
+            _ => return false,
+        };
+        self.resolve_approval(&id, decision);
+        true
+    }
+
     pub fn toggle_ask_user_option(&mut self, card_id: &str, option_id: &str) {
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)

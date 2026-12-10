@@ -200,8 +200,25 @@ impl BridgeState {
                     output.is_error,
                 )));
                 self.push_snapshot();
-                for block in blocks {
-                    self.emit(UiEvent::CommitBlock(block));
+                if tool_name != "spawn_subagent" {
+                    for block in blocks {
+                        self.emit(UiEvent::CommitBlock(block));
+                    }
+                }
+            }
+            qioqio_core::EventPayload::ExternalAgentOutput { executor_id, stream, content, .. }
+                if matches!(stream.as_str(), "subagent_progress" | "subagent_settled") =>
+            {
+                if let Some(agent) = self.snapshot.subagent_activity.iter_mut().find(|agent| {
+                    agent.call_id == *executor_id && agent.running
+                }) {
+                    if stream == "subagent_progress" {
+                        agent.step = content.parse().ok();
+                    } else {
+                        agent.running = false;
+                        agent.failed = content == "failed";
+                    }
+                    self.push_snapshot();
                 }
             }
             _ => {
@@ -346,13 +363,11 @@ fn record_hud_tool_start(
             .unwrap_or("running subagent task")
             .trim()
             .to_owned();
-        if snap.subagent_activity.len() >= 4 {
-            snap.subagent_activity.remove(0);
-        }
         snap.subagent_activity.push(HudSubagentActivity {
             call_id: call_id.to_owned(),
             name,
             summary,
+            step: None,
             running: true,
             failed: false,
             elapsed_ms: None,
@@ -385,7 +400,7 @@ fn record_hud_tool_finish(
         && let Some(sub) = snap.subagent_activity.iter_mut().find(|s| s.call_id == call_id)
     {
         sub.running = false;
-        sub.failed = is_error;
+        sub.failed |= is_error;
         sub.elapsed_ms = elapsed_ms;
     }
 }

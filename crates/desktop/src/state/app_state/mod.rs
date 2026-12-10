@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{Local, Utc};
+use gpui_kit::base::input::InputContent;
 use gpui_kit::Context;
 use uuid::Uuid;
 
@@ -529,7 +530,7 @@ pub struct DesktopStore {
     pub desktop_client_id: String,
     pub composer_chips: Vec<ContextChip>,
     // Text is synced from the textarea; only the active draft's chips are exposed to composer actions.
-    composer_draft_text: HashMap<Option<ThreadId>, String>,
+    composer_draft_text: HashMap<Option<ThreadId>, InputContent>,
     inactive_composer_chips: HashMap<Option<ThreadId>, Vec<ContextChip>>,
 
     // Terminal drawer tabs (real alacritty_terminal + rightkit-pty instances)
@@ -643,7 +644,7 @@ pub struct DesktopStore {
     pub recent_git_commits: Vec<(String, String)>,
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
-    pub prompt_history_draft: Option<String>,
+    pub prompt_history_draft: Option<InputContent>,
     /// Per-thread Codex-style ghost next-step suggestion (`Tab` to accept in empty Composer).
     pub composer_next_suggestions: HashMap<ThreadId, ComposerNextSuggestion>,
     pub composer_suggestion_generation: u64,
@@ -832,3 +833,5 @@ pub use summary_and_schedule::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod runtime_resilience_tests;

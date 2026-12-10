@@ -147,6 +147,11 @@ impl ActorState {
                     return false;
                 }
                 if active_turn.is_some() {
+                    let expanded = extract_and_expand_at_references(&self.workdir, &raw);
+                    if let Err(err) = self.grant_prompt_reads(&expanded.references) {
+                        self.emit(ControllerEvent::ErrorNotice(err.to_string()));
+                        return false;
+                    }
                     if let Err(err) = self
                         .base_ctx
                         .session
@@ -164,15 +169,9 @@ impl ActorState {
                     }
                     self.prepare_turn05_before_spawn(&raw).await;
                     let at_exp = extract_and_expand_at_references(&self.workdir, &raw);
-                    if !at_exp.references.is_empty() {
-                        let grants = at_exp
-                            .references
-                            .iter()
-                            .flat_map(|r| [r.canonical_path.clone(), r.resolved_path.clone()]);
-                        qioqio_tools::explicit_read_grants::grant_session_read_paths(
-                            &self.session_id,
-                            grants,
-                        );
+                    if let Err(err) = self.grant_prompt_reads(&at_exp.references) {
+                        self.emit(ControllerEvent::ErrorNotice(err.to_string()));
+                        return false;
                     }
                     let with_files = at_exp.expanded_prompt;
                     let effective_prompt = if self.pending_bang_outputs.is_empty() {

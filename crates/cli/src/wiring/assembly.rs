@@ -642,8 +642,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     llm_trace,
                     is_standby && !is_hosted,
                 );
-                if is_hosted && let Some(runtime) = &mut rt_opts.native_runtime {
+                if let Some(runtime) = &mut rt_opts.native_runtime {
                     runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(Arc::clone(&session))));
+                }
+                if is_hosted && let Some(runtime) = &mut rt_opts.native_runtime {
                     if let Some(guard) = &safety_guard_opt {
                         runtime.base_plugins.push(Arc::clone(guard) as Arc<dyn HarnessPlugin>);
                     }

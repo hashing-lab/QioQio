@@ -21,18 +21,20 @@ impl DesktopStore {
     }
 
     pub fn composer_draft_text(&self, thread_id: Option<&str>) -> &str {
-        self.composer_draft_text
-            .get(&thread_id.map(str::to_owned))
-            .map_or("", String::as_str)
+        self.composer_draft_content(thread_id).map_or("", |content| content.text().as_ref())
     }
 
-    pub fn set_composer_draft_text(&mut self, thread_id: Option<ThreadId>, text: String) {
-        if text.is_empty()
+    pub fn composer_draft_content(&self, thread_id: Option<&str>) -> Option<&InputContent> {
+        self.composer_draft_text.get(&thread_id.map(str::to_owned))
+    }
+
+    pub fn set_composer_draft_content(&mut self, thread_id: Option<ThreadId>, content: InputContent) {
+        if content.text().is_empty()
             || thread_id.as_ref().is_some_and(|id| !self.threads.iter().any(|t| &t.id == id))
         {
             self.composer_draft_text.remove(&thread_id);
         } else {
-            self.composer_draft_text.insert(thread_id, text);
+            self.composer_draft_text.insert(thread_id, content);
         }
     }
 
@@ -181,13 +183,17 @@ impl DesktopStore {
     }
 
     pub fn prompt_history_prev_with_draft(&mut self, current_input: &str) -> Option<String> {
+        self.prompt_history_prev_with_content(InputContent::new(current_input))
+    }
+
+    pub fn prompt_history_prev_with_content(&mut self, current_input: InputContent) -> Option<String> {
         self.ensure_prompt_history_seeded();
         if self.prompt_history.is_empty() {
             return None;
         }
         let next_idx = match self.prompt_history_cursor {
             None => {
-                self.prompt_history_draft = Some(current_input.to_owned());
+                self.prompt_history_draft = Some(current_input);
                 self.prompt_history.len() - 1
             }
             Some(0) => return None,
@@ -212,13 +218,17 @@ impl DesktopStore {
     }
 
     pub fn prompt_history_next(&mut self) -> Option<String> {
+        self.prompt_history_next_content().map(|content| content.text().to_string())
+    }
+
+    pub fn prompt_history_next_content(&mut self) -> Option<InputContent> {
         let cur = self.prompt_history_cursor?;
         if cur + 1 >= self.prompt_history.len() {
             self.prompt_history_cursor = None;
-            return Some(self.prompt_history_draft.take().unwrap_or_default());
+            return Some(self.prompt_history_draft.take().unwrap_or_else(|| InputContent::new("")));
         }
         let next_idx = cur + 1;
         self.prompt_history_cursor = Some(next_idx);
-        self.prompt_history.get(next_idx).cloned()
+        self.prompt_history.get(next_idx).map(|text| InputContent::new(text.as_str()))
     }
 }

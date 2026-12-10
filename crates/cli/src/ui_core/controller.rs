@@ -36,7 +36,7 @@ use crate::ui_core::protocol::{
     DEFAULT_CONTEXT_WINDOW_TOKENS,
 };
 use crate::ui_core::semantic_blocks::{
-    SemanticBlock, ToolCallAggregator, classify_approval_tier, session_scope_label,
+    SemanticBlock, ToolCallAggregator, classify_hitl_approval, session_scope_label,
     summarize_tool_target, transcript_to_block,
 };
 
@@ -52,6 +52,8 @@ pub struct UiControllerSession {
 pub(super) struct PendingApproval {
     id: u64,
     tool_name: String,
+    tier: ApprovalTier,
+    by_user: bool,
     reply: oneshot::Sender<ApprovalResponse>,
 }
 
@@ -93,7 +95,7 @@ pub(super) struct BridgeState {
     pub(super) next_hitl_id: u64,
     /// Tools approved `AllowSession` — identical follow-up approvals are
     /// auto-granted without re-prompting.
-    pub(super) session_allowed_tools: BTreeSet<String>,
+    pub(super) session_allowed_tools: BTreeSet<(String, bool)>,
     pub(super) aggregator: ToolCallAggregator,
     /// Phase to restore after an approval resolves.
     pub(super) pre_approval_phase: TurnPhase,
@@ -167,22 +169,6 @@ impl BridgeState {
             return;
         }
         let expanded = self.paste_pool.expand(&raw);
-        // Grant explicit read access for any real `@<path>` referenced by the operator
-        // immediately on submit, while keeping the UI bubble clean (`display_text: raw`).
-        let at_exp = crate::interactive::file_picker::extract_and_expand_at_references(
-            self.controller.workdir(),
-            &expanded,
-        );
-        if !at_exp.references.is_empty() {
-            let grants = at_exp
-                .references
-                .iter()
-                .flat_map(|r| [r.canonical_path.clone(), r.resolved_path.clone()]);
-            qioqio_tools::explicit_read_grants::grant_session_read_paths(
-                self.controller.session_id(),
-                grants,
-            );
-        }
         let used_labels: Vec<String> = summaries.clone();
         self.emit(UiEvent::CommitBlock(SemanticBlock::UserPromptBlock {
             display_text: raw,
@@ -200,17 +186,16 @@ impl BridgeState {
         match action {
             UiAction::SubmitInput { raw_text } => self.handle_submit(raw_text).await,
             UiAction::CancelActiveTurn => {
-                // Release every turn-scoped pending interaction first: the
-                // engine is blocked inside the approval `oneshot` await, so a
-                // bare cancel flag can never take effect while it is pending.
-                // Dropping / failing the replies unblocks it fail-closed
-                // (same contract as `Quit` and the legacy TUI's Esc path).
+                // Keep pending replies until the executor has observed
+                // cancellation. Releasing them here could commit a denial first.
                 if self.snapshot.turn_phase != TurnPhase::Idle {
                     self.model_preview.cancel();
                     self.emit(UiEvent::ClearStreamingPreview);
                 }
-                self.fail_close_turn_interactions("cancelled by operator");
                 let _ = self.controller.cancel_turn().await;
+                if self.approvals.iter().any(|approval| approval.by_user) {
+                    self.fail_close_turn_interactions("cancelled by operator");
+                }
             }
             UiAction::ResolveApproval { id, decision } => self.resolve_approval(id, decision),
             UiAction::ResolveAskUser { id, answer } => self.resolve_ask_user(id, answer),
@@ -393,8 +378,10 @@ impl BridgeState {
             .reply
             .send(ApprovalResponse { approved, note: Some(note.to_owned()) })
             .is_ok();
-        if delivered && matches!(decision, ApprovalDecision::AllowSession) {
-            let _ = self.session_allowed_tools.insert(approval.tool_name.clone());
+        if delivered && matches!(decision, ApprovalDecision::AllowSession)
+            && approval.tool_name != "switch_scenario"
+        {
+            self.session_allowed_tools.insert((approval.tool_name, approval.tier == ApprovalTier::HighRisk));
         }
         if self.snapshot.active_approval.as_ref().is_some_and(|p| p.id == id) {
             self.snapshot.active_approval = None;
@@ -440,7 +427,12 @@ impl BridgeState {
     pub(super) fn handle_hitl(&mut self, req: HitlUiRequest) {
         match req {
             HitlUiRequest::Approve { request, reply } => {
-                if self.session_allowed_tools.contains(&request.tool_name) {
+                let tier = classify_hitl_approval(&request);
+                if request.tool_name != "switch_scenario"
+                    && self.session_allowed_tools.contains(&(
+                        request.tool_name.clone(), tier == ApprovalTier::HighRisk,
+                    ))
+                {
                     let _ = reply.send(ApprovalResponse {
                         approved: true,
                         note: Some("allow-session".to_owned()),
@@ -454,7 +446,6 @@ impl BridgeState {
                     );
                     return;
                 }
-                let tier = classify_approval_tier(&request.tool_name, &request.arguments);
                 if self.snapshot.work_mode == WorkMode::Auto
                     && tier == ApprovalTier::Standard
                     && !matches!(request.tool_name.as_str(), "sandbox_bypass" | "switch_scenario")
@@ -485,6 +476,8 @@ impl BridgeState {
                 self.approvals.push(PendingApproval {
                     id,
                     tool_name: request.tool_name.clone(),
+                    tier,
+                    by_user: request.agent_id.as_str() == "user",
                     reply,
                 });
                 self.snapshot.active_approval = Some(prompt.clone());
@@ -499,6 +492,7 @@ impl BridgeState {
                     question: request.question.clone(),
                     options: request.options.clone(),
                     default_option: request.default_option.clone(),
+                    high_risk: request.high_risk,
                 };
                 self.ask_users.push(PendingAskUser {
                     id,
@@ -537,6 +531,7 @@ impl BridgeState {
                         // Fresh turn: reset per-turn reasoning accounting.
                         self.thinking_start = None;
                         self.turn_thinking_ms = 0;
+                        self.snapshot.subagent_activity.clear();
                     }
                     let phase = if self.approvals.is_empty() && self.ask_users.is_empty() {
                         TurnPhase::Thinking

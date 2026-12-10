@@ -14,6 +14,16 @@ pub(crate) fn summarize_tool_group(
         .filter(|e| e.status == ToolStatus::Running)
         .collect();
     let has_error = entries.iter().any(|e| e.status == ToolStatus::Failed);
+    let subagents: Vec<_> = entries.iter().filter(|entry| entry.kind == ToolKind::SubAgent).collect();
+    if subagents.len() > 1
+        && let Some(active) = running_entries.iter().find(|entry| entry.kind == ToolKind::SubAgent)
+    {
+        let done = subagents.iter().filter(|entry| entry.status != ToolStatus::Running).count();
+        let label = tr(locale, "Subagents", "子代理");
+        let target = short_tool_target(active, 38);
+        let progress = short_str(&active.summary, 24);
+        return (format!("{label} {done}/{} · {target} {progress}", subagents.len()), true, has_error);
+    }
     if !running_entries.is_empty() {
         let label = if running_entries.len() == 1 {
             let active = running_entries[0];

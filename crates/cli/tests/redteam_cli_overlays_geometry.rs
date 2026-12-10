@@ -62,6 +62,7 @@ fn popup_and_inline_modals_survive_hostile_unicode_across_widths() {
         question: h.clone(),
         options: vec![CJK.to_owned(), FAMILY.to_owned()],
         default_option: None,
+        high_risk: false,
     });
     let confirm = ConfirmCardState::new(ConfirmPrompt {
         id: 3,

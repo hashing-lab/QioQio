@@ -51,6 +51,12 @@ pub struct LocalApproval {
     pub allow_once_choice: Option<usize>,
 }
 
+impl LocalApproval {
+    pub fn allow_session_choice(&self) -> Option<usize> {
+        self.options.iter().position(|option| option.starts_with("2) Allow "))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalBlackboardEntry {
     pub key: String,
@@ -68,6 +74,8 @@ pub struct LocalSessionStatus {
     pub enabled_modules: Vec<String>,
     pub context_used_tokens: u64,
     pub context_window_tokens: u64,
+    #[serde(default)]
+    pub context_breakdown: Vec<String>,
     pub prefix_guard_epochs: Vec<u64>,
     pub frontier_covered: usize,
     pub frontier_total: usize,

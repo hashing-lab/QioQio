@@ -30,6 +30,17 @@ pub async fn restore_session_from_log(
                 session.increment_step().await?;
                 session.record_usage(usage).await?;
             }
+            EventPayload::CompactionCheckpoint { summary, .. } => {
+                // M05 writes this header before the bounded digest. In particular,
+                // it contains M02's rules, which were never user input events.
+                if let Some((_, constraints)) = summary.split_once("[Pinned Constraints]\n") {
+                    for rule in constraints.lines().take_while(|line| !line.is_empty()) {
+                        if rule.starts_with("[PINNED]") {
+                            session.pin_constraint(rule.to_owned()).await?;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }

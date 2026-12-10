@@ -559,7 +559,7 @@ async fn resume_and_tree_edge_cases_fail_closed_and_sanitize_unpaired_calls() {
     assert_eq!(msgs.len(), 5);
     assert_eq!(msgs[3].role, Role::Tool);
     assert_eq!(msgs[3].tool_call_id.as_ref().map(ToolCallId::as_str), Some("c2"));
-    assert!(msgs[3].content.contains("cancelled"));
+    assert_eq!(msgs[3].content, "[Cancelled by user]");
 }
 
 #[test]
