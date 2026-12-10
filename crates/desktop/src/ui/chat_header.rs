@@ -14,7 +14,7 @@ use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_brand_wordmark;
 use crate::ui::context_menu::open_context_menu;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
 use crate::ui::motion;
 use crate::ui::sidebar::project_folder_icon;
 use crate::ui::summary_panel::build_summary_context_menu;
@@ -388,13 +388,11 @@ pub fn render_chat_header(
                                     .test_support()
                                     .child(project_folder_icon(false, palette))
                                     .child(
-                                        div()
+                                        inline_label(project_name.clone(), palette.fonts.sm, palette)
                                             .min_w_0()
                                             .max_w(px(if approx_bar_w < 680.0 { 110.0 } else { 176.0 }))
                                             .truncate()
-                                            .text_size(palette.fonts.sm)
-                                            .text_color(palette.text_muted)
-                                            .child(project_name.clone()),
+                                            .text_color(palette.text_muted),
                                     ),
                             )
                             .child(
@@ -405,23 +403,19 @@ pub fn render_chat_header(
                                     .child("/"),
                             )
                             .child(
-                                div()
+                                inline_label(thread_title.clone(), palette.fonts.sm, palette)
                                     .flex_1()
                                     .min_w(px(72.0))
-                                    .text_size(palette.fonts.sm)
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(thread_title.clone()),
+                                    .truncate(),
                             )
                         })
                         .when_some(sub_title, |this, sub| {
                             this.child(
-                                div()
+                                inline_label(root_crumb_label, palette.fonts.sm, palette)
                                     .flex_shrink_0()
-                                    .text_size(palette.fonts.sm)
-                                    .text_color(palette.text_muted)
-                                    .child(root_crumb_label),
+                                    .text_color(palette.text_muted),
                             )
                             .child(
                                 div()
@@ -431,13 +425,11 @@ pub fn render_chat_header(
                                     .child("/"),
                             )
                             .child(
-                                div()
+                                inline_label(sub, palette.fonts.sm, palette)
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(palette.fonts.sm)
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .child(sub),
+                                    .text_color(palette.text_primary),
                             )
                         }),
                 )

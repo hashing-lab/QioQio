@@ -34,14 +34,16 @@ pub(super) fn render_checkpoint_marker(
                 .border_1()
                 .border_color(palette.border)
                 .child(
-                    div()
-                        .text_size(palette.fs(11.0))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .child(match locale {
+                    inline_label(
+                        match locale {
                             Locale::EnUs => format!("Checkpoint #{turn_index}"),
                             Locale::ZhCn => format!("检查点 #{turn_index}"),
-                        }),
+                        },
+                        palette.fs(11.0),
+                        palette,
+                    )
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary),
                 )
                 .child(
                     h_flex()
@@ -53,10 +55,8 @@ pub(super) fn render_checkpoint_marker(
                                 .text_color(palette.text_muted),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
-                                .child({
+                            inline_label(
+                                {
                                     let clean_sum = summary.trim();
                                     let files_lbl = match locale {
                                         Locale::EnUs => format!("{files_changed} files"),
@@ -69,7 +69,11 @@ pub(super) fn render_checkpoint_marker(
                                     } else {
                                         format!("{files_lbl} · {clean_sum}")
                                     }
-                                }),
+                                },
+                                palette.fonts.micro,
+                                palette,
+                            )
+                            .text_color(palette.text_muted),
                         ),
                 )
                 .child(
@@ -177,11 +181,8 @@ pub(super) fn render_approval_card(
                             .text_color(accent),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.sm)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(accent)
-                                .child(if is_high {
+                            inline_label(
+                                if is_high {
                                     tr(
                                         locale,
                                         "High-Risk Action Approval Required",
@@ -189,7 +190,12 @@ pub(super) fn render_approval_card(
                                     )
                                 } else {
                                     tr(locale, "Approval Required", "需要审批")
-                                }),
+                                },
+                                palette.fonts.sm,
+                                palette,
+                            )
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(accent),
                         )
                         .child(
                             div()
@@ -570,10 +576,8 @@ pub(super) fn render_plan_card(
                             }),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_primary)
-                                .child(step.title.clone()),
+                            inline_label(step.title.clone(), palette.fonts.xs, palette)
+                                .text_color(palette.text_primary),
                         )
                 })),
         )
@@ -764,11 +768,9 @@ pub(super) fn render_error_banner(
                         .text_color(palette.danger),
                 )
                 .child(
-                    div()
-                        .text_size(palette.fonts.sm)
+                    inline_label(headline, palette.fonts.sm, palette)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(palette.danger)
-                        .child(headline),
+                        .text_color(palette.danger),
                 ),
         )
         .child(div().text_size(palette.fonts.xs).text_color(palette.text_primary).child(guidance))
@@ -971,11 +973,13 @@ pub(super) fn render_context_compaction_card(
                                         .text_color(palette.accent),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child(tr(locale, "Context Compaction", "上下文压缩")),
+                                    inline_label(
+                                        tr(locale, "Context Compaction", "上下文压缩"),
+                                        palette.fonts.xs,
+                                        palette,
+                                    )
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary),
                                 )
                                 .when(!meta.is_empty(), |row| {
                                     row.child(

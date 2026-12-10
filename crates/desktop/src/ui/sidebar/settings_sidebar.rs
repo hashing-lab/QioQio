@@ -12,7 +12,7 @@ use gpui_kit::{
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode, SettingsTab};
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
 
 struct SettingsNavEntry {
@@ -466,10 +466,9 @@ pub(super) fn render_settings_sidebar(
                                                 }),
                                         )
                                         .child(
-                                            div()
+                                            inline_label(label, palette.fonts.sm, palette)
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(palette.fonts.sm)
                                                 .font_weight(if selected {
                                                     gpui_kit::FontWeight::SEMIBOLD
                                                 } else {
@@ -479,8 +478,7 @@ pub(super) fn render_settings_sidebar(
                                                     palette.text_primary
                                                 } else {
                                                     palette.text_secondary
-                                                })
-                                                .child(label),
+                                                }),
                                         ),
                                 )
                                 .when_some(trailing_badge, gpui_kit::ParentElement::child)

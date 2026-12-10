@@ -11,7 +11,7 @@ use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
-use crate::ui::controls::{ControlSize, ControlTone, action_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
 
 /// Welcome & Setup view: clean left-label / right-content
 /// onboarding flow for Agents (incl. ACP Registry), Project Import, and Remote Daemon/Phone.
@@ -164,10 +164,12 @@ pub fn render_welcome_view(
                                                         .text_color(palette.text_muted),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(palette.text_muted)
-                                                        .child(tr(locale, "Add more agents", "添加更多 Agent")),
+                                                    inline_label(
+                                                        tr(locale, "Add more agents", "添加更多 Agent"),
+                                                        palette.fonts.xs,
+                                                        palette,
+                                                    )
+                                                    .text_color(palette.text_muted),
                                                 ),
                                         )
                                         .child(
@@ -219,14 +221,16 @@ pub fn render_welcome_view(
                                                         .text_color(palette.text_muted),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(palette.text_muted)
-                                                        .child(tr(
+                                                    inline_label(
+                                                        tr(
                                                             locale,
                                                             "More agents in the ACP Registry",
                                                             "在 ACP Registry 中查看更多 Agent",
-                                                        )),
+                                                        ),
+                                                        palette.fonts.xs,
+                                                        palette,
+                                                    )
+                                                    .text_color(palette.text_muted),
                                                 ),
                                         )
                                         .child(

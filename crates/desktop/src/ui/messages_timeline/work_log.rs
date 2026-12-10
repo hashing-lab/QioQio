@@ -536,7 +536,11 @@ pub(super) fn render_tool_group(
                         }),
                     )
                 })
-                .child(div().truncate().child(summary_label))
+                .child(
+                    inline_label(summary_label, palette.fs(11.5), palette)
+                        .min_w_0()
+                        .truncate(),
+                )
                 .child(
                     Icon::new(if collapsed {
                         LucideIcon::ChevronRight
@@ -675,7 +679,10 @@ fn render_tool_step_row(
                         palette,
                     )))
                 })
-                .child(div().flex_shrink_0().child(parts.verb))
+                .child(
+                    inline_label(parts.verb, palette.fs(11.5), palette)
+                        .flex_shrink_0(),
+                )
                 .when_some(parts.modified_file_path, |row, file_path| {
                     row.child(render_file_type_icon(
                         &file_path,
@@ -684,11 +691,10 @@ fn render_tool_step_row(
                     ))
                 })
                 .child(
-                    div()
+                    inline_label(parts.target, palette.fs(11.5), palette)
                         .min_w_0()
                         .truncate()
-                        .text_color(target_color)
-                        .child(parts.target),
+                        .text_color(target_color),
                 )
                 .when_some(entry.diff_stats, |row, (add, del)| {
                     row.child(

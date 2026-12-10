@@ -374,15 +374,17 @@ pub(super) fn render_session_handoff_card(
                                                         .text_color(palette.accent),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(palette.text_primary)
-                                                        .child(tr(
+                                                    inline_label(
+                                                        tr(
                                                             locale,
                                                             "Session Handoff",
                                                             "会话交接",
-                                                        )),
+                                                        ),
+                                                        palette.fonts.xs,
+                                                        palette,
+                                                    )
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary),
                                                 ),
                                         )
                                         .child(
@@ -550,18 +552,31 @@ pub(super) fn render_session_handoff_card(
 }
 
 fn render_thinking_indicator(palette: &DesktopPalette, pulse_id: Option<ElementId>) -> AnyElement {
-    let icon = Icon::new(LucideIcon::Brain)
-        .size(palette.icon(13.0))
-        .text_color(if pulse_id.is_some() {
-            palette.accent
-        } else {
-            palette.text_muted.opacity(0.82)
-        });
+    let color = if pulse_id.is_some() {
+        palette.accent
+    } else {
+        palette.text_muted.opacity(0.82)
+    };
+    let frame = palette.icon(13.0);
+    let dot = palette.icon(2.1);
+    let gap = palette.icon(1.5);
+    let matrix = v_flex()
+        .w(frame)
+        .h(frame)
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(gap)
+        .children((0..3).map(|_| {
+            h_flex()
+                .gap(gap)
+                .children((0..3).map(|_| div().w(dot).h(dot).rounded_full().bg(color)))
+        }));
 
     if let Some(id) = pulse_id {
-        motion::animate_pulse(icon, id, 0.45, 1300).into_any_element()
+        motion::animate_pulse(matrix, id, 0.55, 1300).into_any_element()
     } else {
-        icon.into_any_element()
+        matrix.into_any_element()
     }
 }
 
@@ -657,7 +672,7 @@ fn render_thinking_disclosure(
                             palette,
                             tb.is_active.then_some(ElementId::Name(anim_id)),
                         ))
-                        .child(div().child(think_label))
+                        .child(inline_label(think_label, palette.fs(11.5), palette))
                         .when(!tb.is_active, |row| {
                             row.child(
                                 Icon::new(if tb.expanded {
@@ -872,10 +887,12 @@ pub(super) fn render_assistant_turn(
                         Some(ElementId::Name(format!("anim-wait-{id}").into())),
                     ))
                     .child(
-                        div()
-                            .text_size(palette.fonts.xs)
-                            .text_color(palette.text_muted)
-                            .child(tr(locale, "Thinking", "思考中")),
+                        inline_label(
+                            tr(locale, "Thinking", "思考中"),
+                            palette.fonts.xs,
+                            palette,
+                        )
+                        .text_color(palette.text_muted),
                     )
                     .test_support(),
             )
@@ -1110,11 +1127,9 @@ pub(super) fn render_assistant_turn(
                             )
                             .when_some(elapsed_label, |row, elapsed| {
                                 row.child(
-                                    div()
+                                    inline_label(elapsed, palette.fonts.micro, palette)
                                         .pl_1()
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(palette.text_muted)
-                                        .child(elapsed),
+                                        .text_color(palette.text_muted),
                                 )
                             }),
                     )
@@ -1149,10 +1164,9 @@ pub(super) fn render_assistant_turn(
                                     .into_any_element()
                             })
                             .child(
-                                div()
+                                inline_label(model_display, palette.fonts.micro, palette)
                                     .min_w_0()
-                                    .truncate()
-                                    .child(model_display),
+                                    .truncate(),
                             )
                             .test_support(),
                     ),

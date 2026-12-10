@@ -29,6 +29,47 @@ pub enum ControlTone {
     Danger,
 }
 
+/// Applies optical vertical centering to a single-line text element paired with icons in a flex row.
+///
+/// GPUI computes baselines via `padding_top = (line_height - ascent - descent) / 2`, which causes
+/// fonts with tall `hhea.ascent` headroom (notably CJK fallback fonts) to sit slightly below the
+/// geometric midline of adjacent SVG icons. Shifting with `relative().top(-dy)` preserves layout
+/// bounds and truncation clipping while aligning ink centerlines across Latin & CJK.
+#[must_use]
+pub fn optical_text_align<E: gpui_kit::Styled>(
+    el: E,
+    text: &str,
+    font_size: Pixels,
+    palette: &DesktopPalette,
+) -> E {
+    let dy = palette.text_optical_y_offset(text, font_size);
+    if f32::from(dy).abs() < 0.01 {
+        el
+    } else {
+        el.relative().top(-dy)
+    }
+}
+
+/// Single-line `div` with calibrated `text_size`, tight `line_height`, and optical vertical
+/// centering so adjacent icons share the exact horizontal midline across Latin & CJK text.
+#[must_use]
+pub fn inline_label(
+    text: impl Into<SharedString>,
+    font_size: Pixels,
+    palette: &DesktopPalette,
+) -> gpui_kit::Div {
+    let label: SharedString = text.into();
+    optical_text_align(
+        div()
+            .text_size(font_size)
+            .line_height(gpui_kit::relative(1.3)),
+        label.as_ref(),
+        font_size,
+        palette,
+    )
+    .child(label)
+}
+
 /// Returns a unified label + tone `Button` built atop `gpui-kit` without `.outline()` or `.xsmall()` squishing.
 #[must_use]
 pub fn action_button(
@@ -56,13 +97,19 @@ pub fn action_button(
         .with_size(kit_size)
         .rounded(ButtonRounded::Size(radius))
         .h(h)
+        .accessibility_label(label_str.clone())
         .child(
-            div()
-                .min_w_0()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(font_sz)
-                .child(label_str),
+            optical_text_align(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(font_sz),
+                label_str.as_ref(),
+                font_sz,
+                palette,
+            )
+            .child(label_str),
         );
     match size {
         ControlSize::Compact => styled.px_2p5(),
@@ -144,14 +191,19 @@ pub fn select_trigger(
                         .gap_2()
                         .when_some(leading, gpui_kit::ParentElement::child)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(pal.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(pal.text_primary)
-                                .child(label_str),
+                            optical_text_align(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(pal.fonts.xs)
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(pal.text_primary),
+                                label_str.as_ref(),
+                                pal.fonts.xs,
+                                &pal,
+                            )
+                            .child(label_str),
                         ),
                 )
                 .child(
@@ -184,13 +236,18 @@ pub fn toolbar_select_trigger(
         .when_some(max_w, gpui_kit::Styled::max_w)
         .when_some(leading, gpui_kit::ParentElement::child)
         .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(palette.fonts.xs)
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(text_color)
-                .child(label_str),
+            optical_text_align(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(palette.fonts.xs)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(text_color),
+                label_str.as_ref(),
+                palette.fonts.xs,
+                palette,
+            )
+            .child(label_str),
         )
         .when_some(trailing, gpui_kit::ParentElement::child)
         .child(
@@ -274,18 +331,24 @@ pub fn bubble_menu_row(
         .on_click(move |_, window, cx| on_click(window, cx))
         .when_some(leading, gpui_kit::ParentElement::child)
         .child({
-            let mut txt = div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(pal.fonts.xs)
-                .font_weight(if selected {
-                    gpui_kit::FontWeight::SEMIBOLD
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(pal.text_primary)
-                .child(label_str);
+            let mut txt = optical_text_align(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .line_height(gpui_kit::relative(1.3))
+                    .text_size(pal.fonts.xs)
+                    .font_weight(if selected {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(pal.text_primary),
+                label_str.as_ref(),
+                pal.fonts.xs,
+                &pal,
+            )
+            .child(label_str);
             if let Some(font) = mono_font {
                 txt = txt.font_family(font);
             }
@@ -293,14 +356,20 @@ pub fn bubble_menu_row(
         })
         .when_some(trailing_meta, |row, meta| {
             row.child(
-                div()
-                    .flex_shrink_0()
-                    .pl_2()
-                    .max_w(px(196.0))
-                    .truncate()
-                    .text_size(pal.fonts.micro)
-                    .text_color(pal.text_muted)
-                    .child(meta),
+                optical_text_align(
+                    div()
+                        .flex_shrink_0()
+                        .pl_2()
+                        .max_w(px(196.0))
+                        .truncate()
+                        .line_height(gpui_kit::relative(1.3))
+                        .text_size(pal.fonts.micro)
+                        .text_color(pal.text_muted),
+                    meta.as_ref(),
+                    pal.fonts.micro,
+                    &pal,
+                )
+                .child(meta),
             )
         })
         .when(selected, |row| {
@@ -384,16 +453,22 @@ pub fn segmented_control(
                     s.child(Icon::new(ic).size(m.icon_sm).text_color(fg))
                 })
                 .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_size(pal.fonts.xs)
-                        .font_weight(if active {
-                            gpui_kit::FontWeight::MEDIUM
-                        } else {
-                            gpui_kit::FontWeight::NORMAL
-                        })
-                        .text_color(fg)
-                        .child(opt.label),
+                    optical_text_align(
+                        div()
+                            .whitespace_nowrap()
+                            .line_height(gpui_kit::relative(1.3))
+                            .text_size(pal.fonts.xs)
+                            .font_weight(if active {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(fg),
+                        opt.label.as_ref(),
+                        pal.fonts.xs,
+                        &pal,
+                    )
+                    .child(opt.label),
                 )
                 .test_support()
         }))
@@ -515,16 +590,22 @@ pub fn numeric_stepper_with_reset(
                 .test_support(),
         )
         .child(
-            div()
-                .id(ElementId::Name(format!("{id_prefix}-val").into()))
-                .min_w(px(64.0))
-                .px_2p5()
-                .text_center()
-                .whitespace_nowrap()
-                .text_size(pal.fonts.xs)
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(pal.text_primary)
-                .child(val),
+            optical_text_align(
+                div()
+                    .id(ElementId::Name(format!("{id_prefix}-val").into()))
+                    .min_w(px(64.0))
+                    .px_2p5()
+                    .text_center()
+                    .whitespace_nowrap()
+                    .line_height(gpui_kit::relative(1.3))
+                    .text_size(pal.fonts.xs)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(pal.text_primary),
+                val.as_ref(),
+                pal.fonts.xs,
+                &pal,
+            )
+            .child(val),
         )
         .child(
             div()

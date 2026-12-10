@@ -14,6 +14,7 @@ use crate::domain::{
     scenario_description, scenario_display_label, scenario_short_badge,
 };
 use crate::i18n::{Locale, tr};
+use crate::ui::controls::inline_label;
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
@@ -114,11 +115,9 @@ pub(super) fn render_scenario_row(
                         }),
                 )
                 .child(
-                    div()
-                        .text_size(palette.fonts.xs)
+                    inline_label(tr(locale, "Scenario", "场景"), palette.fonts.xs, palette)
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .child(tr(locale, "Scenario", "场景")),
+                        .text_color(palette.text_secondary),
                 ),
         )
         .child(
@@ -136,14 +135,15 @@ pub(super) fn render_scenario_row(
                         } else {
                             palette.bg_row_hover
                         })
-                        .text_size(palette.fonts.micro)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(if is_specialized {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        })
-                        .child(label),
+                        .child(
+                            inline_label(label, palette.fonts.micro, palette)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(if is_specialized {
+                                    palette.accent
+                                } else {
+                                    palette.text_secondary
+                                }),
+                        ),
                 )
                 .child(
                     Icon::new(LucideIcon::ChevronDown)

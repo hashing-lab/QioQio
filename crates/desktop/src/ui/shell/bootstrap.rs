@@ -495,6 +495,7 @@ impl DesktopShell {
             last_applied_font_size: None,
             last_applied_code_font: None,
             last_applied_ui_typography: None,
+            cached_optical_text_metrics: crate::theme::OpticalTextMetrics::default(),
             last_applied_locale: Some(initial_locale),
             last_command_palette_open: false,
             last_model_picker_open: false,

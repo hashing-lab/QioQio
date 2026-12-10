@@ -339,11 +339,13 @@ pub fn render_diff_panel(
                                     palette,
                                 ))
                                 .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_primary)
-                                        .truncate()
-                                        .child(file.path.clone()),
+                                    crate::ui::controls::inline_label(
+                                        file.path.clone(),
+                                        palette.fonts.xs,
+                                        palette,
+                                    )
+                                    .text_color(palette.text_primary)
+                                    .truncate(),
                                 ),
                         )
                         .child(

@@ -1072,17 +1072,15 @@ fn render_quick_search_row(
                 .min_w_0()
                 .gap_0p5()
                 .child(
-                    div()
+                    crate::ui::controls::inline_label(entry.title, palette.fonts.sm, palette)
                         .min_w_0()
                         .truncate()
-                        .text_size(palette.fonts.sm)
                         .font_weight(if selected || project.is_some() {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
                             gpui_kit::FontWeight::NORMAL
                         })
-                        .text_color(palette.text_primary)
-                        .child(entry.title),
+                        .text_color(palette.text_primary),
                 )
                 .when_some(project, |text, project| {
                     text.child(

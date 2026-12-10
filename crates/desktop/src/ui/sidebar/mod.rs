@@ -19,7 +19,8 @@ use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
-    bubble_divider, icon_button, select_menu_row, style_floating_bubble, toolbar_select_trigger,
+    bubble_divider, icon_button, inline_label, optical_text_align, select_menu_row,
+    style_floating_bubble, toolbar_select_trigger,
 };
 use crate::ui::motion::{self, SessionDotKind};
 use crate::ui::brand_icons::render_brand_wordmark;
@@ -344,17 +345,17 @@ pub fn render_sidebar(
                                             .text_color(palette.text_secondary),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(palette.fonts.sm)
-                                            .text_color(palette.text_secondary)
-                                            .child(tr(locale, "Search", "搜索")),
+                                        inline_label(
+                                            tr(locale, "Search", "搜索"),
+                                            palette.fonts.sm,
+                                            palette,
+                                        )
+                                        .text_color(palette.text_secondary),
                                     ),
                             )
                             .child(
-                                div()
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(search_shortcut),
+                                inline_label(search_shortcut, palette.fonts.micro, palette)
+                                    .text_color(palette.text_muted),
                             )
                             .test_support(),
                     )
@@ -394,11 +395,13 @@ pub fn render_sidebar(
                                         .text_color(palette.accent),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(palette.fonts.sm)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child(t(locale, UiText::SidebarNewThread)),
+                                    inline_label(
+                                        t(locale, UiText::SidebarNewThread),
+                                        palette.fonts.sm,
+                                        palette,
+                                    )
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary),
                                 ),
                         )
                         .child(
@@ -407,9 +410,10 @@ pub fn render_sidebar(
                                 .py(px(1.0))
                                 .rounded(px(5.0))
                                 .bg(palette.bg_sidebar)
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
-                                .child(new_shortcut),
+                                .child(
+                                    inline_label(new_shortcut, palette.fonts.micro, palette)
+                                        .text_color(palette.text_muted),
+                                ),
                         )
                         .test_support(),
                 ),
@@ -681,26 +685,26 @@ pub fn render_sidebar(
                                         }),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(palette.fonts.sm)
-                                        .font_weight(if active_mode == PrimaryMode::Settings {
-                                            gpui_kit::FontWeight::MEDIUM
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(if active_mode == PrimaryMode::Settings {
-                                            palette.text_primary
-                                        } else {
-                                            palette.text_secondary
-                                        })
-                                        .child(t(locale, UiText::ModeSettings)),
+                                    inline_label(
+                                        t(locale, UiText::ModeSettings),
+                                        palette.fonts.sm,
+                                        palette,
+                                    )
+                                    .font_weight(if active_mode == PrimaryMode::Settings {
+                                        gpui_kit::FontWeight::MEDIUM
+                                    } else {
+                                        gpui_kit::FontWeight::NORMAL
+                                    })
+                                    .text_color(if active_mode == PrimaryMode::Settings {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_secondary
+                                    }),
                                 ),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
-                                .child(settings_shortcut),
+                            inline_label(settings_shortcut, palette.fonts.micro, palette)
+                                .text_color(palette.text_muted),
                         )
                         .test_support(),
                 ),
@@ -731,21 +735,17 @@ fn render_collapsible_group_header(
         .hover(|s| s.bg(palette.bg_row_hover.opacity(0.6)))
         .on_click(move |_, _, cx| on_toggle(cx))
         .child(
-            div()
-                .text_size(palette.fonts.micro)
+            inline_label(label.to_owned(), palette.fonts.micro, palette)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(palette.text_muted)
-                .child(label.to_owned()),
+                .text_color(palette.text_muted),
         )
         .child(
             h_flex()
                 .items_center()
                 .gap_1()
                 .child(
-                    div()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .child(count.to_string()),
+                    inline_label(count.to_string(), palette.fonts.micro, palette)
+                        .text_color(palette.text_muted),
                 )
                 .child(
                     Icon::new(if expanded {

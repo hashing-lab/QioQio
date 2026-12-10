@@ -651,10 +651,8 @@ fn render_summary_pill(
                             .text_color(palette.accent),
                     )
                     .child(
-                        div()
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.text_secondary)
-                            .child(countdown),
+                        crate::ui::controls::inline_label(countdown, palette.fonts.micro, palette)
+                            .text_color(palette.text_secondary),
                     ),
             )
     })
@@ -901,18 +899,18 @@ fn render_summary_card(
                                 .text_color(palette.text_primary),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(tr(locale, "Changes", "变更")),
+                            crate::ui::controls::inline_label(
+                                tr(locale, "Changes", "变更"),
+                                palette.fonts.xs,
+                                palette,
+                            )
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_primary),
                         )
                         .when_some(files_label, |row, fl| {
                             row.child(
-                                div()
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(fl),
+                                crate::ui::controls::inline_label(fl, palette.fonts.micro, palette)
+                                    .text_color(palette.text_muted),
                             )
                         }),
                 )

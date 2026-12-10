@@ -452,12 +452,14 @@ pub fn render_code_card_with_header(
                         )
                         .when_some(title, |row, heading| {
                             row.child(
-                                div()
-                                    .text_size(palette.fonts.xs)
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(ct.fg)
-                                    .truncate()
-                                    .child(heading.to_owned()),
+                                crate::ui::controls::inline_label(
+                                    heading.to_owned(),
+                                    palette.fonts.xs,
+                                    palette,
+                                )
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(ct.fg)
+                                .truncate(),
                             )
                         })
                         .child(

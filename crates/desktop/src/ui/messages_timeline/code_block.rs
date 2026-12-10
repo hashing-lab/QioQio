@@ -165,10 +165,12 @@ pub(crate) fn render_selectable_markdown_chunk(
                             .text_color(pal.text_muted),
                     )
                     .child(
-                        div()
-                            .text_size(pal.fonts.micro)
-                            .text_color(pal.text_muted)
-                            .child(tr(locale, "Copy table", "复制表格")),
+                        inline_label(
+                            tr(locale, "Copy table", "复制表格"),
+                            pal.fonts.micro,
+                            &pal,
+                        )
+                        .text_color(pal.text_muted),
                     )
                     .test_support(),
             )

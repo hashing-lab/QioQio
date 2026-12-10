@@ -172,10 +172,12 @@ pub(super) fn render_project_section_bar(
                                         .text_color(pal_pop.text_secondary),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(pal_pop.fonts.xs)
-                                        .text_color(pal_pop.text_primary)
-                                        .child(t(locale, UiText::SidebarAddProject)),
+                                    inline_label(
+                                        t(locale, UiText::SidebarAddProject),
+                                        pal_pop.fonts.xs,
+                                        &pal_pop,
+                                    )
+                                    .text_color(pal_pop.text_primary),
                                 )
                                 .test_support()
                         })
@@ -210,10 +212,12 @@ pub(super) fn render_project_section_bar(
                                         .text_color(pal_pop.text_secondary),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(pal_pop.fonts.xs)
-                                        .text_color(pal_pop.text_primary)
-                                        .child(t(locale, UiText::SidebarManageProjects)),
+                                    inline_label(
+                                        t(locale, UiText::SidebarManageProjects),
+                                        pal_pop.fonts.xs,
+                                        &pal_pop,
+                                    )
+                                    .text_color(pal_pop.text_primary),
                                 )
                                 .test_support()
                         })
@@ -490,10 +494,8 @@ fn add_project_menu_row(
                 .text_color(pal.text_secondary),
         )
         .child(
-            div()
-                .text_size(pal.fonts.xs)
-                .text_color(pal.text_primary)
-                .child(label.to_owned()),
+            inline_label(label.to_owned(), pal.fonts.xs, &pal)
+                .text_color(pal.text_primary),
         )
         .test_support()
         .into_any_element()
@@ -808,14 +810,12 @@ pub(super) fn render_project_grouped_threads(
                             )
                         })
                         .child(
-                            div()
+                            inline_label(proj.name.clone(), palette.fonts.sm, palette)
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(palette.fonts.sm)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .child(proj.name.clone()),
+                                .text_color(palette.text_secondary),
                         )
                         .child(
                             div()

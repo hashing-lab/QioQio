@@ -497,18 +497,20 @@ pub fn render_approvals_drawer(
                                                 .text_color(palette.brand_mocha),
                                         )
                                         .child(
-                                            div()
-                                                .text_size(palette.fs(11.5))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(palette.text_secondary)
-                                                .child(match locale {
+                                            crate::ui::controls::inline_label(
+                                                match locale {
                                                     Locale::ZhCn => {
                                                         format!("网关 · {}", appr.capability_kind)
                                                     }
                                                     Locale::EnUs => {
                                                         format!("Gateway · {}", appr.capability_kind)
                                                     }
-                                                }),
+                                                },
+                                                palette.fs(11.5),
+                                                palette,
+                                            )
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.text_secondary),
                                         ),
                                 )
                                 .child(

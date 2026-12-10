@@ -252,13 +252,15 @@ pub fn render_toast_stack(
                                             .items_center()
                                             .gap_1p5()
                                             .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .text_size(palette.fonts.sm)
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text_primary)
-                                                    .truncate()
-                                                    .child(toast.title),
+                                                crate::ui::controls::inline_label(
+                                                    toast.title,
+                                                    palette.fonts.sm,
+                                                    palette,
+                                                )
+                                                .min_w_0()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .truncate(),
                                             )
                                             .when(toast.repeat_count > 1, |row| {
                                                 row.child(

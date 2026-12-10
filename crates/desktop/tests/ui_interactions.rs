@@ -2979,6 +2979,32 @@ fn ui_mixed_latin_cjk_shaping_uses_independent_fonts_in_gpui_text_system() {
             "changing Latin font must not alter CJK glyph"
         );
     }
+
+    // Verify optical vertical alignment probe returns bounded finite offsets on live OS fonts
+    // and compensates tall-ascent CJK fallback metrics relative to pure Latin lines.
+    let probe_settings = UiTypographySettings {
+        mode: UiFontMode::Custom,
+        latin_font_family: Some(lat_a.clone()),
+        cjk_font_family: Some(cjk_a.clone()),
+    };
+    let probe_resolved = resolve_ui_typography(&probe_settings, HostFontPlatform::Linux, &inventory);
+    let optical = cx
+        .update_window(handle, |_, window, _| {
+            qioqio_desktop::theme::probe_optical_text_metrics(&probe_resolved, window)
+        })
+        .expect("probe optical metrics");
+    assert!(optical.latin_offset_em.is_finite());
+    assert!(optical.cjk_offset_em.is_finite());
+    assert!(
+        (-0.08..=0.14).contains(&optical.latin_offset_em),
+        "latin optical offset out of bounds: {:?}",
+        optical
+    );
+    assert!(
+        (-0.08..=0.16).contains(&optical.cjk_offset_em),
+        "cjk optical offset out of bounds: {:?}",
+        optical
+    );
 }
 
 /// Verifies Settings -> Appearance Typography section, strategy switching, searchable Font Picker

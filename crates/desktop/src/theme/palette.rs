@@ -1,7 +1,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Pixels, px, rgb, rgba};
+use gpui_kit::{App, Font, Hsla, Pixels, TextRun, Window, black, px, rgb, rgba};
 
 use crate::domain::{ResolvedTheme, SessionStatus, ThemePreference};
 use crate::infra::config::{
@@ -186,6 +186,119 @@ impl ControlMetrics {
     }
 }
 
+/// Calibrated per-em vertical visual-center shift (`y_visual_center - y_box_center`) caused by
+/// GPUI's `padding_top = (line_height - ascent - descent) / 2` baseline placement.
+///
+/// Positive values indicate that glyph optical centers sit *below* the flexbox box vertical center
+/// (most noticeably with CJK fonts whose `hhea.ascent` reserves tall headroom for diacritics),
+/// so single-line labels paired with icons shift upward by `-offset` to share the same centerline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpticalTextMetrics {
+    /// Downward optical center shift as a fraction of `font_size` for pure Latin lines.
+    pub latin_offset_em: f32,
+    /// Downward optical center shift as a fraction of `font_size` for lines containing CJK glyphs.
+    pub cjk_offset_em: f32,
+}
+
+impl Default for OpticalTextMetrics {
+    fn default() -> Self {
+        Self {
+            latin_offset_em: 0.0,
+            // Overridden on the first frame by `probe_optical_text_metrics` from live font metrics.
+            cjk_offset_em: if cfg!(target_os = "macos") { 0.0 } else { 0.09 },
+        }
+    }
+}
+
+/// Returns `true` when `text` contains any CJK / fullwidth character that causes GPUI's shaper to
+/// pull in the CJK fallback font's line metrics (`max_ascent` / `max_descent`).
+#[must_use]
+pub fn text_contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x2E80..=0x2EFF   // CJK Radicals Supplement
+                | 0x3000..=0x303F // CJK Symbols and Punctuation
+                | 0x3040..=0x30FF // Hiragana & Katakana
+                | 0x3100..=0x312F // Bopomofo
+                | 0x3200..=0x33FF // Enclosed CJK & Compatibility
+                | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+                | 0x4E00..=0x9FFF // CJK Unified Ideographs
+                | 0xAC00..=0xD7AF // Hangul Syllables
+                | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+                | 0xFE30..=0xFE4F // CJK Compatibility Forms
+                | 0xFF00..=0xFFEF // Halfwidth and Fullwidth Forms
+                | 0x20000..=0x2CEAF // CJK Extensions B-E
+        )
+    })
+}
+
+/// Probes the active UI font stack via GPUI's `TextSystem` to measure the exact optical vertical
+/// center drift for pure-Latin and CJK-bearing single-line text on the current host OS and fonts.
+#[must_use]
+pub fn probe_optical_text_metrics(
+    resolved_ui: &super::typography::ResolvedUiTypography,
+    window: &Window,
+) -> OpticalTextMetrics {
+    const PROBE_PX: f32 = 100.0;
+    const CJK_VISUAL_MID_EM: f32 = 0.365;
+    let probe_size = px(PROBE_PX);
+    let font = Font {
+        family: resolved_ui.primary_family.clone().into(),
+        fallbacks: resolved_ui.gpui_font_fallbacks(),
+        ..Default::default()
+    };
+    let text_system = window.text_system();
+
+    let latin_sample = "Hx";
+    let latin_run = TextRun {
+        len: latin_sample.len(),
+        font: font.clone(),
+        color: black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let latin_line = text_system.shape_line(latin_sample.into(), probe_size, &[latin_run], None);
+    let latin_baseline_below_mid =
+        (f32::from(latin_line.ascent) - f32::from(latin_line.descent)) * 0.5 / PROBE_PX;
+    let primary_font_id = text_system.resolve_font(&font);
+    let cap_h_em = f32::from(text_system.cap_height(primary_font_id, probe_size)) / PROBE_PX;
+    let latin_visual_mid_em = if (0.55..=0.85).contains(&cap_h_em) {
+        cap_h_em * 0.5
+    } else {
+        0.36
+    };
+    let latin_offset_em = if latin_baseline_below_mid.is_finite() {
+        (latin_baseline_below_mid - latin_visual_mid_em).clamp(-0.08, 0.14)
+    } else {
+        0.0
+    };
+
+    let cjk_sample = "测试";
+    let cjk_run = TextRun {
+        len: cjk_sample.len(),
+        font,
+        color: black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let cjk_line = text_system.shape_line(cjk_sample.into(), probe_size, &[cjk_run], None);
+    let cjk_baseline_below_mid =
+        (f32::from(cjk_line.ascent) - f32::from(cjk_line.descent)) * 0.5 / PROBE_PX;
+    let cjk_offset_em = if cjk_baseline_below_mid.is_finite() && cjk_baseline_below_mid > 0.05 {
+        (cjk_baseline_below_mid - CJK_VISUAL_MID_EM).clamp(-0.08, 0.16)
+    } else {
+        latin_offset_em
+    };
+
+    OpticalTextMetrics {
+        latin_offset_em,
+        cjk_offset_em,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopPalette {
     pub theme: ResolvedTheme,
@@ -193,6 +306,7 @@ pub struct DesktopPalette {
     pub ui_scale: f32,
     pub fonts: UiTypography,
     pub controls: ControlMetrics,
+    pub optical_text: OpticalTextMetrics,
     pub code_theme: CodeThemePalette,
     pub mono_font_family: &'static str,
     pub code_font_size: Pixels,
@@ -294,6 +408,30 @@ impl DesktopPalette {
         self
     }
 
+    /// Applies runtime-probed optical text vertical alignment metrics for the active UI font stack.
+    #[must_use]
+    pub fn with_optical_text_metrics(mut self, optical_text: OpticalTextMetrics) -> Self {
+        self.optical_text = optical_text;
+        self
+    }
+
+    /// Returns the upward optical shift (`>= 0` lifts text upward via `relative().top(-dy)`)
+    /// needed so a single-line text label shares the exact horizontal centerline of adjacent icons.
+    #[must_use]
+    pub fn text_optical_y_offset(&self, text: &str, font_size: Pixels) -> Pixels {
+        let ratio = if text_contains_cjk(text) {
+            self.optical_text.cjk_offset_em
+        } else {
+            self.optical_text.latin_offset_em
+        };
+        let raw = f32::from(font_size) * ratio;
+        if raw.abs() < 0.25 {
+            Pixels::ZERO
+        } else {
+            px(raw)
+        }
+    }
+
     /// Scales a baseline font size (`14.0px` compact baseline) by the active UI font size setting.
     #[must_use]
     pub fn fs(&self, base_px: f32) -> Pixels {
@@ -321,6 +459,7 @@ impl DesktopPalette {
             ui_scale: fonts.scale,
             fonts,
             controls,
+            optical_text: OpticalTextMetrics::default(),
             code_theme,
             mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
             code_font_size: px(CODE_FONT_SIZE_DEFAULT),
@@ -376,6 +515,7 @@ impl DesktopPalette {
             ui_scale: fonts.scale,
             fonts,
             controls,
+            optical_text: OpticalTextMetrics::default(),
             code_theme,
             mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
             code_font_size: px(CODE_FONT_SIZE_DEFAULT),
@@ -430,6 +570,7 @@ impl DesktopPalette {
             ui_scale: fonts.scale,
             fonts,
             controls,
+            optical_text: OpticalTextMetrics::default(),
             code_theme,
             mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
             code_font_size: px(CODE_FONT_SIZE_DEFAULT),
@@ -484,6 +625,7 @@ impl DesktopPalette {
             ui_scale: fonts.scale,
             fonts,
             controls,
+            optical_text: OpticalTextMetrics::default(),
             code_theme,
             mono_font_family: DEFAULT_MONO_FONT_FALLBACK,
             code_font_size: px(CODE_FONT_SIZE_DEFAULT),
@@ -1024,5 +1166,28 @@ mod tests {
                 p.terminal_cell_colors(TerminalColor::DefaultFg, TerminalColor::DefaultBg, false);
             assert!(default_fg.l > 0.85, "{theme:?} default fg must be light");
         }
+    }
+
+    #[test]
+    fn optical_text_offset_distinguishes_latin_and_cjk_lines() {
+        assert!(!text_contains_cjk("Sonnet 4.5"));
+        assert!(!text_contains_cjk("QioQio"));
+        assert!(!text_contains_cjk("0.9s"));
+        assert!(!text_contains_cjk("qioqio-harness"));
+        assert!(text_contains_cjk("思考 0.2s"));
+        assert!(text_contains_cjk("执行前确认"));
+        assert!(text_contains_cjk("隔离 Worktree"));
+        assert!(text_contains_cjk("高"));
+
+        let p = DesktopPalette::qioqio_cream().with_optical_text_metrics(OpticalTextMetrics {
+            latin_offset_em: 0.0,
+            cjk_offset_em: 0.091,
+        });
+        assert_eq!(p.text_optical_y_offset("Sonnet 4.5", px(13.5)), px(0.0));
+        assert_eq!(p.text_optical_y_offset("QioQio", px(15.0)), px(0.0));
+        let cjk_13 = f32::from(p.text_optical_y_offset("思考 0.2s", px(13.0)));
+        let cjk_17 = f32::from(p.text_optical_y_offset("隔离 Worktree", px(17.0)));
+        assert!(cjk_13 > 1.0 && cjk_13 < 1.4, "got {cjk_13}");
+        assert!(cjk_17 > cjk_13, "offset should scale with font size");
     }
 }

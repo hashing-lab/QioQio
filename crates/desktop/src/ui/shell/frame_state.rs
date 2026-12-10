@@ -4,8 +4,9 @@ use gpui_kit::{Context, Focusable as _, Window, px};
 
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::theme::{
-    ResolvedUiTypography, DesktopPalette, apply_desktop_theme_resolved, apply_typography_to_gpui_theme,
-    rem_size_for_ui_font, resolve_mono_font_family, resolve_ui_typography_live,
+    DesktopPalette, ResolvedUiTypography, apply_desktop_theme_resolved,
+    apply_typography_to_gpui_theme, probe_optical_text_metrics, rem_size_for_ui_font,
+    resolve_mono_font_family, resolve_ui_typography_live,
 };
 
 use super::DesktopShell;
@@ -89,10 +90,11 @@ impl DesktopShell {
             self.last_applied_theme = Some(resolved_theme);
             apply_desktop_theme_resolved(resolved_theme, cx);
         }
+        let ui_typo_changed = self.last_applied_ui_typography.as_ref() != Some(&ui_typo_key);
         if theme_changed
             || self.last_applied_font_size != Some(font_size_ui)
             || self.last_applied_code_font != Some((font_size_code, resolved_mono_font))
-            || self.last_applied_ui_typography.as_ref() != Some(&ui_typo_key)
+            || ui_typo_changed
         {
             self.last_applied_font_size = Some(font_size_ui);
             self.last_applied_code_font = Some((font_size_code, resolved_mono_font));
@@ -105,6 +107,10 @@ impl DesktopShell {
                 cx,
             );
             window.set_rem_size(rem_size_for_ui_font(font_size_ui));
+            if ui_typo_changed {
+                self.cached_optical_text_metrics =
+                    probe_optical_text_metrics(&resolved_ui_typography, window);
+            }
         }
         if need_bottom || restore_y.is_some() {
             self.app_state.update(cx, |s, _| {
@@ -344,7 +350,8 @@ impl DesktopShell {
         self.last_terminal_open = terminal_open_now;
         let palette = DesktopPalette::for_resolved(resolved_theme)
             .with_font_size(font_size_ui)
-            .with_code_appearance(code_theme_pref, resolved_mono_font, font_size_code);
+            .with_code_appearance(code_theme_pref, resolved_mono_font, font_size_code)
+            .with_optical_text_metrics(self.cached_optical_text_metrics);
         PreparedFrame {
             system_is_dark,
             resolved_ui_typography,

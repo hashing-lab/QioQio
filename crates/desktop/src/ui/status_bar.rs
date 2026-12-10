@@ -13,6 +13,7 @@ use crate::domain::{RightDockTab, ThemePreference};
 use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::{DesktopPalette, apply_desktop_theme_resolved};
+use crate::ui::controls::inline_label;
 use crate::ui::motion;
 use crate::ui::popover::FloatingPopover;
 
@@ -109,14 +110,16 @@ pub fn render_status_bar(
                                 .into_any_element()
                         })
                         .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_secondary)
-                                .child(if gw_live {
+                            inline_label(
+                                if gw_live {
                                     t(locale, UiText::StatusServiceOnline)
                                 } else {
                                     t(locale, UiText::StatusServiceOffline)
-                                }),
+                                },
+                                palette.fonts.micro,
+                                palette,
+                            )
+                            .text_color(palette.text_secondary),
                         )
                         .test_support(),
                 )
@@ -161,13 +164,15 @@ pub fn render_status_bar(
                             });
                         })
                         .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
-                                .child(match locale {
+                            inline_label(
+                                match locale {
                                     Locale::EnUs => "English",
                                     Locale::ZhCn => "简体中文",
-                                }),
+                                },
+                                palette.fonts.micro,
+                                palette,
+                            )
+                            .text_color(palette.text_muted),
                         )
                         .test_support(),
                 )
@@ -186,14 +191,16 @@ pub fn render_status_bar(
                                     .text_color(palette.accent),
                             )
                             .child(
-                                div()
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(tr(
+                                inline_label(
+                                    tr(
                                         locale,
                                         "Updating components…",
                                         "正在自动更新组件…",
-                                    )),
+                                    ),
+                                    palette.fonts.micro,
+                                    palette,
+                                )
+                                .text_color(palette.text_muted),
                             )
                             .test_support(),
                     )
@@ -254,14 +261,16 @@ pub fn render_status_bar(
                                     }),
                             )
                             .child(
-                                div()
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(if dev_open {
-                                        palette.warning
-                                    } else {
-                                        palette.text_muted
-                                    })
-                                    .child(t(locale, UiText::StatusDev)),
+                                inline_label(
+                                    t(locale, UiText::StatusDev),
+                                    palette.fonts.micro,
+                                    palette,
+                                )
+                                .text_color(if dev_open {
+                                    palette.warning
+                                } else {
+                                    palette.text_muted
+                                }),
                             )
                             .test_support(),
                     )
@@ -298,10 +307,12 @@ fn build_status_theme_popover(
                     .text_color(palette.text_muted),
                 )
                 .child(
-                    div()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .child(resolved.label_for(locale)),
+                    inline_label(
+                        resolved.label_for(locale),
+                        palette.fonts.micro,
+                        &palette,
+                    )
+                    .text_color(palette.text_muted),
                 ),
         );
 
@@ -379,8 +390,7 @@ fn build_status_theme_popover(
                                     pop_close.update(cx, |p, cx| p.dismiss(window, cx));
                                 })
                                 .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
+                                    inline_label(label.clone(), palette.fonts.xs, &palette)
                                         .font_weight(if selected {
                                             gpui_kit::FontWeight::MEDIUM
                                         } else {
@@ -390,8 +400,7 @@ fn build_status_theme_popover(
                                             palette.text_primary
                                         } else {
                                             palette.text_secondary
-                                        })
-                                        .child(label.clone()),
+                                        }),
                                 )
                                 .when(selected, |row| {
                                     row.child(

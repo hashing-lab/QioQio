@@ -123,6 +123,7 @@ pub struct DesktopShell {
     last_applied_font_size: Option<f32>,
     last_applied_code_font: Option<(f32, &'static str)>,
     last_applied_ui_typography: Option<(UiTypographySettings, u64)>,
+    cached_optical_text_metrics: crate::theme::OpticalTextMetrics,
     last_applied_locale: Option<Locale>,
     last_command_palette_open: bool,
     last_model_picker_open: bool,

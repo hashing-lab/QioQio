@@ -517,27 +517,33 @@ pub(super) fn render_orca_thread_row(
                 .overflow_hidden()
                 .justify_center()
                 .gap(px(2.0))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(palette.fonts.sm)
-                        .line_height(gpui_kit::relative(1.22))
-                        .font_weight(if is_active {
-                            gpui_kit::FontWeight::MEDIUM
-                        } else {
-                            gpui_kit::FontWeight::NORMAL
-                        })
-                        .text_color(if is_active {
-                            palette.text_primary
-                        } else if is_archived {
-                            palette.text_muted
-                        } else {
-                            palette.text_secondary
-                        })
-                        .whitespace_nowrap()
-                        .truncate()
-                        .child(thread.display_title(locale).to_owned()),
-                )
+                .child({
+                    let title = thread.display_title(locale).to_owned();
+                    optical_text_align(
+                        div()
+                            .w_full()
+                            .text_size(palette.fonts.sm)
+                            .line_height(gpui_kit::relative(1.22))
+                            .font_weight(if is_active {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                palette.text_primary
+                            } else if is_archived {
+                                palette.text_muted
+                            } else {
+                                palette.text_secondary
+                            })
+                            .whitespace_nowrap()
+                            .truncate(),
+                        &title,
+                        palette.fonts.sm,
+                        palette,
+                    )
+                    .child(title)
+                })
                 .when(show_project_subtitle, |col| {
                     col.child(
                         div()

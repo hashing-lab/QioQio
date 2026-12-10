@@ -22,6 +22,7 @@ use crate::domain::{
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
 use crate::theme::DesktopPalette;
+use crate::ui::controls::inline_label;
 use crate::ui::motion;
 
 use super::SummaryRowBudget;
@@ -44,11 +45,9 @@ fn static_section_header_row(
                 .text_color(palette.text_muted),
         )
         .child(
-            div()
-                .text_size(palette.fonts.micro)
+            inline_label(title, palette.fonts.micro, palette)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(palette.text_secondary)
-                .child(title),
+                .text_color(palette.text_secondary),
         )
         .when_some(meta, |row, m| {
             row.child(
@@ -57,9 +56,10 @@ fn static_section_header_row(
                     .py(px(1.0))
                     .rounded_full()
                     .bg(palette.bg_row_hover)
-                    .text_size(palette.fonts.micro)
-                    .text_color(palette.text_muted)
-                    .child(m),
+                    .child(
+                        inline_label(m, palette.fonts.micro, palette)
+                            .text_color(palette.text_muted),
+                    ),
             )
         })
         .into_any_element()
@@ -126,11 +126,9 @@ fn collapsible_section_header_row(
                         .text_color(palette.text_muted),
                 )
                 .child(
-                    div()
-                        .text_size(palette.fonts.micro)
+                    inline_label(title, palette.fonts.micro, palette)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_secondary)
-                        .child(title),
+                        .text_color(palette.text_secondary),
                 )
                 .when_some(meta, |row, m| {
                     row.child(
@@ -139,9 +137,10 @@ fn collapsible_section_header_row(
                             .py(px(1.0))
                             .rounded_full()
                             .bg(palette.bg_row_hover)
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.text_muted)
-                            .child(m),
+                            .child(
+                                inline_label(m, palette.fonts.micro, palette)
+                                    .text_color(palette.text_muted),
+                            ),
                     )
                 })
                 .test_support(),
@@ -971,24 +970,20 @@ pub(super) fn render_milestones_section(
                     })
                     .child(div().flex_shrink_0().child(status_icon))
                     .child(
-                        div()
+                        inline_label(ms.title.clone(), palette.fonts.xs, palette)
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(palette.fonts.xs)
                             .text_color(if ms.status == MilestoneStatus::Reached {
                                 palette.text_secondary
                             } else {
                                 palette.text_primary
-                            })
-                            .child(ms.title.clone()),
+                            }),
                     )
                     .child(
-                        div()
+                        inline_label(ms.status.label_for(locale), palette.fonts.micro, palette)
                             .flex_shrink_0()
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.text_muted)
-                            .child(ms.status.label_for(locale)),
+                            .text_color(palette.text_muted),
                     )
                     .test_support(),
             );

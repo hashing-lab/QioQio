@@ -179,14 +179,12 @@ fn render_leaf_item_row(
             )
         })
         .child(
-            div()
+            crate::ui::controls::inline_label(label.clone(), pal.fonts.xs, &pal)
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(pal.fonts.xs)
                 .font_weight(gpui_kit::FontWeight::NORMAL)
-                .text_color(text_color)
-                .child(label.clone()),
+                .text_color(text_color),
         )
         .when_some(shortcut_owned, |el, sc| {
             el.child(
@@ -486,14 +484,12 @@ pub fn render_active_context_menu_overlay(
                                     )
                                 })
                                 .child(
-                                    div()
+                                    crate::ui::controls::inline_label(label.clone(), pal.fonts.xs, &pal)
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(pal.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::NORMAL)
-                                        .text_color(text_color)
-                                        .child(label.clone()),
+                                        .text_color(text_color),
                                 )
                                 .child(
                                     Icon::new(LucideIcon::ChevronRight)

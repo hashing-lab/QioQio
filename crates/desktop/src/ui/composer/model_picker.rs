@@ -332,14 +332,16 @@ pub(super) fn build_model_popover(
                                             )
                                         })
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(palette.fonts.xs)
-                                                .font_weight(gpui_kit::FontWeight::NORMAL)
-                                                .text_color(palette.text_muted)
-                                                .truncate()
-                                                .child(row.label),
+                                            crate::ui::controls::inline_label(
+                                                row.label,
+                                                palette.fonts.xs,
+                                                &palette,
+                                            )
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_weight(gpui_kit::FontWeight::NORMAL)
+                                            .text_color(palette.text_muted)
+                                            .truncate(),
                                         ),
                                 )
                                 .child(
@@ -348,14 +350,16 @@ pub(super) fn build_model_popover(
                                         .items_center()
                                         .gap_1()
                                         .child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("mdl-switch-hint-{local_idx}").into(),
-                                                ))
-                                                .text_size(palette.fonts.micro)
-                                                .text_color(palette.text_secondary)
-                                                .child(switch_label)
-                                                .test_support(),
+                                            crate::ui::controls::inline_label(
+                                                switch_label,
+                                                palette.fonts.micro,
+                                                &palette,
+                                            )
+                                            .id(ElementId::Name(
+                                                format!("mdl-switch-hint-{local_idx}").into(),
+                                            ))
+                                            .text_color(palette.text_secondary)
+                                            .test_support(),
                                         )
                                         .child(
                                             Icon::new(LucideIcon::Lock)
@@ -439,18 +443,20 @@ pub(super) fn build_model_popover(
                                 )
                             })
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(palette.fonts.xs)
-                                    .font_weight(if selected {
-                                        gpui_kit::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui_kit::FontWeight::NORMAL
-                                    })
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(row.label),
+                                crate::ui::controls::inline_label(
+                                    row.label,
+                                    palette.fonts.xs,
+                                    &palette,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(if selected {
+                                    gpui_kit::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(palette.text_primary)
+                                .truncate(),
                             )
                             .when(is_mock, |l| {
                                 l.child(

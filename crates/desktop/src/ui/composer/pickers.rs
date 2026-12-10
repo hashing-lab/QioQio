@@ -214,16 +214,18 @@ pub(super) fn build_backend_popover(
                                         &palette,
                                     ))
                                     .child(
-                                        div()
-                                            .text_size(palette.fonts.xs)
-                                            .font_weight(if selected {
-                                                gpui_kit::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui_kit::FontWeight::NORMAL
-                                            })
-                                            .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(b.display_name()),
+                                        crate::ui::controls::inline_label(
+                                            b.display_name(),
+                                            palette.fonts.xs,
+                                            &palette,
+                                        )
+                                        .font_weight(if selected {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(palette.text_primary)
+                                        .truncate(),
                                     ),
                             )
                             .child(

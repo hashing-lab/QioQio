@@ -407,13 +407,11 @@ pub fn render_file_tree_panel(
                                             .text_color(palette.accent),
                                     )
                                     .child(
-                                        div()
+                                        crate::ui::controls::inline_label(name, palette.fonts.xs, palette)
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(palette.fonts.xs)
                                             .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(name),
+                                            .truncate(),
                                     )
                                     .test_support()
                                     .into_any_element()
@@ -472,17 +470,19 @@ pub fn render_file_tree_panel(
                                                 palette,
                                             ))
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(palette.fonts.xs)
-                                                    .text_color(palette.text_primary)
-                                                    .truncate()
-                                                    .child(if query_lower.is_empty() {
+                                                crate::ui::controls::inline_label(
+                                                    if query_lower.is_empty() {
                                                         name
                                                     } else {
                                                         rel_path.clone()
-                                                    }),
+                                                    },
+                                                    palette.fonts.xs,
+                                                    palette,
+                                                )
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(palette.text_primary)
+                                                .truncate(),
                                             ),
                                     )
                                     .when_some(snippet, |col, snip| {

@@ -653,10 +653,8 @@ fn render_composer_meta_pill(
         })
         .child(Icon::new(icon).size(palette.icon(11.5)).text_color(palette.accent))
         .child(
-            div()
-                .text_size(palette.fs(11.0))
-                .text_color(palette.accent)
-                .child(chip.label),
+            crate::ui::controls::inline_label(chip.label, palette.fs(11.0), palette)
+                .text_color(palette.accent),
         )
         .child(
             div()

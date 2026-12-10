@@ -372,18 +372,20 @@ fn build_env_popover(
                                         }),
                                 )
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(if !is_remote {
-                                            gpui_kit::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(palette.text_primary)
-                                        .child(ExecutionLocationKind::Local.label_for(locale)),
+                                    crate::ui::controls::inline_label(
+                                        ExecutionLocationKind::Local.label_for(locale),
+                                        palette.fonts.xs,
+                                        &palette,
+                                    )
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(if !is_remote {
+                                        gpui_kit::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui_kit::FontWeight::NORMAL
+                                    })
+                                    .text_color(palette.text_primary),
                                 )
                                 .when(!is_remote, |row| {
                                     row.child(
@@ -440,18 +442,20 @@ fn build_env_popover(
                                         }),
                                 )
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(if is_remote {
-                                            gpui_kit::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(palette.text_primary)
-                                        .child(ExecutionLocationKind::RemoteSsh.label_for(locale)),
+                                    crate::ui::controls::inline_label(
+                                        ExecutionLocationKind::RemoteSsh.label_for(locale),
+                                        palette.fonts.xs,
+                                        &palette,
+                                    )
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(if is_remote {
+                                        gpui_kit::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui_kit::FontWeight::NORMAL
+                                    })
+                                    .text_color(palette.text_primary),
                                 )
                                 .when(is_remote, |row| {
                                     row.child(

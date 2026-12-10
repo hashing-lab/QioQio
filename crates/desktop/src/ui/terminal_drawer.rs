@@ -226,7 +226,11 @@ pub fn render_terminal_drawer(
                                             palette.text_muted
                                         }),
                                 )
-                                .child(title)
+                                .child(crate::ui::controls::inline_label(
+                                    title,
+                                    palette.fonts.micro,
+                                    palette,
+                                ))
                                 .when(tab_count > 1, |tab| {
                                     tab.child(
                                         div()
@@ -824,11 +828,13 @@ pub fn render_terminal_drawer(
                                             .text_color(palette.text_primary),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(palette.fonts.micro)
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(tr(locale, "Bottom", "回到底部")),
+                                        crate::ui::controls::inline_label(
+                                            tr(locale, "Bottom", "回到底部"),
+                                            palette.fonts.micro,
+                                            palette,
+                                        )
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary),
                                     )
                                     .test_support(),
                             ),

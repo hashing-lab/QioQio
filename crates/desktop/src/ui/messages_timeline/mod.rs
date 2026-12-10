@@ -25,7 +25,7 @@ use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
 pub use crate::ui::code_view::{render_selectable_code_body, render_treesitter_code_card};
-use crate::ui::controls::{ControlSize, ControlTone, action_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
 use crate::ui::motion;
 use crate::ui::summary_panel::{
     SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX, SummaryLayoutDecision,
@@ -759,11 +759,13 @@ pub fn render_messages_timeline(
                                             .text_color(palette.text_primary),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(palette.fonts.micro)
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_secondary)
-                                            .child(t(locale, UiText::ScrollToBottom)),
+                                        inline_label(
+                                            t(locale, UiText::ScrollToBottom),
+                                            palette.fonts.micro,
+                                            palette,
+                                        )
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_secondary),
                                     )
                                     .test_support(),
                                 "anim-tl-scroll-bottom",

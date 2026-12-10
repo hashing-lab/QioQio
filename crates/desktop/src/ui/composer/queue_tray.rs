@@ -113,11 +113,13 @@ pub(super) fn render_queue_tray(
                                 .text_color(palette.accent),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_secondary)
-                                .child(tr(locale, "Queued", "排队中")),
+                            crate::ui::controls::inline_label(
+                                tr(locale, "Queued", "排队中"),
+                                palette.fonts.micro,
+                                palette,
+                            )
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_secondary),
                         )
                         .child(
                             div()

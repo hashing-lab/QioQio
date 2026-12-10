@@ -432,15 +432,13 @@ fn theme_option(
                 .justify_between()
                 .items_center()
                 .child(
-                    div()
-                        .text_size(palette.fonts.sm)
+                    crate::ui::controls::inline_label(title.to_owned(), palette.fonts.sm, palette)
                         .font_weight(if selected {
                             gpui_kit::FontWeight::SEMIBOLD
                         } else {
                             gpui_kit::FontWeight::MEDIUM
                         })
-                        .text_color(palette.text_primary)
-                        .child(title.to_owned()),
+                        .text_color(palette.text_primary),
                 )
                 .when(selected, |r| {
                     r.child(
