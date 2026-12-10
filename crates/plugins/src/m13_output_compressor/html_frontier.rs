@@ -87,7 +87,7 @@ fn re_style() -> &'static Regex {
 
 fn re_script() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<script\b[^>]*>(.*?)</script>").expect("script re"))
+    RE.get_or_init(|| Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script>").expect("script re"))
 }
 
 fn re_comment() -> &'static Regex {
@@ -156,6 +156,11 @@ fn re_attr_method() -> &'static Regex {
 fn re_attr_rel() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"(?i)\brel\s*=\s*["']([^"']+)["']"#).expect("rel re"))
+}
+
+fn re_attr_src() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bsrc\s*=\s*["']([^"']+)["']"#).expect("src re"))
 }
 
 fn re_script_api() -> &'static Regex {
@@ -347,21 +352,108 @@ fn extract_url_origin(raw: &str) -> Option<String> {
     Some(format!("{scheme_lower}://{normalized_authority}"))
 }
 
-fn normalize_route_path(raw: &str) -> Option<String> {
+fn extract_url_path_and_base_dir(raw: &str) -> (String, String) {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '>'));
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return ("/".to_owned(), "/".to_owned());
+    };
+    let path_only = match after_scheme.split_once('/') {
+        Some((_, rest)) => {
+            let without_frag = rest.split('#').next().unwrap_or(rest);
+            let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+            format!("/{without_query}")
+        }
+        None => "/".to_owned(),
+    };
+    let base_dir = if path_only.ends_with('/') {
+        path_only.clone()
+    } else if let Some(idx) = path_only.rfind('/') {
+        path_only[..=idx].to_owned()
+    } else {
+        "/".to_owned()
+    };
+    (path_only, base_dir)
+}
+
+fn resolve_dot_segments(raw_path: &str) -> String {
+    let (path_only, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_path, None),
+    };
+    let trailing_slash = path_only.ends_with('/') && path_only.len() > 1;
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path_only.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    let mut resolved = format!("/{}", stack.join("/"));
+    if trailing_slash && resolved != "/" {
+        resolved.push('/');
+    }
+    if let Some(q) = query {
+        resolved.push('?');
+        resolved.push_str(q);
+    }
+    resolved
+}
+
+fn normalize_route_path_with_context(
+    raw: &str,
+    request_path: &str,
+    base_dir: &str,
+    request_origin: Option<&str>,
+    allow_relative: bool,
+    filter_static_assets: bool,
+) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+    let lower_trimmed = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.starts_with('#')
-        || trimmed.starts_with("javascript:")
-        || trimmed.starts_with("mailto:")
-        || trimmed.starts_with("data:")
+        || trimmed.starts_with("//")
+        || lower_trimmed.starts_with("javascript:")
+        || lower_trimmed.starts_with("mailto:")
+        || lower_trimmed.starts_with("tel:")
+        || lower_trimmed.starts_with("data:")
+        || lower_trimmed.starts_with("blob:")
+        || lower_trimmed.starts_with("about:")
     {
         return None;
     }
-    let path_part = if let Some(after_scheme) = trimmed.split("://").nth(1) {
+    let path_part = if trimmed.contains("://") {
+        if let Some(req_origin) = request_origin {
+            let link_origin = extract_url_origin(trimmed)?;
+            if !link_origin.eq_ignore_ascii_case(req_origin) {
+                return None;
+            }
+        }
+        let after_scheme = trimmed.split("://").nth(1)?;
         let (_, rest) = after_scheme.split_once('/')?;
-        format!("/{rest}")
+        resolve_dot_segments(&format!("/{rest}"))
     } else if trimmed.starts_with('/') {
-        trimmed.to_owned()
+        resolve_dot_segments(trimmed)
+    } else if allow_relative {
+        if trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | '{' | '}' | '\\' | '`'))
+        {
+            return None;
+        }
+        let prefix_before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+        if prefix_before_delim.contains(':') {
+            return None;
+        }
+        if trimmed.starts_with('?') {
+            format!("{request_path}{trimmed}")
+        } else {
+            resolve_dot_segments(&format!("{base_dir}{trimmed}"))
+        }
     } else {
         return None;
     };
@@ -369,18 +461,24 @@ fn normalize_route_path(raw: &str) -> Option<String> {
     if clean.len() < 2 || clean.starts_with("//") {
         return None;
     }
-    let lower = clean.to_ascii_lowercase();
-    let static_exts = [
-        ".css", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".svg",
-        ".map",
-    ];
-    if static_exts
-        .iter()
-        .any(|ext| lower.split('?').next().unwrap_or(&lower).ends_with(ext))
-    {
-        return None;
+    if filter_static_assets {
+        let lower = clean.to_ascii_lowercase();
+        let static_exts = [
+            ".css", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".svg",
+            ".map",
+        ];
+        if static_exts
+            .iter()
+            .any(|ext| lower.split('?').next().unwrap_or(&lower).ends_with(ext))
+        {
+            return None;
+        }
     }
     Some(clean.to_owned())
+}
+
+fn normalize_route_path(raw: &str) -> Option<String> {
+    normalize_route_path_with_context(raw, "/", "/", None, false, true)
 }
 
 fn split_http_headers_and_body(raw: &str) -> (Option<u16>, Vec<(String, String)>, &str) {
@@ -427,15 +525,42 @@ fn extract_tag_skeleton_hash(status: Option<u16>, html_body: &str) -> String {
 /// decoy candidates with `[LOW_TRUST_DECOY_CANDIDATE]`.
 pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDehydration {
     let (status_code, key_headers, body_raw) = split_http_headers_and_body(raw);
+    let command_url = command_hint.and_then(extract_command_target_url);
+    let request_origin = command_url.as_deref().and_then(extract_url_origin);
+    let (request_path, base_dir) = command_url
+        .as_deref()
+        .map(extract_url_path_and_base_dir)
+        .unwrap_or_else(|| ("/".to_owned(), "/".to_owned()));
+    let norm_rel = |raw_url: &str| {
+        normalize_route_path_with_context(
+            raw_url,
+            &request_path,
+            &base_dir,
+            request_origin.as_deref(),
+            true,
+            true,
+        )
+    };
+    let norm_abs = |raw_url: &str| {
+        normalize_route_path_with_context(
+            raw_url,
+            &request_path,
+            &base_dir,
+            request_origin.as_deref(),
+            false,
+            true,
+        )
+    };
 
     let mut trusted_routes: BTreeMap<String, (String, SurfaceSourceKind, Vec<String>)> =
         BTreeMap::new();
     let mut suspicious_routes: BTreeMap<String, SurfaceSourceKind> = BTreeMap::new();
+    let mut script_srcs: BTreeSet<String> = BTreeSet::new();
 
     // 1. Header `Location` routes are trusted.
     for (k, v) in &key_headers {
         if k.eq_ignore_ascii_case("location")
-            && let Some(path) = normalize_route_path(v)
+            && let Some(path) = norm_rel(v)
         {
             trusted_routes.entry(path.clone()).or_insert_with(|| {
                 (
@@ -447,15 +572,29 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
         }
     }
 
-    // 2. Scan `<script>` blocks for API routes BEFORE stripping script bodies.
+    // 2. Scan `<script>` blocks for external `src` assets & inline API routes BEFORE stripping.
     for cap in re_script().captures_iter(body_raw) {
-        if let Some(script_body) = cap.get(1) {
+        if let Some(script_attrs) = cap.get(1)
+            && let Some(src_cap) = re_attr_src().captures(script_attrs.as_str())
+            && let Some(src_val) = src_cap.get(1)
+            && let Some(src_path) = normalize_route_path_with_context(
+                src_val.as_str(),
+                &request_path,
+                &base_dir,
+                request_origin.as_deref(),
+                true,
+                false,
+            )
+        {
+            script_srcs.insert(src_path);
+        }
+        if let Some(script_body) = cap.get(2) {
             for m in re_fetch_call()
                 .captures_iter(script_body.as_str())
                 .chain(re_script_api().captures_iter(script_body.as_str()))
             {
                 if let Some(raw_p) = m.get(1)
-                    && let Some(path) = normalize_route_path(raw_p.as_str())
+                    && let Some(path) = norm_abs(raw_p.as_str())
                 {
                     trusted_routes.entry(path.clone()).or_insert_with(|| {
                         (
@@ -477,7 +616,7 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
     for cap in re_comment().captures_iter(body_raw) {
         if let Some(comment_body) = cap.get(1) {
             for m in re_path_in_text().find_iter(comment_body.as_str()) {
-                if let Some(path) = normalize_route_path(m.as_str()) {
+                if let Some(path) = norm_abs(m.as_str()) {
                     suspicious_routes
                         .entry(path)
                         .or_insert(SurfaceSourceKind::HtmlComment);
@@ -517,7 +656,7 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
                 if is_non_render_link
                     && let Some(hcap) = re_attr_href().captures(attrs)
                     && let Some(href) = hcap.get(1)
-                    && let Some(path) = normalize_route_path(href.as_str())
+                    && let Some(path) = norm_rel(href.as_str())
                 {
                     suspicious_routes
                         .entry(path)
@@ -533,7 +672,7 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
         let block = cap.get(0).map(|m| m.as_str()).unwrap_or("");
         for hcap in re_attr_href().captures_iter(block) {
             if let Some(href) = hcap.get(1)
-                && let Some(path) = normalize_route_path(href.as_str())
+                && let Some(path) = norm_rel(href.as_str())
             {
                 suspicious_routes
                     .entry(path)
@@ -542,7 +681,7 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
         }
         for acap in re_attr_action().captures_iter(block) {
             if let Some(act) = acap.get(1)
-                && let Some(path) = normalize_route_path(act.as_str())
+                && let Some(path) = norm_rel(act.as_str())
             {
                 suspicious_routes
                     .entry(path)
@@ -571,13 +710,14 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
         let action_raw = re_attr_action()
             .captures(attrs)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or("/");
+            .map(|m| m.as_str().trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(request_path.as_str());
         let inputs: Vec<String> = re_input_name()
             .captures_iter(fbody)
             .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
             .collect();
-        if let Some(path) = normalize_route_path(action_raw) {
+        if let Some(path) = norm_rel(action_raw) {
             let surface_key = format!("{method} {path}");
             forms_summary.push(if inputs.is_empty() {
                 surface_key.clone()
@@ -603,7 +743,7 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
         let attrs = acap.get(1).map(|m| m.as_str()).unwrap_or("");
         if let Some(hcap) = re_attr_href().captures(attrs)
             && let Some(href) = hcap.get(1)
-            && let Some(path) = normalize_route_path(href.as_str())
+            && let Some(path) = norm_rel(href.as_str())
         {
             trusted_routes.entry(path.clone()).or_insert_with(|| {
                 (
@@ -678,6 +818,10 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
     if !trusted_route_labels.is_empty() {
         out.push(format!("Routes: {}", trusted_route_labels.join(", ")));
     }
+    if !script_srcs.is_empty() {
+        let scripts: Vec<&str> = script_srcs.iter().map(String::as_str).collect();
+        out.push(format!("Scripts: {}", scripts.join(", ")));
+    }
     if !decoy_lines.is_empty() {
         out.push(decoy_lines.join("\n"));
     }
@@ -695,12 +839,10 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
     }
 
     let skeleton_hash = extract_tag_skeleton_hash(status_code, &stripped_html);
-    let command_url = command_hint.and_then(extract_command_target_url);
     let request_path_prefix = command_url
         .as_deref()
         .and_then(normalize_route_path)
         .map(|p| derive_path_prefix(&p));
-    let request_origin = command_url.as_deref().and_then(extract_url_origin);
 
     HttpHtmlDehydration {
         dehydrated_text: out.join("\n"),

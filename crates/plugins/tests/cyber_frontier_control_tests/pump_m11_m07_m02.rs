@@ -961,3 +961,59 @@ fn m13_skips_non_html_and_mixed_stdout_and_normalizes_target_origin() {
     let res_https443 = dehydrate_http_html(real_html, Some("curl -s https://target.local:443/app"));
     assert_eq!(res_https443.request_origin.as_deref(), Some("https://target.local"));
 }
+
+#[test]
+fn m13_resolves_relative_links_forms_query_links_and_script_src() {
+    use qioqio_plugins::m13_output_compressor::dehydrate_http_html;
+
+    let portal_html = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+        "<!DOCTYPE html><html><head><title>Portal</title></head><body>",
+        "<nav>",
+        "<a href=\"services.php\">Services</a>",
+        "<a href=\"./about.php\">About</a>",
+        "<a href=\"../api/status\">Status</a>",
+        "<a href=\"?lang=en\">English</a>",
+        "<a href=\"https://external.example.com/out\">External</a>",
+        "</nav>",
+        "<form method=\"POST\" action=\"\"><input name=\"user\"><input name=\"pass\"></form>",
+        "<script src=\"js/main.js\"></script>",
+        "<script src=\"https://cdn.example.net/lib.js\"></script>",
+        "</body></html>"
+    );
+    let res = dehydrate_http_html(
+        portal_html,
+        Some("curl -s -i http://10.0.189.8/portal/index.php"),
+    );
+    let routes: Vec<&str> = res
+        .discovered_surfaces
+        .iter()
+        .map(|s| s.surface_key.as_str())
+        .collect();
+    assert!(routes.contains(&"GET /portal/services.php"), "routes={routes:?}");
+    assert!(routes.contains(&"GET /portal/about.php"), "routes={routes:?}");
+    assert!(routes.contains(&"GET /api/status"), "routes={routes:?}");
+    assert!(
+        routes.contains(&"GET /portal/index.php?lang=en"),
+        "routes={routes:?}"
+    );
+    assert!(
+        routes.contains(&"POST /portal/index.php"),
+        "empty form action should inherit request_path; routes={routes:?}"
+    );
+    assert!(
+        !routes.iter().any(|r| r.contains("/out") || r.contains("external")),
+        "cross-origin anchor must not pollute FrontierMatrix; routes={routes:?}"
+    );
+    assert!(
+        res.dehydrated_text.contains("Scripts: /portal/js/main.js"),
+        "dehydrated text missing same-origin script src:\n{}",
+        res.dehydrated_text
+    );
+    assert!(
+        !res.dehydrated_text.contains("lib.js"),
+        "cross-origin CDN script should be excluded:\n{}",
+        res.dehydrated_text
+    );
+}
