@@ -516,6 +516,11 @@ async fn m02_enforcer_forced_cyber_skill_dedup_quarantine_forbid_regex_and_prefi
         .find(|m| m.content.contains("<forced_skill name=\"cyber\""))
         .expect("Turn 1 must inject full <forced_skill>");
     assert!(forced_full.content.contains("sha256=\""));
+    // Static `force_enable` skills must reside in the leading system prefix (KV-cached
+    // across turns) rather than being re-tokenized un-cached at the tail on every turn.
+    assert_eq!(turn1_msgs[1].role, qioqio_core::Role::System);
+    assert!(turn1_msgs[1].content.contains("<forced_skill name=\"cyber\""));
+    assert_eq!(turn1_msgs.last().unwrap().content, "Start target recon");
     let unlocked = turn1_mask.as_ref().unwrap();
     assert!(unlocked.contains("pump_frontier_wave"));
     assert!(unlocked.contains("mux_session"));

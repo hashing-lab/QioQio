@@ -230,11 +230,15 @@ pub async fn enforce_skills_before_model(
 ) -> CoreResult<()> {
     let mut requested: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut static_force_set = BTreeSet::new();
 
     for name in force_enable {
         let t = name.trim();
-        if !t.is_empty() && seen.insert(t.to_owned()) {
-            requested.push(t.to_owned());
+        if !t.is_empty() {
+            static_force_set.insert(t.to_owned());
+            if seen.insert(t.to_owned()) {
+                requested.push(t.to_owned());
+            }
         }
     }
     for name in contracts.active_names(&ctx.session_id) {
@@ -252,6 +256,7 @@ pub async fn enforce_skills_before_model(
         return Ok(());
     }
 
+    let mut static_prefix_blocks = Vec::new();
     let mut dynamic_blocks = Vec::new();
     for skill_name in requested {
         let Some(entry) = catalog.skills.get(&skill_name) else {
@@ -288,12 +293,20 @@ pub async fn enforce_skills_before_model(
                 contract.name
             ));
         } else {
-            dynamic_blocks.push(format!(
+            let block = format!(
                 "<forced_skill name=\"{}\" sha256=\"{}\">\n{}\n</forced_skill>",
                 contract.name,
                 contract.sha256,
                 body.trim()
-            ));
+            );
+            // Profile-level `force_enable` skills are static for the entire session, so placing
+            // them right after the leading Stage 1 skill index lets provider KV caches reuse them
+            // across all turns instead of re-tokenizing the full skill body un-cached at the tail.
+            if static_force_set.contains(&skill_name) {
+                static_prefix_blocks.push(block);
+            } else {
+                dynamic_blocks.push(block);
+            }
             for rule in &contract.iron_rules {
                 let pinned_line = format!("[PINNED][skill:{}] {rule}", contract.name);
                 let _ = ctx.session.pin_constraint(pinned_line).await;
@@ -312,6 +325,19 @@ pub async fn enforce_skills_before_model(
         }
 
         contracts.upsert(&ctx.session_id, contract);
+    }
+
+    if !static_prefix_blocks.is_empty() {
+        let insert_idx = if messages.first().is_some_and(|m| {
+            m.role == Role::System
+                && (m.content.contains("[Available Skills")
+                    || m.content.contains("[AGENTS.md Map"))
+        }) {
+            1
+        } else {
+            0
+        };
+        messages.insert(insert_idx, ChatMessage::system(static_prefix_blocks.join("\n")));
     }
 
     if !dynamic_blocks.is_empty() {
