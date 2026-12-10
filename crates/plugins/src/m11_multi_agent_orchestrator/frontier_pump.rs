@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::m02_progressive_skills::PLUGIN_ID as M02_PLUGIN_ID;
 use crate::m04_state_blackboard::frontier::{
     DEFAULT_CIRCUIT_BREAKER_STRIKES, FrontierCell, FrontierCellState, FrontierCellUpdate,
     FrontierMatrix, FrontierUpdateKind, is_credential_or_pivot_fact,
@@ -530,9 +531,9 @@ impl FrontierPump {
                 let pm = Arc::new(PluginManager::new(1));
                 for base in &rt.base_plugins {
                     let pid = base.metadata().id.as_str();
-                    // Stateless probe MUST NOT load full global blackboard projection (M04)
-                    // or recursive orchestrator (M11).
-                    if pid != PLUGIN_ID && pid != M04_PLUGIN_ID {
+                    // Stateless probe MUST NOT load full global blackboard projection (M04),
+                    // recursive orchestrator (M11), or bulky parent playbook skills (M02).
+                    if pid != PLUGIN_ID && pid != M04_PLUGIN_ID && pid != M02_PLUGIN_ID {
                         let mut tmp_reg = qioqio_core::ToolRegistry::new();
                         let _ = pm.mount(Arc::clone(base), &mut tmp_reg);
                     }
