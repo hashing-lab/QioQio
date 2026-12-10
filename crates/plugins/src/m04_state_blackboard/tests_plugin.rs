@@ -140,19 +140,23 @@ async fn m04_plugin_projection_and_blackboard_mutation_events() {
 
     let reqs = llm.requests.lock().unwrap().clone();
     assert_eq!(reqs.len(), 2);
-    let turn0_sys = reqs[0]
+    let turn0_proj = reqs[0]
         .messages
-        .iter()
-        .find(|m| m.role == Role::System)
-        .unwrap();
-    assert!(turn0_sys.content.contains("core/mission"));
-    let turn1_sys = reqs[1]
+        .last()
+        .expect("turn 0 blackboard projection tail");
+    assert_eq!(turn0_proj.role, Role::User);
+    assert!(turn0_proj.content.contains("[Shared Blackboard Projection]"));
+    assert!(turn0_proj.content.contains("core/mission"));
+    let turn1_proj = reqs[1]
         .messages
-        .iter()
-        .find(|m| m.role == Role::System)
-        .unwrap();
-    assert!(turn1_sys.content.contains("work/status"));
-    assert!(turn1_sys.content.contains("file:main.rs"));
+        .last()
+        .expect("turn 1 blackboard projection tail");
+    assert_eq!(turn1_proj.role, Role::User);
+    assert!(turn1_proj.content.contains("work/status"));
+    assert!(turn1_proj.content.contains("file:main.rs"));
+    // KV-cache prefix stability: mutating the blackboard between turns must leave
+    // the original user prompt at index 0 untouched.
+    assert_eq!(reqs[0].messages[0], reqs[1].messages[0]);
 
     let events = log.all_events().await.unwrap();
     let mutations: Vec<BlackboardOp> = events
@@ -264,9 +268,10 @@ async fn m04_auto_project_layers_filters_projected_layers_and_empty_skips_inject
 
     let core_only = render_with_layers(vec![BlackboardLayer::Core]).await;
     assert_eq!(core_only.len(), 2);
-    assert!(core_only[0].content.contains("core/k1"));
-    assert!(!core_only[0].content.contains("work/k2"));
-    assert!(!core_only[0].content.contains("arch/k3"));
+    assert_eq!(core_only[0].content, "hi");
+    assert!(core_only[1].content.contains("core/k1"));
+    assert!(!core_only[1].content.contains("work/k2"));
+    assert!(!core_only[1].content.contains("arch/k3"));
 
     let all_layers = render_with_layers(vec![
         BlackboardLayer::Core,
@@ -275,9 +280,10 @@ async fn m04_auto_project_layers_filters_projected_layers_and_empty_skips_inject
     ])
     .await;
     assert_eq!(all_layers.len(), 2);
-    assert!(all_layers[0].content.contains("core/k1"));
-    assert!(all_layers[0].content.contains("work/k2"));
-    assert!(all_layers[0].content.contains("arch/k3"));
+    assert_eq!(all_layers[0].content, "hi");
+    assert!(all_layers[1].content.contains("core/k1"));
+    assert!(all_layers[1].content.contains("work/k2"));
+    assert!(all_layers[1].content.contains("arch/k3"));
 
     let empty = render_with_layers(Vec::new()).await;
     assert_eq!(empty.len(), 1);
@@ -366,7 +372,8 @@ async fn m04_projection_compacts_frontier_cells_and_skips_undamped_prefix_stats(
     };
     plugin.before_model(&pctx, &mut mctx).await.unwrap();
     assert_eq!(messages.len(), 2);
-    let proj = &messages[0].content;
+    assert_eq!(messages[0].content, "audit");
+    let proj = &messages[1].content;
     assert!(proj.contains("[Frontier Status] 2 high-priority"), "got:\n{proj}");
     assert!(proj.contains("frontier: GET /login.php [auth:unauth] state=uncovered"), "got:\n{proj}");
     assert!(!proj.contains("frontier/prefix_stats/"), "undamped prefix_stats should not bloat projection:\n{proj}");

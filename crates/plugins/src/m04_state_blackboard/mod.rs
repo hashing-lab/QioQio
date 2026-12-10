@@ -624,12 +624,18 @@ impl HarnessPlugin for StateBlackboardPlugin {
             blocks.push(lines.join("\n"));
         }
 
-        let rendered = truncate_chars_safe(&blocks.join("\n\n"), self.config.max_projection_chars);
-        model_ctx.messages.insert(0, ChatMessage::system(rendered));
+        let mut rendered =
+            truncate_chars_safe(&blocks.join("\n\n"), self.config.max_projection_chars);
         if pending_facts > 0 {
             let footer = self.synthesis_footer(pending_facts);
-            attach_dynamic_tail(model_ctx.messages, &footer);
+            if !rendered.contains(&footer) {
+                rendered.push('\n');
+                rendered.push_str(&footer);
+            }
         }
+        // Append dynamic blackboard projection at the tail (never insert at index 0)
+        // so blackboard / FrontierMatrix mutations do not invalidate earlier KV-cache prefixes.
+        model_ctx.messages.push(ChatMessage::user(rendered));
         Ok(HookDecision::Continue)
     }
 
