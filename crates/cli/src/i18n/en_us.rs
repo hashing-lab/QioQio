@@ -331,6 +331,7 @@ impl MessageCatalog for EnUsCatalog {
             TextKey::CmdSecurityReview => "Run automated secret pre-scan and security vulnerability review on pending changes",
             TextKey::CmdVim => "Toggle Vim normal/insert keybindings in the interactive composer",
             TextKey::CmdTheme => "Switch TUI color theme (dark | light | high-contrast | next)",
+            TextKey::CmdSchedule => "List, create, pause, resume, run, delete, or view history of scheduled tasks",
             TextKey::CurateUsage => "usage: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "Cannot run /curate while a turn is running; cancel the active turn first.",
             TextKey::CuratePreviewTitle => "Curator Plan (/curate)",

@@ -132,6 +132,8 @@ impl DesktopStore {
                     text: text.to_string(),
                     created_at: local_hhmm_now(),
                     chips: queued_chips,
+                    schedule_id: None,
+                    work_mode_override: None,
                 });
             let locale = self.active_locale();
             let toast_msg = if compacting_this_thread {
@@ -232,6 +234,70 @@ impl DesktopStore {
         self.timeline_scrolled_up = false;
         self.sim_generation += 1;
         Some((thread_id, turn_id, prompt_for_agent))
+    }
+
+    /// Prepares a scheduled prompt turn inside `thread_id` WITHOUT changing `active_thread_id`
+    /// or mutating the thread's persisted `work_mode` (prevents focus hijacking on background triggers).
+    pub fn prepare_scheduled_turn_for_thread(
+        &mut self,
+        thread_id: &str,
+        prompt_text: &str,
+    ) -> Option<(String, String, String)> {
+        let text = prompt_text.trim();
+        if text.is_empty() || !self.threads.iter().any(|t| t.id == thread_id) {
+            return None;
+        }
+        let backend = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.agent_backend)
+            .unwrap_or(self.active_agent_backend);
+        let model_id = self.effective_turn_model_id(thread_id, backend);
+        let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+        let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
+        timeline.push(TimelineItem::UserMessage {
+            id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
+            text: text.to_owned(),
+            chips: Vec::new(),
+            timestamp: local_hhmm_now(),
+        });
+        timeline.push(TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id,
+            agent_backend: Some(backend),
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            segments: Vec::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        self.active_turn_timings
+            .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+        let _ = self.db.replace_thread_timeline(thread_id, timeline);
+
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if Self::is_default_draft_title(&t.title) {
+                t.title = text.chars().take(54).collect();
+            }
+            t.status = SessionStatus::Streaming;
+            t.updated_at = "now".to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            let _ = self.db.upsert_thread(t);
+        }
+
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            self.pending_scroll_to_bottom = true;
+            self.timeline_scrolled_up = false;
+        }
+        self.sim_generation += 1;
+        Some((thread_id.to_owned(), turn_id, text.to_owned()))
     }
 
     /// Removes `msg_id` from the active thread's queue and returns it so the caller can restore

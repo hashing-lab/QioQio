@@ -67,6 +67,8 @@ pub enum Commands {
     Auth(AuthArgs),
     /// Generate shell completion scripts for bash, zsh, or fish
     Completion(CompletionArgs),
+    /// Manage persistent scheduled/recurring prompts (list, add, update, pause, resume, delete, run, history)
+    Schedule(Box<ScheduleArgs>),
     /// Print deterministic build identity (source fingerprint, profile, binary hash) for version-consistency checks
     #[command(name = "build-info")]
     BuildInfo(BuildInfoArgs),
@@ -207,6 +209,10 @@ pub struct RunArgs {
     /// Additional directories granted read/write access for this session (repeatable)
     #[arg(long = "add-dir")]
     pub add_dirs: Vec<PathBuf>,
+
+    /// Execution permission mode (`act` default, `plan` read-only, `auto` non-interactive approval)
+    #[arg(long = "work-mode", value_enum, default_value_t = WorkModeArg::Act)]
+    pub work_mode: WorkModeArg,
 }
 
 impl RunArgs {
@@ -378,6 +384,10 @@ pub struct ChatArgs {
     /// Override worker execution backend (`native`, `acp:claude_code`, `acp:codex`, `acp:antigravity`, `acp:zcode`, `acp:pi_agent`)
     #[arg(long)]
     pub executor: Option<String>,
+
+    /// Execution permission mode (`act` default, `plan` read-only, `auto` non-interactive approval)
+    #[arg(long = "work-mode", value_enum, default_value_t = WorkModeArg::Act)]
+    pub work_mode: WorkModeArg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

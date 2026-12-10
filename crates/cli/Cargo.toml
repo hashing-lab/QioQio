@@ -29,6 +29,7 @@ qioqio-contract = { workspace = true }
 qioqio-policy = { workspace = true }
 qioqio-platform = { workspace = true }
 anyhow = { workspace = true }
+chrono = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true }
 base64 = { workspace = true }

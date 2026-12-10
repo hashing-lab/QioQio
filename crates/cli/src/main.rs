@@ -111,6 +111,7 @@ async fn run_chat_or_print(
         no_progress: true,
         untrusted_repo: args.untrusted_repo,
         add_dirs: args.add_dirs,
+        work_mode: args.work_mode,
     };
     let piped_stdin =
         read_piped_stdin_if_requested(&run_args.prompt, run_args.positional_prompt.as_deref());
@@ -358,6 +359,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 no_progress: as_json,
                 untrusted_repo: args.untrusted_repo,
                 add_dirs: Vec::new(),
+                work_mode: commands::WorkModeArg::Act,
             };
             let outcome = wiring::exec_run(run_args).await?;
             if as_json {
@@ -416,6 +418,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 worktree: false,
                 append_system_prompt: None,
                 executor: None,
+                work_mode: commands::WorkModeArg::Act,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
@@ -475,6 +478,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 worktree: false,
                 append_system_prompt: None,
                 executor: None,
+                work_mode: commands::WorkModeArg::Act,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
@@ -620,6 +624,19 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         }
         Some(Commands::Auth(args)) => {
             qioqio_cli::auth::auth_cli::exec_auth(args)?;
+        }
+        Some(Commands::Schedule(args)) => {
+            let as_json = args.json;
+            let history_limit = match &args.op {
+                commands::ScheduleSubcommand::History { limit, .. } => *limit,
+                _ => 20,
+            };
+            let val = wiring::exec_schedule_cli(*args).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("{}", wiring::format_schedule_cli_text(&val, history_limit));
+            }
         }
         Some(Commands::BuildInfo(args)) => {
             print_cli_build_info(args.json)?;

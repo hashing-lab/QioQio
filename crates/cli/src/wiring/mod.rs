@@ -21,6 +21,7 @@ pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;
 pub mod remote_cmd;
+pub mod schedule_cmd;
 pub(crate) mod stream_json;
 
 #[cfg(test)]
@@ -48,6 +49,10 @@ pub use commands::{
 pub use daemon_attach::{exec_attach, parse_attach_target};
 pub use daemon_bridge::exec_daemon;
 pub use remote_cmd::exec_remote;
+pub use schedule_cmd::{
+    exec_schedule_cli, execute_schedule_slash, execute_schedule_slash_with_home,
+    format_schedule_cli_text,
+};
 pub use compact_cmd::exec_compact;
 pub(crate) use debate::run_coordinated_group_debate;
 pub use eval_cmd::exec_eval;

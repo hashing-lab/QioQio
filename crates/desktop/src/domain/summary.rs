@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 
 pub use qioqio_contract::{
     ClientLeaseRequest, ClientLeaseResponse, CreateScheduleRequest, CronSpec,
-    MIN_SCHEDULE_INTERVAL_SECS, ReportScheduleRunRequest, ScheduleRunRecord, ScheduleRunStatus,
-    ScheduleTrigger, ScheduleWorkMode, ScheduledTask, SchedulesSnapshot, UpdateScheduleRequest,
-    compute_next_run_ms, format_local_timestamp, parse_datetime_or_delay_ms,
-    parse_relative_delay_secs, preview_next_runs,
+    MIN_SCHEDULE_INTERVAL_SECS, ReportScheduleRunRequest, STALE_RUNNING_TIMEOUT_MS,
+    ScheduleRunRecord, ScheduleRunStatus, ScheduleTrigger, ScheduleWorkMode, ScheduledTask,
+    SchedulesSnapshot, UpdateScheduleRequest, compute_next_run_ms, format_local_datetime_full,
+    format_local_timestamp, parse_datetime_or_delay_ms, parse_relative_delay_secs,
+    preview_next_runs,
 };
 
 use crate::domain::{
@@ -776,6 +777,14 @@ mod tests {
             last_error: None,
             run_count: 0,
             max_runs: None,
+            model: None,
+            provider: None,
+            profile: None,
+            executor: None,
+            max_retries: 0,
+            retry_count: 0,
+            retry_backoff_secs: None,
+            webhook_url: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         }];

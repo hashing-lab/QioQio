@@ -94,6 +94,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec { name: "/security-review", usage: "/security-review [base <ref> | commit <sha> | <focus>]", description: "Run automated secret pre-scan and security vulnerability review on pending changes", desc_key: TextKey::CmdSecurityReview },
     SlashCommandSpec { name: "/vim", usage: "/vim [on|off]", description: "Toggle Vim normal/insert keybindings in the interactive composer", desc_key: TextKey::CmdVim },
     SlashCommandSpec { name: "/theme", usage: "/theme [dark|light|high-contrast]", description: "Switch TUI color theme (dark | light | high-contrast | next)", desc_key: TextKey::CmdTheme },
+    SlashCommandSpec { name: "/schedule", usage: "/schedule [list|add in <10m> <prompt>|add every <30m> <prompt>|add cron \"<expr>\" <prompt>|pause <id>|resume <id>|rm <id>|run <id>|history [id]]", description: "Manage persistent scheduled/recurring tasks", desc_key: TextKey::CmdSchedule },
 ];
 
 /// Parsed interactive slash command.
@@ -209,6 +210,8 @@ pub enum SlashCommand {
     Vim(Option<String>),
     /// `/theme [dark|light|high-contrast]`: switch runtime TUI palette.
     Theme(Option<String>),
+    /// `/schedule [list|add ...|pause|resume|rm|run|history]`: manage scheduled tasks.
+    Schedule(Option<String>),
     /// Apply a previously previewed `/distill` Patch.
     ConfirmSkillPatch(PendingSkillPatch),
 }
@@ -699,6 +702,13 @@ pub fn parse_slash_command_localized(
                 .map(|(_, rest)| rest.trim().to_owned())
                 .filter(|s| !s.is_empty());
             Ok(Some(SlashCommand::Theme(tail)))
+        }
+        "/schedule" | "/sched" => {
+            let tail = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Ok(Some(SlashCommand::Schedule(tail)))
         }
         _ => Err(format!(
             "{} '{cmd}'; {}",

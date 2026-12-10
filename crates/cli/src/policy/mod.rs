@@ -46,7 +46,9 @@ pub use scenario_switch::{
     ScenarioSwitchController, ScenarioSwitchEvent, ScenarioSwitchOutcome, SwitchScenarioTool,
     scenario_guidelines, scenario_restriction_rank, scenario_short_badge,
 };
-pub use session_wrappers::{EventEnrichingSession, SafetyObservingDispatcher, StdinHitlApprover};
+pub use session_wrappers::{
+    AutoApproveHitlApprover, EventEnrichingSession, SafetyObservingDispatcher, StdinHitlApprover,
+};
 pub use telemetry::{
     ContextBreakdown, DEFAULT_AUTOCOMPACT_TRIGGER_PCT, DEFAULT_CONTEXT_WINDOW_TOKENS,
     HUD_HIGH_WATERMARK_PCT, HarnessTelemetryCollector, HarnessTelemetrySnapshot,

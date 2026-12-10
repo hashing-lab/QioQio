@@ -121,6 +121,7 @@ pub struct DesktopShell {
     schedule_title_input: Entity<InputState>,
     schedule_trigger_input: Entity<InputState>,
     schedule_prompt_input: Entity<InputState>,
+    schedule_max_runs_input: Entity<InputState>,
     last_applied_theme: Option<ResolvedTheme>,
     last_applied_font_size: Option<f32>,
     last_applied_code_font: Option<(f32, &'static str)>,
@@ -191,6 +192,11 @@ impl DesktopShell {
     #[must_use]
     pub fn schedule_prompt_input(&self) -> Entity<InputState> {
         self.schedule_prompt_input.clone()
+    }
+
+    #[must_use]
+    pub fn schedule_max_runs_input(&self) -> Entity<InputState> {
+        self.schedule_max_runs_input.clone()
     }
 
     #[must_use]

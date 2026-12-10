@@ -63,4 +63,5 @@ visible_tools = [
   "audited_rg",
   "harness_status",
   "switch_scenario",
+  "schedule",
 ]

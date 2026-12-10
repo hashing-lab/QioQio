@@ -348,17 +348,25 @@ pub(super) fn render_schedule_section(
                 sched.tz_offset_secs,
                 locale,
             );
+            let runs_suffix = match (sched.run_count, sched.max_runs) {
+                (c, Some(max)) => format!(" · {c}/{max}"),
+                (c, None) if c > 0 => format!(" · #{c}"),
+                _ => String::new(),
+            };
             let meta_line = if sched.enabled {
                 if let Some(next_ms) = sched.next_run_at_ms {
                     format!(
-                        "{trigger_str} · {}",
+                        "{trigger_str} · {}{runs_suffix}",
                         format_countdown_label(now_ms, next_ms, locale)
                     )
                 } else {
-                    trigger_str
+                    format!("{trigger_str}{runs_suffix}")
                 }
             } else {
-                format!("{trigger_str} · {}", tr(locale, "Paused", "已暂停"))
+                format!(
+                    "{trigger_str} · {}{runs_suffix}",
+                    tr(locale, "Paused", "已暂停")
+                )
             };
             let status_color = match sched.last_status {
                 ScheduleRunStatus::Running => palette.status_running,

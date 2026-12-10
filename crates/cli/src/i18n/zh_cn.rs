@@ -331,6 +331,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::CmdSecurityReview => "对未提交/分支变更执行密钥泄露预扫描与安全漏洞专项审查",
             TextKey::CmdVim => "开关输入框 Vim 编辑模式（Esc 进入 NORMAL，支持 h/j/k/l/w/b/0/$/x）",
             TextKey::CmdTheme => "切换 TUI 配色主题（dark | light | high-contrast | next）",
+            TextKey::CmdSchedule => "查询、创建、暂停、恢复、运行、删除或查看定时任务历史（/schedule）",
             TextKey::CurateUsage => "用法: /curate [--dry-run | --force]",
             TextKey::CurateActiveTurnRejected => "当前轮次正在运行，无法执行 /curate；请先取消当前轮次。",
             TextKey::CuratePreviewTitle => "馆长巡检计划 (/curate)",

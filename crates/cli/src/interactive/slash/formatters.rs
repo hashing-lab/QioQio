@@ -249,6 +249,7 @@ pub(crate) async fn execute_readonly_slash(
         | SlashCommand::Memory(_)
         | SlashCommand::AddDir(_)
         | SlashCommand::Todos(_)
+        | SlashCommand::Schedule(_)
         | SlashCommand::Skills(_)
         | SlashCommand::Hooks
         | SlashCommand::SecurityReview(_)

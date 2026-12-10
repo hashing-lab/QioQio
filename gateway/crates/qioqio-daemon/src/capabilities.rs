@@ -3780,14 +3780,14 @@ fn build_tools_catalog(
         builtin_tool_record(
             "tool-native-schedule-manage",
             "qioqio.schedule.manage",
-            "查询、创建、修改、暂停、恢复或删除定时/周期任务（Once / Interval / 5 字段 Cron），由 qioqiod 持久调度执行",
+            "查询、创建、修改、暂停、恢复、删除或立即触发定时/周期任务（Once / Interval / 5 字段 Cron 含宏与英文名），由 qioqiod 持久调度执行",
             "native",
             "qioqio-daemon::ScheduleStore",
             false,
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "create", "update", "pause", "resume", "delete"] },
+                    "action": { "type": "string", "enum": ["list", "create", "update", "pause", "resume", "delete", "run_now"] },
                     "id": { "type": "string" },
                     "projectId": { "type": "string" },
                     "projectRoot": { "type": "string" },
@@ -3804,7 +3804,14 @@ fn build_tools_catalog(
                     "workMode": { "type": "string", "enum": ["plan", "act", "auto"] },
                     "enabled": { "type": "boolean" },
                     "tzOffsetSecs": { "type": "integer" },
-                    "maxRuns": { "type": "integer", "minimum": 1 }
+                    "maxRuns": { "type": "integer", "minimum": 1 },
+                    "model": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "profile": { "type": "string" },
+                    "executor": { "type": "string" },
+                    "maxRetries": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "retryBackoffSecs": { "type": "integer", "minimum": 60, "maximum": 3600 },
+                    "webhookUrl": { "type": "string" }
                 },
                 "required": ["action"],
                 "additionalProperties": false

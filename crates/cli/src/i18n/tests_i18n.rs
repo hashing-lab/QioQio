@@ -137,7 +137,7 @@ fn bilingual_catalog_non_empty_and_slash_literals_invariant_in_zh_cn() {
         "/status", "/doctor", "/rewind", "/distill", "/new", "/resume", "/copy", "/stats",
         "/tree", "/bb", "/compact", "/help", "/quit", "/lang",
         "/history", "/seed", "/plan", "/approve", "/focus", "/kill", "/team", "/retest",
-        "/graph", "/detach", "/mode", "/undo",
+        "/graph", "/detach", "/mode", "/undo", "/schedule",
     ] {
         assert!(
             zh_help.contains(cmd),

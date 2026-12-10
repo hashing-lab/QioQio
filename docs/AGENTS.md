@@ -38,6 +38,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `bb <read|write|claim|release|list> --store <path> [--backend jsonl|jsonl_git|sqlite|sqlite_wal] [--json]`
 - `bb-mcp --blackboard <path> [--backend jsonl|jsonl_git|sqlite|sqlite_wal] [--default-lease-secs <n>]`
 - `eval --suite <manifest.json> [--disable-scaffolds] [--compare-deletion] [--out <path>] [--format json|markdown] [--json]`
+- `schedule <list|add|update|pause|resume|delete|run|history> [--workdir <d>] [--json]`
 
 ## Verification Commands
 ```bash

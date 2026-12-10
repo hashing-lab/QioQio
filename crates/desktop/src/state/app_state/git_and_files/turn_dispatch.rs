@@ -396,11 +396,28 @@ impl AppState {
     }
 
     pub(super) fn dispatch_turn_job(&mut self, job: (String, String, String), cx: &mut Context<Self>) {
+        self.dispatch_turn_job_with_mode(job, None, cx);
+    }
+
+    pub(in crate::state::app_state) fn dispatch_turn_job_with_mode(
+        &mut self,
+        job: (String, String, String),
+        work_mode_override: Option<WorkMode>,
+        cx: &mut Context<Self>,
+    ) {
         let (thread_id, turn_id, prompt) = job;
         {
-            // Priority 1: Attached live `qioqiod` HarnessSessionBridge IPC
-            if let Some(bridge) = self.store.active_harness_bridge.clone() {
+            // Priority 1: Attached live `qioqiod` HarnessSessionBridge IPC (only for active thread)
+            if self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+                && let Some(bridge) = self.store.active_harness_bridge.clone()
+            {
                 if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
+                    self.finish_tracked_schedule_turn(
+                        &thread_id,
+                        &turn_id,
+                        Err(err.to_string()),
+                        cx,
+                    );
                     self.store.push_toast(
                         ToastLevel::Error,
                         "Harness Follow-Up Failed",
@@ -423,32 +440,61 @@ impl AppState {
                     .filter(|p| p.is_file())
                     .or_else(find_qioqio_harness_bin);
                 if let Some(harness_bin) = harness_bin {
-                    let workdir = self.store.active_workdir().unwrap_or_else(|| {
-                        DesktopConfig::ensure_session_scratch_dir(&thread_id)
-                            .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
-                    });
+                    let target_thread = self
+                        .store
+                        .threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .cloned();
+                    let target_project = target_thread
+                        .as_ref()
+                        .and_then(|t| {
+                            self.store
+                                .projects
+                                .iter()
+                                .find(|p| p.id == t.project_id)
+                                .cloned()
+                        })
+                        .or_else(|| self.store.active_project().cloned());
+                    let workdir = target_project
+                        .as_ref()
+                        .map(|p| std::path::PathBuf::from(&p.root_path))
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .or_else(|| self.store.active_workdir())
+                        .unwrap_or_else(|| {
+                            DesktopConfig::ensure_session_scratch_dir(&thread_id)
+                                .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
+                        });
                     if !workdir.exists() {
                         let _ = std::fs::create_dir_all(&workdir);
                     }
                     let rt = self.store.runtime.clone();
-                    let (raw_model_id, work_mode, active_effort) = self
-                        .store
-                        .active_thread()
-                        .map(|t| (t.model_id.clone(), t.work_mode, t.reasoning_effort))
-                        .unwrap_or_else(|| {
-                            (
-                                self.store.config.default_model_id.clone(),
-                                self.store.config.default_work_mode,
-                                self.store.config.default_reasoning_effort,
-                            )
-                        });
+                    let (raw_model_id, base_work_mode, active_effort, active_backend) =
+                        target_thread
+                            .as_ref()
+                            .map(|t| {
+                                (
+                                    t.model_id.clone(),
+                                    t.work_mode,
+                                    t.reasoning_effort,
+                                    t.agent_backend,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    self.store.config.default_model_id.clone(),
+                                    self.store.config.default_work_mode,
+                                    self.store.config.default_reasoning_effort,
+                                    self.store.active_agent_backend,
+                                )
+                            });
+                    let work_mode = work_mode_override.unwrap_or(base_work_mode);
                     // Resolve provider, model, and supported reasoning effort for Native (`QioQio`) vs ACP turns:
                     // - Native: prefer the ready Gateway provider matching the chosen model (or any
                     //   ready Keychain/local Gateway provider when on the untouched default), and only
                     //   forward `--effort` when `supported_reasoning_efforts` confirms support.
                     // - ACP: only forward `--model` when it belongs to the active ACP adapter's live
                     //   model list, and omit `--provider` / Native `--effort`.
-                    let active_backend = self.store.active_agent_backend;
                     if active_backend == AgentBackend::Native
                         && !self.store.has_gateway_pool_model(&raw_model_id)
                         && let Some(owner_acp) =
@@ -469,10 +515,11 @@ impl AppState {
                             }
                         };
                         self.store.apply_live_turn_event(LiveTurnEvent::TurnError {
-                            thread_id,
-                            turn_id,
-                            message: msg,
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            message: msg.clone(),
                         });
+                        self.finish_tracked_schedule_turn(&thread_id, &turn_id, Err(msg), cx);
                         cx.notify();
                         return;
                     }
@@ -507,7 +554,7 @@ impl AppState {
                         };
                     extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
                     let session_dir = self.store.thread_session_dir(&thread_id);
-                    if let Some(proj) = self.store.active_project() {
+                    if let Some(proj) = target_project.as_ref() {
                         extra_env.push((
                             "QIOQIO_SCHEDULE_PROJECT_ID".to_owned(),
                             proj.id.clone(),
@@ -579,6 +626,7 @@ impl AppState {
                         .into_iter()
                         .collect();
                     let completed_tid = thread_id.clone();
+                    let completed_turn_id = turn_id.clone();
                     let (handle, mut rx) = crate::state::live_turn::spawn_live_harness_turn_in_mode(
                         &rt,
                         LiveTurnRequest {
@@ -606,6 +654,10 @@ impl AppState {
                         while let Some(ev) = rx.recv().await {
                             let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
                             let is_cancelled = matches!(ev, LiveTurnEvent::TurnCancelled { .. });
+                            let turn_error = match &ev {
+                                LiveTurnEvent::TurnError { message, .. } => Some(message.clone()),
+                                _ => None,
+                            };
                             let schedule_updated =
                                 matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
                             let ok = weak.update(cx, |this, cx| {
@@ -613,14 +665,31 @@ impl AppState {
                                 if schedule_updated {
                                     this.refresh_schedules_from_daemon(cx);
                                 }
+                                if is_complete {
+                                    this.finish_tracked_schedule_turn(
+                                        &completed_tid,
+                                        &completed_turn_id,
+                                        Ok(()),
+                                        cx,
+                                    );
+                                } else if is_cancelled {
+                                    this.finish_tracked_schedule_turn(
+                                        &completed_tid,
+                                        &completed_turn_id,
+                                        Err("Cancelled by user".to_owned()),
+                                        cx,
+                                    );
+                                } else if let Some(err_msg) = turn_error {
+                                    this.finish_tracked_schedule_turn(
+                                        &completed_tid,
+                                        &completed_turn_id,
+                                        Err(err_msg),
+                                        cx,
+                                    );
+                                }
                                 if is_complete || is_cancelled {
                                     this.refresh_live_git_diff(cx);
-                                    if this.store.active_thread_id.as_deref()
-                                        == Some(completed_tid.as_str())
-                                        && let Some(next_prompt) =
-                                            this.store.pop_next_queued_message(&completed_tid)
-                                    {
-                                        this.submit_prompt_and_stream(next_prompt, cx);
+                                    if this.drain_next_queued_for_thread(&completed_tid, cx) {
                                         return;
                                     }
                                     if is_complete {
@@ -637,11 +706,13 @@ impl AppState {
                     .detach();
                     return;
                 } else if !DesktopConfig::dev_mock_enabled() {
+                    let msg = "qioqio-harness binary not found next to QioQio.app or on PATH. Rebuild with ./gateway/packaging/build-app.sh or set QIOQIO_HARNESS_BIN.".to_owned();
                     self.store.apply_live_turn_event(LiveTurnEvent::TurnError {
-                        thread_id,
-                        turn_id,
-                        message: "qioqio-harness binary not found next to QioQio.app or on PATH. Rebuild with ./gateway/packaging/build-app.sh or set QIOQIO_HARNESS_BIN.".to_owned(),
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        message: msg.clone(),
                     });
+                    self.finish_tracked_schedule_turn(&thread_id, &turn_id, Err(msg), cx);
                     cx.notify();
                     return;
                 }
@@ -654,6 +725,7 @@ impl AppState {
                 self.store.config.mock_stream_delay_ms,
             );
             let mock_tid = thread_id.clone();
+            let mock_turn_id = turn_id.clone();
             let mut rx = spawn_mock_turn_stream(
                 &rt,
                 generation,
@@ -669,11 +741,13 @@ impl AppState {
                     let ok = weak.update(cx, |this, cx| {
                         this.store.apply_stream_delta(delta);
                         if is_complete {
-                            if this.store.active_thread_id.as_deref() == Some(mock_tid.as_str())
-                                && let Some(next_prompt) =
-                                    this.store.pop_next_queued_message(&mock_tid)
-                            {
-                                this.submit_prompt_and_stream(next_prompt, cx);
+                            this.finish_tracked_schedule_turn(
+                                &mock_tid,
+                                &mock_turn_id,
+                                Ok(()),
+                                cx,
+                            );
+                            if this.drain_next_queued_for_thread(&mock_tid, cx) {
                                 return;
                             }
                             this.schedule_next_step_suggestion(&mock_tid, cx);
@@ -687,5 +761,31 @@ impl AppState {
             })
             .detach();
         }
+    }
+
+    /// Drains the next queued message for `thread_id`:
+    /// - Queued scheduled tasks run in background on their own thread without stealing focus;
+    /// - Normal user follow-ups run when `thread_id` is the active thread.
+    fn drain_next_queued_for_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) -> bool {
+        let next_is_schedule = self
+            .store
+            .queued_messages
+            .get(thread_id)
+            .and_then(|q| q.first())
+            .is_some_and(|m| m.schedule_id.is_some());
+        if next_is_schedule {
+            if let Some(item) = self.store.pop_next_queued_item(thread_id) {
+                self.dispatch_queued_scheduled_item(thread_id, item, cx);
+                return true;
+            }
+            return false;
+        }
+        if self.store.active_thread_id.as_deref() == Some(thread_id)
+            && let Some(next_prompt) = self.store.pop_next_queued_message(thread_id)
+        {
+            self.submit_prompt_and_stream(next_prompt, cx);
+            return true;
+        }
+        false
     }
 }

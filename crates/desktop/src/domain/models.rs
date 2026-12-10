@@ -1092,6 +1092,10 @@ pub struct QueuedMessage {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chips: Vec<ContextChip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_mode_override: Option<WorkMode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

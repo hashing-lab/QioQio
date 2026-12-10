@@ -849,6 +849,8 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                     text: "After that, add a `neofetch` command to the mock terminal shell.".into(),
                     created_at: "09:32".into(),
                     chips: Vec::new(),
+                    schedule_id: None,
+                    work_mode_override: None,
                 }],
             );
         }

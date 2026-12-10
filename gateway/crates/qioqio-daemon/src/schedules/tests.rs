@@ -1,0 +1,349 @@
+use super::*;
+use qioqio_contract::{
+    ClientLeaseRequest, CreateScheduleRequest, MISSED_RUN_GRACE_MS, ReportScheduleRunRequest,
+    STALE_RUNNING_TIMEOUT_MS, ScheduleRunStatus, ScheduleTrigger, ScheduleWorkMode,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+fn sample_create_req(id: Option<&str>, trigger: ScheduleTrigger) -> CreateScheduleRequest {
+    CreateScheduleRequest {
+        id: id.map(str::to_owned),
+        project_id: "proj-1".into(),
+        project_root: None,
+        thread_id: Some("thr-1".into()),
+        session_dir: None,
+        title: "Run tests".into(),
+        prompt: "Run cargo test".into(),
+        trigger,
+        work_mode: ScheduleWorkMode::Act,
+        enabled: true,
+        tz_offset_secs: 0,
+        max_runs: None,
+        model: None,
+        provider: None,
+        profile: None,
+        executor: None,
+        max_retries: 0,
+        retry_backoff_secs: None,
+        webhook_url: None,
+    }
+}
+
+#[test]
+fn schedule_store_crud_lease_claim_and_persistence() {
+    let dir = std::env::temp_dir().join(format!("qioqio_sched_store_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = schedules_file_under(&dir);
+    let now = 1_800_000_000_000i64;
+
+    let store = ScheduleStore::load_or_init(Some(path.clone()));
+    let mut req = sample_create_req(None, ScheduleTrigger::Interval { every_secs: 120 });
+    req.max_runs = Some(2);
+    let created = store.create(req, now).expect("create schedule");
+    assert_eq!(created.next_run_at_ms, Some(now + 120_000));
+
+    // Reload from disk verifies 0600 atomic persistence
+    let reloaded = ScheduleStore::load_or_init(Some(path.clone()));
+    assert_eq!(reloaded.snapshot(None, None).schedules.len(), 1);
+
+    // Active desktop client lease covers thr-1 -> daemon skips, desktop claims
+    let due_t = now + 125_000;
+    let lease_resp = reloaded.heartbeat_and_claim_for_client(
+        ClientLeaseRequest {
+            client_id: "desktop-1".into(),
+            thread_ids: vec!["thr-1".into()],
+            project_ids: vec!["proj-1".into()],
+            ttl_ms: 20_000,
+        },
+        due_t,
+    );
+    assert_eq!(lease_resp.claimed.len(), 1);
+    assert_eq!(lease_resp.claimed[0].run_count, 1);
+    assert!(reloaded.claim_due_for_daemon(due_t).is_empty());
+
+    // Report success
+    let done = reloaded
+        .report_run(
+            &created.id,
+            ReportScheduleRunRequest {
+                status: ScheduleRunStatus::Succeeded,
+                executor: Some("desktop".into()),
+                summary: Some("All tests passed".into()),
+                error: None,
+                finished_at_ms: Some(due_t + 5_000),
+            },
+            due_t + 5_000,
+        )
+        .expect("report run");
+    assert_eq!(done.last_status, ScheduleRunStatus::Succeeded);
+
+    // Once lease expires and next trigger is due, daemon claims it (hits max_runs=2 -> disabled)
+    let due_t2 = due_t + 130_000;
+    let daemon_claimed = reloaded.claim_due_for_daemon(due_t2);
+    assert_eq!(daemon_claimed.len(), 1);
+    assert_eq!(daemon_claimed[0].0.run_count, 2);
+    assert!(!daemon_claimed[0].0.enabled);
+
+    assert!(reloaded.delete(&created.id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_and_runtime_recover_deadlocked_running_tasks() {
+    let dir = std::env::temp_dir().join(format!("qioqio_sched_recover_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = schedules_file_under(&dir);
+    let now = 1_800_000_000_000i64;
+
+    let store = ScheduleStore::load_or_init(Some(path.clone()));
+    let created = store
+        .create(
+            sample_create_req(
+                Some("sched-stuck"),
+                ScheduleTrigger::Interval { every_secs: 60 },
+            ),
+            now,
+        )
+        .unwrap();
+    // Claim task -> Running, then simulate daemon crash (reload without reporting)
+    let _ = store.claim_manual_run(&created.id, now + 1000, "qioqiod").unwrap();
+    // Overlapping manual run while Running must be rejected
+    assert!(store.claim_manual_run(&created.id, now + 2000, "qioqiod").is_err());
+
+    let reloaded = ScheduleStore::load_or_init(Some(path.clone()));
+    let (task, runs) = reloaded.get(&created.id).unwrap();
+    assert_eq!(task.last_status, ScheduleRunStatus::Failed);
+    assert!(task.last_error.as_deref().unwrap_or("").contains("restart"));
+    assert!(runs.iter().all(|r| r.finished_at_ms.is_some()));
+
+    // Runtime stale Running recovery (> STALE_RUNNING_TIMEOUT_MS)
+    let t_run = now + 10_000;
+    let _ = reloaded.claim_manual_run(&created.id, t_run, "desktop").unwrap();
+    let t_stale = t_run + STALE_RUNNING_TIMEOUT_MS + 10_000;
+    assert_eq!(reloaded.recover_stale_running(t_stale), 1);
+    let (after_stale, _) = reloaded.get(&created.id).unwrap();
+    assert_eq!(after_stale.last_status, ScheduleRunStatus::Failed);
+    assert!(
+        after_stale
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_sleep_wake_calibration_prevents_thundering_herd() {
+    let now = 1_800_000_000_000i64;
+    let store = ScheduleStore::in_memory();
+    let created = store
+        .create(
+            sample_create_req(
+                Some("sched-wake"),
+                ScheduleTrigger::Interval { every_secs: 3600 },
+            ),
+            now,
+        )
+        .unwrap();
+    // Laptop sleeps 3h while daemon keeps running -> claim_due_for_daemon must mark Missed, NOT fire!
+    let wake = now + 3 * 3_600_000;
+    let claimed = store.claim_due_for_daemon(wake);
+    assert!(
+        claimed.is_empty(),
+        "overdue task beyond 5m grace window must not fire after sleep/wake"
+    );
+    let (task, runs) = store.get(&created.id).unwrap();
+    assert_eq!(task.last_status, ScheduleRunStatus::Missed);
+    assert!(task.next_run_at_ms.unwrap() > wake);
+    assert!(runs.iter().any(|r| r.status == ScheduleRunStatus::Missed));
+
+    // Within 5m grace window, it SHOULD fire normally
+    let next = task.next_run_at_ms.unwrap();
+    let within_grace = next + MISSED_RUN_GRACE_MS - 10_000;
+    let claimed_ok = store.claim_due_for_daemon(within_grace);
+    assert_eq!(claimed_ok.len(), 1);
+}
+
+#[test]
+fn failure_auto_retry_backoff_and_past_once_rejection() {
+    let now = 1_800_000_000_000i64;
+    let store = ScheduleStore::in_memory();
+
+    // Past Once schedule must be rejected when enabled
+    let past_req = sample_create_req(None, ScheduleTrigger::Once { run_at_ms: now - 1000 });
+    assert!(store.create(past_req, now).is_err());
+
+    // Create Once schedule with max_retries = 2 and 60s base backoff
+    let mut req = sample_create_req(
+        Some("sched-retry"),
+        ScheduleTrigger::Once {
+            run_at_ms: now + 60_000,
+        },
+    );
+    req.max_retries = 2;
+    req.retry_backoff_secs = Some(60);
+    let created = store.create(req, now).unwrap();
+
+    // Claim and report failure #1 -> re-enabled with 60s backoff
+    let t1 = now + 65_000;
+    let claimed1 = store.claim_due_for_daemon(t1);
+    assert_eq!(claimed1.len(), 1);
+    let after_fail1 = store
+        .report_run(
+            &created.id,
+            ReportScheduleRunRequest {
+                status: ScheduleRunStatus::Failed,
+                executor: Some("qioqiod".into()),
+                summary: None,
+                error: Some("transient error".into()),
+                finished_at_ms: Some(t1 + 1000),
+            },
+            t1 + 1000,
+        )
+        .unwrap();
+    assert!(after_fail1.enabled);
+    assert_eq!(after_fail1.retry_count, 1);
+    assert_eq!(after_fail1.next_run_at_ms, Some(t1 + 1000 + 60_000));
+
+    // Claim retry #1 and report failure #2 -> re-enabled with 120s backoff
+    let t2 = t1 + 65_000;
+    assert_eq!(store.claim_due_for_daemon(t2).len(), 1);
+    let after_fail2 = store
+        .report_run(
+            &created.id,
+            ReportScheduleRunRequest {
+                status: ScheduleRunStatus::Failed,
+                executor: Some("qioqiod".into()),
+                summary: None,
+                error: Some("transient error 2".into()),
+                finished_at_ms: Some(t2 + 1000),
+            },
+            t2 + 1000,
+        )
+        .unwrap();
+    assert!(after_fail2.enabled);
+    assert_eq!(after_fail2.retry_count, 2);
+    assert_eq!(after_fail2.next_run_at_ms, Some(t2 + 1000 + 120_000));
+
+    // Claim retry #2 and succeed -> retry_count reset, Once stays disabled
+    let t3 = t2 + 125_000;
+    assert_eq!(store.claim_due_for_daemon(t3).len(), 1);
+    let after_ok = store
+        .report_run(
+            &created.id,
+            ReportScheduleRunRequest {
+                status: ScheduleRunStatus::Succeeded,
+                executor: Some("qioqiod".into()),
+                summary: Some("Recovered".into()),
+                error: None,
+                finished_at_ms: Some(t3 + 1000),
+            },
+            t3 + 1000,
+        )
+        .unwrap();
+    assert!(!after_ok.enabled);
+    assert_eq!(after_ok.retry_count, 0);
+}
+
+#[test]
+fn external_manual_run_routes_to_active_desktop_lease_or_falls_back_to_daemon() {
+    let now = 1_800_000_000_000i64;
+    let store = ScheduleStore::in_memory();
+    let created = store
+        .create(
+            sample_create_req(
+                Some("sched-manual"),
+                ScheduleTrigger::Interval { every_secs: 3600 },
+            ),
+            now,
+        )
+        .unwrap();
+
+    // Register active desktop lease
+    let _ = store.heartbeat_and_claim_for_client(
+        ClientLeaseRequest {
+            client_id: "desktop-live".into(),
+            thread_ids: vec!["thr-1".into()],
+            project_ids: vec!["proj-1".into()],
+            ttl_ms: 20_000,
+        },
+        now,
+    );
+
+    // External caller queues manual run -> daemon skips while lease is live, desktop claims on next heartbeat
+    let queued = store.enqueue_manual_run(&created.id, now + 1000).unwrap();
+    assert_eq!(queued.last_status, ScheduleRunStatus::Queued);
+    assert!(store.claim_due_for_daemon(now + 2000).is_empty());
+
+    let hb = store.heartbeat_and_claim_for_client(
+        ClientLeaseRequest {
+            client_id: "desktop-live".into(),
+            thread_ids: vec!["thr-1".into()],
+            project_ids: vec!["proj-1".into()],
+            ttl_ms: 20_000,
+        },
+        now + 3000,
+    );
+    assert_eq!(hb.claimed.len(), 1);
+    assert_eq!(hb.claimed[0].id, created.id);
+    assert_eq!(hb.claimed[0].last_status, ScheduleRunStatus::Running);
+
+    // Complete run, enqueue again, let lease expire -> daemon picks it up!
+    let _ = store
+        .report_run(
+            &created.id,
+            ReportScheduleRunRequest {
+                status: ScheduleRunStatus::Succeeded,
+                executor: Some("desktop".into()),
+                summary: Some("ok".into()),
+                error: None,
+                finished_at_ms: Some(now + 4000),
+            },
+            now + 4000,
+        )
+        .unwrap();
+    let _ = store.enqueue_manual_run(&created.id, now + 5000).unwrap();
+    let after_lease_expiry = now + 30_000;
+    let daemon_claimed = store.claim_due_for_daemon(after_lease_expiry);
+    assert_eq!(daemon_claimed.len(), 1);
+    assert_eq!(daemon_claimed[0].0.id, created.id);
+}
+
+#[tokio::test]
+async fn webhook_delivery_posts_completion_payload() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await;
+        req
+    });
+
+    let store = ScheduleStore::in_memory();
+    let mut req = sample_create_req(
+        Some("sched-hook"),
+        ScheduleTrigger::Interval { every_secs: 60 },
+    );
+    req.webhook_url = Some(format!("http://{addr}/hook"));
+    let task = store.create(req, 1_800_000_000_000).unwrap();
+
+    dispatch_schedule_webhook(&task, "qioqiod", Some("All green"), None);
+    let received = tokio::time::timeout(std::time::Duration::from_secs(3), server)
+        .await
+        .expect("webhook timed out")
+        .expect("server join");
+    assert!(received.starts_with("POST /hook HTTP/1.1"));
+    assert!(received.contains("schedule.completed"));
+    assert!(received.contains("sched-hook"));
+    assert!(received.contains("All green"));
+}

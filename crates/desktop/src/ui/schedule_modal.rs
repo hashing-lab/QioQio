@@ -32,11 +32,13 @@ use crate::ui::controls::{
 };
 use crate::ui::motion;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_schedule_modal(
     app_state: &Entity<AppState>,
     title_input: &Entity<InputState>,
     trigger_input: &Entity<InputState>,
     prompt_input: &Entity<InputState>,
+    max_runs_input: &Entity<InputState>,
     palette: &DesktopPalette,
     _window: &mut Window,
     cx: &App,
@@ -45,6 +47,11 @@ pub fn render_schedule_modal(
     let locale = store.active_locale();
     let draft = store.schedule_draft.clone();
     let schedules = store.scheduled_tasks.clone();
+    let recent_runs = store.schedule_recent_runs.clone();
+    let title_by_id: std::collections::HashMap<String, String> = schedules
+        .iter()
+        .map(|s| (s.id.clone(), s.title.clone()))
+        .collect();
     let daemon_online = store.http_client.gateway_config().is_some();
     let now_ms = Utc::now().timestamp_millis();
     let tz = local_tz_offset_secs();
@@ -68,6 +75,7 @@ pub fn render_schedule_modal(
     let inp_title_sub = title_input.clone();
     let inp_trig_sub = trigger_input.clone();
     let inp_prompt_sub = prompt_input.clone();
+    let inp_max_runs_sub = max_runs_input.clone();
 
     let kind_idx = match draft.trigger_kind {
         ScheduleTriggerKind::Once => 0,
@@ -88,8 +96,8 @@ pub fn render_schedule_modal(
         ScheduleTriggerKind::Once => &[("5m", "+5m"), ("15m", "+15m"), ("1h", "+1h"), ("2h", "+2h")],
         ScheduleTriggerKind::Interval => &[("10m", "10m"), ("30m", "30m"), ("1h", "1h"), ("6h", "6h")],
         ScheduleTriggerKind::Cron => &[
-            ("0 9 * * *", "0 9 * * *"),
-            ("30 9 * * 1-5", "30 9 * * 1-5"),
+            ("@daily", "@daily"),
+            ("0 9 * * MON-FRI", "0 9 * * MON-FRI"),
             ("0 */2 * * *", "0 */2 * * *"),
         ],
     };
@@ -107,8 +115,8 @@ pub fn render_schedule_modal(
         ),
         ScheduleTriggerKind::Cron => tr(
             locale,
-            "5-field Cron: minute hour day month weekday (e.g. 0 9 * * 1-5)",
-            "5 字段 Cron：分 时 日 月 周（如 0 9 * * 1-5）",
+            "5-field Cron (e.g. 0 9 * * MON-FRI) or macro (@hourly, @daily, @weekly)",
+            "5 字段 Cron（如 0 9 * * MON-FRI）或宏（@hourly、@daily、@weekly）",
         ),
     };
 
@@ -293,7 +301,7 @@ pub fn render_schedule_modal(
                                 },
                             )),
                     )
-                    // Title + WorkMode row
+                    // Title + MaxRuns + WorkMode row
                     .child(
                         h_flex()
                             .w_full()
@@ -311,6 +319,19 @@ pub fn render_schedule_modal(
                                             .child(tr(locale, "Title (optional)", "任务标题（可选）")),
                                     )
                                     .child(Input::new(title_input).cleanable(false)),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(88.0))
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_secondary)
+                                            .child(tr(locale, "Max Runs", "次数上限")),
+                                    )
+                                    .child(Input::new(max_runs_input).cleanable(false)),
                             )
                             .child(
                                 v_flex()
@@ -508,8 +529,9 @@ pub fn render_schedule_modal(
                                     let t = inp_title_sub.read(cx).value().to_string();
                                     let tr_v = inp_trig_sub.read(cx).value().to_string();
                                     let p = inp_prompt_sub.read(cx).value().to_string();
+                                    let mr_v = inp_max_runs_sub.read(cx).value().to_string();
                                     st_submit.update(cx, |s, cx| {
-                                        s.submit_schedule_draft_live(t, tr_v, p, cx);
+                                        s.submit_schedule_draft_live(t, tr_v, p, mr_v, cx);
                                     });
                                 }),
                             ),
@@ -575,10 +597,17 @@ pub fn render_schedule_modal(
                             }
                             ScheduleRunStatus::Idle => palette.accent,
                         };
-                        let toggle_tip = if sched.enabled {
-                            tr(locale, "Pause", "暂停")
-                        } else {
-                            tr(locale, "Resume", "恢复")
+                        let runs_badge = match (sched.run_count, sched.max_runs) {
+                            (c, Some(max)) => Some(format!("{c}/{max}")),
+                            (c, None) if c > 0 => Some(match locale {
+                                Locale::EnUs => format!("{c} runs"),
+                                Locale::ZhCn => format!("已跑 {c} 次"),
+                            }),
+                            _ => None,
+                        };
+                        let badge_text = match runs_badge {
+                            Some(rb) => format!("{trig_lbl} · {next_lbl} · {rb}"),
+                            None => format!("{trig_lbl} · {next_lbl}"),
                         };
 
                         h_flex()
@@ -625,7 +654,7 @@ pub fn render_schedule_modal(
                                                     .bg(palette.bg_row_hover)
                                                     .text_size(palette.fonts.micro)
                                                     .text_color(palette.text_muted)
-                                                    .child(format!("{trig_lbl} · {next_lbl}")),
+                                                    .child(badge_text),
                                             ),
                                     )
                                     .child(
@@ -663,7 +692,11 @@ pub fn render_schedule_modal(
                                             ControlSize::Compact,
                                             palette,
                                         )
-                                        .tooltip(toggle_tip)
+                                        .tooltip(if sched.enabled {
+                                            tr(locale, "Pause", "暂停")
+                                        } else {
+                                            tr(locale, "Resume", "恢复")
+                                        })
                                         .on_click(move |_, _, cx| {
                                             st_t.update(cx, |s, cx| {
                                                 s.toggle_schedule_enabled_live(sid_t.clone(), cx);
@@ -722,7 +755,129 @@ pub fn render_schedule_modal(
                             )
                             .test_support()
                     })),
-            ),
+            )
+            // 3. Recent execution history
+            .when(!recent_runs.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .id("schedule-recent-runs")
+                        .w_full()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_secondary)
+                                .child(match locale {
+                                    Locale::EnUs => format!(
+                                        "Recent Runs ({})",
+                                        recent_runs.len().min(10)
+                                    ),
+                                    Locale::ZhCn => format!(
+                                        "最近执行记录 ({})",
+                                        recent_runs.len().min(10)
+                                    ),
+                                }),
+                        )
+                        .children(recent_runs.into_iter().take(10).map(|rec| {
+                            let dot_color = match rec.status {
+                                ScheduleRunStatus::Running => palette.status_running,
+                                ScheduleRunStatus::Failed => palette.danger,
+                                ScheduleRunStatus::Succeeded => palette.success,
+                                ScheduleRunStatus::Missed | ScheduleRunStatus::Queued => {
+                                    palette.warning
+                                }
+                                ScheduleRunStatus::Idle => palette.text_muted,
+                            };
+                            let status_lbl = match rec.status {
+                                ScheduleRunStatus::Running => tr(locale, "Running", "运行中"),
+                                ScheduleRunStatus::Succeeded => tr(locale, "Succeeded", "成功"),
+                                ScheduleRunStatus::Failed => tr(locale, "Failed", "失败"),
+                                ScheduleRunStatus::Missed => tr(locale, "Missed", "已跳过"),
+                                ScheduleRunStatus::Queued => tr(locale, "Queued", "排队中"),
+                                ScheduleRunStatus::Idle => tr(locale, "Idle", "空闲"),
+                            };
+                            let sched_title = title_by_id
+                                .get(&rec.schedule_id)
+                                .cloned()
+                                .unwrap_or_else(|| rec.schedule_id.clone());
+                            let when_str = format_local_timestamp(rec.started_at_ms, now_ms, tz);
+                            let dur_str = rec
+                                .finished_at_ms
+                                .map(|f| {
+                                    let s = f.saturating_sub(rec.started_at_ms) / 1000;
+                                    format!("{s}s")
+                                })
+                                .unwrap_or_else(|| "…".to_owned());
+                            let detail = rec.error.clone().or(rec.summary.clone());
+
+                            h_flex()
+                                .id(ElementId::Name(format!("sched-run-{}", rec.id).into()))
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded_md()
+                                .bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(dot_color),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(palette.fonts.micro)
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(palette.text_primary)
+                                                        .child(sched_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(palette.fonts.micro)
+                                                        .text_color(palette.text_muted)
+                                                        .child(format!(
+                                                            "{status_lbl} · {} · {when_str} ({dur_str})",
+                                                            rec.executor
+                                                        )),
+                                                ),
+                                        )
+                                        .when_some(detail, |c, d| {
+                                            let is_err = rec.error.is_some();
+                                            c.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(if is_err {
+                                                        palette.danger
+                                                    } else {
+                                                        palette.text_muted
+                                                    })
+                                                    .child(d),
+                                            )
+                                        }),
+                                )
+                                .test_support()
+                        }))
+                        .test_support(),
+                )
+            }),
     )
     .test_support();
 

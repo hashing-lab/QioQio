@@ -381,3 +381,170 @@ pub enum RemoteSubcommand {
         json: bool,
     },
 }
+
+/// Execution work mode for headless `run` / `chat --print` and scheduled tasks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum WorkModeArg {
+    #[default]
+    Act,
+    Plan,
+    Auto,
+}
+
+impl WorkModeArg {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Act => "act",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Manage persistent scheduled/recurring tasks (`qioqiod` Control API or offline file fallback).
+#[derive(Debug, Args)]
+pub struct ScheduleArgs {
+    /// Working directory context (used for project root & QIOQIO_HOME resolution)
+    #[arg(long, default_value = ".")]
+    pub workdir: PathBuf,
+
+    /// Emit structured JSON output
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub op: ScheduleSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScheduleSubcommand {
+    /// List configured scheduled tasks
+    List {
+        /// Filter by project ID
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter by thread ID
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Create a new scheduled task (one-shot, interval >= 60s, or 5-field Cron / macro)
+    Add {
+        /// Concise title (defaults to first 36 chars of prompt)
+        #[arg(long)]
+        title: Option<String>,
+        /// Prompt executed when the schedule triggers
+        #[arg(long)]
+        prompt: String,
+        /// One-shot relative delay (e.g. `10m`, `+2h`)
+        #[arg(long = "in", conflicts_with_all = ["at", "every", "cron"])]
+        in_delay: Option<String>,
+        /// One-shot local datetime (`YYYY-MM-DD HH:MM`) or ISO UTC (`YYYY-MM-DDTHH:MMZ`)
+        #[arg(long, conflicts_with_all = ["in_delay", "every", "cron"])]
+        at: Option<String>,
+        /// Fixed repeat interval (e.g. `15m`, `1h`, `1d`; minimum 60s)
+        #[arg(long, conflicts_with_all = ["in_delay", "at", "cron"])]
+        every: Option<String>,
+        /// 5-field Cron expression (`0 9 * * MON-FRI`) or macro (`@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`)
+        #[arg(long, conflicts_with_all = ["in_delay", "at", "every"])]
+        cron: Option<String>,
+        /// Execution work mode (act | plan | auto)
+        #[arg(long = "work-mode", value_enum, default_value_t = WorkModeArg::Act)]
+        work_mode: WorkModeArg,
+        /// Maximum number of executions before auto-disabling
+        #[arg(long = "max-runs")]
+        max_runs: Option<u64>,
+        /// Maximum automatic retries on failure (0..=5)
+        #[arg(long = "max-retries", default_value_t = 0)]
+        max_retries: u32,
+        /// Base retry backoff in seconds (60..=3600)
+        #[arg(long = "retry-backoff-secs")]
+        retry_backoff_secs: Option<u64>,
+        /// Optional model override for headless execution
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional provider override for headless execution
+        #[arg(long)]
+        provider: Option<String>,
+        /// Optional profile override for headless execution
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional executor override for headless execution
+        #[arg(long)]
+        executor: Option<String>,
+        /// Optional HTTP/HTTPS webhook callback URL on run completion
+        #[arg(long = "webhook")]
+        webhook_url: Option<String>,
+        /// Optional project ID
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional thread ID
+        #[arg(long)]
+        thread: Option<String>,
+        /// Create in disabled/paused state
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Update an existing scheduled task
+    Update {
+        /// Schedule ID
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long = "in", conflicts_with_all = ["at", "every", "cron"])]
+        in_delay: Option<String>,
+        #[arg(long, conflicts_with_all = ["in_delay", "every", "cron"])]
+        at: Option<String>,
+        #[arg(long, conflicts_with_all = ["in_delay", "at", "cron"])]
+        every: Option<String>,
+        #[arg(long, conflicts_with_all = ["in_delay", "at", "every"])]
+        cron: Option<String>,
+        #[arg(long = "work-mode", value_enum)]
+        work_mode: Option<WorkModeArg>,
+        #[arg(long = "max-runs")]
+        max_runs: Option<u64>,
+        #[arg(long = "max-retries")]
+        max_retries: Option<u32>,
+        #[arg(long = "webhook")]
+        webhook_url: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        executor: Option<String>,
+    },
+    /// Pause an active scheduled task
+    Pause {
+        /// Schedule ID
+        id: String,
+    },
+    /// Resume a paused scheduled task
+    Resume {
+        /// Schedule ID
+        id: String,
+    },
+    /// Delete a scheduled task
+    #[command(visible_alias = "rm")]
+    Delete {
+        /// Schedule ID
+        id: String,
+    },
+    /// Trigger a scheduled task immediately (requires running qioqiod)
+    Run {
+        /// Schedule ID
+        id: String,
+    },
+    /// Show recent execution history for all schedules or a single schedule ID
+    History {
+        /// Optional schedule ID filter
+        id: Option<String>,
+        /// Maximum entries to display
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}

@@ -522,6 +522,10 @@ pub struct DesktopStore {
     pub thread_milestones: HashMap<ThreadId, Vec<ThreadMilestone>>,
     pub scheduled_tasks: Vec<ScheduledTask>,
     pub schedule_recent_runs: Vec<ScheduleRunRecord>,
+    /// Tracks `turn_id -> schedule_id` for truthful completion reporting when scheduled turns finish.
+    pub active_schedule_turns: HashMap<String, String>,
+    /// Tracks schedule IDs created/edited offline while `qioqiod` was unreachable so reconnect syncs them up.
+    pub offline_dirty_schedule_ids: std::collections::HashSet<String>,
     pub summary_expand: SummaryPanelExpandState,
     pub summary_prev_mode: SummaryPanelMode,
     pub summary_anim_generation: u64,

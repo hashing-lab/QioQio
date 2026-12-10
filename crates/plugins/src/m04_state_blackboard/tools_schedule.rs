@@ -17,9 +17,10 @@ use async_trait::async_trait;
 use chrono::{Local, Utc};
 use fs2::FileExt;
 use qioqio_contract::{
-    CreateScheduleRequest, MAX_SCHEDULED_TASKS, ScheduleRunRecord, ScheduleRunStatus,
-    ScheduleTrigger, ScheduleWorkMode, ScheduledTask, UpdateScheduleRequest, compute_next_run_ms,
-    parse_datetime_or_delay_ms, parse_relative_delay_secs,
+    CreateScheduleRequest, MAX_SCHEDULE_RETRIES, MAX_SCHEDULED_TASKS, ScheduleRunRecord,
+    ScheduleRunStatus, ScheduleTrigger, ScheduleWorkMode, ScheduledTask, UpdateScheduleRequest,
+    compute_next_run_ms, parse_datetime_or_delay_ms, parse_relative_delay_secs,
+    validate_webhook_url,
 };
 use qioqio_core::{CoreError, CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde::{Deserialize, Serialize};
@@ -63,7 +64,10 @@ struct GatewayTarget {
     token: String,
 }
 
-fn resolve_qioqio_home(workdir: &Path) -> PathBuf {
+fn resolve_qioqio_home(workdir: &Path, ctx_env: &BTreeMap<String, String>) -> PathBuf {
+    if let Some(home) = ctx_env.get("QIOQIO_HOME").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home);
+    }
     if let Ok(home) = std::env::var("QIOQIO_HOME")
         && !home.trim().is_empty()
     {
@@ -89,7 +93,10 @@ fn resolve_qioqio_home(workdir: &Path) -> PathBuf {
     workdir.join(".qioqio")
 }
 
-fn discover_gateway_target(home: &Path) -> Option<GatewayTarget> {
+fn discover_gateway_target(home: &Path, ctx_env: &BTreeMap<String, String>) -> Option<GatewayTarget> {
+    if ctx_env.get("QIOQIO_SCHEDULE_OFFLINE_ONLY").is_some_and(|v| v == "1") {
+        return None;
+    }
     if let (Ok(base), Ok(tok)) = (
         std::env::var("QIOQIO_GATEWAY_BASE_URL"),
         std::env::var("QIOQIO_GATEWAY_TOKEN"),
@@ -353,7 +360,7 @@ where
     res.map(|(val, _)| val)
 }
 
-pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -361,12 +368,12 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
         .unwrap_or("list")
         .to_ascii_lowercase();
     let now_ms = Utc::now().timestamp_millis();
-    let tz_offset_secs = args
+    let explicit_tz = args
         .get("tz_offset_secs")
         .or_else(|| args.get("tzOffsetSecs"))
         .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .unwrap_or_else(local_tz_offset_secs);
+        .and_then(|v| i32::try_from(v).ok());
+    let tz_offset_secs = explicit_tz.unwrap_or_else(local_tz_offset_secs);
 
     let env_project_id = std::env::var("QIOQIO_SCHEDULE_PROJECT_ID")
         .ok()
@@ -381,21 +388,41 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let home = resolve_qioqio_home(&ctx.work_dir);
-    let gateway = discover_gateway_target(&home);
+    let home = resolve_qioqio_home(&ctx.work_dir, &ctx.env);
+    let gateway = discover_gateway_target(&home, &ctx.env);
 
     if let Some(ref gw) = gateway {
         let http_res = match action.as_str() {
-            "list" => {
+            "list" | "history" => {
                 let mut q = Vec::new();
                 if let Some(pid) = args
                     .get("project_id")
+                    .or_else(|| args.get("projectId"))
                     .and_then(Value::as_str)
                     .or(env_project_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
                     q.push(format!("projectId={pid}"));
                 }
-                let path = if q.is_empty() {
+                if let Some(tid) = args
+                    .get("thread_id")
+                    .or_else(|| args.get("threadId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    q.push(format!("threadId={tid}"));
+                }
+                let path = if action == "history"
+                    && let Some(id) = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    format!("/api/schedules/{id}")
+                } else if q.is_empty() {
                     "/api/schedules".to_owned()
                 } else {
                     format!("/api/schedules?{}", q.join("&"))
@@ -417,10 +444,25 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                     .to_owned();
                 let trigger = parse_trigger_args(args, now_ms, tz_offset_secs)
                     .map_err(|e| CoreError::tool("schedule", e))?;
+                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                trigger
+                    .validate_for_schedule(now_ms, enabled)
+                    .map_err(|e| CoreError::tool("schedule", e))?;
+                let webhook_url = args
+                    .get("webhook_url")
+                    .or_else(|| args.get("webhookUrl"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(ref url) = webhook_url {
+                    validate_webhook_url(url).map_err(|e| CoreError::tool("schedule", e))?;
+                }
                 let req = CreateScheduleRequest {
                     id: None,
                     project_id: args
                         .get("project_id")
+                        .or_else(|| args.get("projectId"))
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or(env_project_id.clone())
@@ -428,6 +470,7 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                     project_root: Some(ctx.work_dir.display().to_string()),
                     thread_id: args
                         .get("thread_id")
+                        .or_else(|| args.get("threadId"))
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or(env_thread_id.clone()),
@@ -436,12 +479,37 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                     prompt,
                     trigger,
                     work_mode: safe_work_mode_from_args(args),
-                    enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    enabled,
                     tz_offset_secs,
                     max_runs: args
                         .get("max_runs")
                         .or_else(|| args.get("maxRuns"))
                         .and_then(Value::as_u64),
+                    model: args.get("model").and_then(Value::as_str).map(str::to_owned),
+                    provider: args
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    profile: args
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    executor: args
+                        .get("executor")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    max_retries: args
+                        .get("max_retries")
+                        .or_else(|| args.get("maxRetries"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0)
+                        .min(MAX_SCHEDULE_RETRIES),
+                    retry_backoff_secs: args
+                        .get("retry_backoff_secs")
+                        .or_else(|| args.get("retryBackoffSecs"))
+                        .and_then(Value::as_u64),
+                    webhook_url,
                 };
                 let body = serde_json::to_value(req)?;
                 loopback_http_json(gw, "POST", "/api/schedules", Some(&body)).await
@@ -459,10 +527,13 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                     _ => args.get("enabled").and_then(Value::as_bool),
                 };
                 let trigger = if args.get("trigger_kind").is_some()
+                    || args.get("triggerKind").is_some()
                     || args.get("cron").is_some()
                     || args.get("every_secs").is_some()
+                    || args.get("everySecs").is_some()
                     || args.get("interval").is_some()
                     || args.get("run_at").is_some()
+                    || args.get("runAt").is_some()
                 {
                     Some(
                         parse_trigger_args(args, now_ms, tz_offset_secs)
@@ -471,17 +542,44 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                 } else {
                     None
                 };
+                let webhook_upd = args
+                    .get("webhook_url")
+                    .or_else(|| args.get("webhookUrl"))
+                    .map(|v| v.as_str().map(str::to_owned));
+                if let Some(Some(ref url)) = webhook_upd
+                    && !url.trim().is_empty()
+                {
+                    validate_webhook_url(url).map_err(|e| CoreError::tool("schedule", e))?;
+                }
                 let req = UpdateScheduleRequest {
                     title: args.get("title").and_then(Value::as_str).map(str::to_owned),
                     prompt: args.get("prompt").and_then(Value::as_str).map(str::to_owned),
                     trigger,
                     work_mode: args
                         .get("work_mode")
+                        .or_else(|| args.get("workMode"))
                         .and_then(Value::as_str)
                         .map(|_| safe_work_mode_from_args(args)),
                     enabled,
-                    tz_offset_secs: Some(tz_offset_secs),
-                    max_runs: args.get("max_runs").map(Value::as_u64),
+                    tz_offset_secs: explicit_tz,
+                    max_runs: args
+                        .get("max_runs")
+                        .or_else(|| args.get("maxRuns"))
+                        .map(Value::as_u64),
+                    model: args.get("model").map(|v| v.as_str().map(str::to_owned)),
+                    provider: args.get("provider").map(|v| v.as_str().map(str::to_owned)),
+                    profile: args.get("profile").map(|v| v.as_str().map(str::to_owned)),
+                    executor: args.get("executor").map(|v| v.as_str().map(str::to_owned)),
+                    max_retries: args
+                        .get("max_retries")
+                        .or_else(|| args.get("maxRetries"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok()),
+                    retry_backoff_secs: args
+                        .get("retry_backoff_secs")
+                        .or_else(|| args.get("retryBackoffSecs"))
+                        .map(Value::as_u64),
+                    webhook_url: webhook_upd,
                     ..UpdateScheduleRequest::default()
                 };
                 let body = serde_json::to_value(req)?;
@@ -509,7 +607,7 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                 return Err(CoreError::tool(
                     "schedule",
                     format!(
-                        "unsupported action '{other}' (expected list|create|update|pause|resume|delete|run_now)"
+                        "unsupported action '{other}' (expected list|create|update|pause|resume|delete|run_now|history)"
                     ),
                 ));
             }
@@ -535,21 +633,42 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
     // 离线原子文件回退：读写 `<QIOQIO_HOME>/config/schedules.json`
     let workdir_str = ctx.work_dir.display().to_string();
     let local_val = with_locked_schedules_file(&home, |doc| match action.as_str() {
-        "list" => {
+        "list" | "history" => {
             let pid_filter = args
                 .get("project_id")
+                .or_else(|| args.get("projectId"))
                 .and_then(Value::as_str)
                 .or(env_project_id.as_deref());
+            let tid_filter = args
+                .get("thread_id")
+                .or_else(|| args.get("threadId"))
+                .and_then(Value::as_str);
+            let id_filter = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let items: Vec<&ScheduledTask> = doc
                 .schedules
                 .iter()
                 .filter(|t| pid_filter.is_none_or(|p| p.is_empty() || t.project_id == p))
+                .filter(|t| tid_filter.is_none_or(|tid| tid.is_empty() || t.thread_id.as_deref() == Some(tid)))
+                .filter(|t| id_filter.is_none_or(|id| t.id == id))
+                .collect();
+            let matched: std::collections::HashSet<&str> = items.iter().map(|s| s.id.as_str()).collect();
+            let runs: Vec<&ScheduleRunRecord> = doc
+                .recent_runs
+                .iter()
+                .filter(|r| {
+                    (pid_filter.is_none() && tid_filter.is_none() && id_filter.is_none())
+                        || matched.contains(r.schedule_id.as_str())
+                })
                 .collect();
             Ok((
                 json!({
-                    "action": "list",
+                    "action": action,
                     "transport": "local_file",
-                    "result": { "schedules": items },
+                    "result": { "schedules": items, "recentRuns": runs },
                 }),
                 false,
             ))
@@ -572,6 +691,17 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                 .ok_or_else(|| "schedule 'prompt' cannot be empty".to_owned())?;
             let trigger = parse_trigger_args(args, now_ms, tz_offset_secs)?;
             let enabled_req = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            trigger.validate_for_schedule(now_ms, enabled_req)?;
+            let webhook_url = args
+                .get("webhook_url")
+                .or_else(|| args.get("webhookUrl"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(ref url) = webhook_url {
+                validate_webhook_url(url)?;
+            }
             let next_run_at_ms = if enabled_req {
                 compute_next_run_ms(&trigger, now_ms, tz_offset_secs)
             } else {
@@ -581,6 +711,7 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                 id: format!("sched-{}", &Uuid::new_v4().to_string()[..8]),
                 project_id: args
                     .get("project_id")
+                    .or_else(|| args.get("projectId"))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or(env_project_id.clone())
@@ -588,6 +719,7 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                 project_root: Some(workdir_str.clone()),
                 thread_id: args
                     .get("thread_id")
+                    .or_else(|| args.get("threadId"))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or(env_thread_id.clone()),
@@ -603,7 +735,29 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
                 last_status: ScheduleRunStatus::Idle,
                 last_error: None,
                 run_count: 0,
-                max_runs: args.get("max_runs").and_then(Value::as_u64).filter(|&m| m > 0),
+                max_runs: args
+                    .get("max_runs")
+                    .or_else(|| args.get("maxRuns"))
+                    .and_then(Value::as_u64)
+                    .filter(|&m| m > 0),
+                model: args.get("model").and_then(Value::as_str).map(str::to_owned),
+                provider: args.get("provider").and_then(Value::as_str).map(str::to_owned),
+                profile: args.get("profile").and_then(Value::as_str).map(str::to_owned),
+                executor: args.get("executor").and_then(Value::as_str).map(str::to_owned),
+                max_retries: args
+                    .get("max_retries")
+                    .or_else(|| args.get("maxRetries"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0)
+                    .min(MAX_SCHEDULE_RETRIES),
+                retry_count: 0,
+                retry_backoff_secs: args
+                    .get("retry_backoff_secs")
+                    .or_else(|| args.get("retryBackoffSecs"))
+                    .and_then(Value::as_u64)
+                    .map(|s| s.clamp(60, 3600)),
+                webhook_url,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
             };
@@ -627,6 +781,34 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
             let Some(task) = doc.schedules.iter_mut().find(|t| t.id == id) else {
                 return Err(format!("schedule '{id}' not found"));
             };
+            let new_trigger = if args.get("trigger_kind").is_some()
+                || args.get("triggerKind").is_some()
+                || args.get("cron").is_some()
+                || args.get("every_secs").is_some()
+                || args.get("everySecs").is_some()
+                || args.get("interval").is_some()
+                || args.get("run_at").is_some()
+                || args.get("runAt").is_some()
+            {
+                Some(parse_trigger_args(args, now_ms, tz_offset_secs)?)
+            } else {
+                None
+            };
+            let next_enabled = match action.as_str() {
+                "pause" => false,
+                "resume" => true,
+                _ => args
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(task.enabled),
+            };
+            if new_trigger.is_some() || action == "resume" || args.get("enabled") == Some(&json!(true))
+            {
+                new_trigger
+                    .as_ref()
+                    .unwrap_or(&task.trigger)
+                    .validate_for_schedule(now_ms, next_enabled)?;
+            }
             if let Some(title) = args.get("title").and_then(Value::as_str).map(str::trim)
                 && !title.is_empty()
             {
@@ -637,30 +819,67 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
             {
                 task.prompt = prompt.to_owned();
             }
-            if args.get("trigger_kind").is_some()
-                || args.get("cron").is_some()
-                || args.get("every_secs").is_some()
-                || args.get("interval").is_some()
-                || args.get("run_at").is_some()
+            let mut recompute = false;
+            if let Some(trig) = new_trigger {
+                task.trigger = trig;
+                recompute = true;
+            }
+            if args.get("work_mode").or_else(|| args.get("workMode")).is_some() {
+                task.work_mode = safe_work_mode_from_args(args);
+            }
+            if let Some(max_runs_val) = args.get("max_runs").or_else(|| args.get("maxRuns")) {
+                task.max_runs = max_runs_val.as_u64().filter(|&m| m > 0);
+            }
+            if let Some(m) = args.get("model") {
+                task.model = m.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            if let Some(p) = args.get("provider") {
+                task.provider = p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            if let Some(p) = args.get("profile") {
+                task.profile = p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            if let Some(e) = args.get("executor") {
+                task.executor = e.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            if let Some(r) = args
+                .get("max_retries")
+                .or_else(|| args.get("maxRetries"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
             {
-                task.trigger = parse_trigger_args(args, now_ms, tz_offset_secs)?;
+                task.max_retries = r.min(MAX_SCHEDULE_RETRIES);
             }
-            match action.as_str() {
-                "pause" => task.enabled = false,
-                "resume" => task.enabled = true,
-                _ => {
-                    if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
-                        task.enabled = en;
-                    }
+            if let Some(b) = args.get("retry_backoff_secs").or_else(|| args.get("retryBackoffSecs"))
+            {
+                task.retry_backoff_secs = b.as_u64().map(|s| s.clamp(60, 3600));
+            }
+            if let Some(w) = args.get("webhook_url").or_else(|| args.get("webhookUrl")) {
+                let cleaned = w.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+                if let Some(ref url) = cleaned {
+                    validate_webhook_url(url)?;
                 }
+                task.webhook_url = cleaned;
             }
-            task.next_run_at_ms = if task.enabled {
-                compute_next_run_ms(&task.trigger, now_ms, task.tz_offset_secs)
-            } else {
-                None
-            };
-            if task.next_run_at_ms.is_none() {
-                task.enabled = false;
+            if let Some(tz) = explicit_tz
+                && tz != task.tz_offset_secs
+            {
+                task.tz_offset_secs = tz;
+                recompute = true;
+            }
+            if next_enabled != task.enabled {
+                task.enabled = next_enabled;
+                recompute = true;
+            }
+            if recompute {
+                task.next_run_at_ms = if task.enabled {
+                    compute_next_run_ms(&task.trigger, now_ms, task.tz_offset_secs)
+                } else {
+                    None
+                };
+                if task.next_run_at_ms.is_none() {
+                    task.enabled = false;
+                }
             }
             task.updated_at_ms = now_ms;
             let cloned = task.clone();
@@ -694,7 +913,7 @@ pub(crate) async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreR
         }
         "run_now" => Err("run_now requires qioqiod daemon to be running".into()),
         other => Err(format!(
-            "unsupported action '{other}' (expected list|create|update|pause|resume|delete|run_now)"
+            "unsupported action '{other}' (expected list|create|update|pause|resume|delete|run_now|history)"
         )),
     })
     .map_err(|e| CoreError::tool("schedule", e))?;
@@ -715,18 +934,25 @@ impl Tool for ScheduleTool {
                     json!({
                         "action": {
                             "type": "string",
-                            "enum": ["list", "create", "update", "pause", "resume", "delete", "run_now"]
+                            "enum": ["list", "create", "update", "pause", "resume", "delete", "run_now", "history"]
                         },
-                        "id": { "type": "string", "description": "Target schedule ID for update/pause/resume/delete/run_now." },
+                        "id": { "type": "string", "description": "Target schedule ID for update/pause/resume/delete/run_now/history." },
                         "title": { "type": "string", "description": "Concise human label for the scheduled task." },
                         "prompt": { "type": "string", "description": "Prompt instruction executed when the schedule triggers." },
                         "trigger_kind": { "type": "string", "enum": ["once", "interval", "cron"] },
                         "run_at": { "type": "string", "description": "For once trigger: relative delay like '+10m'/'2h' or local datetime 'YYYY-MM-DD HH:MM'." },
                         "every_secs": { "type": "integer", "minimum": 60, "description": "For interval trigger: repeat period in seconds (>= 60)." },
                         "interval": { "type": "string", "description": "For interval trigger: human duration like '15m' or '1h'." },
-                        "cron": { "type": "string", "description": "For cron trigger: standard 5-field expression 'min hour dom mon dow'." },
+                        "cron": { "type": "string", "description": "For cron trigger: 5-field expression ('0 9 * * MON-FRI') or macro (@hourly/@daily/@weekly/@monthly/@yearly)." },
                         "work_mode": { "type": "string", "enum": ["plan", "act", "auto"] },
                         "max_runs": { "type": "integer", "minimum": 1 },
+                        "max_retries": { "type": "integer", "minimum": 0, "maximum": 5 },
+                        "retry_backoff_secs": { "type": "integer", "minimum": 60, "maximum": 3600 },
+                        "model": { "type": "string" },
+                        "provider": { "type": "string" },
+                        "profile": { "type": "string" },
+                        "executor": { "type": "string" },
+                        "webhook_url": { "type": "string" },
                         "enabled": { "type": "boolean" }
                     }),
                 ),

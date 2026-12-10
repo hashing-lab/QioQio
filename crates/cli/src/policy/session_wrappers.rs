@@ -93,6 +93,34 @@ impl HitlApprover for StdinHitlApprover {
     }
 }
 
+/// Non-interactive auto-approver used when `--work-mode auto` is explicitly selected
+/// (hard denylist and OS sandbox guards in `m10_safety_guard` / `m06_sandbox` still apply).
+pub struct AutoApproveHitlApprover;
+
+#[async_trait]
+impl HitlApprover for AutoApproveHitlApprover {
+    async fn request_approval(&self, req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+        Ok(ApprovalResponse {
+            approved: true,
+            note: Some(format!("auto-approved (--work-mode auto) for '{}'", req.tool_name)),
+        })
+    }
+
+    async fn ask_user(&self, req: AskUserRequest) -> CoreResult<AskUserResponse> {
+        if let Some(default_opt) = req.default_option {
+            Ok(AskUserResponse {
+                answered: true,
+                answer: default_opt,
+            })
+        } else {
+            Ok(AskUserResponse {
+                answered: false,
+                answer: "non-interactive --work-mode auto: no user input available".to_owned(),
+            })
+        }
+    }
+}
+
 #[derive(Clone)]
 struct EffortRoutingConfig {
     sandwich: ReasoningSandwichConfig,

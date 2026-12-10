@@ -123,6 +123,60 @@ async fn control_api_schedules_crud_client_lease_and_mcp_tool() {
     assert!(tool_res.ok, "MCP schedule tool failed: {:?}", tool_res.error);
     assert_eq!(tool_res.output["schedules"].as_array().unwrap().len(), 1);
 
+    // 6b. MCP `run_now` with active Desktop lease queues task for Desktop to pick up on next heartbeat
+    let mcp_run = rt
+        .tool_runtime
+        .execute_tool(
+            "qioqio.schedule.manage",
+            json!({ "action": "run_now", "id": sched_id }),
+            Some("sess-it"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(mcp_run.ok, "MCP run_now failed: {:?}", mcp_run.error);
+    assert_eq!(mcp_run.output["dispatchedBy"], json!("desktop"));
+
+    let lease_claim = support::http_request(
+        port,
+        "POST",
+        "/api/schedules/client-lease",
+        Some(&token),
+        Some(&lease_body),
+    )
+    .await;
+    assert_eq!(lease_claim.status, 200);
+    assert_eq!(
+        lease_claim.json()["claimed"].as_array().unwrap().len(),
+        1,
+        "Desktop heartbeat must claim queued external manual run"
+    );
+
+    // 6c. Concurrent manual run while Running must return 409 Conflict
+    let conflict_resp = support::http_request(
+        port,
+        "POST",
+        &format!("/api/schedules/{sched_id}/run?source=desktop"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(conflict_resp.status, 409);
+
+    // 6d. Creating a past one-shot schedule must return 400 Bad Request
+    let past_body = json!({
+        "projectId": "proj-alpha",
+        "title": "Past once",
+        "prompt": "Should fail",
+        "trigger": { "kind": "once", "runAtMs": 1_000_000 },
+        "enabled": true
+    })
+    .to_string();
+    let past_resp =
+        support::http_request(port, "POST", "/api/schedules", Some(&token), Some(&past_body)).await;
+    assert_eq!(past_resp.status, 400);
+
     // 7. Delete
     let del_resp = support::http_request(
         port,

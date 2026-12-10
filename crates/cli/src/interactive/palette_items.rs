@@ -55,6 +55,7 @@ fn slash_zh_keywords(name: &str) -> (&'static str, Vec<&'static str>) {
         "/undo" => ("撤销 Turn-0.5 自动装配场景", vec!["撤销", "恢复", "undo", "turn05"]),
         "/curate" => ("馆长巡检：归档失效 / 合并冗余技能", vec!["馆长", "巡检", "腐败", "归档", "curate", "archive", "rot"]),
         "/goal" => ("查看 / 更新粘性主目标", vec!["目标", "粘性", "goal", "sticky", "drift"]),
+        "/schedule" => ("管理定时 / 周期调度任务 (Schedule)", vec!["定时", "定时器", "计划", "排程", "schedule", "cron", "timer", "interval"]),
         "/quit" | "/exit" => ("退出会话", vec!["退出", "关闭", "quit", "exit"]),
         _ => ("斜杠命令", vec![]),
     }

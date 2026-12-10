@@ -27,6 +27,7 @@ use qioqio_gateway_daemon::{
     DaemonError as GatewayDaemonError, DaemonRuntime, ResolvedPorts, ServeOptions,
     start_runtime as start_gateway_runtime,
 };
+pub use qioqio_gateway_daemon::schedules::tick_due_schedules_once;
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinHandle;

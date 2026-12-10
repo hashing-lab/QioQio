@@ -388,6 +388,7 @@ impl ActorState {
             | SlashCommand::Memory(_)
             | SlashCommand::AddDir(_)
             | SlashCommand::Todos(_)
+            | SlashCommand::Schedule(_)
             | SlashCommand::Skills(_)
             | SlashCommand::Hooks
             | SlashCommand::Copy

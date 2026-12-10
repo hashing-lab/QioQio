@@ -126,7 +126,7 @@ impl AgentHttpClient {
         let cfg = self.require_gateway()?;
         let started = Instant::now();
         let endpoint = format!("/api/schedules/{id}/run");
-        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let url = format!("{}{endpoint}?source=desktop", cfg.base_url.trim_end_matches('/'));
         let resp = self
             .auth_request(self.client.post(&url), &cfg)
             .send()

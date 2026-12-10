@@ -11,6 +11,14 @@ pub const MIN_SCHEDULE_INTERVAL_SECS: u64 = 60;
 pub const MAX_SCHEDULED_TASKS: usize = 100;
 /// 启动或睡眠唤醒后的防惊群宽限窗口（5 分钟）：超过此宽限的过期任务标记为 `Missed` 并推进至下次触发。
 pub const MISSED_RUN_GRACE_MS: i64 = 5 * 60 * 1000;
+/// 僵死 `Running` 状态自动恢复超时（15 分钟）：防止客户端或进程异常退出导致任务永久死锁。
+pub const STALE_RUNNING_TIMEOUT_MS: i64 = 15 * 60 * 1000;
+/// 单次触发失败后的最大自动重试次数上限。
+pub const MAX_SCHEDULE_RETRIES: u32 = 5;
+/// 自动重试默认基础退避时长（秒，采用指数退避 `base * 2^(retry-1)`，封顶 3600s）。
+pub const DEFAULT_RETRY_BACKOFF_SECS: u64 = 60;
+/// 后台无头调度器最大并发执行数上限。
+pub const MAX_CONCURRENT_SCHEDULE_RUNS: usize = 4;
 
 /// 定时任务触发规则。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +65,49 @@ impl ScheduleTrigger {
             }
         }
     }
+
+    /// 结合当前时刻与启用状态做严格校验（拒绝将已过期的时间用于新建/启用的单次任务）。
+    ///
+    /// # Errors
+    /// 基础规则非法或启用状态的 `Once` 时间戳不晚于 `now_ms` 时返回错误说明。
+    pub fn validate_for_schedule(&self, now_ms: i64, enabled: bool) -> Result<(), String> {
+        self.validate()?;
+        if enabled
+            && let Self::Once { run_at_ms } = self
+            && *run_at_ms <= now_ms
+        {
+            return Err("one-shot schedule time must be in the future".into());
+        }
+        Ok(())
+    }
+}
+
+/// 校验可选 Webhook 回调地址（仅允许 `http://` 或 `https://` 且包含主机名）。
+///
+/// # Errors
+/// URL 协议非法或为空主机时返回错误说明。
+pub fn validate_webhook_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "webhookUrl must start with http:// or https://".to_owned())?;
+    let host_port = rest.split('/').next().unwrap_or("").trim();
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return Err("webhookUrl must include a valid host".into());
+    }
+    Ok(())
+}
+
+/// 计算失败自动重试的指数退避毫秒数（封顶 1 小时）。
+#[must_use]
+pub fn compute_retry_backoff_ms(retry_attempt: u32, base_secs: Option<u64>) -> i64 {
+    let base = base_secs
+        .unwrap_or(DEFAULT_RETRY_BACKOFF_SECS)
+        .clamp(MIN_SCHEDULE_INTERVAL_SECS, 3600);
+    let shift = retry_attempt.saturating_sub(1).min(6);
+    let secs = base.saturating_mul(1u64 << shift).min(3600);
+    i64::try_from(secs).unwrap_or(3600).saturating_mul(1000)
 }
 
 /// 定时任务执行时的权限模式（严格与 Harness `WorkMode` 对应）。
@@ -138,6 +189,22 @@ pub struct ScheduledTask {
     pub run_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_backoff_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -191,6 +258,20 @@ pub struct CreateScheduleRequest {
     pub tz_offset_secs: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_backoff_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
 }
 
 /// `PATCH /api/schedules/:id` 部分更新请求。
@@ -217,6 +298,20 @@ pub struct UpdateScheduleRequest {
     pub project_root: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_backoff_secs: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<Option<String>>,
 }
 
 /// `POST /api/schedules/:id/report` 客户端回写运行结果请求。
@@ -287,25 +382,29 @@ pub struct CronSpec {
 }
 
 impl CronSpec {
-    /// 解析标准 5 字段 Cron 表达式（例如 `0 9 * * 1-5`、`*/15 * * * *`）。
+    /// 解析标准 5 字段 Cron 表达式（支持 `@daily`/`@hourly`/`@weekly`/`@monthly`/`@yearly` 宏，
+    /// 以及 `JAN`-`DEC` / `SUN`-`SAT` 英文命名，例如 `0 9 * * MON-FRI`、`*/15 * * * *`）。
     ///
     /// # Errors
-    /// 字段数不为 5 或存在越界/非法语法时返回错误说明。
+    /// 字段数不为 5、存在越界/非法语法或永远无法匹配任何公历日期时返回错误说明。
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let expanded = expand_cron_macro(trimmed).unwrap_or(trimmed);
+        let parts: Vec<&str> = expanded.split_whitespace().collect();
         if parts.len() != 5 {
             return Err(format!(
-                "cron expression must have 5 fields (min hour dom mon dow), got {}",
+                "cron expression must have 5 fields (min hour dom mon dow) or a macro (@hourly/@daily/@weekly/@monthly/@yearly), got {}",
                 parts.len()
             ));
         }
 
-        let (min_vals, _) = parse_cron_field(parts[0], 0, 59, false, "minute")?;
-        let (hour_vals, _) = parse_cron_field(parts[1], 0, 23, false, "hour")?;
-        let (dom_vals, dom_wildcard) = parse_cron_field(parts[2], 1, 31, false, "day-of-month")?;
-        let (mon_vals, _) = parse_cron_field(parts[3], 1, 12, false, "month")?;
-        let (dow_vals, dow_wildcard) = parse_cron_field(parts[4], 0, 7, true, "day-of-week")?;
+        let (min_vals, _) = parse_cron_field(parts[0], 0, 59, CronFieldKind::Numeric, "minute")?;
+        let (hour_vals, _) = parse_cron_field(parts[1], 0, 23, CronFieldKind::Numeric, "hour")?;
+        let (dom_vals, dom_wildcard) =
+            parse_cron_field(parts[2], 1, 31, CronFieldKind::Numeric, "day-of-month")?;
+        let (mon_vals, _) = parse_cron_field(parts[3], 1, 12, CronFieldKind::Month, "month")?;
+        let (dow_vals, dow_wildcard) =
+            parse_cron_field(parts[4], 0, 7, CronFieldKind::DayOfWeek, "day-of-week")?;
 
         let mut minutes = [false; 60];
         for v in min_vals {
@@ -329,7 +428,7 @@ impl CronSpec {
             days_of_week[norm as usize] = true;
         }
 
-        Ok(Self {
+        let spec = Self {
             minutes,
             hours,
             days_of_month,
@@ -337,7 +436,30 @@ impl CronSpec {
             days_of_week,
             dom_wildcard,
             dow_wildcard,
-        })
+        };
+        if !spec.has_possible_calendar_day() {
+            return Err(format!(
+                "cron expression '{raw}' can never match any valid calendar date"
+            ));
+        }
+        Ok(spec)
+    }
+
+    fn has_possible_calendar_day(&self) -> bool {
+        if self.dom_wildcard || !self.dow_wildcard {
+            return true;
+        }
+        // Leap-year max days per month (index 1..=12).
+        const MAX_DAYS: [u8; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (m, &max_day) in MAX_DAYS.iter().enumerate().skip(1) {
+            if !self.months[m] {
+                continue;
+            }
+            if self.days_of_month[1..=usize::from(max_day)].iter().any(|&on| on) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 检查给定本地时间元组 `(month 1..=12, day 1..=31, dow 0=Sun..=6, hour 0..=23, min 0..=59)` 是否匹配。
@@ -427,17 +549,39 @@ impl CronSpec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CronFieldKind {
+    Numeric,
+    Month,
+    DayOfWeek,
+}
+
+fn expand_cron_macro(raw: &str) -> Option<&'static str> {
+    if !raw.starts_with('@') {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "@yearly" | "@annually" => Some("0 0 1 1 *"),
+        "@monthly" => Some("0 0 1 * *"),
+        "@weekly" => Some("0 0 * * 0"),
+        "@daily" | "@midnight" => Some("0 0 * * *"),
+        "@hourly" => Some("0 * * * *"),
+        _ => None,
+    }
+}
+
 fn parse_cron_field(
     field: &str,
     min: u8,
     max: u8,
-    allow_seven_as_zero: bool,
+    kind: CronFieldKind,
     label: &str,
 ) -> Result<(Vec<u8>, bool), String> {
     let f = field.trim();
     if f.is_empty() {
         return Err(format!("empty cron {label} field"));
     }
+    let allow_seven_as_zero = kind == CronFieldKind::DayOfWeek;
     let wildcard = f == "*";
     let mut values = Vec::new();
     for segment in f.split(',') {
@@ -460,14 +604,14 @@ fn parse_cron_field(
         let (start, end) = if range_part == "*" {
             (min, if allow_seven_as_zero { 6 } else { max })
         } else if let Some((a_raw, b_raw)) = range_part.split_once('-') {
-            let a = parse_cron_num(a_raw, min, max, label)?;
-            let b = parse_cron_num(b_raw, min, max, label)?;
+            let a = parse_cron_atom(a_raw, min, max, kind, label)?;
+            let b = parse_cron_atom(b_raw, min, max, kind, label)?;
             if a > b {
                 return Err(format!("inverted range '{range_part}' in cron {label}"));
             }
             (a, b)
         } else {
-            let n = parse_cron_num(range_part, min, max, label)?;
+            let n = parse_cron_atom(range_part, min, max, kind, label)?;
             if seg.contains('/') {
                 (n, if allow_seven_as_zero { 6 } else { max })
             } else {
@@ -489,17 +633,52 @@ fn parse_cron_field(
     Ok((values, wildcard))
 }
 
-fn parse_cron_num(raw: &str, min: u8, max: u8, label: &str) -> Result<u8, String> {
-    let v: u8 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid integer '{raw}' in cron {label}"))?;
-    if v < min || v > max {
-        return Err(format!(
-            "value {v} out of range {min}..={max} in cron {label}"
-        ));
+fn parse_cron_atom(
+    raw: &str,
+    min: u8,
+    max: u8,
+    kind: CronFieldKind,
+    label: &str,
+) -> Result<u8, String> {
+    let trimmed = raw.trim();
+    if let Ok(v) = trimmed.parse::<u8>() {
+        if v < min || v > max {
+            return Err(format!(
+                "value {v} out of range {min}..={max} in cron {label}"
+            ));
+        }
+        return Ok(v);
     }
-    Ok(v)
+    let upper = trimmed.to_ascii_uppercase();
+    let named = match kind {
+        CronFieldKind::Month => match upper.as_str() {
+            "JAN" => Some(1),
+            "FEB" => Some(2),
+            "MAR" => Some(3),
+            "APR" => Some(4),
+            "MAY" => Some(5),
+            "JUN" => Some(6),
+            "JUL" => Some(7),
+            "AUG" => Some(8),
+            "SEP" => Some(9),
+            "OCT" => Some(10),
+            "NOV" => Some(11),
+            "DEC" => Some(12),
+            _ => None,
+        },
+        CronFieldKind::DayOfWeek => match upper.as_str() {
+            "SUN" => Some(0),
+            "MON" => Some(1),
+            "TUE" => Some(2),
+            "WED" => Some(3),
+            "THU" => Some(4),
+            "FRI" => Some(5),
+            "SAT" => Some(6),
+            _ => None,
+        },
+        CronFieldKind::Numeric => None,
+    };
+    named.ok_or_else(|| format!("invalid value '{raw}' in cron {label}"))
 }
 
 /// Howard Hinnant 精确公历换算：Unix Epoch 天数 → `(year, month 1..=12, day 1..=31)`。
@@ -708,6 +887,19 @@ pub fn parse_datetime_or_delay_ms(
     Ok(utc_secs * 1000)
 }
 
+/// 将 UTC 毫秒时间戳按 `tz_offset_secs` 格式化为完整本地字符串 `YYYY-MM-DD HH:MM`（可用于表单编辑回填与解析往返）。
+#[must_use]
+pub fn format_local_datetime_full(ts_ms: i64, tz_offset_secs: i32) -> String {
+    let offset = i64::from(tz_offset_secs);
+    let local_secs = ts_ms.div_euclid(1000).saturating_add(offset);
+    let day = local_secs.div_euclid(86_400);
+    let sec_of_day = local_secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(day);
+    let hh = sec_of_day / 3600;
+    let mm = (sec_of_day % 3600) / 60;
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
 /// 将 UTC 毫秒时间戳按 `tz_offset_secs` 格式化为紧凑本地字符串 `MM-DD HH:MM`（跨年时附带年份）。
 #[must_use]
 pub fn format_local_timestamp(ts_ms: i64, now_ms: i64, tz_offset_secs: i32) -> String {
@@ -815,5 +1007,71 @@ mod tests {
             compute_next_run_ms(&ScheduleTrigger::Once { run_at_ms: ts }, ts, 0),
             None
         );
+    }
+
+    #[test]
+    fn cron_macros_named_fields_and_impossible_dates() {
+        let tz = 8 * 3600;
+        let base = parse_datetime_or_delay_ms("2026-12-09 08:30", 0, tz).unwrap();
+
+        let weekday_named = CronSpec::parse("0 9 * * MON-FRI").unwrap();
+        let weekday_num = CronSpec::parse("0 9 * * 1-5").unwrap();
+        assert_eq!(
+            weekday_named.next_after_ms(base, tz),
+            weekday_num.next_after_ms(base, tz)
+        );
+
+        let daily = CronSpec::parse("@daily").unwrap();
+        assert_eq!(
+            daily.next_after_ms(base, tz),
+            Some(parse_datetime_or_delay_ms("2026-12-10 00:00", 0, tz).unwrap())
+        );
+
+        let hourly = CronSpec::parse("@hourly").unwrap();
+        assert_eq!(
+            hourly.next_after_ms(base, tz),
+            Some(parse_datetime_or_delay_ms("2026-12-09 09:00", 0, tz).unwrap())
+        );
+
+        let biannual = CronSpec::parse("0 0 1 JAN,JUL *").unwrap();
+        assert_eq!(
+            biannual.next_after_ms(base, tz),
+            Some(parse_datetime_or_delay_ms("2027-01-01 00:00", 0, tz).unwrap())
+        );
+
+        assert!(CronSpec::parse("0 0 31 2 *").is_err());
+        assert!(CronSpec::parse("0 0 31 4 *").is_err());
+        assert!(CronSpec::parse("@bogus").is_err());
+    }
+
+    #[test]
+    fn full_datetime_roundtrip_past_once_and_retry_helpers() {
+        let tz = 8 * 3600;
+        let ts = parse_datetime_or_delay_ms("2026-12-11 09:30", 0, tz).unwrap();
+        let full = format_local_datetime_full(ts, tz);
+        assert_eq!(full, "2026-12-11 09:30");
+        assert_eq!(parse_datetime_or_delay_ms(&full, 0, tz).unwrap(), ts);
+
+        let now = ts + 60_000;
+        assert!(
+            ScheduleTrigger::Once { run_at_ms: ts }
+                .validate_for_schedule(now, true)
+                .is_err()
+        );
+        assert!(
+            ScheduleTrigger::Once { run_at_ms: ts }
+                .validate_for_schedule(now, false)
+                .is_ok()
+        );
+
+        assert!(validate_webhook_url("https://example.com/hook").is_ok());
+        assert!(validate_webhook_url("http://127.0.0.1:8080/cb").is_ok());
+        assert!(validate_webhook_url("ftp://example.com").is_err());
+        assert!(validate_webhook_url("https://").is_err());
+
+        assert_eq!(compute_retry_backoff_ms(1, Some(60)), 60_000);
+        assert_eq!(compute_retry_backoff_ms(2, Some(60)), 120_000);
+        assert_eq!(compute_retry_backoff_ms(3, Some(60)), 240_000);
+        assert_eq!(compute_retry_backoff_ms(10, Some(600)), 3_600_000);
     }
 }

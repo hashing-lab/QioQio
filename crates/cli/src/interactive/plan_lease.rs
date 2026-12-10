@@ -159,7 +159,7 @@ impl HarnessPlugin for PlanModePlugin {
                     .get("action")
                     .and_then(Value::as_str)
                     .map(str::trim),
-                Some("list")
+                Some("list" | "history")
             );
         if self.is_active() && (is_plan_excluded_tool(&call.name) || blocks_schedule_write) {
             let reason = format!(

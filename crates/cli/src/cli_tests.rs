@@ -75,6 +75,7 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         no_progress: false,
         untrusted_repo: false,
         add_dirs: Vec::new(),
+        work_mode: crate::commands::WorkModeArg::Act,
     }
 }
 
@@ -98,6 +99,7 @@ fn cli_exposes_all_expected_subcommands() {
         "bb",
         "bb-mcp",
         "eval",
+        "schedule",
     ] {
         assert!(
             sub_names.contains(&expected),

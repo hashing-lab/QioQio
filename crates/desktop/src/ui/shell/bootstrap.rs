@@ -199,6 +199,13 @@ impl DesktopShell {
                 "定时触发时发送给 Agent 的指令…",
             ))
         });
+        let schedule_max_runs_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Unlimited",
+                "不限次数",
+            ))
+        });
         let project_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -522,6 +529,7 @@ impl DesktopShell {
             schedule_title_input,
             schedule_trigger_input,
             schedule_prompt_input,
+            schedule_max_runs_input,
             last_applied_theme: None,
             last_applied_font_size: None,
             last_applied_code_font: None,

@@ -238,6 +238,8 @@ impl DesktopStore {
             thread_milestones: initial_thread_milestones,
             scheduled_tasks: initial_scheduled_tasks,
             schedule_recent_runs: Vec::new(),
+            active_schedule_turns: HashMap::new(),
+            offline_dirty_schedule_ids: std::collections::HashSet::new(),
             summary_expand: SummaryPanelExpandState::default(),
             summary_prev_mode: initial_summary_mode,
             summary_anim_generation: 0,

@@ -544,9 +544,11 @@ async fn skill_contracts_and_redacted_spills_use_the_shared_host_pipeline() {
     )
     .unwrap();
     std::fs::create_dir_all(ws.work().join(".qioqio")).unwrap();
-    std::fs::write(ws.work().join(".qioqio/profile.toml"), concat!(
-        "[plugins.config.m13_output_compressor]\nmin_compress_bytes = 32\nmin_spill_bytes = 128\n"
-    )).unwrap();
+    std::fs::write(
+        ws.work().join(".qioqio/profile.toml"),
+        "[plugins.config.m13_output_compressor]\nmin_compress_bytes = 32\nmin_spill_bytes = 128\n",
+    )
+    .unwrap();
     let sentinel = "fixture-token-redact-152a94b6";
     std::fs::write(ws.work().join(".env"), format!("API_TOKEN={sentinel}\n")).unwrap();
     std::fs::write(

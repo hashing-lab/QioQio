@@ -6980,6 +6980,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
+ "chrono",
  "clap",
  "crossterm",
  "futures",
@@ -7181,6 +7182,7 @@ version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "chrono",
  "flate2",
  "fs2",
  "futures-util",

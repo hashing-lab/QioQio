@@ -154,6 +154,7 @@ pub struct ScheduleDraftState {
     pub seed_title: Option<String>,
     pub seed_trigger: Option<String>,
     pub seed_prompt: Option<String>,
+    pub seed_max_runs: Option<String>,
 }
 
 impl Default for ScheduleDraftState {
@@ -168,6 +169,7 @@ impl Default for ScheduleDraftState {
             seed_title: None,
             seed_trigger: None,
             seed_prompt: None,
+            seed_max_runs: None,
         }
     }
 }
@@ -490,11 +492,8 @@ impl DesktopStore {
             let (trigger_kind, trigger_str) = match &existing.trigger {
                 ScheduleTrigger::Once { run_at_ms } => (
                     ScheduleTriggerKind::Once,
-                    format_local_timestamp(
-                        *run_at_ms,
-                        Utc::now().timestamp_millis(),
-                        existing.tz_offset_secs,
-                    ),
+                    // Always include YYYY-MM-DD so same-year edits round-trip cleanly through parse_datetime_or_delay_ms
+                    format_local_datetime_full(*run_at_ms, existing.tz_offset_secs),
                 ),
                 ScheduleTrigger::Interval { every_secs } => {
                     let s = if every_secs % 3600 == 0 {
@@ -522,6 +521,12 @@ impl DesktopStore {
                 seed_title: Some(existing.title),
                 seed_trigger: Some(trigger_str),
                 seed_prompt: Some(existing.prompt),
+                seed_max_runs: Some(
+                    existing
+                        .max_runs
+                        .map(|m| m.to_string())
+                        .unwrap_or_default(),
+                ),
             };
         } else {
             self.schedule_draft = ScheduleDraftState {
@@ -541,6 +546,7 @@ impl DesktopStore {
                 seed_title: Some(String::new()),
                 seed_trigger: Some("30m".to_owned()),
                 seed_prompt: Some(String::new()),
+                seed_max_runs: Some(String::new()),
             };
         }
     }
@@ -550,15 +556,33 @@ impl DesktopStore {
         self.schedule_draft.error = None;
     }
 
-    /// 将来自 `qioqiod` 的全量定时任务快照镜像至本地内存与 SQLite。
+    /// 将来自 `qioqiod` 的全量定时任务快照镜像至本地内存与 SQLite；
+    /// 保留尚未同步的离线新建任务并返回待推送队列，防止重连时静默丢失离线排程。
     pub fn apply_daemon_schedules_snapshot(
         &mut self,
         schedules: Vec<ScheduledTask>,
         recent_runs: Vec<ScheduleRunRecord>,
-    ) {
-        self.scheduled_tasks = schedules;
+    ) -> Vec<ScheduledTask> {
+        let daemon_ids: std::collections::HashSet<&str> =
+            schedules.iter().map(|s| s.id.as_str()).collect();
+        self.offline_dirty_schedule_ids
+            .retain(|id| !daemon_ids.contains(id.as_str()));
+
+        let mut pending_push = Vec::new();
+        for local in &self.scheduled_tasks {
+            if self.offline_dirty_schedule_ids.contains(&local.id)
+                && !daemon_ids.contains(local.id.as_str())
+            {
+                pending_push.push(local.clone());
+            }
+        }
+
+        let mut merged = schedules;
+        merged.extend(pending_push.iter().cloned());
+        self.scheduled_tasks = merged;
         self.schedule_recent_runs = recent_runs;
         let _ = self.db.replace_scheduled_tasks(&self.scheduled_tasks);
+        pending_push
     }
 
     /// 本地新增或更新单条定时任务并持久化至 SQLite。
@@ -574,13 +598,34 @@ impl DesktopStore {
     /// 本地删除定时任务并持久化至 SQLite。
     pub fn remove_local_schedule(&mut self, id: &str) {
         self.scheduled_tasks.retain(|s| s.id != id);
+        self.offline_dirty_schedule_ids.remove(id);
         let _ = self.db.delete_scheduled_task(id);
     }
 
-    /// 本地模式启动过期校准（防睡眠/重启惊群）。
+    /// 本地模式启动恢复：重置崩溃/退出遗留的 `Running`/`Queued` 僵死任务，并执行防惊群过期校准。
     pub fn calibrate_local_missed_schedules(&mut self, now_ms: i64) {
         let mut dirty = false;
         for task in &mut self.scheduled_tasks {
+            if matches!(
+                task.last_status,
+                ScheduleRunStatus::Running | ScheduleRunStatus::Queued
+            ) {
+                task.last_status = ScheduleRunStatus::Failed;
+                task.last_error = Some("Interrupted by app restart".to_owned());
+                task.updated_at_ms = now_ms;
+                if task.enabled
+                    && task.next_run_at_ms.is_none_or(|next| {
+                        now_ms.saturating_sub(next) > qioqio_contract::MISSED_RUN_GRACE_MS
+                    })
+                {
+                    task.next_run_at_ms =
+                        compute_next_run_ms(&task.trigger, now_ms, task.tz_offset_secs);
+                    if task.next_run_at_ms.is_none() {
+                        task.enabled = false;
+                    }
+                }
+                dirty = true;
+            }
             if !task.enabled {
                 continue;
             }
@@ -602,8 +647,35 @@ impl DesktopStore {
         }
     }
 
-    /// 本地离线模式下认领已到期的启用任务（供 `qioqiod` 未连接或单测场景使用）。
+    /// 本地离线模式下认领已到期的启用任务（先执行运行期僵死 `Running` 自愈与休眠唤醒防惊群校准）。
     pub fn claim_due_local_schedules(&mut self, now_ms: i64) -> Vec<ScheduledTask> {
+        let mut dirty = false;
+        for task in &mut self.scheduled_tasks {
+            if task.last_status == ScheduleRunStatus::Running {
+                let started = task.last_run_at_ms.unwrap_or(task.updated_at_ms);
+                if now_ms.saturating_sub(started) > STALE_RUNNING_TIMEOUT_MS {
+                    task.last_status = ScheduleRunStatus::Failed;
+                    task.last_error = Some("Run timed out without reporting completion".to_owned());
+                    task.updated_at_ms = now_ms;
+                    dirty = true;
+                }
+            }
+            if task.enabled
+                && task.last_status != ScheduleRunStatus::Running
+                && let Some(next_ms) = task.next_run_at_ms
+                && now_ms.saturating_sub(next_ms) > qioqio_contract::MISSED_RUN_GRACE_MS
+            {
+                task.last_status = ScheduleRunStatus::Missed;
+                task.next_run_at_ms =
+                    compute_next_run_ms(&task.trigger, now_ms, task.tz_offset_secs);
+                if task.next_run_at_ms.is_none() {
+                    task.enabled = false;
+                }
+                task.updated_at_ms = now_ms;
+                dirty = true;
+            }
+        }
+
         let mut claimed = Vec::new();
         for task in &mut self.scheduled_tasks {
             if !task.enabled || task.last_status == ScheduleRunStatus::Running {
@@ -627,9 +699,10 @@ impl DesktopStore {
                     }
                 }
                 claimed.push(task.clone());
+                dirty = true;
             }
         }
-        if !claimed.is_empty() {
+        if dirty {
             let _ = self.db.replace_scheduled_tasks(&self.scheduled_tasks);
         }
         claimed
@@ -647,7 +720,7 @@ impl DesktopStore {
             ScheduleTriggerKind::Once => {
                 let run_at_ms = parse_datetime_or_delay_ms(trimmed, now_ms, tz_offset_secs)?;
                 let trig = ScheduleTrigger::Once { run_at_ms };
-                trig.validate()?;
+                trig.validate_for_schedule(now_ms, true)?;
                 Ok(trig)
             }
             ScheduleTriggerKind::Interval => {
@@ -666,12 +739,13 @@ impl DesktopStore {
         }
     }
 
-    /// 将当前会话上下文与草稿拼装为 `CreateScheduleRequest`。
+    /// 将当前会话上下文与草稿拼装为 `CreateScheduleRequest`（自动继承当前对话的模型/场景/执行器）。
     pub fn build_create_schedule_request(
         &self,
         raw_title: &str,
         raw_trigger: &str,
         raw_prompt: &str,
+        raw_max_runs: &str,
     ) -> Result<CreateScheduleRequest, String> {
         let prompt = raw_prompt.trim();
         if prompt.is_empty() {
@@ -682,6 +756,27 @@ impl DesktopStore {
             )
             .to_owned());
         }
+        let max_runs = if raw_max_runs.trim().is_empty() {
+            None
+        } else {
+            let parsed = raw_max_runs.trim().parse::<u64>().map_err(|_| {
+                tr(
+                    self.active_locale(),
+                    "Max runs must be a positive integer",
+                    "最大运行次数须为正整数",
+                )
+                .to_owned()
+            })?;
+            if parsed == 0 {
+                return Err(tr(
+                    self.active_locale(),
+                    "Max runs must be at least 1",
+                    "最大运行次数至少为 1",
+                )
+                .to_owned());
+            }
+            Some(parsed)
+        };
         let title = if raw_title.trim().is_empty() {
             prompt.chars().take(36).collect::<String>()
         } else {
@@ -703,6 +798,15 @@ impl DesktopStore {
         let session_dir = thread_id
             .as_deref()
             .map(|tid| self.thread_session_dir(tid).display().to_string());
+        let active_thread = self.active_thread();
+        let model = active_thread
+            .map(|t| t.model_id.clone())
+            .filter(|m| !m.trim().is_empty());
+        let profile = active_thread.and_then(|t| t.scenario_id.clone());
+        let executor = self
+            .active_agent_backend
+            .executor_flag()
+            .map(str::to_owned);
         Ok(CreateScheduleRequest {
             id: None,
             project_id,
@@ -715,7 +819,14 @@ impl DesktopStore {
             work_mode: work_mode_to_schedule(self.schedule_draft.work_mode),
             enabled: self.schedule_draft.enabled,
             tz_offset_secs: tz,
-            max_runs: None,
+            max_runs,
+            model,
+            provider: None,
+            profile,
+            executor,
+            max_retries: 0,
+            retry_backoff_secs: None,
+            webhook_url: None,
         })
     }
 
@@ -752,8 +863,67 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(snap)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
-                    this.store
+                    let pending = this
+                        .store
                         .apply_daemon_schedules_snapshot(snap.schedules, snap.recent_runs);
+                    this.sync_offline_schedules_to_daemon(pending, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 将离线期间在本地创建的定时任务增量补推至已重连的 `qioqiod`。
+    fn sync_offline_schedules_to_daemon(
+        &self,
+        pending: Vec<ScheduledTask>,
+        cx: &mut Context<Self>,
+    ) {
+        if pending.is_empty() || self.store.http_client.gateway_config().is_none() {
+            return;
+        }
+        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let mut synced_ids = Vec::new();
+            for task in pending {
+                let req = CreateScheduleRequest {
+                    id: Some(task.id.clone()),
+                    project_id: task.project_id,
+                    project_root: task.project_root,
+                    thread_id: task.thread_id,
+                    session_dir: task.session_dir,
+                    title: task.title,
+                    prompt: task.prompt,
+                    trigger: task.trigger,
+                    work_mode: task.work_mode,
+                    enabled: task.enabled,
+                    tz_offset_secs: task.tz_offset_secs,
+                    max_runs: task.max_runs,
+                    model: task.model,
+                    provider: task.provider,
+                    profile: task.profile,
+                    executor: task.executor,
+                    max_retries: task.max_retries,
+                    retry_backoff_secs: task.retry_backoff_secs,
+                    webhook_url: task.webhook_url,
+                };
+                if client.create_schedule(&req).await.is_ok() {
+                    synced_ids.push(task.id);
+                }
+            }
+            let _ = tx.send(synced_ids);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(synced_ids) = rx.await
+                && !synced_ids.is_empty()
+            {
+                let _ = weak.update(cx, |this, cx| {
+                    for id in synced_ids {
+                        this.store.offline_dirty_schedule_ids.remove(&id);
+                    }
                     cx.notify();
                 });
             }
@@ -767,12 +937,15 @@ impl AppState {
         raw_title: String,
         raw_trigger: String,
         raw_prompt: String,
+        raw_max_runs: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        let req = match self
-            .store
-            .build_create_schedule_request(&raw_title, &raw_trigger, &raw_prompt)
-        {
+        let req = match self.store.build_create_schedule_request(
+            &raw_title,
+            &raw_trigger,
+            &raw_prompt,
+            &raw_max_runs,
+        ) {
             Ok(r) => r,
             Err(err) => {
                 self.store.schedule_draft.error = Some(err);
@@ -789,9 +962,13 @@ impl AppState {
                 work_mode: Some(req.work_mode),
                 enabled: Some(req.enabled),
                 tz_offset_secs: Some(req.tz_offset_secs),
+                max_runs: Some(req.max_runs),
                 thread_id: Some(req.thread_id),
                 project_root: Some(req.project_root),
                 session_dir: Some(req.session_dir),
+                model: Some(req.model),
+                profile: Some(req.profile),
+                executor: Some(req.executor),
                 ..UpdateScheduleRequest::default()
             };
             self.update_schedule_live(editing_id, upd, cx);
@@ -872,9 +1049,20 @@ impl AppState {
             last_error: None,
             run_count: 0,
             max_runs: req.max_runs,
+            model: req.model,
+            provider: req.provider,
+            profile: req.profile,
+            executor: req.executor,
+            max_retries: req.max_retries,
+            retry_count: 0,
+            retry_backoff_secs: req.retry_backoff_secs,
+            webhook_url: req.webhook_url,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
+        self.store
+            .offline_dirty_schedule_ids
+            .insert(task.id.clone());
         self.store.upsert_local_schedule(task);
         self.store.push_toast(
             ToastLevel::Success,
@@ -1050,8 +1238,10 @@ impl AppState {
             cx.spawn(async move |_, cx| {
                 if let Ok(Ok(resp)) = rx.await {
                     let _ = weak.update(cx, |this, cx| {
-                        this.store
+                        let pending = this
+                            .store
                             .apply_daemon_schedules_snapshot(resp.schedules, resp.recent_runs);
+                        this.sync_offline_schedules_to_daemon(pending, cx);
                         for task in resp.claimed {
                             this.dispatch_claimed_schedule(task, cx);
                         }
@@ -1071,10 +1261,12 @@ impl AppState {
     }
 
     /// 安全派发单条已认领的定时任务：
-    /// - 严格尊重 `compaction_in_flight` 与忙会话（自动入队至 `queued_messages`，绝不打断在途回合）；
-    /// - 空闲时切换或定位到目标对话并通过 `submit_prompt_and_stream` 派发，同时回写运行状态到 `qioqiod`。
+    /// - 严格尊重 `compaction_in_flight` 与忙会话（自动入队至 `queued_messages`，出队后真实执行并回写终态）；
+    /// - 空闲时直接在目标对话内发起流式回合，**不抢占当前活动对话焦点，不永久改写线程 `work_mode`**；
+    /// - 将 `turn_id -> schedule_id` 登记到 `active_schedule_turns`，在回合真正完成/出错/取消时回写终态。
     pub fn dispatch_claimed_schedule(&mut self, task: ScheduledTask, cx: &mut Context<Self>) {
         let locale = self.store.active_locale();
+        let prev_active = self.store.active_thread_id.clone();
         let target_tid = task
             .thread_id
             .as_deref()
@@ -1082,10 +1274,16 @@ impl AppState {
             .map(str::to_owned)
             .or_else(|| {
                 if !task.project_id.is_empty() {
-                    Some(self.store.create_thread(
+                    let created_id = self.store.create_thread(
                         Some(task.project_id.clone()),
                         Some(format!("[Schedule] {}", task.title)),
-                    ))
+                    );
+                    if let Some(prev) = prev_active.as_deref()
+                        && self.store.threads.iter().any(|t| t.id == prev)
+                    {
+                        self.store.active_thread_id = Some(prev.to_owned());
+                    }
+                    Some(created_id)
                 } else {
                     self.store.active_thread_id.clone()
                 }
@@ -1103,6 +1301,7 @@ impl AppState {
         };
 
         let is_busy = self.store.compaction_in_flight.as_deref() == Some(tid.as_str())
+            || self.store.is_local_session_busy(&tid)
             || self
                 .store
                 .threads
@@ -1111,12 +1310,15 @@ impl AppState {
                 .is_some_and(|t| t.status.is_active_work());
 
         let prompt_text = format!("[Schedule · {}] {}", task.title, task.prompt);
+        let task_mode = schedule_to_work_mode(task.work_mode);
         if is_busy {
             self.store.queued_messages.entry(tid).or_default().push(QueuedMessage {
                 id: format!("q-sched-{}", &Uuid::new_v4().to_string()[..8]),
                 text: prompt_text,
                 created_at: local_hhmm_now(),
                 chips: Vec::new(),
+                schedule_id: Some(task.id.clone()),
+                work_mode_override: Some(task_mode),
             });
             self.store.push_toast(
                 ToastLevel::Info,
@@ -1134,26 +1336,114 @@ impl AppState {
             return;
         }
 
-        if self.store.active_thread_id.as_deref() != Some(tid.as_str()) {
-            self.store.select_thread(&tid);
-        }
-        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid) {
-            t.work_mode = schedule_to_work_mode(task.work_mode);
-            let _ = self.store.db.upsert_thread(t);
-        }
         self.store.push_toast(
             ToastLevel::Info,
             tr(locale, "Running scheduled task", "开始执行定时任务"),
             Some(task.title.clone()),
         );
-        self.submit_prompt_and_stream(prompt_text, cx);
-        self.report_schedule_status_live(
-            &task.id,
-            ScheduleRunStatus::Succeeded,
-            Some("Dispatched in desktop thread".to_owned()),
-            None,
-            cx,
-        );
+        if let Some(job) = self.store.prepare_scheduled_turn_for_thread(&tid, &prompt_text) {
+            self.store
+                .active_schedule_turns
+                .insert(job.1.clone(), task.id.clone());
+            self.dispatch_turn_job_with_mode(job, Some(task_mode), cx);
+        } else {
+            self.report_schedule_status_live(
+                &task.id,
+                ScheduleRunStatus::Failed,
+                None,
+                Some("Failed preparing scheduled turn".to_owned()),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// 从忙队列中出队执行一条排队的定时任务，并衔接真实完成态追踪。
+    pub(in crate::state::app_state) fn dispatch_queued_scheduled_item(
+        &mut self,
+        thread_id: &str,
+        item: QueuedMessage,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sched_id) = item.schedule_id else {
+            return;
+        };
+        if let Some(job) = self
+            .store
+            .prepare_scheduled_turn_for_thread(thread_id, &item.text)
+        {
+            self.store
+                .active_schedule_turns
+                .insert(job.1.clone(), sched_id.clone());
+            self.report_schedule_status_live(
+                &sched_id,
+                ScheduleRunStatus::Running,
+                Some("Dequeued and running".to_owned()),
+                None,
+                cx,
+            );
+            self.dispatch_turn_job_with_mode(job, item.work_mode_override, cx);
+        } else {
+            self.report_schedule_status_live(
+                &sched_id,
+                ScheduleRunStatus::Failed,
+                None,
+                Some("Failed starting queued scheduled turn".to_owned()),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// 当定时任务驱动的对话回合真实结束/失败/取消时，回写最终执行结果并记录本地运行审计。
+    pub(in crate::state::app_state) fn finish_tracked_schedule_turn(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        outcome: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(schedule_id) = self.store.active_schedule_turns.remove(turn_id) else {
+            return;
+        };
+        match outcome {
+            Ok(()) => {
+                let snippet = self
+                    .store
+                    .timelines
+                    .get(thread_id)
+                    .and_then(|items| {
+                        items.iter().rev().find_map(|item| match item {
+                            TimelineItem::AssistantTurn { id, markdown, .. } if id == turn_id => {
+                                let trimmed = markdown.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.chars().take(240).collect::<String>())
+                                }
+                            }
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(|| "Completed in desktop thread".to_owned());
+                self.report_schedule_status_live(
+                    &schedule_id,
+                    ScheduleRunStatus::Succeeded,
+                    Some(snippet),
+                    None,
+                    cx,
+                );
+            }
+            Err(err_msg) => {
+                self.report_schedule_status_live(
+                    &schedule_id,
+                    ScheduleRunStatus::Failed,
+                    None,
+                    Some(err_msg),
+                    cx,
+                );
+            }
+        }
     }
 
     fn report_schedule_status_live(
@@ -1171,15 +1461,38 @@ impl AppState {
             t.updated_at_ms = now_ms;
             let _ = self.store.db.upsert_scheduled_task(t);
         }
+        if matches!(status, ScheduleRunStatus::Succeeded | ScheduleRunStatus::Failed) {
+            self.store.schedule_recent_runs.insert(
+                0,
+                ScheduleRunRecord {
+                    id: format!("run-{}", &Uuid::new_v4().to_string()[..8]),
+                    schedule_id: id.to_owned(),
+                    started_at_ms: now_ms,
+                    finished_at_ms: Some(now_ms),
+                    status,
+                    executor: "desktop".to_owned(),
+                    summary: summary.clone(),
+                    error: error.clone(),
+                },
+            );
+            if self.store.schedule_recent_runs.len() > 100 {
+                self.store.schedule_recent_runs.truncate(100);
+            }
+        }
         if self.store.http_client.gateway_config().is_some() {
             let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
             let id_owned = id.to_owned();
+            let finished_at_ms = (!matches!(
+                status,
+                ScheduleRunStatus::Running | ScheduleRunStatus::Queued
+            ))
+            .then_some(now_ms);
             let req = ReportScheduleRunRequest {
                 status,
                 executor: Some("desktop".to_owned()),
                 summary,
                 error,
-                finished_at_ms: Some(now_ms),
+                finished_at_ms,
             };
             rt.spawn(async move {
                 let _ = client.report_schedule_run(&id_owned, &req).await;
@@ -1233,6 +1546,16 @@ impl AppState {
                             .active_thread()
                             .map(|t| work_mode_to_schedule(t.work_mode))
                             .unwrap_or(ScheduleWorkMode::Act);
+                        let active_thread = self.store.active_thread();
+                        let model = active_thread
+                            .map(|t| t.model_id.clone())
+                            .filter(|m| !m.trim().is_empty());
+                        let profile = active_thread.and_then(|t| t.scenario_id.clone());
+                        let executor = self
+                            .store
+                            .active_agent_backend
+                            .executor_flag()
+                            .map(str::to_owned);
                         self.create_schedule_live(
                             CreateScheduleRequest {
                                 id: None,
@@ -1247,6 +1570,13 @@ impl AppState {
                                 enabled: true,
                                 tz_offset_secs: tz,
                                 max_runs: None,
+                                model,
+                                provider: None,
+                                profile,
+                                executor,
+                                max_retries: 0,
+                                retry_backoff_secs: None,
+                                webhook_url: None,
                             },
                             cx,
                         );
@@ -1454,7 +1784,9 @@ pub(crate) fn parse_schedule_add_slash(
             .split_once(char::is_whitespace)
             .ok_or_else(|| "Usage: /schedule add in 10m <prompt>".to_owned())?;
         let run_at_ms = parse_datetime_or_delay_ms(delay.trim(), now_ms, tz_offset_secs)?;
-        return Ok((ScheduleTrigger::Once { run_at_ms }, prompt.trim().to_owned()));
+        let trig = ScheduleTrigger::Once { run_at_ms };
+        trig.validate_for_schedule(now_ms, true)?;
+        return Ok((trig, prompt.trim().to_owned()));
     }
     if let Some(rest) = trimmed
         .strip_prefix("every ")
@@ -1475,6 +1807,9 @@ pub(crate) fn parse_schedule_add_slash(
             after_q
                 .split_once('"')
                 .ok_or_else(|| "Unclosed quote in cron expression".to_owned())?
+        } else if rest.starts_with('@') {
+            rest.split_once(char::is_whitespace)
+                .ok_or_else(|| "Usage: /schedule add cron @daily <prompt>".to_owned())?
         } else {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() < 6 {

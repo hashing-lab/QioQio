@@ -155,6 +155,7 @@ impl DesktopShell {
                     &self.schedule_title_input,
                     &self.schedule_trigger_input,
                     &self.schedule_prompt_input,
+                    &self.schedule_max_runs_input,
                     palette,
                     window,
                     cx,

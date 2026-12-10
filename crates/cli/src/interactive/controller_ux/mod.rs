@@ -679,6 +679,10 @@ impl ActorState {
                 self.emit(ControllerEvent::TodoProgressUpdated(progress));
                 Ok(SlashOutcome::Output(text))
             }
+            SlashCommand::Schedule(args) => {
+                let text = crate::wiring::execute_schedule_slash(&self.workdir, args.as_deref()).await?;
+                Ok(SlashOutcome::Output(text))
+            }
             SlashCommand::Skills(args) => {
                 let snap = self.telemetry.collect(None).await;
                 let loaded: Vec<String> = snap

@@ -16,12 +16,12 @@ use qioqio_tools::ToolScheduler;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-use crate::commands::RunArgs;
+use crate::commands::{RunArgs, WorkModeArg};
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
-    EventEnrichingSession, LlmTraceSink, RubricNormalizingLlm, SafetyObservingDispatcher,
-    StdinHitlApprover, TracingLlmProvider, collect_workspace_env_secrets,
-    ensure_qioqio_git_excluded,
+    AutoApproveHitlApprover, EventEnrichingSession, LlmTraceSink, RubricNormalizingLlm,
+    SafetyObservingDispatcher, StdinHitlApprover, TracingLlmProvider,
+    collect_workspace_env_secrets, ensure_qioqio_git_excluded,
 };
 use crate::progress::ProgressReporter;
 use super::DEFAULT_STATIC_PREFIX;
@@ -295,7 +295,10 @@ pub(super) async fn exec_run_inner(
         None
     };
 
-    let hitl: Arc<dyn HitlApprover> = Arc::new(StdinHitlApprover);
+    let hitl: Arc<dyn HitlApprover> = match args.work_mode {
+        WorkModeArg::Auto => Arc::new(AutoApproveHitlApprover),
+        WorkModeArg::Act | WorkModeArg::Plan => Arc::new(StdinHitlApprover),
+    };
 
     let assembled = assemble_plugins_and_tools_with_handles(
         &profile,
@@ -323,6 +326,17 @@ pub(super) async fn exec_run_inner(
     }
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
+    if args.work_mode == WorkModeArg::Plan {
+        let plan_plugin = Arc::new(crate::interactive::plan_lease::PlanModePlugin::new());
+        plan_plugin.set_active(true);
+        let mut reg_guard = tool_registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("tool registry lock poisoned"))?;
+        plugins.mount(
+            plan_plugin as Arc<dyn qioqio_core::HarnessPlugin>,
+            &mut reg_guard,
+        )?;
+    }
     let restored_history = if let Some(rlog_path) = resume_log.as_ref().filter(|p| p.is_file()) {
         let canonical_rlog = qioqio_core::canonical_event_log_path(rlog_path, false)?;
         let restored = if canonical_rlog == log_path {

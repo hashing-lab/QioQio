@@ -181,7 +181,8 @@ impl DesktopShell {
             let store = &self.app_state.read(cx).store;
             let has_seed = store.schedule_draft.seed_title.is_some()
                 || store.schedule_draft.seed_trigger.is_some()
-                || store.schedule_draft.seed_prompt.is_some();
+                || store.schedule_draft.seed_prompt.is_some()
+                || store.schedule_draft.seed_max_runs.is_some();
             (
                 store.summary_expand.quick_add_target,
                 has_seed,
@@ -235,11 +236,12 @@ impl DesktopShell {
             self.last_summary_quick_add = summary_qadd_now;
         }
         if sched_seeds {
-            let (st_t, st_tr, st_p) = self.app_state.update(cx, |s, _| {
+            let (st_t, st_tr, st_p, st_mr) = self.app_state.update(cx, |s, _| {
                 (
                     s.store.schedule_draft.seed_title.take(),
                     s.store.schedule_draft.seed_trigger.take(),
                     s.store.schedule_draft.seed_prompt.take(),
+                    s.store.schedule_draft.seed_max_runs.take(),
                 )
             });
             if let Some(v) = st_t {
@@ -252,6 +254,10 @@ impl DesktopShell {
             }
             if let Some(v) = st_p {
                 self.schedule_prompt_input
+                    .update(cx, |i, cx| i.set_value(v, window, cx));
+            }
+            if let Some(v) = st_mr {
+                self.schedule_max_runs_input
                     .update(cx, |i, cx| i.set_value(v, window, cx));
             }
         }
@@ -576,6 +582,9 @@ impl DesktopShell {
                 window,
                 cx,
             );
+        });
+        self.schedule_max_runs_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Unlimited", "不限次数"), window, cx);
         });
     }
 }

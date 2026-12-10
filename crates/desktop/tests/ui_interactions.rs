@@ -4243,12 +4243,16 @@ fn ui_queue_tray_send_now_and_restore_to_composer(cx: &mut gpui_kit::TestAppCont
                         label: "@README.md".to_owned(),
                         detail: "README.md".to_owned(),
                     }],
+                    schedule_id: None,
+                    work_mode_override: None,
                 },
                 QueuedMessage {
                     id: "q-send-now".to_owned(),
                     text: "run clippy now".to_owned(),
                     created_at: "20:46".to_owned(),
                     chips: Vec::new(),
+                    schedule_id: None,
+                    work_mode_override: None,
                 },
             ],
         );
@@ -4310,6 +4314,8 @@ fn ui_queue_restore_preserves_draft_while_browsing_history(cx: &mut TestAppConte
                 text: "Queued follow-up".to_owned(),
                 created_at: "20:45".to_owned(),
                 chips: Vec::new(),
+                schedule_id: None,
+                work_mode_override: None,
             }],
         );
     });

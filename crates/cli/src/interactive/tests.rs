@@ -473,7 +473,7 @@ async fn controller_single_cancel_turn_cancels_active_turn_without_exiting() {
     let hist = ctrl.active_history_snapshot().await;
     let closures: BTreeSet<_> = hist.iter().filter_map(|message| {
         (message.content == "[Cancelled by user]").then_some(message.tool_call_id.as_ref()?)
-            .map(|id| id.as_str())
+            .map(qioqio_core::ToolCallId::as_str)
     }).collect();
     assert_eq!(closures, BTreeSet::from(["slow_bash", "pending_read"]));
     let persisted = ctrl.event_log().all_events().await.unwrap();

@@ -170,7 +170,10 @@ impl HostedTools {
         spec.is_some_and(|spec| self.visible(profile, &spec))
             && (!self.plan.is_active()
                 || call.name != "schedule"
-                || call.arguments.get("action").and_then(Value::as_str) == Some("list"))
+                || matches!(
+                    call.arguments.get("action").and_then(Value::as_str),
+                    Some("list" | "history")
+                ))
             && (call.name != "spawn_subagent" || is_local_read_only_delegation(&call.arguments))
     }
 }

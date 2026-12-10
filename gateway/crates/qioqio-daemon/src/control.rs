@@ -923,7 +923,7 @@ async fn route(
         (&Method::GET, ["schedules", id]) => get_schedule_handler(rt, id, cors),
         (&Method::PATCH, ["schedules", id]) => update_schedule_handler(rt, id, body, cors),
         (&Method::DELETE, ["schedules", id]) => delete_schedule_handler(rt, id, cors),
-        (&Method::POST, ["schedules", id, "run"]) => run_schedule_now_handler(rt, id, cors),
+        (&Method::POST, ["schedules", id, "run"]) => run_schedule_now_handler(rt, id, query, cors),
         (&Method::POST, ["schedules", id, "report"]) => {
             report_schedule_run_handler(rt, id, body, cors)
         }
@@ -10103,6 +10103,7 @@ fn delete_schedule_handler(
 fn run_schedule_now_handler(
     rt: &Arc<DaemonRuntime>,
     id: &str,
+    query: Option<&str>,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let now_ms = crate::schedules::now_unix_i64();
@@ -10113,12 +10114,45 @@ fn run_schedule_now_handler(
             cors,
         );
     };
+    let params = query_params(query);
+    let source = param_str(&params, "source");
+    let caller_is_desktop = source
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("desktop"));
     let active_ui = rt.schedules.has_active_client_for(&existing, now_ms);
-    let executor = if active_ui { "desktop" } else { "qioqiod" };
+
+    // 外部（CLI / MCP / HTTP）在活跃 Desktop 在线时发起手动运行：入列待 Desktop 心跳认领（若 Desktop 掉线则由 daemon 接管）。
+    if !caller_is_desktop && active_ui {
+        return match rt.schedules.enqueue_manual_run(id, now_ms) {
+            Ok(queued) => {
+                crate::schedules::publish_schedule_event(&rt.bus, "schedule.triggered", &queued);
+                json_response(
+                    StatusCode::ACCEPTED,
+                    json!({
+                        "schedule": queued,
+                        "dispatchedBy": "desktop_queued",
+                    }),
+                    cors,
+                )
+            }
+            Err(err) if err.contains("already running") => error_response(
+                StatusCode::CONFLICT,
+                &ApiError::new("schedule_already_running").with_detail(err),
+                cors,
+            ),
+            Err(err) => bad_request(&err, cors),
+        };
+    }
+
+    let executor = if caller_is_desktop {
+        "desktop"
+    } else {
+        "qioqiod"
+    };
     match rt.schedules.claim_manual_run(id, now_ms, executor) {
         Ok((claimed, record)) => {
             crate::schedules::publish_schedule_event(&rt.bus, "schedule.triggered", &claimed);
-            if !active_ui {
+            if !caller_is_desktop {
                 crate::schedules::spawn_headless_schedule_execution(
                     Arc::clone(rt),
                     claimed.clone(),
@@ -10134,6 +10168,11 @@ fn run_schedule_now_handler(
                 cors,
             )
         }
+        Err(err) if err.contains("already running") => error_response(
+            StatusCode::CONFLICT,
+            &ApiError::new("schedule_already_running").with_detail(err),
+            cors,
+        ),
         Err(err) => bad_request(&err, cors),
     }
 }
@@ -10151,10 +10190,28 @@ fn report_schedule_run_handler(
         Ok(r) => r,
         Err(err) => return bad_request(&format!("invalid schedule report payload: {err}"), cors),
     };
+    let executor_label = req
+        .executor
+        .clone()
+        .unwrap_or_else(|| "desktop".to_owned());
+    let summary_copy = req.summary.clone();
+    let error_copy = req.error.clone();
+    let is_terminal = matches!(
+        req.status,
+        qioqio_contract::ScheduleRunStatus::Succeeded | qioqio_contract::ScheduleRunStatus::Failed
+    );
     let now_ms = crate::schedules::now_unix_i64();
     match rt.schedules.report_run(id, req, now_ms) {
         Ok(updated) => {
             crate::schedules::publish_schedule_event(&rt.bus, "schedule.completed", &updated);
+            if is_terminal {
+                crate::schedules::dispatch_schedule_webhook(
+                    &updated,
+                    &executor_label,
+                    summary_copy.as_deref(),
+                    error_copy.as_deref(),
+                );
+            }
             json_response(StatusCode::OK, json!({ "schedule": updated }), cors)
         }
         Err(err) if err.contains("not found") => error_response(

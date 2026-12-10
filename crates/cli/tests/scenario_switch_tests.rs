@@ -477,6 +477,7 @@ async fn minimal_profile_with_desktop_m11_overlay_exposes_and_executes_spawn_sub
         no_progress: true,
         untrusted_repo: false,
         add_dirs: Vec::new(),
+        work_mode: qioqio_cli::commands::WorkModeArg::Act,
     };
     let outcome = qioqio_cli::wiring::exec_run(run_args)
         .await

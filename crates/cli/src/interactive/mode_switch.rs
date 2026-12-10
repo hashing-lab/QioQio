@@ -253,6 +253,7 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
                 "audited_rg".to_owned(),
                 "harness_status".to_owned(),
                 "switch_scenario".to_owned(),
+                "schedule".to_owned(),
             ]);
         }
         "code-audit" => {
