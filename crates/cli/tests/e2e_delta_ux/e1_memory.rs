@@ -219,18 +219,18 @@ fn t2_e1_empty_or_whitespace_hash_rejected_gracefully() {
 
 #[test]
 fn t2_e1_untrusted_code_audit_writes_but_no_context_injection() {
-    let base_dir = TestDir::new("e1_audit_base");
-    let base_sess = base_dir.child("sess_base");
-    let base_mock = MockScriptBuilder::new()
-        .push_text("worker", "ok")
-        .write_to(&base_dir, "mock.json");
-    let base_out = chat_plain_cmd(&base_dir, &base_sess, "code-audit", &base_mock)
-        .run_with_stdin(b"audit src\n/quit\n");
-    assert!(base_out.success, "base audit failed: {}", base_out.stderr);
-    let base_events = read_events_jsonl(&base_sess.join("events.jsonl"));
-    let base_count = first_model_request_message_count(&base_events);
-
     for scenario in ["code-audit", "pentest-ctf"] {
+        let base_dir = TestDir::new(&format!("e1_base_{scenario}"));
+        let base_sess = base_dir.child("sess_base");
+        let base_mock = MockScriptBuilder::new()
+            .push_text("worker", "ok")
+            .write_to(&base_dir, "mock.json");
+        let base_out = chat_plain_cmd(&base_dir, &base_sess, scenario, &base_mock)
+            .run_with_stdin(b"hello\n/quit\n");
+        assert!(base_out.success, "base {scenario} failed: {}", base_out.stderr);
+        let base_events = read_events_jsonl(&base_sess.join("events.jsonl"));
+        let base_count = first_model_request_message_count(&base_events);
+
         let dir = TestDir::new(&format!("e1_untrusted_{scenario}"));
         let sess = dir.child("sess");
         let mock = MockScriptBuilder::new()

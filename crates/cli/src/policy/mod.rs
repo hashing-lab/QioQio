@@ -3,6 +3,7 @@
 pub mod bridge_tools;
 pub mod code_mode;
 pub mod code_mode_interp;
+pub mod dynamic_plugin;
 pub mod guards;
 pub mod introspection;
 pub mod llm_trace;
@@ -19,6 +20,7 @@ mod tests;
 
 pub use bridge_tools::{AuditedRgBridgeTool, DeferredToolWrapper, ToolSearchBridgeTool};
 pub use code_mode::PolicyGuardedCodeModeTool;
+pub use dynamic_plugin::DynamicEnabledPlugin;
 pub use guards::{
     DEFAULT_ORCHESTRATOR_PLANNER_PROMPT, MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS,
     ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS, effective_role_prompt, effective_role_visible_tools,

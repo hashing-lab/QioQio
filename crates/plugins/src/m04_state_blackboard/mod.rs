@@ -18,6 +18,7 @@ mod tests_plugin;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -37,10 +38,10 @@ use crate::m07_deterministic_verifier::VerifierCommand;
 pub use dag_html::export_dag_html;
 pub use deliverables::{build_blackboard_snapshot, load_deliverables};
 pub use frontier::{
-    DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_PRIORITY, FRONTIER_CELL_PREFIX,
-    FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix, FrontierSummary,
-    FrontierUpdateKind, FrontierUpdateResult, derive_path_prefix, frontier_cell_key,
-    is_credential_or_pivot_fact, load_frontier_summary,
+    DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
+    FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
+    FrontierSummary, FrontierUpdateKind, FrontierUpdateResult, derive_path_prefix,
+    frontier_cell_key, is_credential_or_pivot_fact, load_frontier_summary,
 };
 pub use governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,
@@ -83,6 +84,7 @@ use tools_ledger::{
 pub struct StateBlackboardPlugin {
     meta: PluginMetadata,
     config: BlackboardPluginConfig,
+    lease_invalidation_enabled: AtomicBool,
     fallback_store: Arc<dyn BlackboardStore>,
     ledger_options: BlackboardLedgerOptions,
     ledger_mutex: Arc<AsyncMutex<()>>,
@@ -93,6 +95,7 @@ pub struct StateBlackboardPlugin {
 
 impl StateBlackboardPlugin {
     pub fn new(config: BlackboardPluginConfig, fallback_store: Arc<dyn BlackboardStore>) -> Self {
+        let lease_invalidation_enabled = AtomicBool::new(config.enable_lease_invalidation);
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -102,6 +105,7 @@ impl StateBlackboardPlugin {
                 description: "Tiered Core/Working/Archive blackboard projection, 2-D FrontierMatrix, 3-strike circuit breaker, lease invalidation, causal DAG & Record-Before-Report.".to_owned(),
             },
             config,
+            lease_invalidation_enabled,
             fallback_store,
             ledger_options: BlackboardLedgerOptions::default(),
             ledger_mutex: Arc::new(AsyncMutex::new(())),
@@ -109,6 +113,11 @@ impl StateBlackboardPlugin {
             wave_verified_facts: Arc::new(StdMutex::new(HashMap::new())),
             pending_synthesis_footer: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    pub fn set_lease_invalidation_enabled(&self, enabled: bool) {
+        self.lease_invalidation_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn record_verified_fact_signal(&self, session_id: &SessionId, delta: usize) {
@@ -714,7 +723,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
                     .unwrap_or("")
                     .to_owned();
                 let mut out = next.call(call).await?;
-                if self.config.enable_lease_invalidation {
+                if self.lease_invalidation_enabled.load(Ordering::Relaxed) {
                     let stale = invalidate_assets_from_tool_output(
                         ctx.blackboard.as_ref(),
                         &cmd_hint,

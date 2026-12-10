@@ -31,6 +31,7 @@ pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
 pub const DEFAULT_PRIORITY: f64 = 1.0;
 pub const DECOY_FLOOR: f64 = 0.05;
 pub const DEFAULT_CIRCUIT_BREAKER_STRIKES: u32 = 3;
+pub const DEFAULT_MAX_ENV_ERROR_RETRIES: u32 = 3;
 const REOPEN_PRIORITY_BONUS: f64 = 0.15;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,9 +69,17 @@ pub enum FrontierCellState {
 
 impl FrontierCellState {
     pub fn is_dispatchable(&self) -> bool {
+        match self {
+            Self::Uncovered | Self::ReopenCandidate { .. } => true,
+            Self::EnvError { retries, .. } => *retries < DEFAULT_MAX_ENV_ERROR_RETRIES,
+            _ => false,
+        }
+    }
+
+    pub fn is_env_error_exhausted(&self) -> bool {
         matches!(
             self,
-            Self::Uncovered | Self::ReopenCandidate { .. } | Self::EnvError { .. }
+            Self::EnvError { retries, .. } if *retries >= DEFAULT_MAX_ENV_ERROR_RETRIES
         )
     }
 
@@ -122,17 +131,21 @@ impl FrontierCell {
         score * mult
     }
 
-    /// High-priority remaining means non-decoy, non-circuit-broken, and still uncovered/reopenable.
+    /// High-priority remaining means non-decoy, non-circuit-broken, and still uncovered/reopenable
+    /// (excluding retry-exhausted `EnvError` cells).
     pub fn is_high_priority_remaining(&self) -> bool {
-        !self.is_decoy_candidate
-            && !self.circuit_broken
-            && matches!(
-                self.state,
-                FrontierCellState::Uncovered
-                    | FrontierCellState::InProgress { .. }
-                    | FrontierCellState::ReopenCandidate { .. }
-                    | FrontierCellState::EnvError { .. }
-            )
+        if self.is_decoy_candidate || self.circuit_broken {
+            return false;
+        }
+        match self.state {
+            FrontierCellState::Uncovered
+            | FrontierCellState::InProgress { .. }
+            | FrontierCellState::ReopenCandidate { .. } => true,
+            FrontierCellState::EnvError { retries, .. } => retries < DEFAULT_MAX_ENV_ERROR_RETRIES,
+            FrontierCellState::Verified { .. }
+            | FrontierCellState::HardClosed { .. }
+            | FrontierCellState::ScopedTried { .. } => false,
+        }
     }
 }
 
@@ -147,6 +160,8 @@ pub struct FrontierSummary {
     pub in_progress: usize,
     pub reopen_candidates: usize,
     pub env_error: usize,
+    #[serde(default)]
+    pub env_error_exhausted: usize,
     pub circuit_broken: usize,
     pub decoy_candidates: usize,
     pub high_priority_remaining: usize,
@@ -260,10 +275,10 @@ async fn is_transport_failure_event(event_log: &dyn EventLog, evidence_event_id:
     if trimmed.is_empty() {
         return false;
     }
-    if let Ok(snap) = verify_evidence_event(event_log, trimmed).await {
-        if snap.timed_out {
-            return true;
-        }
+    if let Ok(snap) = verify_evidence_event(event_log, trimmed).await
+        && snap.timed_out
+    {
+        return true;
     }
     let Ok(Some(ev)) = event_log
         .get(&qioqio_core::EventId::from_string(trimmed))
@@ -706,7 +721,12 @@ impl FrontierMatrix {
                     out.scoped_tried += 1;
                     out.covered += 1;
                 }
-                FrontierCellState::EnvError { .. } => out.env_error += 1,
+                FrontierCellState::EnvError { retries, .. } => {
+                    out.env_error += 1;
+                    if *retries >= DEFAULT_MAX_ENV_ERROR_RETRIES {
+                        out.env_error_exhausted += 1;
+                    }
+                }
                 FrontierCellState::ReopenCandidate { .. } => out.reopen_candidates += 1,
             }
         }

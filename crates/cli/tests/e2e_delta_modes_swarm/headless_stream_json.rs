@@ -280,3 +280,97 @@ fn run_set_token_threshold_compacts_below_the_message_threshold() {
         );
     }
 }
+
+#[test]
+fn chat_print_cyber_pure_qa_and_guard_docker_fallback_avoid_m07_and_sandbox_errors() {
+    // 1. Pure Q&A in `cyber` via `chat --print --output-format stream-json` (Desktop flow):
+    // must NOT trigger M07 stop_checklist retries on an empty workspace without writes.
+    let dir = TestDir::new("chat_print_cyber_qa");
+    let session_dir = dir.child("sess-qa");
+    let qa_script = MockScriptBuilder::new()
+        .push_text("planner", "当前处于 cyber 场景模式。")
+        .write_to(&dir, "qa.json");
+    let out = HarnessCmd::new(&dir)
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--profile",
+            "cyber",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--prompt", "当前是什么场景模式", "--workdir"])
+        .arg(dir.path())
+        .arg("--session-dir")
+        .arg(&session_dir)
+        .arg("--mock-script")
+        .arg(&qa_script)
+        .run();
+    assert!(out.success, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    let lines = events(&out.stdout);
+    let last = lines.last().expect("final_result");
+    assert_eq!(last["type"], "final_result");
+    assert_eq!(last["scenario"], "cyber");
+    assert_eq!(last["result"]["verified"], true);
+    let log = crate::common::read_events_jsonl(&session_dir.join("events.jsonl"));
+    assert_eq!(
+        crate::common::count_payload_type(&log, "verification_result"),
+        0,
+        "pure Q&A in chat --print must not run M07 stop verification: {log:?}"
+    );
+
+    // 2. Tool call (`bash_pty`) in `cyber` Guard mode when Docker image is unavailable locally:
+    // must cleanly degrade to Local OS sandbox with a real SandboxHandle rather than failing
+    // with "SandboxProvider is configured on ToolContext without a SandboxHandle".
+    let session_dir_tool = dir.child("sess-tool");
+    let tool_script = MockScriptBuilder::new()
+        .push_tool_calls(
+            "planner",
+            "",
+            vec![crate::common::tool_call(
+                "call-1",
+                "bash_pty",
+                json!({ "command": "echo guard_fallback_ok" }),
+            )],
+        )
+        .push_text("planner", "Environment probe succeeded.")
+        .write_to(&dir, "tool.json");
+    let out2 = HarnessCmd::new(&dir)
+        .args([
+            "chat",
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--profile",
+            "cyber",
+            "--profiles-dir",
+        ])
+        .arg(profiles_dir())
+        .args(["--prompt", "check environment", "--workdir"])
+        .arg(dir.path())
+        .arg("--session-dir")
+        .arg(&session_dir_tool)
+        .arg("--mock-script")
+        .arg(&tool_script)
+        .run();
+    assert!(out2.success, "stdout={}\nstderr={}", out2.stdout, out2.stderr);
+    let lines2 = events(&out2.stdout);
+    assert!(
+        lines2.iter().any(|e| {
+            e["type"] == "tool_result"
+                && e["name"] == "bash_pty"
+                && e["is_error"] == false
+                && e["output"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("guard_fallback_ok"))
+        }),
+        "expected successful bash_pty tool_result under degraded Guard sandbox: {lines2:?}"
+    );
+    assert!(
+        !out2.stdout.contains("without a SandboxHandle"),
+        "must never hit missing SandboxHandle error: {}",
+        out2.stdout
+    );
+}

@@ -43,8 +43,8 @@ use qioqio_tools::{
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
     ActivePluginContexts, AuditedRgBridgeTool, ConditionalCleanCriticPlugin, DeferredToolWrapper,
-    HarnessIntrospectionPlugin, HarnessStatusTool, HarnessTelemetryCollector, LlmTraceSink,
-    PolicyGuardedCodeModeTool, RuntimePolicyPlugin, ScenarioSwitchController,
+    DynamicEnabledPlugin, HarnessIntrospectionPlugin, HarnessStatusTool, HarnessTelemetryCollector,
+    LlmTraceSink, PolicyGuardedCodeModeTool, RuntimePolicyPlugin, ScenarioSwitchController,
     ScriptAwareScaffoldsPlugin, SecretRedactor, SwitchScenarioTool, ToolSearchBridgeTool,
     collect_workspace_env_secrets,
 };
@@ -167,7 +167,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(ApplyPatchTool::new()))?;
     reg.register_builtin(Arc::new(BashPtyTool::new()))?;
     let mux_manager = Arc::new(MuxSessionManager::new(MuxConfig::default(), workspace_root)?);
-    reg.register_builtin(Arc::new(MuxSessionTool::new(mux_manager)))?;
+    reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
     reg.register_builtin(Arc::new(
         qioqio_plugins::m04_state_blackboard::UpdatePlanTool::new(Arc::clone(&blackboard)),
     ))?;
@@ -193,6 +193,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut safety_guard_opt: Option<Arc<SafetyGuardPlugin>> = None;
     let mut progressive_skills_opt: Option<Arc<ProgressiveSkillsPlugin>> = None;
     let mut blackboard_plugin_opt: Option<Arc<StateBlackboardPlugin>> = None;
+    let mut deterministic_verifier_opt: Option<Arc<DeterministicVerifierPlugin>> = None;
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut output_compressor_opt: Option<Arc<OutputCompressorPlugin>> = None;
     let rate_limit_tracker = Arc::new(RateLimitTracker::new());
@@ -203,27 +204,86 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             "code-audit" | "cyber" | "pentest-ctf"
         );
 
-    for plugin_id in &enabled_ids {
+    let runtime_redactor = match shared_redactor {
+        Some(r) => {
+            r.add_literals(secret_literals.clone());
+            r
+        }
+        None => SecretRedactor::from_profile(profile, secret_literals.clone()),
+    };
+    let runtime_policy = Arc::new(RuntimePolicyPlugin::with_shared_redactor(
+        profile.clone(),
+        active_contexts,
+        runtime_redactor.clone(),
+    ));
+
+    // In the default `minimal` preset, pre-mount hot-switchable scenario plugins in dormant
+    // standby mode so `ToolRegistry` stays frozen across `switch_scenario` (zero KV-cache
+    // prefix breakage) while hooks/tools activate immediately upon switching (e.g. `minimal` → `cyber`).
+    let standby_ids: Vec<String> = if profile.scenario.id == "minimal" && !enabled_ids.is_empty() {
+        [
+            "m01_exact_search",
+            "m04_state_blackboard",
+            "m07_deterministic_verifier",
+            "m11_multi_agent_orchestrator",
+        ]
+        .into_iter()
+        .filter(|id| !enabled_ids.iter().any(|e| e == id))
+        .map(str::to_owned)
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let mount_plan: Vec<(String, bool)> = enabled_ids
+        .iter()
+        .cloned()
+        .map(|id| (id, false))
+        .chain(standby_ids.into_iter().map(|id| (id, true)))
+        .collect();
+
+    let mount_maybe_standby =
+        |pm: &PluginManager,
+         reg: &mut ToolRegistry,
+         plugin: Arc<dyn HarnessPlugin>,
+         is_standby: bool|
+         -> Result<()> {
+            if is_standby {
+                pm.mount(
+                    Arc::new(DynamicEnabledPlugin::new(
+                        plugin,
+                        Arc::clone(&runtime_policy),
+                    )),
+                    reg,
+                )?;
+            } else {
+                pm.mount(plugin, reg)?;
+            }
+            Ok(())
+        };
+
+    for (plugin_id, is_standby) in &mount_plan {
+        let is_standby = *is_standby;
         match plugin_id.as_str() {
             "m01_exact_search" => {
                 let m01 = &profile.plugins.config.m01_exact_search;
-                let plugin = Arc::new(ExactSearchPlugin::new(ExactSearchConfig {
+                let plugin: Arc<dyn HarnessPlugin> = Arc::new(ExactSearchPlugin::new(ExactSearchConfig {
                     rg_binary: PathBuf::from(&m01.rg_binary),
                     ast_grep_binary: m01
                         .enable_ast_grep
                         .then(|| PathBuf::from(&m01.ast_grep_binary)),
                     enable_ast_grep: m01.enable_ast_grep,
-                    enable_surface_seed: profile
-                        .plugins
-                        .config
-                        .m04_state_blackboard
-                        .enable_frontier_matrix
+                    enable_surface_seed: is_standby
+                        || profile
+                            .plugins
+                            .config
+                            .m04_state_blackboard
+                            .enable_frontier_matrix
                         || matches!(profile.scenario.id.as_str(), "cyber" | "code-audit"),
                     default_max_results: m01.max_results,
                     timeout_ms: 15_000,
                     allow_outside_workdir: false,
                 }));
-                pm.mount(plugin, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m02_progressive_skills" => {
                 let m02 = &profile.plugins.config.m02_progressive_skills;
@@ -290,7 +350,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     Arc::clone(&blackboard),
                 ));
                 blackboard_plugin_opt = Some(Arc::clone(&plugin));
-                pm.mount(plugin, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m05_context_hygiene" => {
                 let m05 = &profile.plugins.config.m05_context_hygiene;
@@ -345,26 +405,31 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         vc
                     })
                     .collect();
-                let stop_checklist = build_m07_stop_checklist(m07);
+                let stop_checklist = if is_standby {
+                    Vec::new()
+                } else {
+                    build_m07_stop_checklist(m07)
+                };
                 let cfg = DeterministicVerifierConfig {
                     post_tool_commands,
                     stop_checklist,
                     post_tool_fail_hard: true,
                     require_all_stop_checks_pass: true,
                     run_stop_without_writes,
+                    fail_on_missing_verifier: m07.fail_on_missing_verifier,
                     ..DeterministicVerifierConfig::default()
                 };
                 let verifier_opts = DeterministicVerifierOptions::default()
                     .with_enforce_frontier_completeness(m07.enforce_frontier_completeness)
                     .with_target_flags(m07.target_flags);
-                pm.mount(
-                    Arc::new(
-                        DeterministicVerifierPlugin::new(cfg)
-                            .with_options(verifier_opts)
-                            .with_hitl(Arc::clone(&hitl)),
-                    ),
-                    &mut reg,
-                )?;
+                let verifier = Arc::new(
+                    DeterministicVerifierPlugin::new(cfg)
+                        .with_options(verifier_opts)
+                        .with_mux_manager(Arc::clone(&mux_manager))
+                        .with_hitl(Arc::clone(&hitl)),
+                );
+                deterministic_verifier_opt = Some(Arc::clone(&verifier));
+                mount_maybe_standby(&pm, &mut reg, verifier, is_standby)?;
             }
             "m08_clean_critic" => {
                 let cfg = build_m08_config(profile);
@@ -542,6 +607,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     Arc::clone(&shared_reg),
                     mock_script,
                     llm_trace,
+                    is_standby,
                 );
                 let plugin = Arc::new(
                     MultiAgentOrchestratorPlugin::new(
@@ -552,7 +618,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .with_runtime_options(rt_opts),
                 );
                 orchestrator_opt = Some(Arc::clone(&plugin));
-                pm.mount(plugin, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m12_temporary_scaffolds" => {
                 let m12 = &profile.plugins.config.m12_temporary_scaffolds;
@@ -620,20 +686,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         wrap_tool_deferred(&mut reg, "ast_grep_wrapper")?;
     }
 
-    let runtime_redactor = match shared_redactor {
-        Some(r) => {
-            r.add_literals(secret_literals);
-            r
-        }
-        None => SecretRedactor::from_profile(profile, secret_literals),
-    };
-
-    // Mount RuntimePolicyPlugin so it runs after M03::before_model and enforces masks/params
-    let runtime_policy = Arc::new(RuntimePolicyPlugin::with_shared_redactor(
-        profile.clone(),
-        active_contexts,
-        runtime_redactor.clone(),
-    ));
+    // Bind M02 into RuntimePolicyPlugin so active skill `unlock_tools` expand restricted role masks,
+    // and mount RuntimePolicyPlugin after M03::before_model to enforce masks/params.
+    if let Some(m02) = &progressive_skills_opt {
+        runtime_policy.bind_progressive_skills(Arc::clone(m02));
+    }
     pm.mount(Arc::clone(&runtime_policy) as Arc<dyn HarnessPlugin>, &mut reg)?;
 
     // Build shared telemetry collector, register read-only built-in `harness_status` tool,
@@ -653,6 +710,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         Arc::clone(&telemetry),
         Arc::clone(&hitl),
     ));
+    scenario_switch.bind_live_plugins(
+        progressive_skills_opt.clone(),
+        output_compressor_opt.clone(),
+        blackboard_plugin_opt.clone(),
+        deterministic_verifier_opt.clone(),
+    );
     reg.register_builtin(Arc::new(HarnessStatusTool::new(Arc::clone(&telemetry))))?;
     reg.register_builtin(Arc::new(SwitchScenarioTool::new(Arc::clone(
         &scenario_switch,

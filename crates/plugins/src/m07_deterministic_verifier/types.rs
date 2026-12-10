@@ -49,6 +49,8 @@ pub struct DeterministicVerifierConfig {
     pub stop_checklist: Vec<VerifierCommand>,
     pub require_all_stop_checks_pass: bool,
     pub run_stop_without_writes: bool,
+    #[serde(default = "default_true_opt")]
+    pub fail_on_missing_verifier: bool,
     pub expose_verify_tool: bool,
 }
 
@@ -81,6 +83,7 @@ impl Default for DeterministicVerifierConfig {
             stop_checklist: Vec::new(),
             require_all_stop_checks_pass: true,
             run_stop_without_writes: true,
+            fail_on_missing_verifier: true,
             expose_verify_tool: false,
         }
     }

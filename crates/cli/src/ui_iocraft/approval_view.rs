@@ -570,7 +570,7 @@ pub fn render_confirm_card(state: &ConfirmCardState, width: usize) -> AnyElement
         ConfirmKind::Repair => "Repair corrupt session?",
     };
     let preview_rows: Vec<AnyElement<'static>> =
-        wrap_capped(&state.prompt.preview, w.saturating_sub(2).max(12), 6)
+        wrap_capped(&state.prompt.preview, w.saturating_sub(2).max(12), 8)
             .into_iter()
             .map(|line| {
                 element! {

@@ -116,18 +116,47 @@ pub(crate) fn build_sandbox_provider(profile: &ProfileConfig, workspace_root: &P
     (provider, mq)
 }
 
-/// Resolves the backend kind with a zero-friction fallback: a `git_worktree` kind under
-/// the permissive `guard` tier transparently degrades to `Local` when the
-/// workspace is not (yet) a git repository, instead of failing provisioning and leaving
-/// the session with a provider but no usable sandbox handle.
+fn docker_image_available_locally(image: &str) -> bool {
+    std::process::Command::new("docker")
+        .args(["image", "inspect", image])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Resolves the backend kind with a zero-friction fallback under the permissive `guard` tier:
+/// - `git_worktree` transparently degrades to `Local` when the workspace is not a git repo;
+/// - `docker` transparently degrades to `Local` (with local OS sandbox) when Docker or the
+///   configured image is unavailable locally, instead of failing `before_agent` provisioning
+///   and leaving `bash_pty` with a `SandboxProvider` but no `SandboxHandle`.
+///
+/// Under `strict_untrusted` (`--untrusted-repo`), both keep their requested kind and fail closed.
 pub(crate) fn effective_sandbox_kind(profile: &ProfileConfig, workspace_root: &Path) -> SandboxKind {
-    if matches!(profile.sandbox.kind, SandboxKind::GitWorktree)
-        && matches!(resolve_sandbox_mode(profile), SandboxMode::Guard)
-        && !workspace_root.join(".git").exists()
-    {
-        SandboxKind::Local
-    } else {
-        profile.sandbox.kind
+    if !matches!(resolve_sandbox_mode(profile), SandboxMode::Guard) {
+        return profile.sandbox.kind;
+    }
+    match profile.sandbox.kind {
+        SandboxKind::GitWorktree if !workspace_root.join(".git").exists() => SandboxKind::Local,
+        SandboxKind::Docker => {
+            let image = profile
+                .sandbox
+                .docker_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if image.is_some_and(docker_image_available_locally) {
+                SandboxKind::Docker
+            } else {
+                tracing::warn!(
+                    image = ?image,
+                    "docker image unavailable locally in guard mode; degrading sandbox backend to local OS sandbox"
+                );
+                SandboxKind::Local
+            }
+        }
+        other => other,
     }
 }
 
@@ -470,6 +499,7 @@ pub(crate) fn build_m11_runtime_options(
     shared_reg: Arc<std::sync::RwLock<ToolRegistry>>,
     mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
     llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+    force_frontier_pump: bool,
 ) -> OrchestratorRuntimeOptions {
     let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
     let mut opts = OrchestratorRuntimeOptions::default()
@@ -477,7 +507,7 @@ pub(crate) fn build_m11_runtime_options(
         .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
         .with_expose_spawn_subagent_tool(true)
         .with_parent_session(session);
-    if m11.enable_frontier_pump {
+    if m11.enable_frontier_pump || force_frontier_pump {
         let pump_cfg = FrontierPumpConfig {
             default_concurrency: m11.frontier_pump_concurrency.max(1),
             default_max_steps_per_probe: m11.frontier_pump_max_steps.max(1),

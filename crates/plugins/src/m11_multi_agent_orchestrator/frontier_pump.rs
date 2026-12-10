@@ -383,7 +383,8 @@ impl FrontierPump {
         }
 
         let post = FrontierMatrix::summary(blackboard.as_ref()).await?;
-        let remaining = post.uncovered + post.reopen_candidates + post.env_error;
+        let retryable_env_errors = post.env_error.saturating_sub(post.env_error_exhausted);
+        let remaining = post.uncovered + post.reopen_candidates + retryable_env_errors;
         let fact_lbl = if verified_facts_delta == 1 {
             "Verified Fact"
         } else {
@@ -423,7 +424,7 @@ impl FrontierPump {
         let probe_sid = SessionId::new();
         let probe_budget = BudgetLimits {
             max_steps,
-            max_tokens: self.config.default_budget.max_tokens.min(32_000).max(4_000),
+            max_tokens: self.config.default_budget.max_tokens.clamp(4_000, 32_000),
             max_wall_secs: self.pump_config.probe_timeout_secs.max(5),
         };
         let probe_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(

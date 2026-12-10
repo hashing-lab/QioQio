@@ -708,3 +708,179 @@ async fn m02_enforcer_forced_cyber_skill_dedup_quarantine_forbid_regex_and_prefi
         "spawn_subagent must receive inherited core iron rules"
     );
 }
+
+#[tokio::test]
+async fn m07_passing_stop_checklist_still_enforces_frontier_and_live_mux_liveness() {
+    use qioqio_plugins::m01_exact_search::{ExactSearchConfig, ExactSearchPlugin};
+    use qioqio_plugins::m07_deterministic_verifier::VerifierCommand;
+    use qioqio_tools::{MuxConfig, MuxSessionManager};
+
+    let ws = TempDir::new().unwrap();
+    let sid = SessionId::new();
+    let log = Arc::new(InMemoryEventLog::new());
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log) as Arc<dyn EventLog>,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let author = AgentId::from_string("main");
+
+    // 1. M01 seed_code_surfaces rejects paths escaping work_dir when allow_outside_workdir=false.
+    let m01 = ExactSearchPlugin::new(ExactSearchConfig {
+        enable_surface_seed: true,
+        allow_outside_workdir: false,
+        ..ExactSearchConfig::default()
+    });
+    let pctx = make_plugin_ctx(
+        ws.path(),
+        sid.clone(),
+        Arc::clone(&session),
+        Arc::clone(&log) as Arc<dyn EventLog>,
+        Arc::clone(&bb) as Arc<dyn BlackboardStore>,
+        "cyber",
+    );
+    let tctx = make_tool_ctx(ws.path(), sid.clone());
+    let escaped = m01
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec {
+                call_id: ToolCallId::from_string("seed-escape"),
+                name: "seed_code_surfaces".to_owned(),
+                arguments: json!({ "path": ".." }),
+                opaque_state: None,
+            },
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unused")) })),
+        )
+        .await
+        .unwrap();
+    assert!(
+        escaped.is_error && escaped.content.contains("escapes work_dir"),
+        "expected path escape block, got: {escaped:?}"
+    );
+
+    // 2. M07 with a passing stop_checklist AND observed write MUST still run FrontierMatrix gate.
+    FrontierMatrix::upsert_cell(bb.as_ref(), "POST /api/export", "idor", 1.0, false, &author)
+        .await
+        .unwrap();
+    let mux_mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let m07 = DeterministicVerifierPlugin::new(DeterministicVerifierConfig {
+        stop_checklist: vec![VerifierCommand::new("ok_check", "true", vec![])],
+        run_stop_without_writes: false,
+        ..DeterministicVerifierConfig::default()
+    })
+    .with_options(
+        DeterministicVerifierOptions::default().with_enforce_frontier_completeness(true),
+    )
+    .with_mux_manager(Arc::clone(&mux_mgr));
+
+    // Observe a write so `checklist_should_run == true`.
+    let _ = m07
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec {
+                call_id: ToolCallId::from_string("w1"),
+                name: "write".to_owned(),
+                arguments: json!({ "path": "notes.txt", "content": "ok" }),
+                opaque_state: None,
+            },
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("written")) })),
+        )
+        .await
+        .unwrap();
+
+    let stop_ctx = StopContext {
+        stop_retry_count: 0,
+        max_stop_retries: 3,
+        last_response: Some("Checklist passed, stopping.".to_owned()),
+        last_head_event_id: log.head().await.unwrap(),
+        work_dir: ws.path().to_path_buf(),
+        diagnostics: Vec::new(),
+    };
+    let decision = m07.on_stop(&pctx, &stop_ctx).await.unwrap();
+    assert!(
+        matches!(decision, HookDecision::Retry { ref feedback } if feedback.contains("FrontierMatrix")),
+        "passing stop_checklist must not short-circuit FrontierMatrix gate: {decision:?}"
+    );
+
+    // 3. Cover frontier cell and test live MuxSessionManager liveness rejection when session exited.
+    qioqio_plugins::m04_state_blackboard::FrontierMatrix::record_cell_result(
+        bb.as_ref(),
+        None,
+        qioqio_plugins::m04_state_blackboard::FrontierCellUpdate {
+            surface_key: "POST /api/export".to_owned(),
+            dimension: "idor".to_owned(),
+            outcome: qioqio_plugins::m04_state_blackboard::FrontierUpdateKind::HardClosed,
+            scope: None,
+            evidence_event_id: "ev-ok".to_owned(),
+            linked_new_facts: Vec::new(),
+            notes: None,
+            author: author.clone(),
+        },
+        3,
+    )
+    .await
+    .unwrap();
+    bb.write(BlackboardEntry::new(
+        "finding/pivot",
+        BlackboardLayer::Core,
+        BlackboardEntryKind::Fact,
+        json!({ "host": "10.0.0.5" }),
+        author.clone(),
+    ))
+    .await
+    .unwrap();
+
+    // Event log claims mux_session `ghost_pivot` was created (never explicitly killed),
+    // but live MuxSessionManager has no running session with that id.
+    log.append(EventEnvelope::new(
+        log.head().await.unwrap(),
+        author.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolCall {
+            call_id: ToolCallId::from_string("mux-new"),
+            tool_name: "mux_session".to_owned(),
+            arguments: json!({ "action": "new_session", "session_id": "ghost_pivot" }),
+        },
+    ))
+    .await
+    .unwrap();
+    log.append(EventEnvelope::new(
+        log.head().await.unwrap(),
+        author.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolResult {
+            call_id: ToolCallId::from_string("mux-new"),
+            tool_name: "mux_session".to_owned(),
+            output: ToolOutput::ok("created ghost_pivot"),
+            duration_ms: 5,
+        },
+    ))
+    .await
+    .unwrap();
+    let ghost_stop = StopContext {
+        stop_retry_count: 0,
+        max_stop_retries: 3,
+        last_response: Some("Pivot active in mux_session ghost_pivot!".to_owned()),
+        last_head_event_id: log.head().await.unwrap(),
+        work_dir: ws.path().to_path_buf(),
+        diagnostics: Vec::new(),
+    };
+    let mux_decision = m07.on_stop(&pctx, &ghost_stop).await.unwrap();
+    assert!(
+        matches!(mux_decision, HookDecision::Retry { ref feedback } if feedback.contains("ghost_pivot") && feedback.contains("MuxSessionManager")),
+        "live MuxSessionManager check must reject exited/missing session: {mux_decision:?}"
+    );
+}

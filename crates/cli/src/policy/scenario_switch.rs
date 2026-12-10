@@ -18,12 +18,18 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use qioqio_core::{CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
+use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
+use qioqio_plugins::m04_state_blackboard::StateBlackboardPlugin;
+use qioqio_plugins::m07_deterministic_verifier::DeterministicVerifierPlugin;
 use qioqio_plugins::m10_safety_guard::{ApprovalRequest, HitlApprover};
+use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_profiles::{CANONICAL_SCENARIOS, ProfileConfig, normalize_scenario_name};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::interactive::mode_switch::apply_scenario_overlay_preserving_prefix;
+use crate::interactive::mode_switch::{
+    apply_scenario_overlay_preserving_prefix, is_untrusted_profile,
+};
 use crate::interactive::plan_lease::PlanModePlugin;
 
 use super::runtime_policy::RuntimePolicyPlugin;
@@ -99,6 +105,14 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
     }
 }
 
+#[derive(Default)]
+struct LiveScenarioPlugins {
+    progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
+    output_compressor: Option<Arc<OutputCompressorPlugin>>,
+    blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    deterministic_verifier: Option<Arc<DeterministicVerifierPlugin>>,
+}
+
 /// Shared live controller that executes zero-KV-cache-breakage scenario hot-switches
 /// and enforces user-lock & anti-downgrade HITL checks.
 pub struct ScenarioSwitchController {
@@ -106,6 +120,7 @@ pub struct ScenarioSwitchController {
     telemetry: Arc<HarnessTelemetryCollector>,
     hitl: Arc<dyn HitlApprover>,
     plan_plugin: RwLock<Option<Arc<PlanModePlugin>>>,
+    live_plugins: RwLock<LiveScenarioPlugins>,
     user_locked: AtomicBool,
     plan_auto_enabled_by_collab: AtomicBool,
     event_tx: RwLock<Option<mpsc::UnboundedSender<ScenarioSwitchEvent>>>,
@@ -122,9 +137,57 @@ impl ScenarioSwitchController {
             telemetry,
             hitl,
             plan_plugin: RwLock::new(None),
+            live_plugins: RwLock::new(LiveScenarioPlugins::default()),
             user_locked: AtomicBool::new(false),
             plan_auto_enabled_by_collab: AtomicBool::new(false),
             event_tx: RwLock::new(None),
+        }
+    }
+
+    pub fn bind_live_plugins(
+        &self,
+        progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
+        output_compressor: Option<Arc<OutputCompressorPlugin>>,
+        blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+        deterministic_verifier: Option<Arc<DeterministicVerifierPlugin>>,
+    ) {
+        if let Ok(mut g) = self.live_plugins.write() {
+            g.progressive_skills = progressive_skills;
+            g.output_compressor = output_compressor;
+            g.blackboard_plugin = blackboard_plugin;
+            g.deterministic_verifier = deterministic_verifier;
+        }
+    }
+
+    /// Synchronizes live scenario-scoped plugin options (M02/M04/M07/M13) from `profile`
+    /// without mutating `ToolRegistry` or `static_system_prefix`.
+    pub fn sync_live_plugins(&self, profile: &ProfileConfig) {
+        let Ok(g) = self.live_plugins.read() else {
+            return;
+        };
+        if let Some(m02) = &g.progressive_skills {
+            let cfg = &profile.plugins.config.m02_progressive_skills;
+            m02.sync_scenario_policy(
+                cfg.force_enable.clone(),
+                cfg.quarantine_workspace_skills,
+                is_untrusted_profile(profile),
+            );
+        }
+        if let Some(m13) = &g.output_compressor {
+            m13.set_http_dom_strip(profile.plugins.config.m13_output_compressor.enable_http_dom_strip);
+        }
+        if let Some(m04) = &g.blackboard_plugin {
+            m04.set_lease_invalidation_enabled(
+                profile
+                    .plugins
+                    .config
+                    .m04_state_blackboard
+                    .enable_lease_invalidation,
+            );
+        }
+        if let Some(m07) = &g.deterministic_verifier {
+            let cfg = &profile.plugins.config.m07_deterministic_verifier;
+            m07.sync_frontier_options(cfg.enforce_frontier_completeness, cfg.target_flags);
         }
     }
 
@@ -263,8 +326,9 @@ impl ScenarioSwitchController {
             .get(&profile.scenario.default_role)
             .and_then(|r| r.visible_tools.clone());
 
-        // Update live policy & telemetry without touching static_system_prefix or ToolRegistry.
+        // Update live policy, plugin toggles & telemetry without touching static_system_prefix or ToolRegistry.
         self.runtime_policy.sync_profile(profile.clone());
+        self.sync_live_plugins(&profile);
         // Refresh cached active_masks immediately so `harness_status` / `/context`
         // called right after `switch_scenario` see the updated tool mask immediately.
         let new_mask_opt: Option<BTreeSet<String>> = visible_tools

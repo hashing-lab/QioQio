@@ -103,20 +103,23 @@ pub(crate) fn engine_config_for_profile(profile: &ProfileConfig) -> EngineConfig
 }
 
 pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
-    exec_run_inner(args, None, None).await
+    exec_run_inner(args, None, None, true).await
 }
 
 pub async fn exec_run_with_resume(
     args: RunArgs,
     resume_log: Option<PathBuf>,
 ) -> Result<AgentRunOutcome> {
-    exec_run_inner(args, resume_log, None).await
+    // Conversational `chat --print` matches interactive `chat`: run M07 stop verification
+    // only on turns that actually modified files, never on pure Q&A turns.
+    exec_run_inner(args, resume_log, None, false).await
 }
 
 pub(super) async fn exec_run_inner(
     args: RunArgs,
     resume_log: Option<PathBuf>,
     stream_json: Option<oneshot::Sender<StreamJson>>,
+    run_stop_without_writes: bool,
 ) -> Result<AgentRunOutcome> {
     if args.prompt.trim().is_empty() {
         bail!("--prompt must not be empty");
@@ -239,8 +242,12 @@ pub(super) async fn exec_run_inner(
     let llm_trace = LlmTraceSink::for_session_dir(&session_dir, Some(enriching_session.redactor()));
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
     let session = if let Some(sender) = stream_json {
-        let (session, output) =
-            StreamJson::observe(session, workspace_secrets.clone(), &explicit_cred_secrets);
+        let (session, output) = StreamJson::observe(
+            session,
+            workspace_secrets.clone(),
+            &explicit_cred_secrets,
+            profile.scenario.id.clone(),
+        );
         let _ = sender.send(output);
         session
     } else {
@@ -304,7 +311,7 @@ pub(super) async fn exec_run_inner(
         Some(enriching_session.redactor().clone()),
         Arc::clone(&hitl),
         true,
-        true,
+        run_stop_without_writes,
         None,
         Some(&llm_trace),
     )?;

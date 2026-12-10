@@ -15,17 +15,27 @@ use crate::interactive::turn_exec::NativeStreamObserver;
 use crate::policy::SecretRedactor;
 
 pub async fn exec_run_stream_json(args: RunArgs) -> Result<AgentRunOutcome> {
-    exec_run_stream_json_with_resume(args, None).await
+    exec_run_stream_json_inner(args, None, true).await
 }
 
 pub async fn exec_run_stream_json_with_resume(
     args: RunArgs,
     resume_log: Option<std::path::PathBuf>,
 ) -> Result<AgentRunOutcome> {
+    // Conversational `chat --print --output-format stream-json` matches interactive `chat`:
+    // skip M07 stop verification on pure Q&A turns that performed no writes.
+    exec_run_stream_json_inner(args, resume_log, false).await
+}
+
+async fn exec_run_stream_json_inner(
+    args: RunArgs,
+    resume_log: Option<std::path::PathBuf>,
+    run_stop_without_writes: bool,
+) -> Result<AgentRunOutcome> {
     let (started_tx, started_rx) = oneshot::channel();
     let (finished_tx, finished_rx) = oneshot::channel();
     let run = async {
-        let outcome = exec_run_inner(args, resume_log, Some(started_tx)).await;
+        let outcome = exec_run_inner(args, resume_log, Some(started_tx), run_stop_without_writes).await;
         let _ = finished_tx.send(());
         outcome
     };
@@ -37,10 +47,14 @@ pub async fn exec_run_stream_json_with_resume(
     };
     let (outcome, output) = tokio::join!(run, write);
     let outcome = outcome?;
-    if let Some((redactor, safety_redactor)) = output? {
+    if let Some((redactor, safety_redactor, final_scenario)) = output? {
         let result = redactor.redact_value(serde_json::to_value(&outcome)?);
         let result = safety_redactor.redact_value(result).await;
-        write_line(&json!({ "type": "final_result", "result": result }))?;
+        write_line(&json!({
+            "type": "final_result",
+            "scenario": final_scenario,
+            "result": result,
+        }))?;
     }
     Ok(outcome)
 }
@@ -49,6 +63,7 @@ pub(super) struct StreamJson {
     observer: NativeStreamObserver,
     redactor: SecretRedactor,
     safety_redactor: Redactor,
+    initial_scenario: String,
 }
 
 impl StreamJson {
@@ -56,6 +71,7 @@ impl StreamJson {
         session: Arc<dyn SessionState>,
         workspace_secrets: Vec<String>,
         credential_secrets: &[String],
+        initial_scenario: String,
     ) -> (Arc<dyn SessionState>, Self) {
         // Stdout stays redacted even when the session profile disables M10 output redaction.
         let redactor = SecretRedactor::from_profile(&ProfileConfig::default(), workspace_secrets);
@@ -70,6 +86,7 @@ impl StreamJson {
                 observer,
                 redactor,
                 safety_redactor: Redactor::new(&[]),
+                initial_scenario,
             },
         )
     }
@@ -77,14 +94,16 @@ impl StreamJson {
     async fn write_deltas(
         self,
         finished: oneshot::Receiver<()>,
-    ) -> Result<(SecretRedactor, Redactor)> {
+    ) -> Result<(SecretRedactor, Redactor, String)> {
         let Self {
             observer,
             redactor,
             safety_redactor,
+            initial_scenario,
         } = self;
 
         let mut attempts = HashMap::new();
+        let mut active_scenario = initial_scenario;
         observer
             .forward_with_persisted(
                 finished,
@@ -207,6 +226,21 @@ impl StreamJson {
                                     "payload": raw_val,
                                 }))?;
                             }
+                            if !output.is_error && tool_name == "switch_scenario"
+                                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+                                && let Some(next_scenario) = raw_val
+                                    .get("to")
+                                    .or_else(|| raw_val.get("scenario"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                active_scenario = next_scenario.to_owned();
+                                write_line(&json!({
+                                    "type": "scenario_update",
+                                    "scenario": next_scenario,
+                                }))?;
+                            }
                         }
                         _ => {}
                     }
@@ -214,7 +248,7 @@ impl StreamJson {
                 },
             )
             .await?;
-        Ok((redactor, safety_redactor))
+        Ok((redactor, safety_redactor, active_scenario))
     }
 }
 

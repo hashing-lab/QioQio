@@ -121,7 +121,7 @@ async fn t1_e7_team_presets_switch_offline() {
         ),
         (
             TeamPreset::CtfStrike,
-            InteractionMode::Scenario("pentest-ctf".to_owned()),
+            InteractionMode::Scenario("cyber".to_owned()),
         ),
     ];
 

@@ -218,9 +218,7 @@ fn normalize_route_path(raw: &str) -> Option<String> {
         return None;
     }
     let path_part = if let Some(after_scheme) = trimmed.split("://").nth(1) {
-        let Some((_, rest)) = after_scheme.split_once('/') else {
-            return None;
-        };
+        let (_, rest) = after_scheme.split_once('/')?;
         format!("/{rest}")
     } else if trimmed.starts_with('/') {
         trimmed.to_owned()

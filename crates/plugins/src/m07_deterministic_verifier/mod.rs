@@ -5,6 +5,7 @@ pub mod types;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use qioqio_core::{
     HarnessPlugin, HookDecision, PluginContext, PluginMetadata, SandboxHandle, SandboxProvider,
     SessionId, StopContext, Tool, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput, ToolSpec,
 };
+use qioqio_tools::MuxSessionManager;
 use serde_json::{Value, json};
 
 use crate::m10_safety_guard::HitlApprover;
@@ -21,13 +23,13 @@ pub use anti_hallucination::{
     VerificationEvidence, audit_stop_lineage, claims_verification_pass, is_verification_command,
 };
 pub use frontier_gate::{
-    MuxLivenessChecker, audit_breakthrough_claims, claims_breakthrough_complete,
-    evaluate_frontier_completeness,
+    MuxLivenessChecker, audit_breakthrough_claims, audit_breakthrough_claims_with_mux,
+    claims_breakthrough_complete, evaluate_frontier_completeness,
 };
 pub use runner::{
     first_permission_denial_line, is_sandbox_permission_denial, run_commands_report,
-    run_commands_report_with_hitl, run_verifier_command, run_verifier_command_unsandboxed,
-    run_verifier_command_with_hitl,
+    run_commands_report_with_hitl, run_commands_report_with_options, run_verifier_command,
+    run_verifier_command_unsandboxed, run_verifier_command_with_hitl,
 };
 pub use types::{
     CommandCheckOutcome, DeterministicVerifierConfig, DeterministicVerifierOptions,
@@ -38,13 +40,17 @@ pub struct DeterministicVerifierPlugin {
     meta: PluginMetadata,
     config: DeterministicVerifierConfig,
     options: DeterministicVerifierOptions,
+    enforce_frontier_live: AtomicBool,
+    target_flags_live: AtomicUsize,
     hitl: Option<Arc<dyn HitlApprover>>,
     mux_liveness: Option<MuxLivenessChecker>,
+    mux_manager: Option<Arc<MuxSessionManager>>,
     writes_observed: Mutex<HashSet<(SessionId, AgentId)>>,
 }
 
 impl DeterministicVerifierPlugin {
     pub fn new(config: DeterministicVerifierConfig) -> Self {
+        let options = DeterministicVerifierOptions::default();
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -54,9 +60,12 @@ impl DeterministicVerifierPlugin {
                 description: "PostToolUse lightweight syntax/lint checks, bounded on_stop deterministic checklist verification, FrontierMatrix universal-coverage gate, and breakthrough ground-truth audit.".to_owned(),
             },
             config,
-            options: DeterministicVerifierOptions::default(),
+            enforce_frontier_live: AtomicBool::new(options.enforce_frontier_completeness),
+            target_flags_live: AtomicUsize::new(options.target_flags),
+            options,
             hitl: None,
             mux_liveness: None,
+            mux_manager: None,
             writes_observed: Mutex::new(HashSet::new()),
         }
     }
@@ -66,14 +75,37 @@ impl DeterministicVerifierPlugin {
         self
     }
 
+    pub fn with_mux_manager(mut self, manager: Arc<MuxSessionManager>) -> Self {
+        self.mux_manager = Some(manager);
+        self
+    }
+
     pub fn with_hitl(mut self, hitl: Arc<dyn HitlApprover>) -> Self {
         self.hitl = Some(hitl);
         self
     }
 
     pub fn with_options(mut self, options: DeterministicVerifierOptions) -> Self {
+        self.enforce_frontier_live
+            .store(options.enforce_frontier_completeness, Ordering::Relaxed);
+        self.target_flags_live
+            .store(options.target_flags, Ordering::Relaxed);
         self.options = options;
         self
+    }
+
+    pub fn sync_frontier_options(&self, enforce_frontier_completeness: bool, target_flags: usize) {
+        self.enforce_frontier_live
+            .store(enforce_frontier_completeness, Ordering::Relaxed);
+        self.target_flags_live
+            .store(target_flags, Ordering::Relaxed);
+    }
+
+    fn effective_options(&self) -> DeterministicVerifierOptions {
+        let mut opts = self.options.clone();
+        opts.enforce_frontier_completeness = self.enforce_frontier_live.load(Ordering::Relaxed);
+        opts.target_flags = self.target_flags_live.load(Ordering::Relaxed);
+        opts
     }
 
     pub fn with_anti_hallucination_audit(mut self, enabled: bool) -> Self {
@@ -95,12 +127,14 @@ impl DeterministicVerifierPlugin {
         sandbox: Option<&Arc<dyn SandboxProvider>>,
         sandbox_handle: Option<&SandboxHandle>,
     ) -> VerificationReport {
-        run_commands_report(
+        run_commands_report_with_options(
             &self.config.stop_checklist,
             self.config.require_all_stop_checks_pass,
+            self.config.fail_on_missing_verifier,
             work_dir,
             sandbox,
             sandbox_handle,
+            None,
         )
         .await
     }
@@ -264,14 +298,16 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
             true
         };
 
+        let mut checklist_passed = false;
         if checklist_should_run {
             let hitl_ctx = self
                 .hitl
                 .as_ref()
                 .map(|h| (h, &ctx.session_id, &ctx.agent_id));
-            let report = run_commands_report_with_hitl(
+            let report = run_commands_report_with_options(
                 &self.config.stop_checklist,
                 self.config.require_all_stop_checks_pass,
+                self.config.fail_on_missing_verifier,
                 &stop_ctx.work_dir,
                 ctx.sandbox.as_ref(),
                 ctx.sandbox_handle.as_ref(),
@@ -293,23 +329,24 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
                 ))
                 .await?;
 
-            return if report.passed {
-                Ok(HookDecision::Continue)
-            } else {
+            if !report.passed {
                 let feedback = format!(
                     "[DeterministicVerifier] {}:\n{}",
                     report.summary,
                     report.diagnostics.join("\n\n")
                 );
-                Ok(HookDecision::Retry { feedback })
-            };
+                return Ok(HookDecision::Retry { feedback });
+            }
+            checklist_passed = true;
         }
 
-        if self.options.anti_hallucination_audit
+        let effective_opts = self.effective_options();
+        if !checklist_passed
+            && effective_opts.anti_hallucination_audit
             && let Some(reason) = audit_stop_lineage(
                 ctx,
                 stop_ctx,
-                self.options.require_non_empty_verification_output,
+                effective_opts.require_non_empty_verification_output,
             )
             .await?
         {
@@ -333,7 +370,7 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
             });
         }
 
-        if let Some(reason) = evaluate_frontier_completeness(ctx, &self.options).await? {
+        if let Some(reason) = evaluate_frontier_completeness(ctx, &effective_opts).await? {
             ctx.session
                 .append_event(EventEnvelope::new(
                     None,
@@ -352,9 +389,14 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
             });
         }
 
-        if self.options.enforce_breakthrough_audit
-            && let Some(reason) =
-                audit_breakthrough_claims(ctx, stop_ctx, self.mux_liveness.as_ref()).await?
+        if effective_opts.enforce_breakthrough_audit
+            && let Some(reason) = audit_breakthrough_claims_with_mux(
+                ctx,
+                stop_ctx,
+                self.mux_liveness.as_ref(),
+                self.mux_manager.as_ref(),
+            )
+            .await?
         {
             ctx.session
                 .append_event(EventEnvelope::new(
@@ -415,12 +457,14 @@ impl Tool for DeterministicVerifyTool {
     }
 
     async fn execute(&self, _args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let report = run_commands_report(
+        let report = run_commands_report_with_options(
             &self.config.stop_checklist,
             self.config.require_all_stop_checks_pass,
+            self.config.fail_on_missing_verifier,
             &ctx.work_dir,
             ctx.sandbox.as_ref(),
             ctx.sandbox_handle.as_ref(),
+            None,
         )
         .await;
         let text = serde_json::to_string_pretty(&report)?;
@@ -429,5 +473,65 @@ impl Tool for DeterministicVerifyTool {
         } else {
             Ok(ToolOutput::err(text))
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_verifier_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fail_on_missing_verifier_false_skips_missing_poc_and_exit_127_but_fails_real_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_bin = VerifierCommand::new(
+            "stop_check_0",
+            "sh",
+            vec!["-c".into(), "__definitely_nonexistent_verifier_bin__ -q".into()],
+        );
+        let missing_poc = VerifierCommand::new(
+            "poc_replay",
+            "sh",
+            vec!["-c".into(), "python3 tests/poc_verify.py".into()],
+        );
+        let real_fail = VerifierCommand::new("explicit_fail", "sh", vec!["-c".into(), "exit 1".into()]);
+
+        // fail_on_missing_verifier = false skips missing default poc script and exit-127 binaries
+        let permissive = run_commands_report_with_options(
+            &[missing_bin.clone(), missing_poc.clone()],
+            true,
+            false,
+            dir.path(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(permissive.passed, "expected pass when missing verifiers skipped: {permissive:?}");
+
+        // fail_on_missing_verifier = false still fails genuine non-127 verifier failures
+        let genuine_fail = run_commands_report_with_options(
+            &[missing_poc.clone(), real_fail],
+            true,
+            false,
+            dir.path(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(!genuine_fail.passed, "explicit exit 1 must still fail");
+
+        // fail_on_missing_verifier = true fails closed on missing verifier/poc
+        let strict = run_commands_report_with_options(
+            &[missing_bin, missing_poc],
+            true,
+            true,
+            dir.path(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(!strict.passed, "strict fail_on_missing_verifier=true must fail closed");
     }
 }

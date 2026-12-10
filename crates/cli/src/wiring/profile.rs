@@ -39,16 +39,14 @@ pub(crate) fn resolve_builtin_skills_dir() -> Option<PathBuf> {
             || dir.join("smart-contract-audit/SKILL.md").is_file()
             || dir.join("ctf-pentest/SKILL.md").is_file()
     };
-    if let Some(env_dir) = std::env::var_os("QIOQIO_SKILLS_DIR").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(env_dir);
-        if p.is_dir() {
-            return Some(p);
-        }
+    if let Some(env_dir) = std::env::var_os("QIOQIO_SKILLS_DIR").filter(|s| !s.is_empty())
+        && let Ok(p) = std::fs::canonicalize(env_dir)
+        && p.is_dir()
+    {
+        return Some(p);
     }
-    let cwd_skills = PathBuf::from("skills");
-    if has_builtin(&cwd_skills) {
-        return Some(cwd_skills);
-    }
+    // The launch directory can belong to the target workspace. Anchor automatic
+    // discovery to the harness installation so that workspace files cannot inherit trust.
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
             let candidate = anc.join("skills");

@@ -175,8 +175,8 @@ fn recommender_turn05_classifies_en_and_cn_sub_millisecond() {
         ("请帮我做系统架构分析并给出方案对比", "general-collab-proposal"),
         ("read-only analysis of authentication and security review", "code-audit"),
         ("对当前仓库执行只读分析、安全审查和漏洞排查", "code-audit"),
-        ("test sql injection against authorized CTF target", "pentest-ctf"),
-        ("红队渗透演练并验证漏洞利用 PoC", "pentest-ctf"),
+        ("test sql injection against authorized CTF target", "cyber"),
+        ("红队渗透演练并验证漏洞利用 PoC", "cyber"),
         ("implement unit tests for parser", "software-dev"),
     ];
 

@@ -116,6 +116,23 @@ impl HarnessPlugin for ExactSearchPlugin {
             Some(rel) => tool_ctx.work_dir.join(rel),
             None => tool_ctx.work_dir.clone(),
         };
+        if !self.config.allow_outside_workdir {
+            let canon_wd = std::fs::canonicalize(&tool_ctx.work_dir)
+                .unwrap_or_else(|_| tool_ctx.work_dir.clone());
+            let Ok(canon_root) = std::fs::canonicalize(&root) else {
+                return Ok(ToolOutput::err(format!(
+                    "seed_code_surfaces path '{}' does not exist",
+                    root.display()
+                )));
+            };
+            if !canon_root.starts_with(&canon_wd) {
+                return Ok(ToolOutput::err(format!(
+                    "seed_code_surfaces path '{}' escapes work_dir '{}'",
+                    root.display(),
+                    tool_ctx.work_dir.display()
+                )));
+            }
+        }
         let max_files = call
             .arguments
             .get("max_files")

@@ -6,7 +6,7 @@ pub mod types;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -69,6 +69,7 @@ fn format_compact_duration(secs: u64) -> String {
 pub struct OutputCompressorPlugin {
     meta: PluginMetadata,
     config: OutputCompressorConfig,
+    http_dom_strip: AtomicBool,
     slot_clock: SlotClockConfig,
     rtk_bridge: Option<Arc<dyn RtkBridge>>,
     fingerprints: FingerprintTracker,
@@ -83,6 +84,7 @@ impl OutputCompressorPlugin {
         } else {
             None
         };
+        let http_dom_strip = AtomicBool::new(config.enable_http_dom_strip);
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -92,6 +94,7 @@ impl OutputCompressorPlugin {
                 description: "Command output semantic dehydrator, optional RTK bridge, lossless spill pointer, structural fingerprint dedup, and KV-safe Slot-Clock.".to_owned(),
             },
             config,
+            http_dom_strip,
             slot_clock: SlotClockConfig::default(),
             rtk_bridge,
             fingerprints: FingerprintTracker::new(),
@@ -121,6 +124,14 @@ impl OutputCompressorPlugin {
     pub fn with_terse_worker_mode(mut self, enabled: bool) -> Self {
         self.config.terse_worker_mode = enabled;
         self
+    }
+
+    pub fn set_http_dom_strip(&self, enabled: bool) {
+        self.http_dom_strip.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn http_dom_strip_enabled(&self) -> bool {
+        self.http_dom_strip.load(Ordering::Relaxed)
     }
 
     pub fn config(&self) -> &OutputCompressorConfig {
@@ -261,7 +272,8 @@ impl HarnessPlugin for OutputCompressorPlugin {
         };
 
         let mut html_stripped = false;
-        let mut body = if self.config.enable_http_dom_strip && looks_like_http_or_html(&raw_content)
+        let mut body = if self.http_dom_strip.load(Ordering::Relaxed)
+            && looks_like_http_or_html(&raw_content)
         {
             let res = dehydrate_http_html(
                 &raw_content,

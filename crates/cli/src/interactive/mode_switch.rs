@@ -339,7 +339,31 @@ pub fn apply_scenario_overlay_preserving_prefix(target: &mut ProfileConfig, scen
     if !preset.plugins.enabled.is_empty() {
         target.plugins.enabled = preset.plugins.enabled;
     }
+    let custom_poc = target
+        .plugins
+        .config
+        .m07_deterministic_verifier
+        .poc_replay_command
+        .clone()
+        .filter(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && trimmed != "python3 tests/poc_verify.py"
+        });
     target.plugins.config = preset.plugins.config;
+    if let Some(poc) = custom_poc
+        && target
+            .plugins
+            .config
+            .m07_deterministic_verifier
+            .poc_replay_command
+            .is_some()
+    {
+        target
+            .plugins
+            .config
+            .m07_deterministic_verifier
+            .poc_replay_command = Some(poc);
+    }
     // Replace role `visible_tools` masks cleanly so upgrading out of `minimal`
     // immediately unlocks specialized tools (and returning to `minimal` re-masks them).
     for binding in target.roles.values_mut() {

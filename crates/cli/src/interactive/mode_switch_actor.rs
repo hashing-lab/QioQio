@@ -44,6 +44,7 @@ impl ActorState {
         self.metrics.profile_id = self.profile.scenario.id.clone();
         self.metrics.role = self.effective_default_role.clone();
         self.sync_untrusted_repo();
+        self.scenario_switch.sync_live_plugins(&self.profile);
         self.sync_metrics_snapshot();
         self.rebuild_runtime_handles(false, false, false, true, false)
             .await?;
@@ -154,6 +155,7 @@ impl ActorState {
         self.profile = self.scenario_switch.current_profile();
         self.metrics.profile_id = self.profile.scenario.id.clone();
         self.sync_untrusted_repo();
+        self.scenario_switch.sync_live_plugins(&self.profile);
         self.sync_metrics_snapshot();
         if ev.plan_mode_active && self.interaction_mode != InteractionMode::PlanMode {
             self.pre_plan_mode = self.interaction_mode.clone();
@@ -205,6 +207,7 @@ impl ActorState {
         self.profile = self.scenario_switch.current_profile();
         self.metrics.profile_id = self.profile.scenario.id.clone();
         self.sync_untrusted_repo();
+        self.scenario_switch.sync_live_plugins(&self.profile);
         self.sync_metrics_snapshot();
         if let Err(err) = persist_project_default_scenario(&self.workdir, &outcome.to) {
             tracing::warn!(error = %err, "failed to persist default_scenario to .qioqio/profile.toml");

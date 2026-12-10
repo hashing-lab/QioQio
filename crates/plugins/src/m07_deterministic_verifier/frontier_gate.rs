@@ -18,6 +18,7 @@ use qioqio_core::{
     BlackboardLayer, BlackboardQuery, CoreResult, EventPayload, PluginContext, StopContext,
     ToolCallId,
 };
+use qioqio_tools::MuxSessionManager;
 use serde_json::Value;
 
 use crate::m04_state_blackboard::deliverables::load_deliverables;
@@ -43,7 +44,7 @@ fn is_frontier_gated_scenario(scenario: Option<&str>) -> bool {
     )
 }
 
-async fn is_session_budget_exhausted(ctx: &PluginContext) -> bool {
+pub(crate) async fn is_session_budget_exhausted(ctx: &PluginContext) -> bool {
     let limits = ctx.session.budget_limits().await;
     let usage = ctx.session.budget_usage().await;
     let steps_hit = limits.max_steps > 0 && usage.steps >= limits.max_steps;
@@ -164,6 +165,17 @@ pub async fn audit_breakthrough_claims(
     stop_ctx: &StopContext,
     mux_liveness: Option<&MuxLivenessChecker>,
 ) -> CoreResult<Option<String>> {
+    audit_breakthrough_claims_with_mux(ctx, stop_ctx, mux_liveness, None).await
+}
+
+/// Same as [`audit_breakthrough_claims`], additionally checking live `MuxSessionManager`
+/// session liveness asynchronously when available.
+pub async fn audit_breakthrough_claims_with_mux(
+    ctx: &PluginContext,
+    stop_ctx: &StopContext,
+    mux_liveness: Option<&MuxLivenessChecker>,
+    mux_manager: Option<&Arc<MuxSessionManager>>,
+) -> CoreResult<Option<String>> {
     let Some(last_resp) = &stop_ctx.last_response else {
         return Ok(None);
     };
@@ -276,6 +288,24 @@ pub async fn audit_breakthrough_claims(
                 return Ok(Some(format!(
                     "Breakthrough claim references mux_session '{sid}', but live liveness check reports the session is no longer alive."
                 )));
+            }
+        }
+    }
+    if let Some(mgr) = mux_manager {
+        let referenced: Vec<&String> = alive_mux_sessions
+            .iter()
+            .filter(|sid| last_resp.contains(sid.as_str()))
+            .collect();
+        if !referenced.is_empty()
+            && let Ok(sessions) = mgr.list_sessions().await
+        {
+            for sid in referenced {
+                let is_alive = sessions.iter().any(|s| s.id == *sid && s.alive);
+                if !is_alive {
+                    return Ok(Some(format!(
+                        "Breakthrough claim references mux_session '{sid}', but live MuxSessionManager reports the session is no longer alive."
+                    )));
+                }
             }
         }
     }

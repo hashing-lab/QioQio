@@ -359,7 +359,13 @@ impl ActorState {
                 }
             }
         }
-        let Some(m11) = self.orchestrator.clone() else {
+        let m11_enabled = self
+            .profile
+            .plugins
+            .effective_enabled()
+            .iter()
+            .any(|id| id == "m11_multi_agent_orchestrator");
+        let Some(m11) = m11_enabled.then(|| self.orchestrator.clone()).flatten() else {
             match self.locale {
                 Locale::ZhCn => bail!(
                     "当前会话未启用 M11 多智能体编排模块；请先执行 /plugins enable m11，或以 --profile software-dev 启动。"

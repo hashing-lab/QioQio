@@ -264,11 +264,11 @@ async fn t2_e6_turn05_pentest_trigger() {
 
     assert!(evs.iter().any(|e| matches!(
         e,
-        ControllerEvent::Turn05AutoSwitched(Some(b)) if b.to_scenario == "pentest-ctf"
+        ControllerEvent::Turn05AutoSwitched(Some(b)) if b.to_scenario == "cyber"
     )));
     assert_eq!(
         ctrl.interaction_mode(),
-        InteractionMode::Scenario("pentest-ctf".to_owned())
+        InteractionMode::Scenario("cyber".to_owned())
     );
     assert!(ctrl.is_untrusted_repo());
 

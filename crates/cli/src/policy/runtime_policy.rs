@@ -9,6 +9,7 @@ use qioqio_core::{
     PluginContext, PluginMetadata, SandboxKind, SessionId, ToolCallNext, ToolCallSpec,
     ToolContext, ToolOutput,
 };
+use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
 use qioqio_profiles::ProfileConfig;
 use serde_json::Value;
 
@@ -35,6 +36,7 @@ pub struct RuntimePolicyPlugin {
     active_masks: ActiveMasksMap,
     active_contexts: ActivePluginContexts,
     redactor: SecretRedactor,
+    progressive_skills: RwLock<Option<Arc<ProgressiveSkillsPlugin>>>,
 }
 
 impl RuntimePolicyPlugin {
@@ -72,7 +74,22 @@ impl RuntimePolicyPlugin {
             active_masks: Arc::new(RwLock::new(BTreeMap::new())),
             active_contexts,
             redactor,
+            progressive_skills: RwLock::new(None),
         }
+    }
+
+    pub fn bind_progressive_skills(&self, m02: Arc<ProgressiveSkillsPlugin>) {
+        if let Ok(mut g) = self.progressive_skills.write() {
+            *g = Some(m02);
+        }
+    }
+
+    fn skill_unlocked_tools(&self, session_id: &SessionId) -> BTreeSet<String> {
+        self.progressive_skills
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m02| m02.active_unlocked_tools(session_id)))
+            .unwrap_or_default()
     }
 
     pub fn active_masks(&self) -> ActiveMasksMap {
@@ -299,7 +316,8 @@ impl HarnessPlugin for RuntimePolicyPlugin {
                 )),
             );
         }
-        if let Some(role_set) = effective_role_visible_tools(&profile, model_ctx.role) {
+        if let Some(mut role_set) = effective_role_visible_tools(&profile, model_ctx.role) {
+            role_set.extend(self.skill_unlocked_tools(&ctx.session_id));
             match model_ctx.visible_tool_mask {
                 Some(existing) => {
                     existing.retain(|name| role_set.contains(name));
@@ -422,7 +440,8 @@ impl HarnessPlugin for RuntimePolicyPlugin {
             .and_then(Value::as_str)
             .unwrap_or(&profile.scenario.default_role);
         let explicit_visible = effective_role_visible_tools(&profile, role_name);
-        if let Some(role_visible) = explicit_visible {
+        if let Some(mut role_visible) = explicit_visible {
+            role_visible.extend(self.skill_unlocked_tools(&ctx.session_id));
             if !role_visible.contains(&call.name) {
                 return Ok(ToolOutput::err(format!(
                     "tool '{}' is blocked by role '{role_name}' visible_tools policy",

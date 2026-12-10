@@ -11,6 +11,49 @@ use serde_json::json;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[test]
+fn m02_quarantine_excludes_workspace_skill_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let builtin = dir.path().join("builtin");
+    let external = dir.path().join("external");
+    let external_skills = dir.path().join("external-skills");
+    for (root, name) in [
+        (&builtin, "builtin-skill"),
+        (&external, "linked-agent-skill"),
+        (&external_skills, "linked-workspace-skills"),
+        (&workspace.join(".claude/skills"), "linked-claude-skill"),
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        std::fs::write(
+            root.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Test skill\n---\nTest body\n"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+    symlink(&external, workspace.join(".agents/skills")).unwrap();
+    symlink(&external_skills, workspace.join("skills")).unwrap();
+    symlink(
+        workspace.join(".claude/skills/linked-claude-skill"),
+        builtin.join("linked-claude-skill"),
+    )
+    .unwrap();
+
+    let catalog = rules::discover_skills_with_options(
+        &workspace,
+        &workspace,
+        &ProgressiveSkillsConfig::default(),
+        true,
+        true,
+        &[builtin],
+    );
+    assert_eq!(catalog.skills.keys().collect::<Vec<_>>(), ["builtin-skill"]);
+}
+
 #[test]
 fn m02_parse_skill_md_lf_crlf_and_errors() {
     let valid_lf = "---\nname: rust-audit\ndescription: Audit Rust crates\ntags: [rust, security]\nappendices:\n  checklist: references/checklist.md\n---\n\n# Stage 2 Body\nStep 1\n";
@@ -107,6 +150,86 @@ fn make_ctx(dir: &Path) -> (Arc<InMemoryEventLog>, ExecutionContext) {
         cancel_rx: None,
     };
     (log, ctx)
+}
+
+#[tokio::test]
+async fn m02_coverage_contract_respects_session_stop_budget() {
+    use crate::m04_state_blackboard::frontier::FrontierMatrix;
+    use crate::m07_deterministic_verifier::{
+        DeterministicVerifierOptions, DeterministicVerifierPlugin,
+    };
+    use qioqio_core::StopVerdict;
+
+    let dir = TempDir::new().unwrap();
+    let (_, execution) = make_ctx(dir.path());
+    let ctx = PluginContext {
+        session_id: execution.session_id,
+        agent_id: execution.agent_id,
+        executor_kind: ExecutorKind::Native,
+        workspace_root: execution.workspace_root,
+        work_dir: execution.work_dir,
+        session: execution.session,
+        event_log: execution.event_log,
+        blackboard: execution.blackboard,
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    FrontierMatrix::upsert_cell(
+        ctx.blackboard.as_ref(),
+        "documentation",
+        "review",
+        1.0,
+        false,
+        &ctx.agent_id,
+    )
+    .await
+    .unwrap();
+    let m02 = Arc::new(ProgressiveSkillsPlugin::default());
+    m02.contracts.write().await.upsert(
+        &ctx.session_id,
+        ActiveSkillContract {
+            name: "review".to_owned(),
+            sha256: String::new(),
+            unlock_tools: Vec::new(),
+            forbid_cmd_patterns: Vec::new(),
+            on_stop_check: vec!["frontier_completeness".to_owned()],
+            iron_rules: Vec::new(),
+        },
+    );
+    let m07 = DeterministicVerifierPlugin::default().with_options(DeterministicVerifierOptions {
+        enforce_frontier_completeness: true,
+        ..Default::default()
+    });
+    let plugins = PluginManager::new(1);
+    let mut tools = ToolRegistry::new();
+    plugins.mount(m02, &mut tools).unwrap();
+    plugins.mount(Arc::new(m07), &mut tools).unwrap();
+    let stop = StopContext {
+        stop_retry_count: 0,
+        max_stop_retries: 1,
+        last_response: None,
+        last_head_event_id: None,
+        work_dir: ctx.work_dir.clone(),
+        diagnostics: Vec::new(),
+    };
+
+    assert!(matches!(
+        plugins.dispatch_on_stop(&ctx, &stop).await.unwrap(),
+        StopVerdict::Retry { .. }
+    ));
+    ctx.session
+        .set_budget_limits(BudgetLimits {
+            max_steps: 1,
+            ..BudgetLimits::default()
+        })
+        .await
+        .unwrap();
+    ctx.session.increment_step().await.unwrap();
+    assert_eq!(
+        plugins.dispatch_on_stop(&ctx, &stop).await.unwrap(),
+        StopVerdict::Allow
+    );
 }
 
 #[tokio::test]

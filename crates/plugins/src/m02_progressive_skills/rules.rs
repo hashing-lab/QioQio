@@ -168,19 +168,21 @@ pub(super) fn discover_skills_with_trust(
     discover_skills_with_options(workspace_root, work_dir, config, untrusted_repo, false, &[])
 }
 
-fn is_quarantined_workspace_skill_dir(
+fn is_dot_skill_path(path: &Path) -> bool {
+    path.ancestors().any(|parent| {
+        parent.ends_with(".agents/skills") || parent.ends_with(".claude/skills")
+    })
+}
+
+fn is_quarantined_workspace_skill_path(
     resolved: &Path,
     workspace_root: &Path,
     work_dir: &Path,
     builtin_roots: &[PathBuf],
 ) -> bool {
     let canon_resolved = std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf());
-    // Explicit trusted builtin skill roots (outside or explicitly registered by the harness)
-    // remain allowed unless they are `.agents/skills` or `.claude/skills` inside the target repo.
-    let norm_str = canon_resolved.to_string_lossy().replace('\\', "/");
-    let is_repo_dot_skill =
-        norm_str.ends_with("/.agents/skills") || norm_str.ends_with("/.claude/skills");
-    if is_repo_dot_skill {
+    // Check both names so a symlink cannot hide a quarantined path in either direction.
+    if is_dot_skill_path(resolved) || is_dot_skill_path(&canon_resolved) {
         return true;
     }
     let is_trusted_builtin = builtin_roots.iter().any(|b| {
@@ -192,7 +194,10 @@ fn is_quarantined_workspace_skill_dir(
     }
     for base in [workspace_root, work_dir] {
         let cb = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
-        if canon_resolved.starts_with(&cb) {
+        if canon_resolved.starts_with(&cb)
+            || resolved.starts_with(base)
+            || resolved.starts_with(&cb)
+        {
             return true;
         }
     }
@@ -223,7 +228,7 @@ pub(super) fn discover_skills_with_options(
                 base.join(root)
             };
             if quarantine_workspace_skills
-                && is_quarantined_workspace_skill_dir(
+                && is_quarantined_workspace_skill_path(
                     &resolved,
                     workspace_root,
                     work_dir,
@@ -239,7 +244,9 @@ pub(super) fn discover_skills_with_options(
     }
     if quarantine_workspace_skills {
         for builtin in builtin_roots {
-            if builtin.is_dir() {
+            if !is_quarantined_workspace_skill_path(builtin, workspace_root, work_dir, builtin_roots)
+                && builtin.is_dir()
+            {
                 collect_skill_md_files(builtin, &mut skill_files);
             }
         }
@@ -247,7 +254,11 @@ pub(super) fn discover_skills_with_options(
     skill_files.sort();
     skill_files.dedup();
 
-    for skill_md_path in skill_files.into_iter().take(config.max_index_skills) {
+    let eligible_files = skill_files.into_iter().filter(|path| {
+        !quarantine_workspace_skills
+            || !is_quarantined_workspace_skill_path(path, workspace_root, work_dir, builtin_roots)
+    });
+    for skill_md_path in eligible_files.take(config.max_index_skills) {
         let Ok(raw) = std::fs::read_to_string(&skill_md_path) else {
             tracing::warn!(path = %skill_md_path.display(), "failed to read SKILL.md");
             continue;

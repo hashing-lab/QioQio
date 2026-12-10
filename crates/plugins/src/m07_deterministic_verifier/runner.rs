@@ -313,6 +313,41 @@ pub async fn run_commands_report_with_hitl(
     sandbox_handle: Option<&SandboxHandle>,
     hitl_ctx: Option<(&Arc<dyn HitlApprover>, &SessionId, &AgentId)>,
 ) -> VerificationReport {
+    run_commands_report_with_options(
+        commands,
+        require_all,
+        true,
+        work_dir,
+        sandbox,
+        sandbox_handle,
+        hitl_ctx,
+    )
+    .await
+}
+
+fn is_missing_default_poc_script(cmd: &VerifierCommand, work_dir: &Path) -> bool {
+    const DEFAULT_POC_REL: &str = "tests/poc_verify.py";
+    let effective_cwd = match &cmd.cwd {
+        Some(p) if p.is_absolute() => p.clone(),
+        Some(rel) => work_dir.join(rel),
+        None => work_dir.to_path_buf(),
+    };
+    let references_default_poc = cmd
+        .args
+        .iter()
+        .any(|arg| arg.contains(DEFAULT_POC_REL));
+    references_default_poc && !effective_cwd.join(DEFAULT_POC_REL).exists()
+}
+
+pub async fn run_commands_report_with_options(
+    commands: &[VerifierCommand],
+    require_all: bool,
+    fail_on_missing_verifier: bool,
+    work_dir: &Path,
+    sandbox: Option<&Arc<dyn SandboxProvider>>,
+    sandbox_handle: Option<&SandboxHandle>,
+    hitl_ctx: Option<(&Arc<dyn HitlApprover>, &SessionId, &AgentId)>,
+) -> VerificationReport {
     if commands.is_empty() {
         return VerificationReport {
             passed: true,
@@ -328,7 +363,19 @@ pub async fn run_commands_report_with_hitl(
     let mut any_passed = false;
 
     for cmd in commands {
-        let outcome = match hitl_ctx {
+        if !fail_on_missing_verifier && is_missing_default_poc_script(cmd, work_dir) {
+            any_passed = true;
+            outcomes.push(CommandCheckOutcome {
+                name: cmd.name.clone(),
+                passed: true,
+                exit_code: None,
+                timed_out: false,
+                duration_ms: 0,
+                diagnostic: "skipped: default verifier script 'tests/poc_verify.py' not present (fail_on_missing_verifier=false)".to_owned(),
+            });
+            continue;
+        }
+        let mut outcome = match hitl_ctx {
             Some((hitl, sid, aid)) => {
                 run_verifier_command_with_hitl(
                     cmd,
@@ -343,6 +390,17 @@ pub async fn run_commands_report_with_hitl(
             }
             None => run_verifier_command(cmd, work_dir, sandbox, sandbox_handle).await,
         };
+        if !fail_on_missing_verifier
+            && !outcome.passed
+            && !outcome.timed_out
+            && outcome.exit_code == Some(127)
+        {
+            outcome.passed = true;
+            outcome.diagnostic = format!(
+                "skipped: verifier executable not found (exit 127; fail_on_missing_verifier=false): {}",
+                outcome.diagnostic
+            );
+        }
         if outcome.passed {
             any_passed = true;
         } else {

@@ -262,6 +262,7 @@ pub(super) async fn run_m07_for_external(
         stop_checklist,
         require_all_stop_checks_pass: true,
         run_stop_without_writes: true,
+        fail_on_missing_verifier: m07.fail_on_missing_verifier,
         ..DeterministicVerifierConfig::default()
     });
     let report = verifier

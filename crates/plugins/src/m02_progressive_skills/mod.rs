@@ -6,11 +6,13 @@ pub mod tool;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_contracts;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -177,10 +179,14 @@ pub struct ProgressiveSkillsPlugin {
     config: ProgressiveSkillsConfig,
     policy_options: M02PolicyOptions,
     untrusted_flag: AtomicBool,
+    live_quarantine_workspace_skills: AtomicBool,
+    live_force_enable: StdRwLock<Vec<String>>,
+    policy_dirty: AtomicBool,
     catalog: Arc<RwLock<SkillCatalog>>,
     runtime: Arc<RwLock<M02RuntimeState>>,
     activations: Arc<SkillActivationLedger>,
     contracts: Arc<RwLock<SessionContractStore>>,
+    unlocked_tools_cache: StdRwLock<BTreeMap<SessionId, BTreeSet<String>>>,
     /// When set, `before_agent` keeps this skills snapshot instead of re-scanning, so a
     /// skill written mid-session (e.g. `/distill`) only enters the index at the next
     /// session boundary and the KV-cache prefix stays byte-stable. Rule/trust evaluation
@@ -192,6 +198,8 @@ impl ProgressiveSkillsPlugin {
     pub fn new(config: ProgressiveSkillsConfig) -> Self {
         let policy_options = M02PolicyOptions::default();
         let untrusted = policy_options.untrusted_repo;
+        let quarantine = policy_options.quarantine_workspace_skills;
+        let force_enable = policy_options.force_enable.clone();
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -203,10 +211,14 @@ impl ProgressiveSkillsPlugin {
             config,
             policy_options,
             untrusted_flag: AtomicBool::new(untrusted),
+            live_quarantine_workspace_skills: AtomicBool::new(quarantine),
+            live_force_enable: StdRwLock::new(force_enable),
+            policy_dirty: AtomicBool::new(false),
             catalog: Arc::new(RwLock::new(SkillCatalog::default())),
             runtime: Arc::new(RwLock::new(M02RuntimeState::default())),
             activations: Arc::new(SkillActivationLedger::default()),
             contracts: Arc::new(RwLock::new(SessionContractStore::default())),
+            unlocked_tools_cache: StdRwLock::new(BTreeMap::new()),
             frozen_skills: Arc::new(RwLock::new(None)),
         }
     }
@@ -253,6 +265,11 @@ impl ProgressiveSkillsPlugin {
     pub fn with_policy_options(mut self, options: M02PolicyOptions) -> Self {
         self.untrusted_flag
             .store(options.untrusted_repo, Ordering::Relaxed);
+        self.live_quarantine_workspace_skills
+            .store(options.quarantine_workspace_skills, Ordering::Relaxed);
+        if let Ok(mut g) = self.live_force_enable.write() {
+            *g = options.force_enable.clone();
+        }
         self.policy_options = options;
         self
     }
@@ -264,11 +281,42 @@ impl ProgressiveSkillsPlugin {
     }
 
     pub fn set_untrusted_repo(&self, untrusted: bool) {
-        self.untrusted_flag.store(untrusted, Ordering::Relaxed);
+        if self.untrusted_flag.swap(untrusted, Ordering::Relaxed) != untrusted {
+            self.policy_dirty.store(true, Ordering::Release);
+        }
     }
 
     pub fn is_untrusted_repo(&self) -> bool {
         self.untrusted_flag.load(Ordering::Relaxed)
+    }
+
+    /// Synchronizes live scenario skill policy (forced skills, workspace quarantine, and
+    /// untrusted-repo trust posture) on scenario hot-switches without rebuilding the plugin.
+    pub fn sync_scenario_policy(
+        &self,
+        force_enable: Vec<String>,
+        quarantine_workspace_skills: bool,
+        untrusted_repo: bool,
+    ) {
+        let prev_quarantine = self
+            .live_quarantine_workspace_skills
+            .swap(quarantine_workspace_skills, Ordering::Relaxed);
+        let prev_untrusted = self.untrusted_flag.swap(untrusted_repo, Ordering::Relaxed);
+        if let Ok(mut g) = self.live_force_enable.write() {
+            *g = force_enable;
+        }
+        if prev_quarantine != quarantine_workspace_skills || prev_untrusted != untrusted_repo {
+            self.policy_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Returns the union of `unlock_tools` from active forced-skill contracts for `session_id`.
+    pub fn active_unlocked_tools(&self, session_id: &SessionId) -> BTreeSet<String> {
+        self.unlocked_tools_cache
+            .read()
+            .ok()
+            .and_then(|g| g.get(session_id).cloned())
+            .unwrap_or_default()
     }
 
     pub fn with_ecosystem_rule_budget(mut self, max_bytes: usize) -> Self {
@@ -282,11 +330,16 @@ impl ProgressiveSkillsPlugin {
     }
 
     pub fn with_force_enable(mut self, skills: Vec<String>) -> Self {
+        if let Ok(mut g) = self.live_force_enable.write() {
+            *g = skills.clone();
+        }
         self.policy_options.force_enable = skills;
         self
     }
 
     pub fn with_quarantine_workspace_skills(mut self, enabled: bool) -> Self {
+        self.live_quarantine_workspace_skills
+            .store(enabled, Ordering::Relaxed);
         self.policy_options.quarantine_workspace_skills = enabled;
         self
     }
@@ -316,12 +369,13 @@ impl ProgressiveSkillsPlugin {
         effective_untrusted: bool,
     ) {
         let builtin_roots = self.activations.builtin_roots();
+        let quarantine = self.live_quarantine_workspace_skills.load(Ordering::Relaxed);
         let mut discovered = rules::discover_skills_with_options(
             workspace_root,
             work_dir,
             &self.config,
             effective_untrusted,
-            self.policy_options.quarantine_workspace_skills,
+            quarantine,
             &builtin_roots,
         );
         if let Some(frozen) = self.frozen_skills.read().await.as_ref() {
@@ -428,6 +482,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         start: &mut AgentStartContext,
     ) -> CoreResult<HookDecision> {
         let untrusted = self.resolve_effective_untrusted(ctx, start);
+        self.policy_dirty.store(false, Ordering::Release);
         self.refresh_index_with_trust(&ctx.workspace_root, &start.work_dir, untrusted)
             .await;
 
@@ -452,6 +507,11 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
+        if self.policy_dirty.swap(false, Ordering::AcqRel) {
+            let untrusted = self.is_untrusted_repo();
+            self.refresh_index_with_trust(&ctx.workspace_root, &ctx.work_dir, untrusted)
+                .await;
+        }
         let guard = self.catalog.read().await;
         let rt = self.runtime.read().await;
 
@@ -493,17 +553,36 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
                 .insert(0, ChatMessage::system(sections.join("\n\n")));
         }
 
+        let live_force_enable = self
+            .live_force_enable
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.policy_options.force_enable.clone());
         let mut contracts_guard = self.contracts.write().await;
         enforcer::enforce_skills_before_model(
             ctx,
             &guard,
             &self.activations,
             &mut contracts_guard,
-            &self.policy_options.force_enable,
+            &live_force_enable,
             model_ctx.messages,
             model_ctx.visible_tool_mask,
         )
         .await?;
+        let unlocked_union: BTreeSet<String> = contracts_guard
+            .active_for_session(&ctx.session_id)
+            .into_iter()
+            .flat_map(|c| c.unlock_tools)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if let Ok(mut cache) = self.unlocked_tools_cache.write() {
+            if unlocked_union.is_empty() {
+                cache.remove(&ctx.session_id);
+            } else {
+                cache.insert(ctx.session_id.clone(), unlocked_union);
+            }
+        }
 
         Ok(HookDecision::Continue)
     }
@@ -560,7 +639,10 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
                 .iter()
                 .any(|chk| chk.eq_ignore_ascii_case("frontier_completeness"))
         });
-        if requires_frontier_check {
+        if requires_frontier_check
+            && !crate::m07_deterministic_verifier::frontier_gate::is_session_budget_exhausted(ctx)
+                .await
+        {
             let remaining =
                 crate::m04_state_blackboard::frontier::FrontierMatrix::high_priority_remaining(
                     ctx.blackboard.as_ref(),
@@ -584,6 +666,9 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         _outcome: &mut AgentRunOutcome,
     ) -> CoreResult<()> {
         self.contracts.write().await.clear_session(&ctx.session_id);
+        if let Ok(mut cache) = self.unlocked_tools_cache.write() {
+            cache.remove(&ctx.session_id);
+        }
         Ok(())
     }
 }
