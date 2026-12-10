@@ -192,6 +192,7 @@ async fn spawn_controller_with_role_llms(
             saved.read_grants.iter().cloned(),
         );
     }
+    crate::wiring::assembly::grant_profile_path_scopes(&session_id, &profile);
     if (is_resumed || hosted.is_some())
         && let Some((path, backend)) =
             crate::wiring::blackboard::existing_session_blackboard(&session_dir, &bb_path)

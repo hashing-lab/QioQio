@@ -817,3 +817,51 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         scenario_switch,
     })
 }
+
+/// Seeds session-scoped external read & writable root grants from the active profile's
+/// absolute `safety.allowed_paths` and `sandbox.writable_paths` entries (for example `/tmp`
+/// and `/opt` in `cyber-container` / `cyber` profiles), leaving workspace-only profiles untouched.
+pub(crate) fn grant_profile_path_scopes(
+    session_id: &qioqio_core::SessionId,
+    profile: &ProfileConfig,
+) {
+    let mut read_roots = Vec::new();
+    for raw in &profile.safety.allowed_paths {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            read_roots.push(p);
+        }
+    }
+
+    let mut write_roots = Vec::new();
+    let mut includes_tmp = false;
+    let sys_tmp = std::env::temp_dir();
+    for raw in &profile.sandbox.writable_paths {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            if p == Path::new("/tmp") || p == sys_tmp {
+                includes_tmp = true;
+            }
+            write_roots.push(p.clone());
+            read_roots.push(p);
+        }
+    }
+    if includes_tmp {
+        write_roots.push(sys_tmp.clone());
+        read_roots.push(sys_tmp);
+        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+            let td = PathBuf::from(tmpdir);
+            if td.is_absolute() {
+                write_roots.push(td.clone());
+                read_roots.push(td);
+            }
+        }
+    }
+
+    if !write_roots.is_empty() {
+        qioqio_tools::approved_write_scope::grant_session_writable_roots(session_id, write_roots);
+    }
+    if !read_roots.is_empty() {
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, read_roots);
+    }
+}

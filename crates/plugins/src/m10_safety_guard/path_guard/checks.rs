@@ -263,7 +263,11 @@ pub fn check_structured_tool_paths_with_options(
             )));
         }
         let approved_write = is_write
-            && qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon);
+            && (qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon)
+                || qioqio_tools::approved_write_scope::is_session_writable_root_granted(
+                    &ctx.session_id,
+                    &canon,
+                ));
         if !approved_write && !allowed_roots.iter().any(|r| canon.starts_with(r)) {
             return Err(CoreError::SafetyViolation(format_harness_policy_block(
                 &format!(

@@ -177,6 +177,15 @@ pub(super) async fn exec_run_inner(
     ensure_qioqio_git_excluded(&workspace_root);
 
     let session_id = SessionId::new();
+    super::assembly::grant_profile_path_scopes(&session_id, &profile);
+    struct SessionPathGrantCleanup(SessionId);
+    impl Drop for SessionPathGrantCleanup {
+        fn drop(&mut self) {
+            qioqio_tools::approved_write_scope::clear_session_writable_roots(&self.0);
+            qioqio_tools::explicit_read_grants::clear_session_read_grants(&self.0);
+        }
+    }
+    let _path_grant_cleanup = SessionPathGrantCleanup(session_id.clone());
     let session_dir_raw = args.session_dir.clone().unwrap_or_else(|| {
         workspace_root
             .join(".qioqio")

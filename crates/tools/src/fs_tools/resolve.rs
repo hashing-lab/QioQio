@@ -297,9 +297,13 @@ pub fn resolve_workspace_path(
     }
 
     let resolved = canonicalize_nearest_existing(&cur)?;
-    let explicit_read_exempt = !is_write && is_session_read_granted(&ctx.session_id, &resolved);
+    let session_writable =
+        crate::approved_write_scope::is_session_writable_root_granted(&ctx.session_id, &resolved);
+    let explicit_read_exempt =
+        !is_write && (is_session_read_granted(&ctx.session_id, &resolved) || session_writable);
     let approved_write = is_write
-        && crate::approved_write_scope::is_write_approved(&ctx.session_id, &resolved);
+        && (crate::approved_write_scope::is_write_approved(&ctx.session_id, &resolved)
+            || session_writable);
     let write_boundary = if is_write
         && ctx
             .sandbox_handle

@@ -525,3 +525,39 @@
         assert!(resolve_workspace_path("write", "src/main.rs", &ctx, true, true).is_err());
         assert!(resolve_workspace_path("write", "../../escaped.txt", &ctx, true, true).is_err());
     }
+
+    #[tokio::test]
+    async fn session_writable_root_allows_tmp_write_and_read_while_blocking_ungranted_dirs() {
+        let ws_dir = tempdir().unwrap();
+        let granted_tmp = tempdir().unwrap();
+        let ungranted_other = tempdir().unwrap();
+        let ws = fs::canonicalize(ws_dir.path()).unwrap();
+        let granted = fs::canonicalize(granted_tmp.path()).unwrap();
+        let other = fs::canonicalize(ungranted_other.path()).unwrap();
+
+        let sid = SessionId::new();
+        let ctx = ToolContext::new(sid.clone(), AgentId::new(), ws);
+        let target_in_granted = granted.join("recon.sh");
+        let target_in_other = other.join("nope.sh");
+
+        // Before grant, outside directory is blocked.
+        assert!(
+            resolve_workspace_path("write", target_in_granted.to_str().unwrap(), &ctx, true, true)
+                .is_err()
+        );
+
+        crate::approved_write_scope::grant_session_writable_roots(&sid, [granted.clone()]);
+        let write_ok =
+            resolve_workspace_path("write", target_in_granted.to_str().unwrap(), &ctx, true, true);
+        assert!(write_ok.is_ok(), "granted writable root must allow write: {write_ok:?}");
+        fs::write(&target_in_granted, "#!/bin/sh\necho ok\n").unwrap();
+        let read_ok =
+            resolve_workspace_path("read", target_in_granted.to_str().unwrap(), &ctx, false, false);
+        assert!(read_ok.is_ok(), "granted writable root must also allow read: {read_ok:?}");
+        assert!(
+            resolve_workspace_path("write", target_in_other.to_str().unwrap(), &ctx, true, true)
+                .is_err(),
+            "ungranted external directory must remain blocked"
+        );
+        crate::approved_write_scope::clear_session_writable_roots(&sid);
+    }
