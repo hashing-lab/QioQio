@@ -73,6 +73,15 @@ pub fn is_session_writable_root_granted(session_id: &SessionId, canonical_path: 
     set.iter().any(|root| canonical_path.starts_with(root))
 }
 
+/// Lists all currently active session-scoped writable roots for `session_id`.
+pub fn list_session_writable_roots(session_id: &SessionId) -> Vec<PathBuf> {
+    writable_roots_registry()
+        .read()
+        .ok()
+        .and_then(|g| g.get(session_id).map(|s| s.iter().cloned().collect()))
+        .unwrap_or_default()
+}
+
 /// Clears all session-scoped writable root grants on session teardown.
 pub fn clear_session_writable_roots(session_id: &SessionId) {
     if let Ok(mut guard) = writable_roots_registry().write() {

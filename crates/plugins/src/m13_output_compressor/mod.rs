@@ -17,7 +17,8 @@ use qioqio_core::{
 use serde_json::{Value, json};
 
 use crate::m04_state_blackboard::governance::{
-    ISOMORPHIC_DAMPING_THRESHOLD, observe_prefix_response,
+    AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_THRESHOLD, asset_lease_storage_key,
+    observe_prefix_response, register_asset_lease,
 };
 use crate::storage_quota::{enforce_local_storage_quota, enforce_spills_dir_quota};
 
@@ -285,6 +286,31 @@ impl HarnessPlugin for OutputCompressorPlugin {
                 &ctx.agent_id,
             )
             .await?;
+            if let Some(origin) = &res.request_origin {
+                let asset_id = format!(
+                    "target-origin-{}",
+                    &qioqio_core::fnv1a_hex(origin.as_bytes())[..8]
+                );
+                let storage_key = asset_lease_storage_key(&asset_id);
+                if ctx.blackboard.read(&storage_key).await?.is_none() {
+                    let _ = register_asset_lease(
+                        ctx.blackboard.as_ref(),
+                        AssetLeaseRecord {
+                            id: asset_id,
+                            kind: "target_origin".to_owned(),
+                            handle: origin.clone(),
+                            target: Some(origin.clone()),
+                            status: AssetStatus::Active,
+                            evidence_event_id: None,
+                            superseded_by: None,
+                            invalidated_reason: None,
+                            updated_at: chrono::Utc::now(),
+                        },
+                        &ctx.agent_id,
+                    )
+                    .await;
+                }
+            }
             if let Some(prefix) = &res.request_path_prefix {
                 let produced_new = created_cells > 0;
                 let _ = observe_prefix_response(

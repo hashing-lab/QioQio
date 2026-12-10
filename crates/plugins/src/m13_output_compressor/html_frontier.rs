@@ -53,6 +53,7 @@ pub struct HttpHtmlDehydration {
     pub discovered_surfaces: Vec<DiscoveredSurface>,
     pub skeleton_hash: String,
     pub request_path_prefix: Option<String>,
+    pub request_origin: Option<String>,
 }
 
 const KEY_HEADER_NAMES: &[&str] = &[
@@ -205,6 +206,23 @@ pub fn looks_like_http_or_html(raw: &str) -> bool {
         || (lower.contains("<head") && lower.contains("<body"))
         || lower.contains("<form ")
         || lower.contains("<svg")
+}
+
+fn extract_url_origin(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '>'));
+    let (scheme, after_scheme) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return None;
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(format!("{scheme_lower}://{authority}"))
 }
 
 fn normalize_route_path(raw: &str) -> Option<String> {
@@ -555,12 +573,11 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
     }
 
     let skeleton_hash = extract_tag_skeleton_hash(status_code, &stripped_html);
-    let request_path_prefix = command_hint.and_then(|cmd| {
-        re_command_url()
-            .find(cmd)
-            .and_then(|m| normalize_route_path(m.as_str()))
-            .map(|p| derive_path_prefix(&p))
-    });
+    let command_url = command_hint.and_then(|cmd| re_command_url().find(cmd).map(|m| m.as_str()));
+    let request_path_prefix = command_url
+        .and_then(normalize_route_path)
+        .map(|p| derive_path_prefix(&p));
+    let request_origin = command_url.and_then(extract_url_origin);
 
     HttpHtmlDehydration {
         dehydrated_text: out.join("\n"),
@@ -569,6 +586,7 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
         discovered_surfaces,
         skeleton_hash,
         request_path_prefix,
+        request_origin,
     }
 }
 

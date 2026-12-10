@@ -884,3 +884,49 @@ async fn m07_passing_stop_checklist_still_enforces_frontier_and_live_mux_livenes
         "live MuxSessionManager check must reject exited/missing session: {mux_decision:?}"
     );
 }
+
+#[test]
+fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
+    use chrono::Utc;
+    use qioqio_plugins::m04_state_blackboard::frontier::{FrontierCell, FrontierCellState};
+    use qioqio_plugins::m04_state_blackboard::governance::{AssetLeaseRecord, AssetStatus};
+    use qioqio_plugins::m11_multi_agent_orchestrator::frontier_pump::render_probe_slice_prompt_with_facts;
+    use qioqio_plugins::m13_output_compressor::dehydrate_http_html;
+
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><a href=\"/admin\">Admin</a></body></html>";
+    let res = dehydrate_http_html(raw, Some("curl -s -i http://10.0.189.8:8080/login.php"));
+    assert_eq!(res.request_origin.as_deref(), Some("http://10.0.189.8:8080"));
+
+    let cell = FrontierCell {
+        cell_key: "frontier/cell/get-admin-auth-unauth".to_owned(),
+        surface_key: "GET /admin".to_owned(),
+        dimension: "auth:unauth".to_owned(),
+        path_prefix: "/admin".to_owned(),
+        state: FrontierCellState::Uncovered,
+        base_priority: 1.0,
+        is_decoy_candidate: false,
+        consecutive_scoped_strikes: 0,
+        circuit_broken: false,
+        circuit_break_reason: None,
+        last_fact_version: None,
+        notes: None,
+        updated_at: Utc::now(),
+    };
+    let assets = vec![AssetLeaseRecord {
+        id: "target-origin-12345678".to_owned(),
+        kind: "target_origin".to_owned(),
+        handle: "http://10.0.189.8:8080".to_owned(),
+        target: Some("http://10.0.189.8:8080".to_owned()),
+        status: AssetStatus::Active,
+        evidence_event_id: None,
+        superseded_by: None,
+        invalidated_reason: None,
+        updated_at: Utc::now(),
+    }];
+    let facts = vec!["cred/employee: {\"user\":\"emp\"}".to_owned()];
+    let slice = render_probe_slice_prompt_with_facts(&cell, &assets, &facts, &[], 6);
+    assert!(slice.contains("target_origin"), "slice missing target_origin:\n{slice}");
+    assert!(slice.contains("http://10.0.189.8:8080"), "slice missing origin URL:\n{slice}");
+    assert!(slice.contains("verified_facts:"), "slice missing verified_facts:\n{slice}");
+    assert!(slice.contains("cred/employee"), "slice missing core fact:\n{slice}");
+}

@@ -33,7 +33,9 @@ use crate::m04_state_blackboard::frontier::{
     DEFAULT_CIRCUIT_BREAKER_STRIKES, FrontierCell, FrontierCellState, FrontierCellUpdate,
     FrontierMatrix, FrontierUpdateKind, is_credential_or_pivot_fact,
 };
-use crate::m04_state_blackboard::governance::{AssetLeaseRecord, load_active_assets};
+use crate::m04_state_blackboard::governance::{
+    ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, load_active_assets,
+};
 use crate::m04_state_blackboard::{PLUGIN_ID as M04_PLUGIN_ID, StateBlackboardPlugin};
 
 use super::delegate::SubagentScopePlugin;
@@ -126,6 +128,19 @@ pub fn render_probe_slice_prompt(
     iron_rules: &[String],
     max_steps: usize,
 ) -> String {
+    render_probe_slice_prompt_with_facts(cell, active_assets, &[], iron_rules, max_steps)
+}
+
+/// Same as [`render_probe_slice_prompt`], additionally injecting compact verified `Core` facts
+/// (e.g. discovered credentials, auth cookies, or target notes) so stateless probes can compose
+/// with previously verified breakthroughs without receiving full parent chat history.
+pub fn render_probe_slice_prompt_with_facts(
+    cell: &FrontierCell,
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+) -> String {
     let mut lines = Vec::new();
     lines.push("<frontier_probe_slice>".to_owned());
     lines.push(format!("surface_key: {}", cell.surface_key));
@@ -153,6 +168,12 @@ pub fn render_probe_slice_prompt(
     } else {
         lines.push("active_assets: none".to_owned());
     }
+    if !core_facts.is_empty() {
+        lines.push("verified_facts:".to_owned());
+        for fact in core_facts.iter().take(6) {
+            lines.push(format!("  - {fact}"));
+        }
+    }
     if !iron_rules.is_empty() {
         lines.push("iron_rules:".to_owned());
         for rule in iron_rules.iter().take(6) {
@@ -160,7 +181,7 @@ pub fn render_probe_slice_prompt(
         }
     }
     lines.push(
-        "instructions: Test ONLY this single (surface_key, dimension) hypothesis within max_steps. Return ONLY a JSON object: {\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<optional>\",\"evidence_event_id\":\"<optional>\",\"new_facts\":[{\"key\":\"...\",\"value\":...}],\"summary\":\"<concise>\"}."
+        "instructions: Combine any relative surface_key with the target_origin in active_assets. Test ONLY this single (surface_key, dimension) hypothesis within max_steps. Return ONLY a JSON object: {\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<optional>\",\"evidence_event_id\":\"<optional>\",\"new_facts\":[{\"key\":\"...\",\"value\":...}],\"summary\":\"<concise>\"}."
             .to_owned(),
     );
     lines.push("</frontier_probe_slice>".to_owned());
@@ -320,6 +341,24 @@ impl FrontierPump {
         }
 
         let active_assets = load_active_assets(blackboard.as_ref()).await?;
+        let core_facts: Vec<String> = blackboard
+            .list(qioqio_core::BlackboardQuery {
+                layer: Some(BlackboardLayer::Core),
+                kind: None,
+                prefix: None,
+                top_k: 12,
+            })
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| !e.key.starts_with(ASSET_LEASE_KEY_PREFIX))
+            .take(6)
+            .map(|e| {
+                let raw = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
+                let clipped: String = raw.chars().take(160).collect();
+                format!("{}: {}", e.key, clipped)
+            })
+            .collect();
         let sem = Arc::new(Semaphore::new(k));
         let bb_plugin = self.options.blackboard_plugin.clone();
         let parent_sid = parent_session_id.clone();
@@ -329,6 +368,7 @@ impl FrontierPump {
             let pump = self.clone();
             let bb = Arc::clone(&blackboard);
             let assets = active_assets.clone();
+            let facts = core_facts.clone();
             let rules = iron_rules.to_vec();
             let tctx = tool_ctx.clone();
             let permit_sem = Arc::clone(&sem);
@@ -343,6 +383,7 @@ impl FrontierPump {
                     .execute_single_probe(
                         cell,
                         &assets,
+                        &facts,
                         &rules,
                         max_steps,
                         bb,
@@ -412,6 +453,7 @@ impl FrontierPump {
         &self,
         cell: FrontierCell,
         active_assets: &[AssetLeaseRecord],
+        core_facts: &[String],
         iron_rules: &[String],
         max_steps: usize,
         blackboard: Arc<dyn BlackboardStore>,
@@ -419,12 +461,35 @@ impl FrontierPump {
         parent_session_id: &SessionId,
         tool_ctx: &ToolContext,
     ) -> CoreResult<ProbeSliceOutcome> {
-        let prompt = render_probe_slice_prompt(&cell, active_assets, iron_rules, max_steps);
+        let prompt =
+            render_probe_slice_prompt_with_facts(&cell, active_assets, core_facts, iron_rules, max_steps);
         let probe_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
         let probe_sid = SessionId::new();
+        // Inherit parent session's configured read & writable roots (e.g. /tmp, /opt) and clean up on drop.
+        let parent_reads =
+            qioqio_tools::explicit_read_grants::list_session_read_grants(parent_session_id);
+        let parent_writes =
+            qioqio_tools::approved_write_scope::list_session_writable_roots(parent_session_id);
+        if !parent_reads.is_empty() {
+            qioqio_tools::explicit_read_grants::grant_session_read_paths(&probe_sid, parent_reads);
+        }
+        if !parent_writes.is_empty() {
+            qioqio_tools::approved_write_scope::grant_session_writable_roots(
+                &probe_sid,
+                parent_writes,
+            );
+        }
+        struct ProbeGrantCleanup(SessionId);
+        impl Drop for ProbeGrantCleanup {
+            fn drop(&mut self) {
+                qioqio_tools::explicit_read_grants::clear_session_read_grants(&self.0);
+                qioqio_tools::approved_write_scope::clear_session_writable_roots(&self.0);
+            }
+        }
+        let _probe_grant_cleanup = ProbeGrantCleanup(probe_sid.clone());
         let probe_budget = BudgetLimits {
             max_steps,
-            max_tokens: self.config.default_budget.max_tokens.clamp(4_000, 32_000),
+            max_tokens: self.config.default_budget.max_tokens.clamp(4_000, 250_000),
             max_wall_secs: self.pump_config.probe_timeout_secs.max(5),
         };
         let probe_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
