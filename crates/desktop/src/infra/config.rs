@@ -118,6 +118,8 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub worktree_root_dir: Option<String>,
     pub auto_checkpoint: bool,
+    /// Show Codex-style automatic next-step ghost suggestions (`Tab` to accept) in empty Composer.
+    pub auto_next_step_suggestion: bool,
     /// Enable M6 complexity-aware adaptive plugin routing (`QIOQIO_ADAPTIVE_PLUGINS=1`).
     #[serde(default)]
     pub adaptive_plugin_routing: bool,
@@ -179,6 +181,7 @@ impl Default for DesktopConfig {
             worktree_prefix: "qioqio/".to_string(),
             worktree_root_dir: None,
             auto_checkpoint: true,
+            auto_next_step_suggestion: true,
             adaptive_plugin_routing: false,
             module_overrides: BTreeMap::new(),
             mock_stream_delay_ms: 45,

@@ -249,9 +249,29 @@ impl DesktopShell {
                     .update(cx, |i, cx| i.set_value(v, window, cx));
             }
         }
-        if self.last_applied_locale != Some(active_locale) {
+        let locale_changed = self.last_applied_locale != Some(active_locale);
+        if locale_changed {
             self.last_applied_locale = Some(active_locale);
             self.apply_locale_placeholders(active_locale, window, cx);
+        }
+        let composer_ghost_active = {
+            let store = &self.app_state.read(cx).store;
+            self.composer_input.read(cx).value().is_empty()
+                && store.composer_chips.is_empty()
+                && store.composer_popup.is_none()
+                && store.active_composer_next_suggestion().is_some()
+        };
+        if composer_ghost_active != self.last_composer_ghost_active
+            || (locale_changed && composer_ghost_active)
+        {
+            self.last_composer_ghost_active = composer_ghost_active;
+            self.composer_input.update(cx, |i, cx| {
+                if composer_ghost_active {
+                    i.set_placeholder("", window, cx);
+                } else {
+                    i.set_placeholder(t(active_locale, UiText::ComposerPlaceholder), window, cx);
+                }
+            });
         }
         if terminal_open_now {
             if !self.last_terminal_open || active_terminal_idle {

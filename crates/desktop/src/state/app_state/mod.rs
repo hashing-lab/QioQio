@@ -931,6 +931,10 @@ pub struct DesktopStore {
     pub prompt_history: Vec<String>,
     pub prompt_history_cursor: Option<usize>,
     pub prompt_history_draft: Option<String>,
+    /// Per-thread Codex-style ghost next-step suggestion (`Tab` to accept in empty Composer).
+    pub composer_next_suggestions: HashMap<ThreadId, ComposerNextSuggestion>,
+    pub composer_suggestion_generation: u64,
+    pub composer_suggestion_in_flight: HashMap<ThreadId, u64>,
     pub active_agent_backend: AgentBackend,
     /// Per-thread bound execution agent (a live session cannot switch agents mid-thread).
     pub thread_backends: HashMap<ThreadId, AgentBackend>,
@@ -1085,6 +1089,7 @@ mod composer_and_handoff;
 mod gateway_control;
 mod git_and_files;
 mod modules;
+mod next_suggestion;
 mod oauth_and_env;
 mod presets;
 mod remote_ssh_and_hub;
@@ -1096,6 +1101,7 @@ pub use composer_and_handoff::{
     SpawnSlashArgs, build_spawn_subagent_prompt, parse_spawn_slash_args,
 };
 pub use modules::{ModulesPopover, ModulesPopupTarget};
+pub use next_suggestion::ComposerNextSuggestion;
 pub use summary_and_schedule::{
     ScheduleDraftState, ScheduleScope, ScheduleTriggerKind, SummaryPanelExpandState,
     SummaryQuickAddTarget, SummarySectionKind, local_tz_offset_secs,

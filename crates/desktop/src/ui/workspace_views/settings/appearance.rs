@@ -774,6 +774,26 @@ pub(super) fn render_settings_appearance_tab(
                         },
                     ))
                     .child(setting_toggle_row(
+                        tr(locale, "Next-step prompt suggestions", "自动下一步提示"),
+                        tr(
+                            locale,
+                            "Predict an actionable follow-up prompt in the empty input box after each turn (press Tab to accept).",
+                            "每轮回复结束后在空输入框中预测下一条可执行指令（按 Tab 键一键接受）。",
+                        ),
+                        "set-view-auto-next-step",
+                        cfg.auto_next_step_suggestion,
+                        palette,
+                        {
+                            let st_sugg = app_state.clone();
+                            move |v, cx| {
+                                st_sugg.update(cx, |s, cx| {
+                                    s.store.set_auto_next_step_suggestion(v);
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(setting_toggle_row(
                         t(locale, UiText::SettingsCloseBehaviorLabel),
                         t(locale, UiText::SettingsCloseBehaviorDesc),
                         "set-view-close-behavior",

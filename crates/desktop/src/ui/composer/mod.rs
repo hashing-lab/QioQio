@@ -9,7 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
+    App, ElementId, Entity, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, ScrollHandle, StatefulInteractiveElement as _,
     Styled as _, Window, div, px, rgb,
 };
@@ -247,6 +247,14 @@ pub fn render_composer(
 
     let draft = composer_input.read(cx).value();
     let can_send = !draft.trim().is_empty() || !chips.is_empty();
+    let ghost_suggestion = if draft.is_empty() && chips.is_empty() && !is_working && popup.is_none() {
+        store.active_composer_next_suggestion().map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    let st_ghost_accept = app_state.clone();
+    let inp_ghost_focus = composer_input.clone();
+    let inp_ghost_accept = composer_input.clone();
     // Slash commands can execute immediately; don't advertise them as queued messages.
     let can_queue = can_send && !draft.trim_start().starts_with('/');
     let queue_followup = can_queue && (is_working || compacting_active_thread);
@@ -454,10 +462,11 @@ pub fn render_composer(
                                 locale,
                             ))
                         })
-                        // Borderless Multiline Textarea (with Up/Down prompt history navigation)
+                        // Borderless Multiline Textarea (with Up/Down history & Codex-style Ghost Suggestion)
                         .child(
                             div()
                                 .id("cmp-textarea-wrap")
+                                .relative()
                                 .w_full()
                                 .capture_action(move |_: &MoveUp, window, cx| {
                                     if st_up.read(cx).store.composer_popup.is_some() {
@@ -518,15 +527,109 @@ pub fn render_composer(
                                         cx.stop_propagation();
                                     }
                                 })
-                                .child(
-                                    crate::ui::context_menu::with_textarea_edit_context_menu(
-                                        Textarea::new(composer_input)
-                                            .appearance(false)
-                                            .bordered(false),
-                                        composer_input,
-                                        app_state,
-                                    ),
-                                ),
+                                .child({
+                                    let textarea_el =
+                                        crate::ui::context_menu::with_textarea_edit_context_menu(
+                                            Textarea::new(composer_input)
+                                                .appearance(false)
+                                                .bordered(false),
+                                            composer_input,
+                                            app_state,
+                                        );
+                                    if ghost_suggestion.is_some() {
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .child(textarea_el)
+                                            .into_any_element()
+                                    } else {
+                                        textarea_el.into_any_element()
+                                    }
+                                })
+                                .when_some(ghost_suggestion, |wrap, suggestion_text| {
+                                    wrap.child(
+                                        v_flex()
+                                            .id("cmp-ghost-suggestion")
+                                            .w_full()
+                                            .min_h(px(46.0))
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .gap_1p5()
+                                            .cursor_text()
+                                            .on_mouse_down(
+                                                gpui_kit::MouseButton::Left,
+                                                move |_, window, cx| {
+                                                    inp_ghost_focus
+                                                        .read(cx)
+                                                        .focus_handle(cx)
+                                                        .focus(window, cx);
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_size(palette.fonts.sm)
+                                                    .line_height(gpui_kit::relative(1.5))
+                                                    .text_color(palette.text_muted.opacity(0.75))
+                                                    .child(suggestion_text),
+                                            )
+                                            .child(
+                                                h_flex().items_center().child(
+                                                    div()
+                                                        .id("cmp-suggestion-accept")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py(px(2.5))
+                                                        .rounded_md()
+                                                        .bg(palette.bg_sidebar)
+                                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                                        .active(|s| s.bg(palette.bg_row_active))
+                                                        .text_size(palette.fonts.micro)
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(palette.text_muted)
+                                                        .on_mouse_down(
+                                                            gpui_kit::MouseButton::Left,
+                                                            |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                            },
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            let accepted =
+                                                                st_ghost_accept.update(cx, |s, cx| {
+                                                                    let txt = s
+                                                                        .store
+                                                                        .accept_active_composer_suggestion();
+                                                                    if txt.is_some() {
+                                                                        cx.notify();
+                                                                    }
+                                                                    txt
+                                                                });
+                                                            if let Some(txt) = accepted {
+                                                                inp_ghost_accept.update(
+                                                                    cx,
+                                                                    |inp, cx| {
+                                                                        set_textarea_history_end(
+                                                                            inp, txt, window, cx,
+                                                                        );
+                                                                        inp.focus_handle(cx)
+                                                                            .focus(window, cx);
+                                                                    },
+                                                                );
+                                                            }
+                                                        })
+                                                        .child(tr(
+                                                            locale,
+                                                            "Press Tab to accept",
+                                                            "按 Tab 键接受",
+                                                        ))
+                                                        .test_support(),
+                                                ),
+                                            )
+                                            .test_support(),
+                                    )
+                                }),
                         )
                         // Internal footer: Left = `+` attach + Codex-style Permission Switcher + History,
                         // Right = unified `[Brand] Model · Effort` picker + Ctx Ring + Send/Stop

@@ -155,6 +155,9 @@ impl AppState {
 
     pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
         self.store.close_workspace_shelf_popovers();
+        if let Some(tid) = self.store.active_thread_id.clone() {
+            self.store.invalidate_composer_suggestion(&tid);
+        }
         let trimmed = raw_text.trim();
         if let Some(cmd) = trimmed.split_whitespace().next() {
             match cmd {
@@ -721,6 +724,7 @@ impl AppState {
                                         this.submit_prompt_and_stream(next_prompt, cx);
                                         return;
                                     }
+                                    this.schedule_next_step_suggestion(&completed_tid, cx);
                                 }
                                 cx.notify();
                             });
@@ -763,12 +767,15 @@ impl AppState {
                     let is_complete = matches!(delta, crate::state::MockStreamDelta::TurnComplete { .. });
                     let ok = weak.update(cx, |this, cx| {
                         this.store.apply_stream_delta(delta);
-                        if is_complete
-                            && this.store.active_thread_id.as_deref() == Some(mock_tid.as_str())
-                            && let Some(next_prompt) = this.store.pop_next_queued_message(&mock_tid)
-                        {
-                            this.submit_prompt_and_stream(next_prompt, cx);
-                            return;
+                        if is_complete {
+                            if this.store.active_thread_id.as_deref() == Some(mock_tid.as_str())
+                                && let Some(next_prompt) =
+                                    this.store.pop_next_queued_message(&mock_tid)
+                            {
+                                this.submit_prompt_and_stream(next_prompt, cx);
+                                return;
+                            }
+                            this.schedule_next_step_suggestion(&mock_tid, cx);
                         }
                         cx.notify();
                     });

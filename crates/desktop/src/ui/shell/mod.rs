@@ -129,6 +129,7 @@ pub struct DesktopShell {
     last_project_switcher_open: bool,
     last_branch_switcher_open: bool,
     last_branch_create_mode: bool,
+    last_composer_ghost_active: bool,
     last_terminal_open: bool,
     last_terminal_output_seq: u64,
     last_terminal_scroll_y: f32,

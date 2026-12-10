@@ -114,6 +114,7 @@ impl DesktopStore {
         if let Some(items) = self.timelines.get_mut(&tid) {
             items.truncate(idx);
         }
+        self.invalidate_composer_suggestion(&tid);
         self.composer_chips = original_chips.clone();
         self.prompt_history_cursor = None;
         self.prompt_history_draft = None;
@@ -244,6 +245,7 @@ impl DesktopStore {
             t.status = SessionStatus::Idle;
             let _ = self.db.upsert_thread(t);
         }
+        self.invalidate_composer_suggestion(thread_id);
         self.refresh_db_stats();
         if notify_toast {
             self.push_toast(ToastLevel::Info, "Generation paused", None);

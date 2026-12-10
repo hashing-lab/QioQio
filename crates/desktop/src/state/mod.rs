@@ -5,7 +5,8 @@ pub mod mock_engine;
 pub mod remote_workspace;
 
 pub use app_state::{
-    AppState, AttachmentPreviewTarget, CompactionSupport, ComposerPopupKind, DeleteConfirmTarget,
+    AppState, AttachmentPreviewTarget, CompactionSupport, ComposerNextSuggestion,
+    ComposerPopupKind, DeleteConfirmTarget,
     DesktopStore, FileTreeSearchMode, IntegrationsTab, ModulesPopover, ModulesPopupTarget,
     NavSnapshot, NewProjectModalState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode,
     ProviderModalTab,

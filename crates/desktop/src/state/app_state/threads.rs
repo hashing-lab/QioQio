@@ -691,6 +691,7 @@ impl DesktopStore {
         self.timelines.remove(thread_id);
         self.diffs.remove(thread_id);
         self.queued_messages.remove(thread_id);
+        self.invalidate_composer_suggestion(thread_id);
         self.thread_backends.remove(thread_id);
         self.nav_history.retain(|id| id != thread_id);
         if self.nav_index >= self.nav_history.len() {

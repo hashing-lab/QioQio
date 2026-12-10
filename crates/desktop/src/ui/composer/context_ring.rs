@@ -1,5 +1,3 @@
-use gpui_kit::Focusable as _;
-
 use super::*;
 use crate::domain::{ContextUsageSource, ContextUsageView};
 use crate::state::{CompactionSupport, SessionCompactionCapability};

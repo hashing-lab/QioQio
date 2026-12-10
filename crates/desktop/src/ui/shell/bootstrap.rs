@@ -501,6 +501,7 @@ impl DesktopShell {
             last_project_switcher_open: false,
             last_branch_switcher_open: false,
             last_branch_create_mode: false,
+            last_composer_ghost_active: false,
             last_terminal_open: false,
             last_terminal_output_seq: 0,
             last_terminal_scroll_y: 0.0,

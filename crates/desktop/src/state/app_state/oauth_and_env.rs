@@ -1072,13 +1072,15 @@ impl AppState {
                     }
                     _ => false,
                 };
-                let live_turn_done = matches!(
-                    &delta,
+                let live_turn_done_tid = match &delta {
                     HarnessUiDelta::TurnComplete {
+                        thread_id,
                         is_historical: false,
                         ..
-                    }
-                );
+                    } => Some(thread_id.clone()),
+                    _ => None,
+                };
+                let live_turn_done = live_turn_done_tid.is_some();
                 let ok = weak.update(cx, |this, cx| {
                     this.store.apply_harness_delta(delta);
                     if schedule_updated {
@@ -1092,6 +1094,8 @@ impl AppState {
                     {
                         this.submit_prompt_and_stream(next_prompt, cx);
                         return;
+                    } else if let Some(done_tid) = live_turn_done_tid {
+                        this.schedule_next_step_suggestion(&done_tid, cx);
                     }
                     cx.notify();
                 });
