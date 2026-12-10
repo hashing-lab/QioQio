@@ -50,7 +50,7 @@ use crate::state::harness_bridge::{HarnessSessionBridge, HarnessUiDelta};
 use crate::state::live_turn::{
     AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, CompactionInvokeError,
     HarnessCompactOutcome, HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle, LiveTurnRequest,
-    SessionEventSummary, append_workspace_blackboard_entry, find_qioqio_harness_bin,
+    SessionEventSummary, find_qioqio_harness_bin,
     load_thread_session_events, load_workspace_blackboard_entries, read_session_lineage_projection,
     rollback_thread_session_to, run_harness_compact_blocking, run_harness_doctor_blocking,
     spawn_live_harness_turn,
@@ -856,6 +856,9 @@ pub struct DesktopStore {
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
     pub diff_review_expanded: bool,
+    pub blackboard_expanded: bool,
+    pub blackboard_ui: BlackboardUiState,
+    pub focused_event_id: Option<String>,
     pub dev_panel_tab: DevPanelTab,
     pub terminal_open: bool,
     pub diff_view_mode: DiffViewMode,
@@ -1085,6 +1088,7 @@ pub struct AppState {
 }
 
 
+mod blackboard;
 mod bootstrap;
 mod call_trace;
 mod composer_and_handoff;
@@ -1098,6 +1102,7 @@ mod remote_ssh_and_hub;
 mod summary_and_schedule;
 mod threads;
 
+pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
 pub use composer_and_handoff::{
     SpawnSlashArgs, build_spawn_subagent_prompt, parse_spawn_slash_args,

@@ -56,6 +56,7 @@ impl DesktopStore {
                 ToolKind::Write => "crates/desktop/src/new_widget.rs".into(),
                 ToolKind::Bash => "cargo test -p qioqio-desktop".into(),
                 ToolKind::SubAgent => "spawn_subagent(role=\"UI Verifier\")".into(),
+                ToolKind::Blackboard => "auth/strategy".into(),
                 ToolKind::Mcp => "mcp://blackboard/write { key: \"status\" }".into(),
             },
             status,

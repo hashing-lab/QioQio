@@ -276,6 +276,9 @@ impl DesktopStore {
             right_dock_open,
             right_dock_tab,
             diff_review_expanded: false,
+            blackboard_expanded: false,
+            blackboard_ui: BlackboardUiState::default(),
+            focused_event_id: None,
             dev_panel_tab: DevPanelTab::Presets,
             terminal_open: snapshot.open_terminal,
             diff_scope: DiffScope::Uncommitted,
@@ -1455,7 +1458,7 @@ impl DesktopStore {
             .unwrap_or_default();
     }
 
-    /// Appends a `key=value` (or free-form note) entry into the workspace/session `blackboard.jsonl`.
+    /// Appends a `key=value` (or free-form note) entry into the session/workspace Blackboard store.
     pub fn add_blackboard_note(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1467,22 +1470,12 @@ impl DesktopStore {
             let stamp = Utc::now().format("%H%M%S");
             (format!("note/{stamp}"), trimmed.to_owned())
         };
-        let wd = self.active_workdir();
-        let sd = self.active_thread_session_dir();
-        match append_workspace_blackboard_entry(wd.as_deref(), sd.as_deref(), &key, &val) {
-            Ok(_) => {
-                self.push_toast(
-                    ToastLevel::Success,
-                    format!("Blackboard updated: {key}"),
-                    Some(val),
-                );
-                true
-            }
-            Err(err) => {
-                self.push_toast(ToastLevel::Warning, "Blackboard write failed", Some(err));
-                false
-            }
-        }
+        self.save_blackboard_entry(
+            &key,
+            &val,
+            qioqio_core::BlackboardLayer::Working,
+            qioqio_core::BlackboardEntryKind::Finding,
+        )
     }
 
     /// Creates a real new local Git repository under `$QIOQIO_HOME/projects/<name>` (or

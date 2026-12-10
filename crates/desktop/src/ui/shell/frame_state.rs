@@ -454,8 +454,30 @@ impl DesktopShell {
             i.set_placeholder(
                 tr(
                     locale,
-                    "key=value (append Blackboard note)",
-                    "key=value（追加黑板记录）",
+                    "e.g. auth/strategy or fact/api_schema",
+                    "例如 auth/strategy 或 fact/api_schema",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.blackboard_value_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Plain text or JSON payload...",
+                    "输入纯文本或 JSON 载荷…",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.blackboard_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Filter keys, values, or authors...",
+                    "搜索键名、内容或写入者…",
                 ),
                 window,
                 cx,

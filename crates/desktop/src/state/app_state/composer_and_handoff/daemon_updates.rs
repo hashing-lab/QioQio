@@ -383,6 +383,13 @@ impl DesktopStore {
             } => {
                 self.record_acp_capabilities(&executor_id, options);
             }
+            HarnessUiDelta::BlackboardMutated {
+                thread_id,
+                key,
+                ..
+            } => {
+                self.record_blackboard_mutation(&thread_id, Some(key));
+            }
             HarnessUiDelta::TurnComplete {
                 thread_id,
                 turn_id,

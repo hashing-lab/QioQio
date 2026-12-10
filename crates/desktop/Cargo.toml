@@ -18,6 +18,7 @@ qioqio-contract = { workspace = true }
 qioqio-core = { workspace = true }
 qioqio-daemon = { workspace = true }
 qioqio-platform = { workspace = true }
+qioqio-plugins = { workspace = true }
 qioqio-profiles = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

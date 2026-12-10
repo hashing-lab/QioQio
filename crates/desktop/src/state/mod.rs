@@ -1,19 +1,23 @@
 pub mod app_state;
+pub mod blackboard;
 pub mod harness_bridge;
 pub mod live_turn;
 pub mod mock_engine;
 pub mod remote_workspace;
 
 pub use app_state::{
-    AppState, AttachmentPreviewTarget, CompactionSupport, ComposerNextSuggestion,
-    ComposerPopupKind, DeleteConfirmTarget,
-    DesktopStore, FileTreeSearchMode, IntegrationsTab, ModulesPopover, ModulesPopupTarget,
-    NavSnapshot, NewProjectModalState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode,
-    ProviderModalTab,
+    AppState, AttachmentPreviewTarget, BlackboardUiState, CompactionSupport,
+    ComposerNextSuggestion, ComposerPopupKind, DeleteConfirmTarget, DesktopStore,
+    FileTreeSearchMode, IntegrationsTab, ModulesPopover, ModulesPopupTarget, NavSnapshot,
+    NewProjectModalState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, ProviderModalTab,
     ReasoningEffortSupport, ResourcesTab, RevertedPrompt, ScheduleDraftState, ScheduleScope,
     ScheduleTriggerKind, SessionCompactionCapability, SettingsTab, SummaryPanelExpandState,
     SummaryQuickAddTarget, SummarySectionKind, ThreadCopyTargets, TraceInspectorState,
     UndoChangedFile, local_tz_offset_secs, sanitize_thinking_text, supported_reasoning_efforts,
+};
+pub use blackboard::{
+    BlackboardBackendKind, BlackboardKindFilter, BlackboardLayerFilter, BlackboardSnapshot,
+    BlackboardSubTab,
 };
 pub use harness_bridge::{HarnessSessionBridge, HarnessUiDelta, translate_server_frame};
 pub use live_turn::{

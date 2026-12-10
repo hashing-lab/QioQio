@@ -6,7 +6,9 @@
 //! and `Detach` frames back to the single session owner.
 
 use anyhow::{Context, Result, anyhow};
-use qioqio_core::{ChatMessage, EventPayload, SessionId, estimate_input_tokens};
+use qioqio_core::{
+    BlackboardLayer, BlackboardOp, ChatMessage, EventPayload, SessionId, estimate_input_tokens,
+};
 use qioqio_daemon::{
     AttachOptions, AttachTarget, AttachmentRef, ClientFrame, ServerFrame, SessionCapability,
     attach_session,
@@ -79,6 +81,13 @@ pub enum HarnessUiDelta {
     ScheduleUpdated {
         thread_id: String,
         action: String,
+    },
+    BlackboardMutated {
+        thread_id: String,
+        op: BlackboardOp,
+        key: String,
+        layer: BlackboardLayer,
+        author: String,
     },
     TurnComplete {
         thread_id: String,
@@ -315,7 +324,9 @@ impl HarnessSessionBridge {
 
 fn classify_tool_kind(tool_name: &str) -> ToolKind {
     let lower = tool_name.to_ascii_lowercase();
-    if lower.contains("read") {
+    if lower.starts_with("bb_") || lower.contains("blackboard") {
+        ToolKind::Blackboard
+    } else if lower.contains("read") {
         ToolKind::Read
     } else if lower.contains("write") {
         ToolKind::Write
@@ -334,6 +345,22 @@ fn classify_tool_kind(tool_name: &str) -> ToolKind {
     } else {
         ToolKind::Bash
     }
+}
+
+fn extract_bridge_tool_target(kind: ToolKind, arguments: &serde_json::Value) -> String {
+    if kind == ToolKind::Blackboard {
+        for field in ["key", "prefix", "id", "name", "target"] {
+            if let Some(val) = arguments
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return val.to_owned();
+            }
+        }
+    }
+    arguments.to_string()
 }
 
 /// Pure translation from daemon [`ServerFrame`] to GPUI [`HarnessUiDelta`]s (treating all
@@ -464,27 +491,43 @@ pub fn translate_server_frame_with_baseline(
                         is_historical,
                     }]
                 }
+                EventPayload::BlackboardMutation {
+                    op,
+                    key,
+                    layer,
+                    author,
+                } => vec![HarnessUiDelta::BlackboardMutated {
+                    thread_id: thread_id.to_owned(),
+                    op,
+                    key,
+                    layer,
+                    author: author.as_str().to_owned(),
+                }],
                 EventPayload::ToolCall {
                     call_id,
                     tool_name,
                     arguments,
-                } => vec![HarnessUiDelta::ToolUpdate {
-                    thread_id: thread_id.to_owned(),
-                    turn_id: turn_id.to_owned(),
-                    entry: WorkLogEntry {
-                        id: call_id.as_str().to_owned(),
-                        kind: classify_tool_kind(&tool_name),
-                        title: tool_name.clone(),
-                        target: arguments.to_string(),
-                        status: ToolStatus::Running,
-                        duration_ms: 0,
-                        summary: format!("Running {tool_name}..."),
-                        detail_output: arguments.to_string(),
-                        expanded: false,
-                        diff_stats: None,
-                        delegated_agent: None,
-                    },
-                }],
+                } => {
+                    let kind = classify_tool_kind(&tool_name);
+                    let target = extract_bridge_tool_target(kind, &arguments);
+                    vec![HarnessUiDelta::ToolUpdate {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        entry: WorkLogEntry {
+                            id: call_id.as_str().to_owned(),
+                            kind,
+                            title: tool_name.clone(),
+                            target,
+                            status: ToolStatus::Running,
+                            duration_ms: 0,
+                            summary: format!("Running {tool_name}..."),
+                            detail_output: arguments.to_string(),
+                            expanded: false,
+                            diff_stats: None,
+                            delegated_agent: None,
+                        },
+                    }]
+                }
                 EventPayload::ToolResult {
                     call_id,
                     tool_name,

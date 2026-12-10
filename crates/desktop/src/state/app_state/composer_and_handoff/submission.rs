@@ -53,6 +53,10 @@ impl DesktopStore {
                     self.toggle_right_dock(RightDockTab::SessionTree);
                     return None;
                 }
+                "/bb" | "/blackboard" => {
+                    self.toggle_right_dock(RightDockTab::Blackboard);
+                    return None;
+                }
                 "/terminal" | "/term" => {
                     self.terminal_open = !self.terminal_open;
                     return None;

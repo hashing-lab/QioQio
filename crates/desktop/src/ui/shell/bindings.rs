@@ -88,7 +88,7 @@ pub fn bind_global_keys(cx: &mut App) {
 
 pub(super) fn with_shell_actions(
     shell: Div,
-    diff_review_expanded: bool,
+    dock_review_expanded: bool,
     cx: &mut Context<DesktopShell>,
 ) -> Div {
     shell
@@ -220,9 +220,10 @@ pub(super) fn with_shell_actions(
                 (store.context_popover_open, had)
             };
             if !had_overlay {
-                if diff_review_expanded {
+                if dock_review_expanded {
                     this.app_state.update(cx, |s, cx| {
                         s.store.diff_review_expanded = false;
+                        s.store.blackboard_expanded = false;
                         cx.notify();
                     });
                     return;

@@ -643,11 +643,18 @@ pub fn render_chat_header(
                                         st_right_dock.update(cx, |s, cx| {
                                             s.store.right_dock_open = !s.store.right_dock_open;
                                             s.store.diff_review_expanded = false;
+                                            s.store.blackboard_expanded = false;
                                             if s.store.right_dock_open {
                                                 if s.store.right_dock_tab == RightDockTab::DevPanel
                                                     && !s.store.is_dev_mode()
                                                 {
                                                     s.store.right_dock_tab = RightDockTab::Files;
+                                                }
+                                                if s.store.right_dock_tab
+                                                    == RightDockTab::Blackboard
+                                                {
+                                                    s.store.blackboard_ui.clear_unread();
+                                                    s.store.blackboard_ui.invalidate();
                                                 }
                                                 if matches!(
                                                     s.store.right_dock_tab,

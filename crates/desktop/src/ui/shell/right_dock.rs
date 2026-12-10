@@ -12,6 +12,7 @@ use gpui_kit::{
 use crate::domain::RightDockTab;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::theme::DesktopPalette;
+use crate::ui::blackboard::{BlackboardInputs, render_blackboard_panel};
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 use crate::ui::dev_panel::render_dev_panel;
 use crate::ui::diff_panel::render_diff_panel;
@@ -26,6 +27,8 @@ pub(super) struct RightDockFrame {
     pub(super) right_dock_tab: RightDockTab,
     pub(super) show_dev_tools: bool,
     pub(super) diff_review_expanded: bool,
+    pub(super) blackboard_expanded: bool,
+    pub(super) blackboard_unread: usize,
     pub(super) locale: Locale,
 }
 
@@ -41,14 +44,18 @@ impl DesktopShell {
             right_dock_tab,
             show_dev_tools,
             diff_review_expanded,
+            blackboard_expanded,
+            blackboard_unread,
             locale,
         } = frame;
         let st_dock_files = self.app_state.clone();
         let st_dock_diff = self.app_state.clone();
+        let st_dock_bb = self.app_state.clone();
         let st_dock_tree = self.app_state.clone();
         let st_dock_dev = self.app_state.clone();
         let st_dock_close = self.app_state.clone();
         let st_diff_review = self.app_state.clone();
+        let st_bb_review = self.app_state.clone();
 
         v_flex()
             .id("ws-right-dock")
@@ -87,6 +94,7 @@ impl DesktopShell {
                                     st_dock_files.update(cx, |s, cx| {
                                         s.store.right_dock_tab = RightDockTab::Files;
                                         s.store.diff_review_expanded = false;
+                                        s.store.blackboard_expanded = false;
                                         s.refresh_live_git_diff(cx);
                                         cx.notify();
                                     });
@@ -105,7 +113,32 @@ impl DesktopShell {
                                 .on_click(move |_, _, cx| {
                                     st_dock_diff.update(cx, |s, cx| {
                                         s.store.right_dock_tab = RightDockTab::Diff;
+                                        s.store.blackboard_expanded = false;
                                         s.refresh_live_git_diff(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                action_button(
+                                    "dock-tab-blackboard",
+                                    if blackboard_unread > 0 {
+                                        format!(
+                                            "{} · {blackboard_unread}",
+                                            tr(locale, "Board", "黑板")
+                                        )
+                                    } else {
+                                        tr(locale, "Board", "黑板").to_owned()
+                                    },
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::Database))
+                                .selected(right_dock_tab == RightDockTab::Blackboard)
+                                .on_click(move |_, _, cx| {
+                                    st_dock_bb.update(cx, |s, cx| {
+                                        s.store.open_blackboard_panel();
                                         cx.notify();
                                     });
                                 }),
@@ -124,6 +157,7 @@ impl DesktopShell {
                                     st_dock_tree.update(cx, |s, cx| {
                                         s.store.right_dock_tab = RightDockTab::SessionTree;
                                         s.store.diff_review_expanded = false;
+                                        s.store.blackboard_expanded = false;
                                         cx.notify();
                                     });
                                 }),
@@ -144,6 +178,7 @@ impl DesktopShell {
                                             st_dock_dev.update(cx, |s, cx| {
                                                 s.store.right_dock_tab = RightDockTab::DevPanel;
                                                 s.store.diff_review_expanded = false;
+                                                s.store.blackboard_expanded = false;
                                                 s.store.refresh_db_stats();
                                                 cx.notify();
                                             });
@@ -186,6 +221,38 @@ impl DesktopShell {
                                     ),
                                 )
                             })
+                            .when(right_dock_tab == RightDockTab::Blackboard, |row| {
+                                let label = if blackboard_expanded {
+                                    tr(locale, "Return to split view (Esc)", "返回分栏（Esc）")
+                                } else {
+                                    tr(
+                                        locale,
+                                        "Expand Blackboard workspace",
+                                        "宽屏展开黑板（矩阵/因果图）",
+                                    )
+                                };
+                                row.child(
+                                    icon_button(
+                                        "dock-bb-expand-toggle",
+                                        if blackboard_expanded {
+                                            LucideIcon::Minimize2
+                                        } else {
+                                            LucideIcon::Maximize2
+                                        },
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(label)
+                                    .tooltip(label)
+                                    .on_click(move |_, _, cx| {
+                                        st_bb_review.update(cx, |s, cx| {
+                                            s.store.blackboard_expanded =
+                                                !s.store.blackboard_expanded;
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
                             .child(
                                 icon_button(
                                     "dock-close",
@@ -197,6 +264,7 @@ impl DesktopShell {
                                     st_dock_close.update(cx, |s, cx| {
                                         s.store.right_dock_open = false;
                                         s.store.diff_review_expanded = false;
+                                        s.store.blackboard_expanded = false;
                                         cx.notify();
                                     });
                                 }),
@@ -232,13 +300,23 @@ impl DesktopShell {
                                 cx,
                             )
                             .into_any_element(),
-                            RightDockTab::SessionTree => render_session_tree_panel(
+                            RightDockTab::Blackboard => render_blackboard_panel(
                                 &self.app_state,
-                                &self.blackboard_note_input,
+                                BlackboardInputs {
+                                    key_input: &self.blackboard_note_input,
+                                    value_input: &self.blackboard_value_input,
+                                    search_input: &self.blackboard_search_input,
+                                },
+                                blackboard_expanded,
                                 palette,
+                                window,
                                 cx,
                             )
                             .into_any_element(),
+                            RightDockTab::SessionTree => {
+                                render_session_tree_panel(&self.app_state, palette, cx)
+                                    .into_any_element()
+                            }
                             RightDockTab::DevPanel => {
                                 render_dev_panel(&self.app_state, palette, window, cx)
                                     .into_any_element()

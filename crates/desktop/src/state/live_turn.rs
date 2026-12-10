@@ -840,7 +840,13 @@ pub fn extract_final_result_scenario(line: &str) -> Option<String> {
 
 fn tool_kind_from_name(name: &str) -> ToolKind {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("read") || lower.contains("view_file") || lower.contains("list_dir") || lower.contains("glob") {
+    if lower.starts_with("bb_") || lower.contains("blackboard") {
+        ToolKind::Blackboard
+    } else if lower.contains("read")
+        || lower.contains("view_file")
+        || lower.contains("list_dir")
+        || lower.contains("glob")
+    {
         ToolKind::Read
     } else if lower.contains("write") || lower.contains("create_file") {
         ToolKind::Write
@@ -874,6 +880,10 @@ fn tool_kind_from_name(name: &str) -> ToolKind {
 }
 
 fn tool_kind_from_call(name: &str, args: &Value) -> ToolKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("bb_") || lower.contains("blackboard") {
+        return ToolKind::Blackboard;
+    }
     if let Some(acp_kind) = args.get("_acp_kind").and_then(Value::as_str) {
         match acp_kind {
             "read" => return ToolKind::Read,
@@ -971,6 +981,9 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
                 (None, None) => String::new(),
             }
         }
+        ToolKind::Blackboard => arg_str(args, &["key", "prefix", "id", "name", "target"])
+            .map(|s| s.chars().take(80).collect())
+            .unwrap_or_default(),
         ToolKind::Mcp => arg_str(args, &["url", "query", "path", "key", "command", "_acp_title"])
             .map(|s| s.chars().take(80).collect())
             .or_else(|| first_acp_location(args).map(str::to_owned))
@@ -1645,6 +1658,53 @@ pub fn load_workspace_blackboard_entries(
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if let Some(op) = val.get("op").and_then(Value::as_str) {
+            match op {
+                "write" => {
+                    let Some(entry) = val.get("entry") else { continue };
+                    let Some(key) = entry
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let owner = entry
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .unwrap_or("shared")
+                        .to_owned();
+                    let status = entry
+                        .get("layer")
+                        .and_then(Value::as_str)
+                        .unwrap_or("working")
+                        .to_owned();
+                    let content_raw = entry
+                        .get("value")
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    by_key.insert(
+                        key.to_owned(),
+                        BlackboardEntrySummary {
+                            key: key.to_owned(),
+                            owner,
+                            status,
+                            preview: truncate_preview(&content_raw, 80),
+                        },
+                    );
+                }
+                "delete" => {
+                    if let Some(key) = val.get("key").and_then(Value::as_str) {
+                        by_key.remove(key);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         let Some(key) = val.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -1682,7 +1742,8 @@ pub fn load_workspace_blackboard_entries(
     by_key.into_values().collect()
 }
 
-/// Appends one user-authored entry to the workspace or session `blackboard.jsonl` store.
+/// Appends one user-authored entry to the session or workspace `blackboard.jsonl` store
+/// in real `JsonlGitStore`-compatible tagged record format (`<session_dir>`-first).
 pub fn append_workspace_blackboard_entry(
     workdir: Option<&Path>,
     session_dir: Option<&Path>,
@@ -1694,10 +1755,10 @@ pub fn append_workspace_blackboard_entry(
     if clean_key.is_empty() {
         return Err("Blackboard key cannot be empty".to_owned());
     }
-    let path = if let Some(wd) = workdir {
-        wd.join(".qioqio").join("blackboard.jsonl")
-    } else if let Some(sd) = session_dir {
+    let path = if let Some(sd) = session_dir {
         sd.join("blackboard.jsonl")
+    } else if let Some(wd) = workdir {
+        wd.join(".qioqio").join("blackboard.jsonl")
     } else {
         return Err("No active workspace or session directory".to_owned());
     };
@@ -1705,12 +1766,18 @@ pub fn append_workspace_blackboard_entry(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
     }
+    let now = chrono::Utc::now();
+    let entry = qioqio_core::BlackboardEntry::new(
+        clean_key.to_owned(),
+        qioqio_core::BlackboardLayer::Working,
+        qioqio_core::BlackboardEntryKind::Finding,
+        crate::state::blackboard::parse_blackboard_value_input(clean_val),
+        qioqio_core::AgentId::from_string("user".to_owned()),
+    );
     let line = serde_json::json!({
-        "key": clean_key,
-        "owner": "user",
-        "status": "active",
-        "value": clean_val,
-        "ts": chrono::Utc::now().to_rfc3339(),
+        "op": "write",
+        "entry": entry,
+        "ts": now.to_rfc3339(),
     })
     .to_string();
     use std::io::Write as _;

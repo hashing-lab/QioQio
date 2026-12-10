@@ -235,11 +235,20 @@ fn build_slash_items(query: &str, locale: Locale) -> BuiltPopupCatalog {
             None,
         ),
         (
+            "/bb",
+            tr(
+                locale,
+                "Toggle Shared Blackboard visualization panel in right dock",
+                "打开或关闭右侧共享黑板可视化面板",
+            ),
+            None,
+        ),
+        (
             "/tree",
             tr(
                 locale,
-                "Toggle Event Tree & Blackboard inspector in right dock",
-                "打开或关闭右侧事件树与共享黑板面板",
+                "Toggle Event Tree inspector in right dock",
+                "打开或关闭右侧事件树回溯面板",
             ),
             None,
         ),
