@@ -130,6 +130,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
             set_overrides: Vec::new(),
             unset_overrides: Vec::new(),
             json: true,
+            stream_json: false,
             progress: false,
             no_progress: true,
             untrusted_repo: false,

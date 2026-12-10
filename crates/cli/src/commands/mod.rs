@@ -191,8 +191,12 @@ pub struct RunArgs {
     pub unset_overrides: Vec<String>,
 
     /// Emit structured JSON to stdout
-    #[arg(long)]
+    #[arg(long, conflicts_with = "stream_json")]
     pub json: bool,
+
+    /// Stream real-time redacted NDJSON events and final result to stdout
+    #[arg(long = "stream-json", conflicts_with = "json")]
+    pub stream_json: bool,
 
     /// Force-enable concise single-line progress output on stderr
     #[arg(long, conflicts_with = "no_progress")]

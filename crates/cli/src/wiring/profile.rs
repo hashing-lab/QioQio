@@ -14,6 +14,12 @@ pub fn resolve_profiles_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit {
         return dir.to_path_buf();
     }
+    if let Some(env_dir) = std::env::var_os("QIOQIO_PROFILES_DIR").filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(env_dir);
+        if candidate.join("scenarios").is_dir() {
+            return candidate;
+        }
+    }
     let cwd_profiles = PathBuf::from("profiles");
     if cwd_profiles.join("scenarios").is_dir() {
         return cwd_profiles;
@@ -452,6 +458,19 @@ pub(crate) fn apply_env_profile_defaults_with(
 
     if !explicit_sandbox && let Some(sb) = non_empty_env(&get_env, "QIOQIO_SANDBOX") {
         profile.sandbox.kind = parse_sandbox_kind_str(&sb)?;
+    }
+
+    if let Some(env_chain) = super::llm_chain::resolve_env_llm_chain_with(&get_env) {
+        let primary = env_chain.primary();
+        if !explicit_provider {
+            profile.model.provider = primary.protocol.adapter_kind().to_owned();
+        }
+        if !explicit_model {
+            override_default_and_native_roles(profile, &primary.model);
+            profile.model.classifier_model = Some(primary.model.clone());
+        }
+        profile.validate()?;
+        return Ok(());
     }
 
     let mut auto_detected_model: Option<String> = None;

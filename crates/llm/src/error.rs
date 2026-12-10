@@ -27,6 +27,27 @@ fn extract_http_status_code(err: &genai::Error) -> Option<u16> {
 /// healthy, so the failover pool must not cool it down.
 pub const POLICY_ERROR_TAG: &str = "[policy:content_filter]";
 
+/// Marker prefix for single-tier auth, balance/quota, or model-capability rejections
+/// (e.g. HTTP 401/402/403 or provider-specific thinking parameter 400). These failures are
+/// tied to a specific tier's credentials/model rather than the user prompt, so multi-tier
+/// failover pools with tier-rejection failover enabled can fall through to the next tier.
+pub const TIER_REJECTION_TAG_PREFIX: &str = "[tier:";
+
+/// Returns `true` when an HTTP 400 body looks like a provider-specific thinking/reasoning
+/// parameter compatibility error (e.g. GLM/Anthropic thinking budget constraint) rather than
+/// an ordinary malformed prompt.
+fn looks_like_thinking_param_rejection(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("thinking")
+        && (lower.contains("budget_tokens")
+            || lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("invalid")
+            || lower.contains("disable")
+            || lower.contains("must be")
+            || lower.contains("cannot be"))
+}
+
 /// Returns `true` when a client-error (400/403/422) response body looks like a content
 /// policy / sensitive-word / moderation rejection rather than a malformed request.
 fn looks_like_policy_rejection(status: u16, body: &str) -> bool {
@@ -54,12 +75,21 @@ fn looks_like_policy_rejection(status: u16, body: &str) -> bool {
 /// any `genai` types across the `qioqio-llm` crate boundary.
 pub(crate) fn map_genai_error(err: genai::Error) -> CoreError {
     if let Some(code) = extract_http_status_code(&err) {
-        if looks_like_policy_rejection(code, &err.to_string()) {
+        let err_text = err.to_string();
+        if looks_like_policy_rejection(code, &err_text) {
             return CoreError::Model(format!("{POLICY_ERROR_TAG} content rejected ({code}): {err}"));
         }
         return match code {
             429 => CoreError::Model(format!("[transient:429] rate limited: {err}")),
             408 => CoreError::Model(format!("[transient:timeout] request timeout (408): {err}")),
+            401..=403 => {
+                CoreError::Model(format!("[tier:{code}] tier auth/quota rejected: {err}"))
+            }
+            400 if looks_like_thinking_param_rejection(&err_text) => {
+                CoreError::Model(format!(
+                    "[tier:thinking_400] thinking parameter incompatible: {err}"
+                ))
+            }
             500..=599 => CoreError::Model(format!("[transient:{code}] upstream server error: {err}")),
             400..=499 => CoreError::Model(format!("[permanent:{code}] client error: {err}")),
             _ => CoreError::Model(format!("http status {code}: {err}")),

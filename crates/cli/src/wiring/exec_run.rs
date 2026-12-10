@@ -219,7 +219,13 @@ pub(super) async fn exec_run_inner(
     let explicit_cred_secrets = if (redact_enabled || stream_json.is_some()) && !cfg!(test) {
         let home = qioqio_profiles::QioqioHome::resolve(None);
         let scan_env = crate::auth::scanner::ScannerEnv::from_env();
-        crate::auth::store::collect_active_secret_literals(Some(&home), &scan_env)
+        let mut secrets = crate::auth::store::collect_active_secret_literals(Some(&home), &scan_env);
+        for s in super::llm_chain::collect_env_llm_chain_secrets() {
+            if !secrets.contains(&s) {
+                secrets.push(s);
+            }
+        }
+        secrets
     } else {
         Vec::new()
     };
@@ -280,7 +286,19 @@ pub(super) async fn exec_run_inner(
     };
     let blackboard = open_blackboard_store(bb_backend, &bb_path)?;
 
-    let (sandbox_provider, merge_queue) = build_sandbox_provider(&profile, &workspace_root);
+    let sandbox_active = !matches!(
+        super::plugin_configs::resolve_sandbox_mode(&profile),
+        qioqio_sandbox::SandboxMode::Off
+    ) && profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m06_sandbox_isolation");
+    let (sandbox_provider, merge_queue) = if sandbox_active {
+        build_sandbox_provider(&profile, &workspace_root)
+    } else {
+        (None, None)
+    };
     let executor_registry = Arc::new(ExecutorRegistry::new());
     let exe_path = std::env::current_exe().ok();
 

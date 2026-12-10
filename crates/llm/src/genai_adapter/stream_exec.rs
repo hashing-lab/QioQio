@@ -77,6 +77,7 @@ impl GenaiLlmProvider {
         request: &LlmRequest,
         attempt: &CeilingPlan,
         deadline: Option<tokio::time::Instant>,
+        timeout_ms: Option<u64>,
     ) -> Result<StreamHandshake, AttemptError> {
         let model = request.model.clone();
         let chat_req = to_genai_request(request, self.config.use_previous_response_id);
@@ -87,7 +88,7 @@ impl GenaiLlmProvider {
             .exec_chat_stream(model.as_str(), chat_req, Some(&options));
         let stream_resp = match deadline {
             Some(dl) => tokio::time::timeout_at(dl, fut).await.map_err(|_| {
-                AttemptError::Timeout(handshake_timeout_message(request.timeout_ms))
+                AttemptError::Timeout(handshake_timeout_message(timeout_ms))
             })?,
             None => fut.await,
         }
@@ -103,7 +104,7 @@ impl GenaiLlmProvider {
             let next_fut = genai_stream.next();
             let item = match deadline {
                 Some(dl) => tokio::time::timeout_at(dl, next_fut).await.map_err(|_| {
-                    AttemptError::Timeout(handshake_timeout_message(request.timeout_ms))
+                    AttemptError::Timeout(handshake_timeout_message(timeout_ms))
                 })?,
                 None => next_fut.await,
             };
@@ -134,6 +135,7 @@ impl GenaiLlmProvider {
         attempt: CeilingPlan,
         deadline: Option<tokio::time::Instant>,
         timeout_ms: Option<u64>,
+        idle_timeout_ms: Option<u64>,
     ) -> LlmStream {
         let StreamHandshake {
             mut stream,
@@ -170,6 +172,13 @@ impl GenaiLlmProvider {
             };
             tokio::pin!(timeout);
             loop {
+                let idle_sleep = async {
+                    if let Some(idle_ms) = idle_timeout_ms {
+                        tokio::time::sleep(std::time::Duration::from_millis(idle_ms)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 let item = tokio::select! {
                     biased;
                     _ = tx.closed() => return,
@@ -177,6 +186,13 @@ impl GenaiLlmProvider {
                         let _ = tx.send(Err(CoreError::Model(format!(
                             "[transient:timeout] request timed out after {}ms",
                             timeout_ms.unwrap_or(0),
+                        )))).await;
+                        return;
+                    },
+                    _ = idle_sleep => {
+                        let _ = tx.send(Err(CoreError::Model(format!(
+                            "[transient:timeout] stream idle timed out after {}ms",
+                            idle_timeout_ms.unwrap_or(0),
                         )))).await;
                         return;
                     },

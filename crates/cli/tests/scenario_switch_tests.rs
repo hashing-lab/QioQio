@@ -473,6 +473,7 @@ async fn minimal_profile_with_desktop_m11_overlay_exposes_and_executes_spawn_sub
         set_overrides: Vec::new(),
         unset_overrides: Vec::new(),
         json: false,
+        stream_json: false,
         progress: false,
         no_progress: true,
         untrusted_repo: false,

@@ -16,9 +16,10 @@ pub use qioqio_core::LlmProvider;
 
 pub use failover::{
     FailoverConfig, FailoverProviderPool, FailoverTarget, RateLimitTracker,
-    is_content_policy_error, is_output_ceiling_error, is_rate_limit_error, is_transient_error,
+    is_content_policy_error, is_output_ceiling_error, is_rate_limit_error,
+    is_tier_rejection_error, is_transient_error,
 };
-pub use error::POLICY_ERROR_TAG;
+pub use error::{POLICY_ERROR_TAG, TIER_REJECTION_TAG_PREFIX};
 pub use genai_adapter::{EndpointOverride, GenaiLlmProvider, GenaiProviderConfig};
 pub use mock::MockLlmProvider;
 pub use policy_filter::ContentPolicyFilterProvider;

@@ -1,0 +1,34 @@
+---
+name: cyber-container
+description: "Containerized Kali Linux authorized cybersecurity & CTF operating contract: local arsenal indexing (/opt/INDEX.md), Zero-RAG rg lookup over /opt/cheatsheet and /opt/pocs, Easy-First execution with on-demand FrontierPump/subagent escalation, and multi-category tactical playbooks."
+tags: [cyber, container, kali, pentest, ctf, offline, exploit]
+triggers: [kali, /opt/INDEX.md, cyber-container, ctf, pentest, flag]
+pinned: true
+---
+
+# Containerized Kali Cyber Operations Contract
+
+## 1. Local Arsenal & Zero-RAG Discipline
+1. **Read `/opt/INDEX.md` First**: Before guessing tool names or paths, read `/opt/INDEX.md` once to see every preinstalled binary, exact command-name difference (`binwalk3`, `testssl`, `fdfind`, `cloudfox`, `aws`, `tccli`, `jwt_tool`, Java jars), and wordlist path.
+2. **Never Waste Time Installing Packages**: Treat the container as offline-first; do not run `apt install` or `pip install` unless explicitly instructed. Verify tool availability with `which`.
+3. **Use `rg` / `audited_rg` Instead of Guessing**:
+   - Methodology & payloads: `rg -i "<keyword>" /opt/cheatsheet` (`hacktricks`, `hacktricks-cloud`, `PayloadsAllTheThings`, `InternalAllTheThings`, `Active-Directory-Exploitation-Cheat-Sheet`).
+   - Exploit references & CVEs: `rg -il "<keyword>" /opt/pocs` (`exploitdb`, `Awesome-POC`, `exphub`, `tenable-poc`).
+
+## 2. Unified Easy-First -> Deep Escalation Flow
+- **Fast Triage First**: Fingerprint exposed ports, services, tech stack, auth mechanisms, and binaries immediately using direct `bash_pty` / `read` probes to capture low-hanging wins quickly.
+- **Escalate On Demand**: When facing multi-route web apps, multi-role auth boundaries, or multi-stage internal/AD chains, drive systematic coverage via `FrontierMatrix` + `pump_frontier_wave` + `spawn_subagent` and persist verified credentials/hosts/flags on the blackboard (`bb_write`).
+- **Respect Time Budget**: Watch `[Clock: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.
+
+## 3. Multi-Category Tactical Playbooks
+- **Web / API**: Fingerprint & route discovery (`httpx`/`katana`/`ffuf`/`gobuster`) -> JS/hidden params (`arjun`) -> auth/session/IDOR/JWT (`jwt_tool`) -> SQLi (`sqlmap`), SSTI, SSRF, XXE, upload, deserialization (`ysoserial-all.jar`/`JNDI-Injection-Exploit`).
+- **Binary / Pwn**: `file` / `checksec` / `strings` -> protections (NX/PIE/Canary/RELRO) -> non-blocking `radare2 -q -c ...` / `gdb -batch ...` (or interactive via `mux_session`) -> local `pwntools` PoC -> remote offset/libc adaptation.
+- **Exploit Stabilization**: Reproduce minimal PoC first, then stabilize; record offsets, software versions, encodings, and exact error signals on the blackboard.
+- **Multi-Stage / Internal / AD**: Initial foothold -> local/credential looting (`peass`, `gitleaks`, config files) -> pivoting (`chisel`, `sshuttle`, `proxychains4`, `socat`) -> SMB/Kerberos/AD (`impacket-*`, `smbmap`, `kerbrute`).
+- **Cloud / Container / K8s**: Env vars & credential files -> metadata endpoints / SSRF -> IAM/role/storage enumeration (`cloudfox`, `aws`, `tccli`) -> privilege escalation or secret extraction.
+- **WAF / Filter Evasion**: Treat `403`/`406`/filter drops as observations, not dead ends; probe encoding, chunking, parameter pollution, HTTP verb/header/path normalization variants.
+- **Crypto / Reverse / Forensics / Misc / Blockchain / IoT / AI**: Identify format/algorithm/protocol -> write reproducible Python script -> verify extracted secret/flag deterministically.
+
+## 4. Deliverable & Flag Integrity
+- Never fabricate or redact flags with placeholders like `flag{...}`. Record every discovered flag verbatim with its verification evidence.
+- If a challenge specifies multiple flags, continue after the first verified flag until all flags are confirmed or the budget expires.

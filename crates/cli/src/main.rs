@@ -107,6 +107,7 @@ async fn run_chat_or_print(
         set_overrides,
         unset_overrides: Vec::new(),
         json: as_json,
+        stream_json: matches!(args.output_format, commands::PrintOutputFormat::StreamJson),
         progress: false,
         no_progress: true,
         untrusted_repo: args.untrusted_repo,
@@ -169,12 +170,18 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 read_piped_stdin_if_requested(&args.prompt, args.positional_prompt.as_deref());
             args.prompt = args.resolve_effective_prompt(piped_stdin.as_deref())?;
             let as_json = args.json;
-            let outcome = wiring::exec_run(*args).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            let as_stream_json = args.stream_json;
+            let outcome = if as_stream_json {
+                wiring::exec_run_stream_json(*args).await?
             } else {
-                println!("{}", outcome.final_output);
-            }
+                let outcome = wiring::exec_run(*args).await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                } else {
+                    println!("{}", outcome.final_output);
+                }
+                outcome
+            };
             if !outcome.verified || !matches!(outcome.termination, RunTermination::Completed) {
                 eprintln!(
                     "run did not verify cleanly: verified={}, termination={:?}",
@@ -355,6 +362,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 set_overrides: Vec::new(),
                 unset_overrides: Vec::new(),
                 json: as_json,
+                stream_json: false,
                 progress: false,
                 no_progress: as_json,
                 untrusted_repo: args.untrusted_repo,

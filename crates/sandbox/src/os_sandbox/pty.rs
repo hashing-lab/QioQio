@@ -14,6 +14,114 @@ pub struct SandboxedPtyOutput {
     pub duration_ms: u64,
 }
 
+fn collect_pty_session(
+    session: rightkit_sandbox::PtySession,
+    start: Instant,
+    timeout: Duration,
+    max_output_bytes: usize,
+    cancel: &Option<tokio::sync::watch::Receiver<bool>>,
+    owner: &mut tokio::sync::oneshot::Receiver<()>,
+) -> CoreResult<SandboxedPtyOutput> {
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let exit_status = loop {
+        if cancel.as_ref().is_some_and(|rx| *rx.borrow())
+            || !matches!(owner.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+        {
+            cancelled = true;
+            let _ = session.kill_tree();
+            break None;
+        }
+        if let Some(st) = session.wait_exit(Duration::from_millis(15)).map_err(CoreError::Io)? {
+            break Some(st);
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            let _ = session.kill_tree();
+            break None;
+        }
+    };
+    if !cancelled && !timed_out {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let raw = session.output();
+    drop(session);
+
+    let truncated = raw.len() > max_output_bytes;
+    let kept = if truncated {
+        strip_trailing_incomplete_utf8(&raw[..max_output_bytes])
+    } else {
+        &raw
+    };
+    let mut output = String::from_utf8_lossy(kept).into_owned();
+    if truncated
+        && let Some(last) = output.char_indices().next_back()
+        && last.1 == '\u{FFFD}'
+    {
+        output.truncate(last.0);
+    }
+    Ok(SandboxedPtyOutput {
+        exit_code: exit_status.and_then(|s| s.code()).unwrap_or(1),
+        output,
+        timed_out,
+        cancelled,
+        truncated,
+        duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+fn should_strip_unsandboxed_env_key(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    u.starts_with("QIOQIO_LLM_") && u.ends_with("_KEY")
+        || matches!(
+            u.as_str(),
+            "ANTHROPIC_API_KEY"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "OPENAI_API_KEY"
+                | "DEEPSEEK_API_KEY"
+                | "GEMINI_API_KEY"
+                | "GOOGLE_API_KEY"
+                | "OPENROUTER_API_KEY"
+                | "OPEN_ROUTER_API_KEY"
+                | "GROQ_API_KEY"
+                | "TSEC_TOKEN"
+                | "BENCHMARK_TOKEN"
+        )
+}
+
+/// Runs a shell command in an unconfined PTY (`SandboxMode::Off`, e.g. `--no-sandbox` or
+/// inside an outer container boundary), retaining timeout, cancellation, and UTF-8 capping.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_local_unsandboxed_pty(
+    command: String,
+    cwd: PathBuf,
+    env_map: BTreeMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> CoreResult<SandboxedPtyOutput> {
+    let mut eff_env: BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| !should_strip_unsandboxed_env_key(k))
+        .collect();
+    eff_env.extend(env_map);
+    let args = vec!["-c".to_owned(), command];
+    let cmd = prepare_command("bash", &args, &cwd, &eff_env);
+    let sandbox = Sandbox::new(ResourceAuthority::new(ResourceProfile::Expanded));
+    let (_lifetime, mut owner) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::task::spawn_blocking(move || -> CoreResult<SandboxedPtyOutput> {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
+        match sandbox.spawn_pty(None, cmd, PtySize { rows: 24, cols: 120 }) {
+            Ok(session) => collect_pty_session(session, start, timeout, max_output_bytes, &cancel, &mut owner),
+            Err(PtyError::Io(e)) => Err(CoreError::Io(e)),
+            Err(other) => Err(CoreError::Sandbox(other.to_string())),
+        }
+    })
+    .await
+    .map_err(|e| CoreError::Sandbox(format!("unsandboxed PTY task failed: {e}")))?
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_local_sandboxed_pty(
     command: String,
@@ -61,54 +169,7 @@ pub async fn run_local_sandboxed_pty(
         let timeout = Duration::from_millis(timeout_ms);
 
         match sandbox.spawn_pty(Some(&policy), cmd.clone(), PtySize { rows: 24, cols: 120 }) {
-            Ok(session) => {
-                let mut timed_out = false;
-                let mut cancelled = false;
-                let exit_status = loop {
-                    if cancel.as_ref().is_some_and(|rx| *rx.borrow())
-                        || !matches!(owner.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
-                    {
-                        cancelled = true;
-                        let _ = session.kill_tree();
-                        break None;
-                    }
-                    if let Some(st) = session.wait_exit(Duration::from_millis(15)).map_err(CoreError::Io)? {
-                        break Some(st);
-                    }
-                    if start.elapsed() >= timeout {
-                        timed_out = true;
-                        let _ = session.kill_tree();
-                        break None;
-                    }
-                };
-                if !cancelled && !timed_out {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                let raw = session.output();
-                drop(session);
-
-                let truncated = raw.len() > max_output_bytes;
-                let kept = if truncated {
-                    strip_trailing_incomplete_utf8(&raw[..max_output_bytes])
-                } else {
-                    &raw
-                };
-                let mut output = String::from_utf8_lossy(kept).into_owned();
-                if truncated
-                    && let Some(last) = output.char_indices().next_back()
-                    && last.1 == '\u{FFFD}'
-                {
-                    output.truncate(last.0);
-                }
-                Ok(SandboxedPtyOutput {
-                    exit_code: exit_status.and_then(|s| s.code()).unwrap_or(1),
-                    output,
-                    timed_out,
-                    cancelled,
-                    truncated,
-                    duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                })
-            }
+            Ok(session) => collect_pty_session(session, start, timeout, max_output_bytes, &cancel, &mut owner),
             // Cross-platform Windows fallback: AppContainer PTY unsupported -> spawn confined piped child
             Err(PtyError::Sandbox(SandboxError::Unsupported(_))) => {
                 let child = sandbox

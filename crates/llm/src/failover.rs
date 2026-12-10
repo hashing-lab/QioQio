@@ -99,6 +99,15 @@ pub fn is_output_ceiling_error(err: &CoreError) -> bool {
     }
 }
 
+/// Classifies whether an error is a single-tier auth, balance/quota, or model-capability
+/// rejection (`[tier:...]`), eligible for failover when tier-rejection failover is enabled.
+pub fn is_tier_rejection_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Model(msg) => msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX),
+        _ => false,
+    }
+}
+
 /// Classifies whether an error is a content-policy / sensitive-word / moderation rejection.
 /// Like output-ceiling rejections, it is a prompt-payload problem, not a node failure: the
 /// pool must not cool the provider down or fail over because of it.
@@ -175,13 +184,21 @@ impl RateLimitTracker {
     }
 }
 
-/// Priority-ordered multi-provider failover pool with per-provider cooldown tracking
-/// and automatic recovery once cooldown expires.
+#[derive(Clone, Copy, Debug, Default)]
+struct TierHealthState {
+    cooldown_until: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+/// Priority-ordered multi-provider failover pool with per-provider cooldown tracking,
+/// configurable consecutive-failure breaker threshold, and automatic half-open recovery.
 pub struct FailoverProviderPool {
     pool_id: String,
     targets: Vec<FailoverTarget>,
     config: FailoverConfig,
-    cooldown_until: Mutex<Vec<Option<Instant>>>,
+    breaker_threshold: u32,
+    fail_over_on_tier_rejection: bool,
+    tier_states: Mutex<Vec<TierHealthState>>,
     rate_limit_tracker: Arc<RateLimitTracker>,
 }
 
@@ -201,7 +218,9 @@ impl FailoverProviderPool {
             pool_id: pool_id.into(),
             targets,
             config,
-            cooldown_until: Mutex::new(vec![None; len]),
+            breaker_threshold: 1,
+            fail_over_on_tier_rejection: false,
+            tier_states: Mutex::new(vec![TierHealthState::default(); len]),
             rate_limit_tracker: Arc::new(RateLimitTracker::new()),
         })
     }
@@ -213,6 +232,20 @@ impl FailoverProviderPool {
     ) -> CoreResult<Self> {
         let targets = providers.into_iter().map(FailoverTarget::new).collect();
         Self::new(pool_id, targets, config)
+    }
+
+    /// Sets how many consecutive eligible failures trip a tier's cooldown circuit breaker.
+    /// Defaults to `1`. Values `< 1` are clamped to `1`.
+    pub fn with_breaker_threshold(mut self, threshold: u32) -> Self {
+        self.breaker_threshold = threshold.max(1);
+        self
+    }
+
+    /// Enables failover on single-tier auth/quota/compatibility rejections (`[tier:...]`,
+    /// e.g. HTTP 401/402/403 or thinking-parameter 400).
+    pub fn with_fail_over_on_tier_rejection(mut self, enabled: bool) -> Self {
+        self.fail_over_on_tier_rejection = enabled;
+        self
     }
 
     /// Attaches an externally shared [`RateLimitTracker`] to this failover pool.
@@ -230,30 +263,44 @@ impl FailoverProviderPool {
         self.config
     }
 
+    pub fn breaker_threshold(&self) -> u32 {
+        self.breaker_threshold
+    }
+
     pub fn targets(&self) -> &[FailoverTarget] {
         &self.targets
     }
 
     pub fn is_in_cooldown(&self, index: usize) -> bool {
         let now = Instant::now();
-        self.cooldown_until
+        self.tier_states
             .lock()
             .ok()
-            .and_then(|guard| guard.get(index).copied().flatten())
+            .and_then(|guard| guard.get(index).and_then(|s| s.cooldown_until))
             .is_some_and(|until| now < until)
+    }
+
+    pub fn consecutive_failures(&self, index: usize) -> u32 {
+        self.tier_states
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(index).map(|s| s.consecutive_failures))
+            .unwrap_or(0)
     }
 
     fn candidate_indices(&self) -> CoreResult<Vec<usize>> {
         let now = Instant::now();
-        let mut guard = self.cooldown_until.lock().map_err(|_| {
-            CoreError::InvalidState("failover cooldown mutex poisoned".to_owned())
+        let mut guard = self.tier_states.lock().map_err(|_| {
+            CoreError::InvalidState("failover tier_states mutex poisoned".to_owned())
         })?;
         let mut candidates = Vec::with_capacity(self.targets.len());
         for (idx, slot) in guard.iter_mut().enumerate() {
-            match *slot {
+            match slot.cooldown_until {
                 Some(until) if now < until => {}
                 Some(_) => {
-                    *slot = None;
+                    slot.cooldown_until = None;
+                    // Half-open probe: one failure re-opens cooldown; success resets to 0.
+                    slot.consecutive_failures = self.breaker_threshold.saturating_sub(1);
                     candidates.push(idx);
                 }
                 None => candidates.push(idx),
@@ -262,14 +309,25 @@ impl FailoverProviderPool {
         Ok(candidates)
     }
 
-    fn mark_cooldown(&self, idx: usize) {
-        if self.config.cooldown.is_zero() {
-            return;
-        }
-        if let Ok(mut guard) = self.cooldown_until.lock()
+    fn record_success(&self, idx: usize) {
+        if let Ok(mut guard) = self.tier_states.lock()
             && let Some(slot) = guard.get_mut(idx)
         {
-            *slot = Some(Instant::now() + self.config.cooldown);
+            slot.consecutive_failures = 0;
+            slot.cooldown_until = None;
+        }
+    }
+
+    fn record_failure(&self, idx: usize) {
+        if let Ok(mut guard) = self.tier_states.lock()
+            && let Some(slot) = guard.get_mut(idx)
+        {
+            slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+            if slot.consecutive_failures >= self.breaker_threshold
+                && !self.config.cooldown.is_zero()
+            {
+                slot.cooldown_until = Some(Instant::now() + self.config.cooldown);
+            }
         }
     }
 
@@ -281,6 +339,9 @@ impl FailoverProviderPool {
             return false;
         }
         if is_transient_error(err) {
+            return true;
+        }
+        if self.fail_over_on_tier_rejection && is_tier_rejection_error(err) {
             return true;
         }
         self.config.fail_over_on_all_model_errors && matches!(err, CoreError::Model(_))
@@ -317,6 +378,7 @@ impl LlmProvider for FailoverProviderPool {
             let req = Self::prepare_request(&request, target);
             match target.provider.complete(req).await {
                 Ok(resp) => {
+                    self.record_success(idx);
                     self.rate_limit_tracker.reset();
                     return Ok(resp);
                 }
@@ -327,7 +389,7 @@ impl LlmProvider for FailoverProviderPool {
                     if !self.should_failover(&err) {
                         return Err(err);
                     }
-                    self.mark_cooldown(idx);
+                    self.record_failure(idx);
                     failures.push(format!("{}: {err}", target.provider.provider_id()));
                 }
             }
@@ -357,6 +419,7 @@ impl LlmProvider for FailoverProviderPool {
             match target.provider.stream(req).await {
                 Ok(mut inner_rx) => match inner_rx.recv().await {
                     Some(Ok(first_chunk)) => {
+                        self.record_success(idx);
                         self.rate_limit_tracker.reset();
                         let (tx, rx) = tokio::sync::mpsc::channel(64);
                         // Once a chunk is forwarded, this attempt owns the
@@ -393,10 +456,11 @@ impl LlmProvider for FailoverProviderPool {
                         if !self.should_failover(&err) {
                             return Err(err);
                         }
-                        self.mark_cooldown(idx);
+                        self.record_failure(idx);
                         failures.push(format!("{}: {err}", target.provider.provider_id()));
                     }
                     None => {
+                        self.record_success(idx);
                         self.rate_limit_tracker.reset();
                         let (_tx, rx) = tokio::sync::mpsc::channel(1);
                         return Ok(rx);
@@ -409,7 +473,7 @@ impl LlmProvider for FailoverProviderPool {
                     if !self.should_failover(&err) {
                         return Err(err);
                     }
-                    self.mark_cooldown(idx);
+                    self.record_failure(idx);
                     failures.push(format!("{}: {err}", target.provider.provider_id()));
                 }
             }

@@ -4,6 +4,8 @@ crates/desktop/target/
 /.cargo/config.toml
 /dist/
 /qa-output/
+infra/cyber-docker/.build/
+infra/cyber-docker/.cache/
 
 # Agent tooling session state
 .zcode/
@@ -16,6 +18,8 @@ crates/desktop/target/
 .env
 .env.*
 !.env.example
+*.ovpn
+infra/cyber-docker/.tsec-vpn.ovpn
 
 # Archives & logs
 *.tar.gz

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use qioqio_core::{CoreResult, ExecRequest, Tool, ToolContext, ToolOutput, ToolSpec};
-use qioqio_sandbox::{LocalSandboxConfig, run_local_sandboxed_pty};
+use qioqio_sandbox::{LocalSandboxConfig, run_local_sandboxed_pty, run_local_unsandboxed_pty};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,11 +31,23 @@ struct BashPtyArgs {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct BashPtyTool;
+pub struct BashPtyTool {
+    unsandboxed_fallback: bool,
+}
 
 impl BashPtyTool {
     pub fn new() -> Self {
-        Self
+        Self {
+            unsandboxed_fallback: false,
+        }
+    }
+
+    /// Opt-in unconfined PTY execution when `ToolContext.sandbox` is `None` (used only
+    /// when `SandboxMode::Off` is explicitly selected, e.g. `--no-sandbox` or inside an
+    /// outer container sandbox).
+    pub fn with_unsandboxed_fallback(mut self, enabled: bool) -> Self {
+        self.unsandboxed_fallback = enabled;
+        self
     }
 }
 
@@ -221,18 +233,30 @@ impl Tool for BashPtyTool {
         }
 
         let cancel = ctx.cancel.clone();
-        let os_res = run_local_sandboxed_pty(
-            parsed.command,
-            ctx.workspace_root.clone(),
-            ctx.work_dir.clone(),
-            resolved_cwd,
-            merged_env,
-            timeout_ms,
-            max_output_bytes,
-            cancel,
-            LocalSandboxConfig::default(),
-        )
-        .await?;
+        let os_res = if self.unsandboxed_fallback {
+            run_local_unsandboxed_pty(
+                parsed.command,
+                resolved_cwd,
+                merged_env,
+                timeout_ms,
+                max_output_bytes,
+                cancel,
+            )
+            .await?
+        } else {
+            run_local_sandboxed_pty(
+                parsed.command,
+                ctx.workspace_root.clone(),
+                ctx.work_dir.clone(),
+                resolved_cwd,
+                merged_env,
+                timeout_ms,
+                max_output_bytes,
+                cancel,
+                LocalSandboxConfig::default(),
+            )
+            .await?
+        };
         let pty_res = PtyRunResult {
             exit_code: os_res.exit_code,
             output: os_res.output,

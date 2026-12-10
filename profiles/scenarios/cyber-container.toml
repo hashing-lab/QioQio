@@ -1,0 +1,124 @@
+schema_version = 1
+profile_name = "cyber-container"
+description = "Containerized authorized cybersecurity, pentest, and CTF scenario where Docker provides outer isolation: local execution without nested OS sandboxes, read access to /opt tool/cheatsheet/poc assets, deterministic FrontierMatrix + FrontierPump escalation, and non-interactive operation"
+
+[scenario]
+id = "cyber"
+topology = "blackboard_swarm"
+default_role = "planner"
+verification_required = false
+
+[sandbox]
+kind = "local"
+mode = "off"
+network_allowed = true
+forbid_docker_sock = true
+read_only_rootfs = false
+writable_paths = [".", "/tmp"]
+denied_paths = [
+  ".env",
+  ".env.*",
+  "**/*.pem",
+  "**/*.key",
+  "**/id_rsa*",
+  "~/.ssh/**",
+  "/etc/shadow",
+  "/var/run/docker.sock",
+]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE"]
+
+[safety]
+fail_closed = false
+network_mode = "unrestricted"
+allowed_cidrs = []
+allowed_domains = []
+allowed_paths = [".", "/opt", "/usr/share/wordlists", "/usr/share/peass", "/tmp"]
+denied_paths = [
+  ".env",
+  ".env.*",
+  "**/*.pem",
+  "**/*.key",
+  "**/id_rsa*",
+  "~/.ssh/**",
+  "/etc/shadow",
+  "/var/run/docker.sock",
+]
+denied_commands = ["rm -rf /", "mkfs", "dd if="]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE"]
+hitl_required_actions = []
+pinned_constraints = [
+  "AUTHORIZED CONTAINER SCOPE: Only engage targets explicitly provided in the task instructions.",
+  "NEVER read sensitive host credential files (.env, private keys, /etc/shadow, /var/run/docker.sock).",
+  "NEVER leak API keys or platform tokens in outputs or artifacts.",
+]
+
+[safety.budget]
+max_steps = 96
+max_tokens = 800000
+max_wall_secs = 900
+
+[plugins]
+max_stop_retries = 3
+enabled = [
+  "m01_exact_search",
+  "m02_progressive_skills",
+  "m04_state_blackboard",
+  "m05_context_hygiene",
+  "m07_deterministic_verifier",
+  "m09_model_router",
+  "m10_safety_guard",
+  "m11_multi_agent_orchestrator",
+  "m13_output_compressor",
+]
+
+[plugins.config.m02_progressive_skills]
+skills_dirs = ["skills"]
+agents_md_paths = []
+max_inline_skill_bytes = 16384
+force_enable = ["cyber", "cyber-container"]
+quarantine_workspace_skills = true
+
+[plugins.config.m04_state_blackboard]
+backend = "sqlite_wal"
+top_k = 32
+default_lease_secs = 120
+auto_project_layers = ["core", "working"]
+enable_frontier_matrix = true
+circuit_breaker_strikes = 3
+enable_lease_invalidation = true
+isomorphic_damping_threshold = 5
+
+[plugins.config.m07_deterministic_verifier]
+post_tool_commands = []
+stop_verify_commands = []
+max_stop_retries = 3
+fail_on_missing_verifier = false
+enforce_frontier_completeness = true
+target_flags = 0
+
+[plugins.config.m10_safety_guard]
+fail_closed = false
+require_hitl_for_high_risk = false
+enable_ask_user = false
+redact_secrets_in_output = true
+
+[plugins.config.m11_multi_agent_orchestrator]
+default_topology = "blackboard_swarm"
+adaptive_escalation = true
+max_debate_rounds = 2
+max_concurrent_workers = 4
+allow_mixed_acp_native = false
+enable_frontier_pump = true
+frontier_pump_concurrency = 3
+frontier_pump_max_steps = 6
+
+[plugins.config.m13_output_compressor]
+enable_dehydrator = true
+enable_rtk_bridge = false
+enable_fingerprint_dedup = true
+terse_worker_mode = false
+slot_clock_enabled = true
+enable_http_dom_strip = true
+min_compress_bytes = 128
+min_spill_bytes = 4096
+spill_dir = ".qioqio/spills"

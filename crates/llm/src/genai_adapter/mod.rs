@@ -140,6 +140,31 @@ impl GenaiLlmProvider {
             .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms))
     }
 
+    fn handshake_timeout_ms(&self, request: &LlmRequest) -> Option<u64> {
+        match (self.config.handshake_timeout_ms, request.timeout_ms) {
+            (Some(h), Some(r)) => Some(h.min(r)),
+            (Some(h), None) => Some(h),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
+    }
+
+    fn handshake_deadline(&self, request: &LlmRequest) -> (Option<tokio::time::Instant>, Option<u64>) {
+        let ms = self.handshake_timeout_ms(request);
+        (
+            ms.map(|m| tokio::time::Instant::now() + Duration::from_millis(m)),
+            ms,
+        )
+    }
+
+    fn complete_deadline(&self, request: &LlmRequest) -> (Option<tokio::time::Instant>, Option<u64>) {
+        let ms = request.timeout_ms.or(self.config.handshake_timeout_ms);
+        (
+            ms.map(|m| tokio::time::Instant::now() + Duration::from_millis(m)),
+            ms,
+        )
+    }
+
     /// Shared tail of `complete` and `stream`: maps a failed attempt onto the ceiling
     /// manager's verdict. Probing retries never leave this node, so the failover pool
     /// never sees them.
@@ -177,6 +202,7 @@ impl GenaiLlmProvider {
         request: &LlmRequest,
         attempt: &CeilingPlan,
         deadline: Option<tokio::time::Instant>,
+        timeout_ms: Option<u64>,
     ) -> Result<LlmResponse, AttemptError> {
         let model = request.model.clone();
         let chat_req = to_genai_request(request, self.config.use_previous_response_id);
@@ -189,7 +215,7 @@ impl GenaiLlmProvider {
                 .map_err(|_| {
                     AttemptError::Timeout(format!(
                         "[transient:timeout] request timed out after {}ms",
-                        request.timeout_ms.unwrap_or(0)
+                        timeout_ms.unwrap_or(0)
                     ))
                 })?,
             None => fut.await,
@@ -208,10 +234,10 @@ impl LlmProvider for GenaiLlmProvider {
 
     async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
         let mut attempt = self.plan_request(&request).await;
-        let deadline = Self::deadline(&request);
+        let (deadline, timeout_ms) = self.complete_deadline(&request);
         let mut budget = self.probe_budget();
         loop {
-            match self.exec_complete(&request, &attempt, deadline).await {
+            match self.exec_complete(&request, &attempt, deadline, timeout_ms).await {
                 Ok(mut resp) => {
                     self.config
                         .output_ceiling
@@ -232,10 +258,14 @@ impl LlmProvider for GenaiLlmProvider {
 
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
         let mut attempt = self.plan_request(&request).await;
-        let deadline = Self::deadline(&request);
+        let (handshake_deadline, handshake_ms) = self.handshake_deadline(&request);
+        let stream_deadline = Self::deadline(&request);
         let mut budget = self.probe_budget();
         let handshake = loop {
-            match self.open_stream(&request, &attempt, deadline).await {
+            match self
+                .open_stream(&request, &attempt, handshake_deadline, handshake_ms)
+                .await
+            {
                 Ok(handshake) => break handshake,
                 Err(AttemptError::Genai(err)) => {
                     match self.handle_rejection(&request, &attempt, err, &mut budget)? {
@@ -247,6 +277,14 @@ impl LlmProvider for GenaiLlmProvider {
                 Err(AttemptError::Surface(err)) => return Err(err),
             }
         };
-        Ok(self.forward_stream(handshake, attempt, deadline, request.timeout_ms).await)
+        Ok(self
+            .forward_stream(
+                handshake,
+                attempt,
+                stream_deadline,
+                request.timeout_ms,
+                self.config.stream_idle_timeout_ms,
+            )
+            .await)
     }
 }

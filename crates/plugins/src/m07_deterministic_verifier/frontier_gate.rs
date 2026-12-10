@@ -72,6 +72,33 @@ pub async fn evaluate_frontier_completeness(
         return Ok(None);
     }
 
+    let target_flags = options.target_flags.max(
+        ctx.metadata
+            .get("target_flags")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+    );
+    let verified_flags = if target_flags > 0 {
+        let deliverables = load_deliverables(ctx.blackboard.as_ref()).await?;
+        let count = deliverables
+            .iter()
+            .filter(|d| {
+                d.status == DeliverableStatus::Verified
+                    && (d.kind.eq_ignore_ascii_case("flag")
+                        || d.name.to_ascii_lowercase().contains("flag"))
+            })
+            .count();
+        // Once all required flags are verified on the blackboard, short-circuit stop
+        // instead of forcing exhaustive sweeps of remaining FrontierMatrix cells.
+        if count >= target_flags {
+            return Ok(None);
+        }
+        count
+    } else {
+        0
+    };
+
     let remaining = FrontierMatrix::high_priority_remaining(ctx.blackboard.as_ref()).await?;
     if !remaining.is_empty() {
         let preview: Vec<String> = remaining
@@ -86,28 +113,10 @@ pub async fn evaluate_frontier_completeness(
         )));
     }
 
-    let target_flags = options.target_flags.max(
-        ctx.metadata
-            .get("target_flags")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0),
-    );
-    if target_flags > 0 {
-        let deliverables = load_deliverables(ctx.blackboard.as_ref()).await?;
-        let verified_flags = deliverables
-            .iter()
-            .filter(|d| {
-                d.status == DeliverableStatus::Verified
-                    && (d.kind.eq_ignore_ascii_case("flag")
-                        || d.name.to_ascii_lowercase().contains("flag"))
-            })
-            .count();
-        if verified_flags < target_flags {
-            return Ok(Some(format!(
-                "Multi-stage flag goal incomplete: {verified_flags}/{target_flags} verified flags recorded on blackboard. Continue `pump_frontier_wave` and verify remaining flags before stopping."
-            )));
-        }
+    if target_flags > 0 && verified_flags < target_flags {
+        return Ok(Some(format!(
+            "Multi-stage flag goal incomplete: {verified_flags}/{target_flags} verified flags recorded on blackboard. Continue `pump_frontier_wave` and verify remaining flags before stopping."
+        )));
     }
 
     Ok(None)
@@ -344,4 +353,96 @@ pub async fn audit_breakthrough_claims_with_mux(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use chrono::Utc;
+    use qioqio_core::{
+        AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardStore, BudgetLimits,
+        DefaultSessionState, EventLog, ExecutorKind, InMemoryBlackboardStore, InMemoryEventLog,
+        SessionId, SessionState,
+    };
+    use serde_json::json;
+
+    use crate::m04_state_blackboard::types::{DELIVERABLE_KEY_PREFIX, DeliverableRecord};
+
+    #[tokio::test]
+    async fn target_flags_short_circuits_before_remaining_frontier_cells() {
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let author = AgentId::from_string("worker");
+        FrontierMatrix::register_surface(bb.as_ref(), "/admin", &["auth:admin"], 1.0, false, &author)
+            .await
+            .unwrap();
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("scenario_id".to_owned(), json!("cyber"));
+        let ctx = PluginContext {
+            session_id: session.session_id().clone(),
+            agent_id: author.clone(),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: PathBuf::from("."),
+            work_dir: PathBuf::from("."),
+            session,
+            event_log: log,
+            blackboard: Arc::clone(&bb),
+            sandbox: None,
+            sandbox_handle: None,
+            metadata,
+        };
+        let opts = DeterministicVerifierOptions::default()
+            .with_enforce_frontier_completeness(true)
+            .with_target_flags(2);
+
+        let write_flag = |idx: usize| {
+            let rec = DeliverableRecord {
+                id: format!("flag-{idx}"),
+                name: format!("flag_{idx}"),
+                kind: "flag".to_owned(),
+                value: format!("flag{{verified_{idx}}}"),
+                value_hash: format!("h{idx}"),
+                evidence_event_id: None,
+                from_facts: Vec::new(),
+                status: DeliverableStatus::Verified,
+                verifier: Some("test".to_owned()),
+                verification_detail: None,
+                author: author.clone(),
+                recorded_at: Utc::now(),
+                verified_at: Some(Utc::now()),
+            };
+            BlackboardEntry::new(
+                format!("{DELIVERABLE_KEY_PREFIX}flag-{idx}"),
+                BlackboardLayer::Core,
+                BlackboardEntryKind::Finding,
+                serde_json::to_value(rec).unwrap(),
+                author.clone(),
+            )
+        };
+
+        // Only 1/2 flags verified while frontier still has uncovered cells -> blocked.
+        bb.write(write_flag(1)).await.unwrap();
+        let blocked = evaluate_frontier_completeness(&ctx, &opts).await.unwrap();
+        assert!(
+            blocked.as_deref().is_some_and(|m| m.contains("pump_frontier_wave")),
+            "expected frontier block with 1/2 flags, got {blocked:?}"
+        );
+
+        // 2/2 flags verified -> short-circuit allow stop despite uncovered frontier cells.
+        bb.write(write_flag(2)).await.unwrap();
+        let allowed = evaluate_frontier_completeness(&ctx, &opts).await.unwrap();
+        assert!(
+            allowed.is_none(),
+            "expected early-stop pass once 2/2 flags verified, got {allowed:?}"
+        );
+    }
 }

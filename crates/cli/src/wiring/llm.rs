@@ -350,6 +350,11 @@ fn build_live_pool(
     home: Option<&Path>,
     scanner_env: Option<&ScannerEnv>,
 ) -> Result<RoleLlmWithGuard> {
+    if !is_offline
+        && let Some(env_chain) = super::llm_chain::resolve_env_llm_chain_with(&get_env)
+    {
+        return super::llm_chain::build_env_llm_pool(profile, &env_chain, rate_limit_tracker);
+    }
     let cfg =
         build_genai_provider_config_with_auth(profile, is_offline, &get_env, home, scanner_env)?;
     let primary = build_live_provider(cfg)?;

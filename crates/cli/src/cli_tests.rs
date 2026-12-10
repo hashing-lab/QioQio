@@ -71,6 +71,7 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         set_overrides: Vec::new(),
         unset_overrides: Vec::new(),
         json: true,
+        stream_json: false,
         progress: false,
         no_progress: false,
         untrusted_repo: false,

@@ -17,6 +17,7 @@ pub mod eval_cmd;
 pub mod exec_run;
 pub mod external_exec;
 pub mod llm;
+pub mod llm_chain;
 pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;

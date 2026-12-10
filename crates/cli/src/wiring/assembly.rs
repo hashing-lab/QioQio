@@ -177,7 +177,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(WriteTool::new()))?;
     reg.register_builtin(Arc::new(HashlineEditTool::new()))?;
     reg.register_builtin(Arc::new(ApplyPatchTool::new()))?;
-    reg.register_builtin(Arc::new(BashPtyTool::new()))?;
+    let unsandboxed_pty = matches!(
+        super::plugin_configs::resolve_sandbox_mode(profile),
+        qioqio_sandbox::SandboxMode::Off
+    );
+    reg.register_builtin(Arc::new(
+        BashPtyTool::new().with_unsandboxed_fallback(unsandboxed_pty),
+    ))?;
     let mux_manager = Arc::new(MuxSessionManager::new(MuxConfig::default(), workspace_root)?);
     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
     reg.register_builtin(Arc::new(

@@ -70,6 +70,13 @@ pub struct GenaiProviderConfig {
     pub normalize_reasoning_content: bool,
     pub default_cache_hint: Option<CacheHint>,
     pub use_previous_response_id: bool,
+    /// Optional timeout for waiting on HTTP response headers + first stream event.
+    /// Once streaming begins, the stream body is no longer bound by this timer.
+    #[serde(default)]
+    pub handshake_timeout_ms: Option<u64>,
+    /// Optional idle timeout between consecutive streaming chunks.
+    #[serde(default)]
+    pub stream_idle_timeout_ms: Option<u64>,
     /// Adaptive output-ceiling manager consulted before every request. Defaults to the
     /// process-wide handle; every provider built from this config shares it.
     #[serde(skip)]
@@ -86,6 +93,8 @@ impl Default for GenaiProviderConfig {
             normalize_reasoning_content: false,
             default_cache_hint: None,
             use_previous_response_id: false,
+            handshake_timeout_ms: None,
+            stream_idle_timeout_ms: None,
             output_ceiling: OutputCeiling::default(),
         }
     }
@@ -135,6 +144,16 @@ impl GenaiProviderConfig {
 
     pub fn with_output_ceiling(mut self, ceiling: OutputCeiling) -> Self {
         self.output_ceiling = ceiling;
+        self
+    }
+
+    pub fn with_handshake_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.handshake_timeout_ms = (timeout_ms > 0).then_some(timeout_ms);
+        self
+    }
+
+    pub fn with_stream_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.stream_idle_timeout_ms = (timeout_ms > 0).then_some(timeout_ms);
         self
     }
 
