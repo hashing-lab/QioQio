@@ -338,10 +338,13 @@ fn seed_showcase_data(store: &mut DesktopStore) {
                 state,
                 base_priority: 0.92,
                 is_decoy_candidate: false,
+                trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
                 consecutive_scoped_strikes: if broken { 3 } else { 0 },
                 circuit_broken: broken,
                 circuit_break_reason: broken.then(|| "连续 3 次范围尝试未产出新事实，已触发熔断锁止".to_owned()),
                 last_fact_version: Some(2),
+                evidence_event_id: None,
+                meta: None,
                 notes: Some(format!("覆盖节点 {surf} × {dim}")),
                 updated_at: now,
             };

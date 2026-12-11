@@ -185,10 +185,13 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             },
             base_priority: 1.0,
             is_decoy_candidate: false,
+            trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
             consecutive_scoped_strikes: 0,
             circuit_broken: false,
             circuit_break_reason: None,
             last_fact_version: Some(1),
+            evidence_event_id: None,
+            meta: None,
             notes: Some("Confirmed IDOR".to_owned()),
             updated_at: now,
         };

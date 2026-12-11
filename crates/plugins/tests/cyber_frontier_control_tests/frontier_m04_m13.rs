@@ -495,10 +495,13 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         state: FrontierCellState::Uncovered,
         base_priority: 1.0,
         is_decoy_candidate: false,
+        trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
         consecutive_scoped_strikes: 0,
         circuit_broken: false,
         circuit_break_reason: None,
         last_fact_version: None,
+        evidence_event_id: None,
+        meta: None,
         notes: None,
         updated_at: Utc::now(),
     };

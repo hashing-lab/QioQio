@@ -29,10 +29,60 @@ use super::types::LEDGER_QUERY_TOP_K;
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
 pub const DEFAULT_PRIORITY: f64 = 1.0;
+pub const INFERRED_PRIORITY: f64 = 0.70;
 pub const DECOY_FLOOR: f64 = 0.05;
 pub const DEFAULT_CIRCUIT_BREAKER_STRIKES: u32 = 3;
 pub const DEFAULT_MAX_ENV_ERROR_RETRIES: u32 = 3;
 const REOPEN_PRIORITY_BONUS: f64 = 0.15;
+
+/// Domain-agnostic confidence / trust level for a `FrontierMatrix` cell.
+///
+/// - `Confirmed`: actively observed or authoritatively indexed surface; the ONLY trust level
+///   that blocks `M07::on_stop` while uncovered/reopenable.
+/// - `Inferred`: statically inferred candidate (e.g. string literal, bundle scan); still
+///   scheduled by `FrontierPump` (auto-promoted to `Confirmed` when verified) without blocking stop.
+/// - `IsolatedNoise`: unreferenced comment/dead-branch/decoy candidate pinned to `DECOY_FLOOR`
+///   (`0.05`) and excluded from stop gating.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontierTrust {
+    #[default]
+    #[serde(alias = "high", alias = "verified")]
+    Confirmed,
+    #[serde(alias = "candidate", alias = "static", alias = "medium")]
+    Inferred,
+    #[serde(alias = "decoy", alias = "low_confidence", alias = "noise")]
+    IsolatedNoise,
+}
+
+fn default_frontier_trust() -> FrontierTrust {
+    FrontierTrust::Confirmed
+}
+
+/// Fixed dictionary action/control leaf names exempt from sibling zero-entropy prefix damping
+/// so dynamic ID labyrinths (e.g. `/items/1001..1099`) never damp real sibling control endpoints.
+const FIXED_ACTION_LEAVES: &[&str] = &[
+    "admin", "auth", "backup", "config", "console", "debug", "delete", "download", "edit",
+    "exec", "export", "graphql", "health", "import", "index", "info", "login", "logout",
+    "metrics", "portal", "register", "reset", "robots", "search", "settings", "status",
+    "token", "upload", "users", "version",
+];
+
+fn is_fixed_action_leaf(surface_key: &str) -> bool {
+    let cand = surface_key
+        .trim()
+        .split_once(' ')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(surface_key.trim());
+    let path_only = cand.split(['?', '#']).next().unwrap_or(cand);
+    let stem = path_only
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .map(|seg| seg.split('.').next().unwrap_or(seg))
+        .unwrap_or("");
+    let low = stem.to_ascii_lowercase();
+    FIXED_ACTION_LEAVES.contains(&low.as_str())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -101,6 +151,8 @@ pub struct FrontierCell {
     pub base_priority: f64,
     #[serde(default)]
     pub is_decoy_candidate: bool,
+    #[serde(default = "default_frontier_trust")]
+    pub trust: FrontierTrust,
     #[serde(default)]
     pub consecutive_scoped_strikes: u32,
     #[serde(default)]
@@ -110,31 +162,52 @@ pub struct FrontierCell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fact_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl FrontierCell {
-    /// Computes effective scheduling priority after isomorphic subtree damping.
-    pub fn effective_priority(&self, prefix_map: &BTreeMap<String, PrefixDampingRecord>) -> f64 {
-        let mut score = if self.is_decoy_candidate {
-            self.base_priority.min(DECOY_FLOOR)
+    pub fn effective_trust(&self) -> FrontierTrust {
+        if self.is_decoy_candidate || self.trust == FrontierTrust::IsolatedNoise {
+            FrontierTrust::IsolatedNoise
         } else {
-            self.base_priority.max(0.01)
+            self.trust
+        }
+    }
+
+    /// Computes effective scheduling priority after zero-entropy sibling subtree damping
+    /// (exempting fixed dictionary action leaves).
+    pub fn effective_priority(&self, prefix_map: &BTreeMap<String, PrefixDampingRecord>) -> f64 {
+        let trust = self.effective_trust();
+        let mut score = match trust {
+            FrontierTrust::IsolatedNoise => self.base_priority.min(DECOY_FLOOR),
+            FrontierTrust::Inferred => self.base_priority.min(INFERRED_PRIORITY).max(0.05),
+            FrontierTrust::Confirmed => self.base_priority.max(0.01),
         };
         if matches!(self.state, FrontierCellState::ReopenCandidate { .. })
-            && !self.is_decoy_candidate
+            && trust != FrontierTrust::IsolatedNoise
         {
             score += REOPEN_PRIORITY_BONUS;
         }
-        let mult = matching_prefix_multiplier(&self.path_prefix, prefix_map);
+        let mult = if is_fixed_action_leaf(&self.surface_key) {
+            1.0
+        } else {
+            matching_prefix_multiplier(&self.path_prefix, prefix_map)
+        };
         score * mult
     }
 
-    /// High-priority remaining means non-decoy, non-circuit-broken, and still uncovered/reopenable
-    /// (excluding retry-exhausted `EnvError` cells).
+    /// High-priority remaining means `Confirmed` trust, non-decoy, non-circuit-broken, and still
+    /// uncovered/reopenable (excluding `Inferred`, `IsolatedNoise`, and retry-exhausted `EnvError`).
     pub fn is_high_priority_remaining(&self) -> bool {
-        if self.is_decoy_candidate || self.circuit_broken || self.base_priority <= DECOY_FLOOR {
+        if self.effective_trust() != FrontierTrust::Confirmed
+            || self.circuit_broken
+            || self.base_priority <= DECOY_FLOOR
+        {
             return false;
         }
         match self.state {
@@ -367,14 +440,45 @@ impl FrontierMatrix {
         Ok(())
     }
 
-    /// Upserts an initial `Uncovered` cell (or promotes a previously decoy-only cell when
-    /// a trusted reference is later observed). Never overwrites existing progress.
+    /// Upserts an initial `Uncovered` cell (or promotes a previously lower-trust cell when
+    /// a higher-trust reference is later observed). Never overwrites existing progress.
     pub async fn upsert_cell(
         store: &dyn BlackboardStore,
         surface_key: &str,
         dimension: &str,
         base_priority: f64,
         is_decoy_candidate: bool,
+        author: &AgentId,
+    ) -> CoreResult<(FrontierCell, bool)> {
+        let trust = if is_decoy_candidate {
+            FrontierTrust::IsolatedNoise
+        } else {
+            FrontierTrust::Confirmed
+        };
+        Self::upsert_cell_with_trust(
+            store,
+            surface_key,
+            dimension,
+            base_priority,
+            trust,
+            None,
+            None,
+            author,
+        )
+        .await
+    }
+
+    /// Domain-agnostic upsert with explicit `FrontierTrust`, provenance `evidence_event_id`,
+    /// and optional opaque metadata (`meta`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_cell_with_trust(
+        store: &dyn BlackboardStore,
+        surface_key: &str,
+        dimension: &str,
+        base_priority: f64,
+        trust: FrontierTrust,
+        evidence_event_id: Option<&str>,
+        meta: Option<Value>,
         author: &AgentId,
     ) -> CoreResult<(FrontierCell, bool)> {
         let surface_key = surface_key.trim();
@@ -385,21 +489,42 @@ impl FrontierMatrix {
             ));
         }
 
+        let is_decoy_candidate = trust == FrontierTrust::IsolatedNoise;
         let cell_key = frontier_cell_key(surface_key, dimension);
-        let effective_base = if is_decoy_candidate {
-            base_priority.min(DECOY_FLOOR)
-        } else {
-            base_priority.max(0.05)
+        let effective_base = match trust {
+            FrontierTrust::IsolatedNoise => base_priority.min(DECOY_FLOOR),
+            FrontierTrust::Inferred => base_priority.min(INFERRED_PRIORITY).max(0.05),
+            FrontierTrust::Confirmed => base_priority.max(0.05),
+        };
+
+        let trust_rank = |t: FrontierTrust| -> u8 {
+            match t {
+                FrontierTrust::IsolatedNoise => 0,
+                FrontierTrust::Inferred => 1,
+                FrontierTrust::Confirmed => 2,
+            }
         };
 
         if let Some(mut existing) = Self::get_cell(store, surface_key, dimension).await? {
             let mut changed = false;
-            if existing.is_decoy_candidate && !is_decoy_candidate {
-                existing.is_decoy_candidate = false;
-                existing.base_priority = effective_base.max(DEFAULT_PRIORITY);
+            let old_trust = existing.effective_trust();
+            if trust_rank(trust) > trust_rank(old_trust) {
+                existing.trust = trust;
+                existing.is_decoy_candidate = is_decoy_candidate;
+                existing.base_priority = effective_base.max(existing.base_priority);
                 changed = true;
             } else if !is_decoy_candidate && effective_base > existing.base_priority {
                 existing.base_priority = effective_base;
+                changed = true;
+            }
+            if existing.evidence_event_id.is_none()
+                && let Some(ev) = evidence_event_id.filter(|s| !s.trim().is_empty())
+            {
+                existing.evidence_event_id = Some(ev.trim().to_owned());
+                changed = true;
+            }
+            if existing.meta.is_none() && meta.is_some() {
+                existing.meta = meta;
                 changed = true;
             }
             if changed {
@@ -417,10 +542,16 @@ impl FrontierMatrix {
             state: FrontierCellState::Uncovered,
             base_priority: effective_base,
             is_decoy_candidate,
+            trust,
             consecutive_scoped_strikes: 0,
             circuit_broken: false,
             circuit_break_reason: None,
             last_fact_version: None,
+            evidence_event_id: evidence_event_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            meta,
             notes: None,
             updated_at: Utc::now(),
         };
@@ -507,6 +638,8 @@ impl FrontierMatrix {
                 cell.state = FrontierCellState::Verified {
                     evidence_event_id: update.evidence_event_id.clone(),
                 };
+                cell.trust = FrontierTrust::Confirmed;
+                cell.is_decoy_candidate = false;
                 cell.consecutive_scoped_strikes = 0;
             }
             FrontierUpdateKind::HardClosed => {

@@ -41,8 +41,8 @@ pub use deliverables::{build_blackboard_snapshot, load_deliverables};
 pub use frontier::{
     DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
-    FrontierSummary, FrontierUpdateKind, FrontierUpdateResult, derive_path_prefix,
-    frontier_cell_key, is_credential_or_pivot_fact, load_frontier_summary,
+    FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, INFERRED_PRIORITY,
+    derive_path_prefix, frontier_cell_key, is_credential_or_pivot_fact, load_frontier_summary,
 };
 pub use governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,

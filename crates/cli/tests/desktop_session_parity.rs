@@ -191,10 +191,13 @@ async fn minimal_to_infinity_keeps_prefix_and_shares_blackboard_with_delegation(
         },
         base_priority: 1.0,
         is_decoy_candidate: false,
+        trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
         consecutive_scoped_strikes: 0,
         circuit_broken: false,
         circuit_break_reason: None,
         last_fact_version: None,
+        evidence_event_id: None,
+        meta: None,
         notes: None,
         updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
     };
