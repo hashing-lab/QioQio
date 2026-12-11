@@ -38,7 +38,17 @@ async fn wait_for_pane_contains(
 
 #[test]
 fn interactive_terminal_rule_and_session_id_validation() {
-    for kw in ["gdb", "r2", "anvil", "psql", "lldb", "mux_session"] {
+    for kw in [
+        "gdb",
+        "r2",
+        "anvil",
+        "psql",
+        "lldb",
+        "mux_session",
+        "listeners",
+        "tunnels",
+        "wait_for",
+    ] {
         assert!(
             INTERACTIVE_TERMINAL_RULE.contains(kw),
             "INTERACTIVE_TERMINAL_RULE missing '{kw}'"

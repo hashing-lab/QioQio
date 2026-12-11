@@ -34,8 +34,10 @@ pub const INTERACTIVE_TERMINAL_RULE: &str = "\
 NEVER run bare `gdb`, `r2`, `radare2`, `lldb`, `anvil`, `psql`, `mysql`, `sqlite3`, \
 or interactive REPLs (e.g. `python3`, `node`, `irb`) inside one-shot `bash_pty`. \
 Always use `mux_session` (`new_session`, `send_keys`, `capture_pane`, `wait_for`, \
-`list_sessions`, `kill_session`) for stateful interactive sessions, \
-or pass explicit non-interactive batch flags (e.g. `gdb -batch`, `r2 -q -c`).";
+`list_sessions`, `kill_session`) for stateful interactive sessions AND for persistent \
+background services, listeners, port forwards/tunnels, relays, or interactive SSH shells \
+(instead of fragile `nohup`/`setsid ... &` in `bash_pty`), or pass explicit \
+non-interactive batch flags (e.g. `gdb -batch`, `r2 -q -c`).";
 
 const DEFAULT_PANE_LINES: usize = 200;
 pub(super) const MAX_PANE_LINES: usize = 2000;

@@ -15,11 +15,17 @@ use super::{MAX_PANE_LINES, MAX_WAIT_MS, MuxSendMode, MuxSessionManager};
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum MuxAction {
+    #[serde(alias = "new-session")]
     NewSession,
+    #[serde(alias = "send-keys")]
     SendKeys,
+    #[serde(alias = "capture-pane")]
     CapturePane,
+    #[serde(alias = "list-sessions")]
     ListSessions,
+    #[serde(alias = "kill-session")]
     KillSession,
+    #[serde(alias = "wait-for")]
     WaitFor,
 }
 
@@ -195,7 +201,7 @@ impl Tool for MuxSessionTool {
         );
         ToolSpec::new(
             "mux_session",
-            "Manage persistent interactive terminal sessions via host tmux, host rmux (rmux-sdk), or the built-in vt100 mux.",
+            "Manage persistent background and interactive terminal sessions via host tmux, host rmux (rmux-sdk), or the built-in vt100 mux. Prefer mux_session over bash_pty backgrounding (nohup/setsid/&) for long-running servers, listeners, tunnels, relays, interactive SSH/shells, debuggers, and REPLs.",
             schema,
         )
         .with_read_only(false)

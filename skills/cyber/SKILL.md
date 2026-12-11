@@ -59,4 +59,4 @@ iron_rules:
 
 ## 4. Non-Blocking Binary & Persistent Session Rules
 - One-shot `bash_pty` MUST use batch flags (`gdb -batch ...`, `r2 -q -c ...`).
-- Interactive debuggers, exploit shells, pivots, and OOB listeners MUST run in `mux_session` (`new-session` / `send-keys` / `capture-pane` / `kill-session`).
+- Interactive debuggers, exploit shells, interactive SSH, persistent servers, tunnels/relays, and OOB listeners MUST run in `mux_session` (`new_session` / `send_keys` / `capture_pane` / `wait_for` / `list_sessions` / `kill_session`) rather than fragile `nohup`/`setsid ... &` in one-shot `bash_pty`.

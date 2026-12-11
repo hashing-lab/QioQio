@@ -52,7 +52,7 @@ When verified source is absent or a proxy hides logic, run `heimdall-rs` via `ba
 3. **Large Output Handling (`M13`)**: if output is compressed and spilled to `.qioqio/spills/<call_id>.raw.log`, inspect exact ranges with `read` before drawing conclusions.
 
 ## 5. Fork Simulation & PoC Gate (mainnet state only)
-- **Persistent Terminal Rule (`mux_session`)**: never run `anvil` in a bare one-shot `bash_pty` call. `new-session` → `capture-pane` (`Listening on 127.0.0.1:8545`) → `kill-session`.
+- **Persistent Terminal Rule (`mux_session`)**: never run `anvil` in a bare one-shot `bash_pty` call. `new_session` → `wait_for` / `capture_pane` (`Listening on 127.0.0.1:8545`) → `kill_session`.
 - **Test Tampering Guard (`protect_existing_tests`)**: see the hard rules in §3 — PoCs are write-once (`rm`, then `write`), never edited in place.
 - **Run Deterministic PoC**: `forge test --match-test test_poc_ -vvv` against the pinned fork.
 
