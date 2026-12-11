@@ -16,7 +16,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::m04_state_blackboard::frontier::{DEFAULT_PRIORITY, FrontierMatrix};
+use crate::m04_state_blackboard::frontier::FrontierTrust;
+use crate::m04_state_blackboard::frontier_sink::{FrontierSinkRecord, ingest_frontier_records};
 
 pub const DEFAULT_SEED_MAX_FILES: usize = 256;
 
@@ -299,27 +300,21 @@ pub async fn seed_code_surfaces(
     author: &AgentId,
 ) -> CoreResult<SeedCodeSurfacesReport> {
     let (scanned_files, candidates) = scan_code_surfaces(root, max_files);
-    let mut cells_created = 0usize;
-    let mut cells_existing = 0usize;
-
-    for cand in &candidates {
-        for dim in &cand.dimensions {
-            let (_, created) = FrontierMatrix::upsert_cell(
-                store,
-                &cand.surface_key,
-                dim,
-                DEFAULT_PRIORITY,
-                false,
-                author,
-            )
-            .await?;
-            if created {
-                cells_created += 1;
-            } else {
-                cells_existing += 1;
-            }
-        }
-    }
+    let records: Vec<FrontierSinkRecord> = candidates
+        .iter()
+        .map(|cand| FrontierSinkRecord {
+            uri: cand.surface_key.clone(),
+            dims: cand.dimensions.clone(),
+            trust: FrontierTrust::Confirmed,
+            meta: Some(json!({
+                "file": cand.file_path,
+                "line": cand.line,
+            })),
+        })
+        .collect();
+    let report = ingest_frontier_records(store, &records, &[], None, author).await?;
+    let cells_created = report.cells_created;
+    let cells_existing = report.cells_updated;
 
     let sample_surfaces = candidates
         .iter()

@@ -1,6 +1,7 @@
 pub mod dag_html;
 pub mod deliverables;
 pub mod frontier;
+pub mod frontier_sink;
 pub mod governance;
 pub mod ledger;
 pub mod store_jsonl;
@@ -18,7 +19,7 @@ mod tests;
 mod tests_plugin;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -43,6 +44,11 @@ pub use frontier::{
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
     FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, INFERRED_PRIORITY,
     derive_path_prefix, frontier_cell_key, is_credential_or_pivot_fact, load_frontier_summary,
+};
+pub use frontier_sink::{
+    DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
+    FrontierUpsertTool, MAX_SINK_RECORDS_PER_CALL, ingest_frontier_records,
+    ingest_frontier_sink_delta,
 };
 pub use governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,
@@ -98,6 +104,7 @@ pub struct StateBlackboardPlugin {
     cancel_listeners: Arc<StdMutex<CancelListeners>>,
     wave_verified_facts: Arc<StdMutex<HashMap<SessionId, usize>>>,
     pending_synthesis_footer: Arc<StdMutex<HashMap<SessionId, usize>>>,
+    sink_cursors: Arc<StdMutex<HashMap<PathBuf, u64>>>,
 }
 
 impl StateBlackboardPlugin {
@@ -120,6 +127,7 @@ impl StateBlackboardPlugin {
             cancel_listeners: Arc::new(StdMutex::new(CancelListeners::default())),
             wave_verified_facts: Arc::new(StdMutex::new(HashMap::new())),
             pending_synthesis_footer: Arc::new(StdMutex::new(HashMap::new())),
+            sink_cursors: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -486,7 +494,12 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 store: Arc::clone(&s),
                 ledger_mutex: Arc::clone(&self.ledger_mutex),
             }));
-            list.push(Arc::new(BbExportDagHtmlTool { store: s }));
+            list.push(Arc::new(BbExportDagHtmlTool {
+                store: Arc::clone(&s),
+            }));
+        }
+        if self.config.enable_frontier_matrix {
+            list.push(Arc::new(FrontierUpsertTool { store: s }));
         }
         list
     }
@@ -848,7 +861,20 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 let board = build_blackboard_snapshot(ctx.blackboard.as_ref()).await?;
                 Ok(ToolOutput::ok(export_dag_html(&board)))
             }
+            "frontier_upsert" => {
+                let records = frontier_sink::parse_frontier_upsert_args(&call.arguments)?;
+                let report = ingest_frontier_records(
+                    ctx.blackboard.as_ref(),
+                    &records,
+                    DEFAULT_SINK_DIMENSIONS,
+                    Some(call.call_id.as_str()),
+                    &ctx.agent_id,
+                )
+                .await?;
+                Ok(ToolOutput::ok(serde_json::to_string_pretty(&report)?))
+            }
             _ => {
+                let call_id = call.call_id.clone();
                 let cmd_hint = call
                     .arguments
                     .get("command")
@@ -868,6 +894,29 @@ impl HarnessPlugin for StateBlackboardPlugin {
                     if !stale.is_empty() {
                         out.metadata
                             .insert("m04_invalidated_assets".to_owned(), json!(stale));
+                    }
+                }
+                if self.config.enable_frontier_matrix
+                    && let Some(sink_path) = _tool_ctx.env.get(FRONTIER_SINK_ENV_VAR)
+                {
+                    let report = ingest_frontier_sink_delta(
+                        ctx.blackboard.as_ref(),
+                        Path::new(sink_path),
+                        &self.sink_cursors,
+                        DEFAULT_SINK_DIMENSIONS,
+                        Some(call_id.as_str()),
+                        &ctx.agent_id,
+                    )
+                    .await?;
+                    if report.cells_created > 0 || report.cells_updated > 0 {
+                        out.metadata.insert(
+                            "m04_frontier_sink_created".to_owned(),
+                            json!(report.cells_created),
+                        );
+                        out.metadata.insert(
+                            "m04_frontier_sink_updated".to_owned(),
+                            json!(report.cells_updated),
+                        );
                     }
                 }
                 Ok(out)

@@ -606,3 +606,240 @@ fn m13_resolves_relative_links_forms_query_links_and_script_src() {
         res.dehydrated_text
     );
 }
+
+#[tokio::test]
+async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exemption() {
+    use std::collections::BTreeMap;
+
+    use qioqio_core::{
+        EventEnvelope, EventLog, EventPayload, HookDecision, PluginContext, StopContext,
+        ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    };
+    use qioqio_plugins::m04_state_blackboard::{
+        BlackboardPluginConfig, FRONTIER_SINK_ENV_VAR, FrontierCellUpdate, FrontierMatrix,
+        FrontierTrust, FrontierUpdateKind, StateBlackboardPlugin, load_prefix_damping_map,
+        observe_prefix_response,
+    };
+    use qioqio_plugins::m07_deterministic_verifier::{
+        DeterministicVerifierConfig, DeterministicVerifierOptions, DeterministicVerifierPlugin,
+    };
+    use serde_json::json;
+
+    let ws = TempDir::new().unwrap();
+    let sink_file = ws.path().join("frontier_sink.jsonl");
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let author = AgentId::from_string("planner");
+    let pctx = PluginContext {
+        session_id: session.session_id().clone(),
+        agent_id: author.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.path().to_path_buf(),
+        work_dir: ws.path().to_path_buf(),
+        session: session.clone(),
+        event_log: log.clone(),
+        blackboard: Arc::clone(&bb),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let mut tctx = ToolContext::new(pctx.session_id.clone(), author.clone(), ws.path().to_path_buf());
+    tctx.env.insert(
+        FRONTIER_SINK_ENV_VAR.to_owned(),
+        sink_file.display().to_string(),
+    );
+
+    let m04 = StateBlackboardPlugin::new(
+        BlackboardPluginConfig {
+            enable_frontier_matrix: true,
+            ..BlackboardPluginConfig::default()
+        },
+        Arc::clone(&bb),
+    );
+
+    // 1. Subprocess appends confirmed, inferred, isolated_noise, and malformed lines to $QIOQIO_FRONTIER_SINK.
+    let sink_for_tool = sink_file.clone();
+    let out1 = m04
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("call-sink-1"),
+                "bash_pty",
+                json!({"command": "probe >> $QIOQIO_FRONTIER_SINK"}),
+            ),
+            ToolCallNext::new(move |_| {
+                let p = sink_for_tool.clone();
+                Box::pin(async move {
+                    std::fs::write(
+                        &p,
+                        concat!(
+                            "{\"uri\":\"GET /api/orders\",\"dims\":[\"auth:unauth\"],\"trust\":\"confirmed\",\"meta\":{\"src\":\"live\"}}\n",
+                            "not valid json at all\n",
+                            "{\"uri\":\"GET /api/inferred_beta\",\"dims\":[\"auth:unauth\"],\"trust\":\"inferred\"}\n",
+                            "{\"uri\":\"GET /comment/trap\",\"dims\":[\"auth:unauth\"],\"trust\":\"isolated_noise\"}\n",
+                        ),
+                    )
+                    .unwrap();
+                    Ok(ToolOutput::ok("probed ok"))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!out1.is_error, "malformed sink line must never break tool output");
+    assert_eq!(out1.metadata.get("m04_frontier_sink_created"), Some(&json!(3)));
+
+    let c_conf = FrontierMatrix::get_cell(bb.as_ref(), "GET /api/orders", "auth:unauth")
+        .await
+        .unwrap()
+        .expect("confirmed cell");
+    assert_eq!(c_conf.trust, FrontierTrust::Confirmed);
+    assert_eq!(c_conf.evidence_event_id.as_deref(), Some("call-sink-1"));
+    assert!(c_conf.is_high_priority_remaining());
+
+    let c_inf = FrontierMatrix::get_cell(bb.as_ref(), "GET /api/inferred_beta", "auth:unauth")
+        .await
+        .unwrap()
+        .expect("inferred cell");
+    assert_eq!(c_inf.trust, FrontierTrust::Inferred);
+    assert!(!c_inf.is_high_priority_remaining(), "Inferred must never block M07 stop gate");
+
+    let c_noise = FrontierMatrix::get_cell(bb.as_ref(), "GET /comment/trap", "auth:unauth")
+        .await
+        .unwrap()
+        .expect("isolated_noise cell");
+    assert_eq!(c_noise.trust, FrontierTrust::IsolatedNoise);
+    assert!(c_noise.is_decoy_candidate);
+    assert!(!c_noise.is_high_priority_remaining());
+
+    // 2. Second tool call only ingests newly appended bytes (byte-offset cursor).
+    let out2 = m04
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("call-sink-2"),
+                "bash_pty",
+                json!({"command": "echo noop"}),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("noop")) })),
+        )
+        .await
+        .unwrap();
+    assert!(out2.metadata.get("m04_frontier_sink_created").is_none());
+
+    // 3. M07::on_stop BLOCKS while Confirmed cell is uncovered.
+    let m07 = DeterministicVerifierPlugin::new(DeterministicVerifierConfig {
+        run_stop_without_writes: true,
+        ..DeterministicVerifierConfig::default()
+    })
+    .with_options(
+        DeterministicVerifierOptions::default()
+            .with_enforce_frontier_completeness(true)
+            .with_target_flags(0),
+    );
+    let stop_ctx = StopContext {
+        stop_retry_count: 0,
+        max_stop_retries: 3,
+        last_response: Some("Summary of recon.".to_owned()),
+        last_head_event_id: log.head().await.unwrap(),
+        work_dir: ws.path().to_path_buf(),
+        diagnostics: Vec::new(),
+    };
+    let blocked = m07.on_stop(&pctx, &stop_ctx).await.unwrap();
+    assert!(
+        matches!(blocked, HookDecision::Retry { .. } | HookDecision::Block { .. }),
+        "M07::on_stop must block while Confirmed cell remains uncovered: {blocked:?}"
+    );
+
+    // 4. Close ONLY the Confirmed cell -> Inferred & IsolatedNoise remain Uncovered -> M07 ALLOWS stop!
+    let ev_close = session
+        .append_event(EventEnvelope::new(
+            None,
+            author.clone(),
+            ExecutorKind::Native,
+            EventPayload::ToolResult {
+                call_id: ToolCallId::from_string("call-close-1"),
+                tool_name: "bash_pty".to_owned(),
+                output: ToolOutput::ok("HTTP/1.1 404 Not Found"),
+                duration_ms: 5,
+            },
+        ))
+        .await
+        .unwrap();
+    FrontierMatrix::record_cell_result(
+        bb.as_ref(),
+        Some(log.as_ref()),
+        FrontierCellUpdate {
+            surface_key: "GET /api/orders".to_owned(),
+            dimension: "auth:unauth".to_owned(),
+            outcome: FrontierUpdateKind::HardClosed,
+            scope: None,
+            evidence_event_id: ev_close.as_str().to_owned(),
+            linked_new_facts: Vec::new(),
+            notes: Some("closed".to_owned()),
+            author: author.clone(),
+        },
+        3,
+    )
+    .await
+    .unwrap();
+
+    let allowed = m07.on_stop(&pctx, &stop_ctx).await.unwrap();
+    assert_eq!(
+        allowed,
+        HookDecision::Continue,
+        "M07::on_stop must allow stop when only Inferred & IsolatedNoise remain"
+    );
+
+    // 5. FrontierPump (`pop_top_k`) still dispatches Inferred ahead of IsolatedNoise.
+    let popped = FrontierMatrix::pop_top_k(bb.as_ref(), 1, &author).await.unwrap();
+    assert_eq!(popped.len(), 1);
+    assert_eq!(popped[0].surface_key, "GET /api/inferred_beta");
+
+    // 6. Zero-entropy sibling damping damps dynamic sibling `/items/99999` (0.1x)
+    //    while exempting fixed dictionary action leaf `/items/admin` (1.0x).
+    for _ in 0..5 {
+        observe_prefix_response(bb.as_ref(), "/items", "same-skeleton", false, 5, &author)
+            .await
+            .unwrap();
+    }
+    let (dyn_cell, _) = FrontierMatrix::upsert_cell(
+        bb.as_ref(),
+        "GET /items/99999",
+        "access",
+        1.0,
+        false,
+        &author,
+    )
+    .await
+    .unwrap();
+    let (fixed_cell, _) = FrontierMatrix::upsert_cell(
+        bb.as_ref(),
+        "GET /items/admin",
+        "access",
+        1.0,
+        false,
+        &author,
+    )
+    .await
+    .unwrap();
+    let pmap = load_prefix_damping_map(bb.as_ref()).await.unwrap();
+    assert!(
+        dyn_cell.effective_priority(&pmap) < 0.2,
+        "dynamic sibling should be damped to ~0.1x: {}",
+        dyn_cell.effective_priority(&pmap)
+    );
+    assert!(
+        (fixed_cell.effective_priority(&pmap) - 1.0).abs() < 1e-6,
+        "fixed action leaf /items/admin must be exempt from sibling damping: {}",
+        fixed_cell.effective_priority(&pmap)
+    );
+}
