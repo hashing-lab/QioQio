@@ -1,7 +1,9 @@
 #[cfg(test)]
 mod tests;
+pub mod digest;
 pub mod sticky_goal;
 
+pub use digest::{SpillRef, format_unified_spill_tag, parse_spill_refs};
 pub use sticky_goal::{
     STICKY_GOAL_AUDIT_DECISION, STICKY_GOAL_MAX_CHARS, STICKY_GOAL_TAG, current_sticky_goal,
     initial_user_goal, is_summary_message, latest_pinned_sticky_goal, latest_sticky_goal_audit,
@@ -52,7 +54,7 @@ impl Default for ContextHygieneConfig {
             policy_constraint_patterns: vec![
                 r"(?i)^\s*(never|must not|do not|don't|forbidden|prohibited|scope)\b".to_owned(),
             ],
-            max_summary_chars: 8_000,
+            max_summary_chars: 14_000,
         }
     }
 }
@@ -136,9 +138,11 @@ fn build_spill_preview(
     let bytes = content.len();
     let lines = content.lines().count();
     let total_chars = content.chars().count();
+    let disp = spill_path.to_string_lossy().replace('\\', "/");
+    let unified_tag = format_unified_spill_tag(&disp, bytes, lines, "L1 offloaded");
     if total_chars <= head_chars.saturating_add(tail_chars) {
         return format!(
-            "[L1 offloaded {bytes} bytes / {lines} lines to '{}']\nUse read tool on '{}' to inspect full output.\n\n{}",
+            "{unified_tag}\n[L1 offloaded {bytes} bytes / {lines} lines to '{}']\nUse read tool on '{}' to inspect full output.\n\n{}",
             spill_path.display(),
             spill_path.display(),
             content
@@ -148,7 +152,7 @@ fn build_spill_preview(
     let tail = tail_chars_safe(content, tail_chars);
     let omitted = total_chars.saturating_sub(head_chars.saturating_add(tail_chars));
     format!(
-        "[L1 offloaded {bytes} bytes / {lines} lines to '{}']\nUse read tool on '{}' to inspect full output.\n\n--- HEAD ({head_chars} chars) ---\n{head}\n\n... [{omitted} chars omitted; full output at '{}'] ...\n\n--- TAIL ({tail_chars} chars) ---\n{tail}",
+        "{unified_tag}\n[L1 offloaded {bytes} bytes / {lines} lines to '{}']\nUse read tool on '{}' to inspect full output.\n\n--- HEAD ({head_chars} chars) ---\n{head}\n\n... [{omitted} chars omitted; full output at '{}'] ...\n\n--- TAIL ({tail_chars} chars) ---\n{tail}",
         spill_path.display(),
         spill_path.display(),
         spill_path.display(),
@@ -257,65 +261,6 @@ impl HarnessPlugin for ContextHygienePlugin {
             }
         }
 
-        let primary_prompt = compact_ctx
-            .messages
-            .iter()
-            .find(|m| m.role == Role::User)
-            .map(|m| head_chars_safe(m.content.trim(), 300))
-            .unwrap_or_else(|| "(none)".to_owned());
-
-        let mut tool_digest = Vec::new();
-        let mut assistant_findings = Vec::new();
-        for msg in &compact_ctx.messages {
-            match msg.role {
-                Role::Tool => {
-                    let name = msg.tool_name.as_deref().unwrap_or("tool");
-                    let offloaded_hint = msg
-                        .content
-                        .lines()
-                        .find(|l| l.contains("[L1 offloaded"))
-                        .map(|l| format!(" {l}"))
-                        .unwrap_or_default();
-                    tool_digest.push(format!("- {name}{offloaded_hint}"));
-                }
-                Role::Assistant => {
-                    let snippet = head_chars_safe(msg.content.trim(), 160);
-                    if !snippet.is_empty() {
-                        assistant_findings.push(format!("- {snippet}"));
-                    }
-                }
-                Role::System | Role::User => {}
-            }
-        }
-
-        let tools_section = if tool_digest.is_empty() {
-            "(none)".to_owned()
-        } else {
-            tool_digest
-                .into_iter()
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        let findings_section = if assistant_findings.is_empty() {
-            "(none)".to_owned()
-        } else {
-            assistant_findings
-                .into_iter()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
         // Sticky top-level goal (initial prompt or explicit `/goal`): resolved here, before
         // the summary is built, and re-asserted verbatim at the head of the summary so it is
         // never squeezed out by the char budget applied to the body below.
@@ -325,14 +270,13 @@ impl HarnessPlugin for ContextHygienePlugin {
             &compact_ctx.pinned_constraints,
         );
 
-        let raw_summary = format!(
-            "Compacted {} messages | Active pinned constraints: {}\n\n[Primary Task]\n{}\n\n[Executed Tools & Offloaded Paths]\n{}\n\n[Latest Assistant Findings]\n{}",
-            compact_ctx.messages.len(),
+        let raw_summary = digest::build_compaction_digest(
+            &compact_ctx.messages,
             compact_ctx.pinned_constraints.len(),
-            primary_prompt,
-            tools_section,
-            findings_section,
-        );
+            sticky_goal.as_deref(),
+            ctx.blackboard.as_ref(),
+        )
+        .await;
 
         let budget_chars = self
             .config

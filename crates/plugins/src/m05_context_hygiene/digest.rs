@@ -1,0 +1,594 @@
+//! Deterministic compaction digest builder for `M05` (`ContextHygienePlugin`).
+//!
+//! Converts compacted message streams—including pure tool-call streams with zero assistant
+//! prose—into a high-signal working-memory ledger (`~2k–4k` tokens) featuring:
+//! - `tool_call_id`-paired action -> argument -> compact evidence fingerprint entries,
+//! - Automatic folding of repeated empty polling calls (e.g. `mux_session` reads),
+//! - A unified `[Spilled Artifacts Index]` parsing `[Spill: ...]`, legacy `[raw spill: ...]`,
+//!   `[L1 offloaded ...]`, and `[Offloaded ...]` markers,
+//! - Active `M04` Blackboard verified facts and `FrontierMatrix` coverage/negative-ledger snapshot.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use qioqio_core::{
+    BlackboardEntry, BlackboardLayer, BlackboardQuery, BlackboardStore, ChatMessage, Role,
+    ToolCallSpec,
+};
+use regex::Regex;
+
+use crate::m04_state_blackboard::frontier::{
+    FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierMatrix,
+};
+use crate::m04_state_blackboard::governance::{
+    ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, PREFIX_DAMPING_KEY_PREFIX,
+    is_entry_stale,
+};
+
+const MAX_ARG_CHARS: usize = 120;
+const MAX_RESULT_CHARS: usize = 180;
+const MAX_TOOL_LEDGER_ITEMS: usize = 28;
+const MAX_ASSISTANT_FINDINGS: usize = 8;
+const MAX_ASSISTANT_SNIPPET_CHARS: usize = 280;
+const MAX_SPILL_INDEX_ITEMS: usize = 24;
+
+/// Formats the canonical cross-plugin (`M05` + `M13`) spill marker.
+pub fn format_unified_spill_tag(path: &str, bytes: usize, lines: usize, hint: &str) -> String {
+    let clean_hint = hint.trim();
+    if clean_hint.is_empty() {
+        format!("[Spill: {path} | {bytes}B | {lines}L | inspect via read/rg]")
+    } else {
+        format!("[Spill: {path} | {bytes}B | {lines}L | {clean_hint}]")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpillRef {
+    pub path: String,
+    pub detail: String,
+}
+
+fn head_chars_safe(s: &str, count: usize) -> String {
+    s.chars().take(count).collect()
+}
+
+fn compact_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn re_unified_spill() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[Spill:\s*([^|\]]+?)\s*\|\s*([^\]]+)\]").expect("spill re"))
+}
+
+fn re_raw_spill() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\[raw\s+spill:\s*([^\s\])]+)(?:\s+([^\]]*))?\]").expect("raw spill re")
+    })
+}
+
+fn re_l1_offloaded() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\[(?:L1\s+)?offloaded\s+([^\]]*?)\s+to\s+'([^']+)'\]")
+            .expect("l1 offloaded re")
+    })
+}
+
+/// Parses both the canonical `[Spill: ...]` tag and legacy `[raw spill: ...]` /
+/// `[L1 offloaded ... to '...']` / `[Offloaded ... to '...']` references.
+pub fn parse_spill_refs(content: &str) -> Vec<SpillRef> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for cap in re_unified_spill().captures_iter(content) {
+        let path = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let detail = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+        if !path.is_empty() && seen.insert(path.to_owned()) {
+            out.push(SpillRef {
+                path: path.to_owned(),
+                detail: head_chars_safe(&compact_ws(detail), 120),
+            });
+        }
+    }
+    for cap in re_raw_spill().captures_iter(content) {
+        let path = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let detail = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+        if !path.is_empty() && seen.insert(path.to_owned()) {
+            out.push(SpillRef {
+                path: path.to_owned(),
+                detail: head_chars_safe(&compact_ws(detail), 120),
+            });
+        }
+    }
+    for cap in re_l1_offloaded().captures_iter(content) {
+        let detail = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let path = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+        if !path.is_empty() && seen.insert(path.to_owned()) {
+            out.push(SpillRef {
+                path: path.to_owned(),
+                detail: head_chars_safe(&compact_ws(detail), 120),
+            });
+        }
+    }
+    out
+}
+
+fn str_arg<'a>(spec: &'a ToolCallSpec, key: &str) -> Option<&'a str> {
+    spec.arguments
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Extracts a concise tool-type-aware argument summary (`<= 120` chars).
+pub fn extract_tool_arg_summary(spec: &ToolCallSpec) -> Option<String> {
+    let raw = match spec.name.as_str() {
+        "bash" | "bash_pty" | "shell" => str_arg(spec, "command").map(str::to_owned),
+        "mux_session" => {
+            let mut parts = Vec::new();
+            if let Some(action) = str_arg(spec, "action") {
+                parts.push(action.to_owned());
+            }
+            if let Some(sid) = str_arg(spec, "session_id").or_else(|| str_arg(spec, "name")) {
+                parts.push(format!("sid={sid}"));
+            }
+            if let Some(keys) = str_arg(spec, "keys").or_else(|| str_arg(spec, "command")) {
+                parts.push(keys.to_owned());
+            }
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        "read" | "write" | "edit" | "hashline_edit" | "apply_patch" => {
+            let mut s = str_arg(spec, "path")?.to_owned();
+            if let Some(off) = spec.arguments.get("offset").and_then(|v| v.as_u64()) {
+                s.push_str(&format!(" @{off}"));
+            }
+            Some(s)
+        }
+        "audited_rg" | "ast_grep_wrapper" | "grep" | "glob" => {
+            let pat = str_arg(spec, "pattern").or_else(|| str_arg(spec, "query"));
+            let path = str_arg(spec, "path").or_else(|| str_arg(spec, "glob"));
+            match (pat, path) {
+                (Some(p), Some(dir)) => Some(format!("{p} in {dir}")),
+                (Some(p), None) => Some(p.to_owned()),
+                (None, Some(dir)) => Some(dir.to_owned()),
+                (None, None) => None,
+            }
+        }
+        name if name.starts_with("bb_")
+            || matches!(
+                name,
+                "pump_frontier_wave" | "seed_code_surfaces" | "spawn_subagent"
+            ) =>
+        {
+            let mut parts = Vec::new();
+            for k in ["key", "name", "surface_key", "target", "role", "root_path"] {
+                if let Some(v) = str_arg(spec, k) {
+                    parts.push(format!("{k}={v}"));
+                }
+            }
+            if let Some(c) = spec.arguments.get("concurrency").and_then(|v| v.as_u64()) {
+                parts.push(format!("concurrency={c}"));
+            }
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => ["command", "path", "key", "pattern", "url", "query"]
+            .into_iter()
+            .find_map(|k| str_arg(spec, k).map(str::to_owned)),
+    }?;
+    let single = compact_ws(&raw);
+    (!single.is_empty()).then(|| head_chars_safe(&single, MAX_ARG_CHARS))
+}
+
+fn is_empty_poll_output(tool_name: &str, content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return matches!(tool_name, "mux_session" | "wait_subagent" | "bash_pty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(tool_name, "mux_session" | "wait_subagent")
+        && (lower.contains("no new output")
+            || lower.contains("(no output)")
+            || lower.starts_with("[δ = 0]")
+            || lower.starts_with("[Δ = 0]".to_ascii_lowercase().as_str())
+            || lower == "ok")
+}
+
+fn extract_exit_or_http_tag(content: &str) -> Option<String> {
+    let mut tags = Vec::new();
+    for line in content.lines().take(8) {
+        let t = line.trim();
+        if t.contains("[exit ") || t.contains("[exit_code:") || t.contains("[timed out") {
+            if let Some(start) = t.find('[')
+                && let Some(end) = t[start..].find(']')
+            {
+                tags.push(t[start..=start + end].to_owned());
+            }
+        }
+        if t.starts_with("[HTTP ") || t.starts_with("HTTP/1.") || t.starts_with("HTTP/2") {
+            tags.push(head_chars_safe(t, 40));
+        }
+    }
+    if tags.is_empty() {
+        None
+    } else {
+        tags.dedup();
+        Some(tags.into_iter().take(2).collect::<Vec<_>>().join(" "))
+    }
+}
+
+fn is_high_signal_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const SIGNALS: &[&str] = &[
+        "disallow:",
+        "location:",
+        "set-cookie:",
+        "server:",
+        "flag{",
+        "ctf{",
+        "root:x:",
+        "wordlist",
+        "all_solved",
+        "correct",
+        "403",
+        "404",
+        "401",
+        "500",
+        "filtered",
+        "denied",
+        "verified",
+        "confirmed",
+        "rce",
+        "lfi",
+        "sqli",
+        "routes:",
+        "forms:",
+        "scripts:",
+        "error",
+        "failed",
+    ];
+    SIGNALS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Extracts a compact evidence fingerprint (`<= 180` chars) from a tool output.
+pub fn extract_result_fingerprint(content: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(tag) = extract_exit_or_http_tag(content) {
+        parts.push(tag);
+    }
+
+    let mut meaningful: Vec<&str> = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line == "----"
+            || line == "---"
+            || line.starts_with("[Spill:")
+            || line.starts_with("[raw spill:")
+            || line.starts_with("[Raw spill:")
+            || line.starts_with("[L1 offloaded")
+            || line.starts_with("Use read tool on '")
+        {
+            continue;
+        }
+        if line.starts_with("command: ok (") && line.ends_with(']') {
+            continue;
+        }
+        meaningful.push(line);
+    }
+
+    let mut picked: Vec<&str> = Vec::new();
+    for &line in &meaningful {
+        if is_high_signal_line(line) && !picked.contains(&line) {
+            picked.push(line);
+            if picked.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if picked.is_empty() {
+        if let Some(&first) = meaningful.first() {
+            picked.push(first);
+        }
+        if meaningful.len() > 2
+            && let Some(&last) = meaningful.last()
+            && !picked.contains(&last)
+        {
+            picked.push(last);
+        }
+    }
+
+    for line in picked {
+        parts.push(head_chars_safe(&compact_ws(line), 110));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(head_chars_safe(&parts.join(" | "), MAX_RESULT_CHARS))
+    }
+}
+
+fn format_bb_value_compact(entry: &BlackboardEntry) -> String {
+    if entry.key.starts_with(ASSET_LEASE_KEY_PREFIX)
+        && let Ok(asset) = serde_json::from_value::<AssetLeaseRecord>(entry.value.clone())
+    {
+        return format!(
+            "asset[{}]: {} = {} ({:?})",
+            asset.kind, asset.id, asset.handle, asset.status
+        );
+    }
+    let val = match &entry.value {
+        serde_json::Value::String(s) => compact_ws(s),
+        other => other.to_string(),
+    };
+    format!("{}: {}", entry.key, head_chars_safe(&val, 140))
+}
+
+/// Builds a compact snapshot of active `M04` verified facts and `FrontierMatrix` progress/closed ledger.
+async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> Option<String> {
+    let core = store
+        .list(BlackboardQuery {
+            layer: Some(BlackboardLayer::Core),
+            top_k: 24,
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default();
+    let working = store
+        .list(BlackboardQuery {
+            layer: Some(BlackboardLayer::Working),
+            top_k: 64,
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_default();
+
+    let active_core: Vec<String> = core
+        .iter()
+        .filter(|e| !is_entry_stale(e))
+        .filter(|e| {
+            if e.key.starts_with(ASSET_LEASE_KEY_PREFIX)
+                && let Ok(asset) = serde_json::from_value::<AssetLeaseRecord>(e.value.clone())
+            {
+                return asset.status == AssetStatus::Active;
+            }
+            true
+        })
+        .take(12)
+        .map(format_bb_value_compact)
+        .collect();
+
+    let mut frontier_cells = Vec::new();
+    for entry in &working {
+        if entry.key.starts_with(PREFIX_DAMPING_KEY_PREFIX) {
+            continue;
+        }
+        if entry.key.starts_with(FRONTIER_CELL_PREFIX)
+            && let Ok(cell) = serde_json::from_value::<FrontierCell>(entry.value.clone())
+        {
+            frontier_cells.push(cell);
+        }
+    }
+
+    let summary = FrontierMatrix::summary(store).await.ok();
+    let has_frontier = summary.as_ref().is_some_and(|s| s.total > 0);
+    if active_core.is_empty() && !has_frontier {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    if let Some(s) = summary
+        && s.total > 0
+    {
+        lines.push(format!(
+            "FrontierMatrix progress: {}/{} covered (verified={}, hard_closed={}, scoped_tried={}, remaining_high_prio={})",
+            s.covered, s.total, s.verified, s.hard_closed, s.scoped_tried, s.high_priority_remaining
+        ));
+    }
+    for fact in active_core {
+        lines.push(format!("- {fact}"));
+    }
+    let negative_ledger: Vec<String> = frontier_cells
+        .iter()
+        .filter_map(|c| match &c.state {
+            FrontierCellState::HardClosed { .. } => {
+                let note = c.notes.as_deref().unwrap_or("closed");
+                Some(format!(
+                    "- [HardClosed] {} [{}]: {}",
+                    c.surface_key,
+                    c.dimension,
+                    head_chars_safe(note, 60)
+                ))
+            }
+            FrontierCellState::ScopedTried { scopes, .. } => {
+                let scope_str = if scopes.is_empty() {
+                    "scoped".to_owned()
+                } else {
+                    scopes.iter().cloned().collect::<Vec<_>>().join(",")
+                };
+                Some(format!(
+                    "- [ScopedTried] {} [{}] (scopes={scope_str})",
+                    c.surface_key, c.dimension
+                ))
+            }
+            _ => None,
+        })
+        .take(10)
+        .collect();
+    if !negative_ledger.is_empty() {
+        lines.push("Closed/Tried Negative Ledger (do not repeat):".to_owned());
+        lines.extend(negative_ledger);
+    }
+    Some(lines.join("\n"))
+}
+
+/// Builds the full deterministic compaction summary body (excluding sticky goal/pinned header).
+pub async fn build_compaction_digest(
+    messages: &[ChatMessage],
+    pinned_count: usize,
+    sticky_goal: Option<&str>,
+    blackboard: &dyn BlackboardStore,
+) -> String {
+    let primary_prompt = messages
+        .iter()
+        .find(|m| m.role == Role::User)
+        .map(|m| head_chars_safe(m.content.trim(), 300))
+        .or_else(|| sticky_goal.map(|g| head_chars_safe(g.trim(), 300)))
+        .unwrap_or_else(|| "(none)".to_owned());
+
+    let mut call_meta: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    let mut tool_ledger: Vec<String> = Vec::new();
+    let mut spill_index: Vec<String> = Vec::new();
+    let mut seen_spill_paths: BTreeSet<String> = BTreeSet::new();
+    let mut assistant_findings: Vec<String> = Vec::new();
+
+    // Consecutive empty-poll fold state: (tool_name, arg_hint, count)
+    let mut pending_poll: Option<(String, Option<String>, usize)> = None;
+    let flush_poll = |pending: &mut Option<(String, Option<String>, usize)>, out: &mut Vec<String>| {
+        if let Some((tname, arg, cnt)) = pending.take() {
+            let arg_part = arg.map(|a| format!(" ({a})")).unwrap_or_default();
+            if cnt > 1 {
+                out.push(format!("- {tname}{arg_part} -> polled {cnt}x, no new output"));
+            } else {
+                out.push(format!("- {tname}{arg_part} -> no new output"));
+            }
+        }
+    };
+
+    for msg in messages {
+        match msg.role {
+            Role::Assistant => {
+                for tc in &msg.tool_calls {
+                    let arg = extract_tool_arg_summary(tc);
+                    call_meta.insert(tc.call_id.as_str().to_owned(), (tc.name.clone(), arg));
+                }
+                let snippet = head_chars_safe(&compact_ws(msg.content.trim()), MAX_ASSISTANT_SNIPPET_CHARS);
+                if !snippet.is_empty() {
+                    assistant_findings.push(format!("- {snippet}"));
+                }
+            }
+            Role::Tool => {
+                let id_key = msg.tool_call_id.as_ref().map(|id| id.as_str());
+                let (tool_name, arg_opt) = id_key
+                    .and_then(|id| call_meta.get(id))
+                    .map(|(n, a)| (n.as_str(), a.clone()))
+                    .unwrap_or_else(|| (msg.tool_name.as_deref().unwrap_or("tool"), None));
+
+                let spills = parse_spill_refs(&msg.content);
+                for sp in &spills {
+                    if seen_spill_paths.insert(sp.path.clone()) {
+                        let caller = match &arg_opt {
+                            Some(a) => format!("{tool_name}({a})"),
+                            None => tool_name.to_owned(),
+                        };
+                        let detail_part = if sp.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | {}", sp.detail)
+                        };
+                        spill_index.push(format!("- {} <- {}{}", sp.path, caller, detail_part));
+                    }
+                }
+
+                if spills.is_empty() && is_empty_poll_output(tool_name, &msg.content) {
+                    let same = pending_poll
+                        .as_ref()
+                        .is_some_and(|(n, a, _)| n == tool_name && *a == arg_opt);
+                    if same {
+                        if let Some((_, _, cnt)) = pending_poll.as_mut() {
+                            *cnt += 1;
+                        }
+                    } else {
+                        flush_poll(&mut pending_poll, &mut tool_ledger);
+                        pending_poll = Some((tool_name.to_owned(), arg_opt, 1));
+                    }
+                    continue;
+                }
+
+                flush_poll(&mut pending_poll, &mut tool_ledger);
+                let arg_part = arg_opt.map(|a| format!(" ({a})")).unwrap_or_default();
+                let mut evidence_parts = Vec::new();
+                if let Some(fp) = extract_result_fingerprint(&msg.content) {
+                    evidence_parts.push(fp);
+                }
+                if let Some(first_spill) = spills.first() {
+                    evidence_parts.push(format!("[Spill: {}]", first_spill.path));
+                }
+                let result_part = if evidence_parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" -> {}", evidence_parts.join(" "))
+                };
+                tool_ledger.push(format!("- {tool_name}{arg_part}{result_part}"));
+            }
+            Role::System | Role::User => {}
+        }
+    }
+    flush_poll(&mut pending_poll, &mut tool_ledger);
+
+    let tools_section = if tool_ledger.is_empty() {
+        "(none)".to_owned()
+    } else {
+        tool_ledger
+            .into_iter()
+            .rev()
+            .take(MAX_TOOL_LEDGER_ITEMS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let spills_section = if spill_index.is_empty() {
+        None
+    } else {
+        let kept: Vec<String> = spill_index
+            .into_iter()
+            .rev()
+            .take(MAX_SPILL_INDEX_ITEMS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        Some(kept.join("\n"))
+    };
+
+    let findings_section = if assistant_findings.is_empty() {
+        "(none)".to_owned()
+    } else {
+        assistant_findings
+            .into_iter()
+            .rev()
+            .take(MAX_ASSISTANT_FINDINGS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let bb_section = render_blackboard_snapshot(blackboard).await;
+
+    let mut sections = vec![
+        format!(
+            "Compacted {} messages | Active pinned constraints: {}",
+            messages.len(),
+            pinned_count
+        ),
+        format!("[Primary Task]\n{primary_prompt}"),
+    ];
+    if let Some(bb) = bb_section {
+        sections.push(format!("[Blackboard Verified Facts & Frontier Progress]\n{bb}"));
+    }
+    sections.push(format!(
+        "[Executed Tools & Offloaded Paths]\n{tools_section}"
+    ));
+    if let Some(sp) = spills_section {
+        sections.push(format!("[Spilled Artifacts Index]\n{sp}"));
+    }
+    sections.push(format!("[Latest Assistant Findings]\n{findings_section}"));
+    sections.join("\n\n")
+}

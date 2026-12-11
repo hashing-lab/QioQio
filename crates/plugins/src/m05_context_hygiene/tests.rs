@@ -373,3 +373,270 @@ async fn m05_rollback_at_compaction_checkpoint_preserves_kept_recent_messages() 
     assert_eq!(rebuilt_legacy[1].content, "RECENT_KEEP_1");
     assert_eq!(rebuilt_legacy[2].content, "RECENT_KEEP_2");
 }
+
+#[tokio::test]
+async fn m05_second_compaction_retains_primary_task_and_tool_context_with_m13_spill() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = make_plugin_ctx(dir.path(), session);
+    let plugin = ContextHygienePlugin::default();
+
+    // Simulate a 2nd compaction where the original Role::User message was already pruned
+    // into a prior CompactionCheckpoint system message, followed by assistant tool calls.
+    let prior_summary = ChatMessage::system(
+        "Compaction summary:\n[STICKY_GOAL] Audit target 10.0.189.8 and recover all 4 flags\n\nCompacted 20 messages",
+    );
+    let mut asst = ChatMessage::assistant("Found LFI via ....// bypass.");
+    asst.tool_calls = vec![
+        ToolCallSpec::new(
+            ToolCallId::from_string("c1"),
+            "bash_pty",
+            json!({"command": "curl -s http://10.0.189.8/robots.txt"}),
+        ),
+        ToolCallSpec::new(
+            ToolCallId::from_string("c2"),
+            "bash_pty",
+            json!({"command": "ffuf -w /opt/wordlists/common.txt -u http://10.0.189.8/FUZZ"}),
+        ),
+    ];
+    let t1 = ChatMessage::tool_result(
+        ToolCallId::from_string("c1"),
+        "bash_pty",
+        "command: ok (5 lines collapsed) [exit 0]\nDisallow: /backup/",
+    );
+    let t2 = ChatMessage::tool_result(
+        ToolCallId::from_string("c2"),
+        "bash_pty",
+        "command: ok (120 lines)\n[Raw spill: /data/work/.qioqio/spills/call_c2.raw.log (8192 bytes)]",
+    );
+    let mut compact_ctx = CompactContext {
+        messages: vec![prior_summary, asst, t1, t2],
+        pinned_constraints: Vec::new(),
+        target_token_budget: 2000,
+        compacted_summary: None,
+        pruned_up_to: None,
+    };
+
+    plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
+    let summary = compact_ctx.compacted_summary.expect("compacted summary");
+    assert!(
+        !summary.contains("[Primary Task]\n(none)"),
+        "2nd compaction must fall back Primary Task to sticky goal:\n{summary}"
+    );
+    assert!(summary.contains("Audit target 10.0.189.8"), "summary:\n{summary}");
+    assert!(
+        summary.contains("curl -s http://10.0.189.8/robots.txt")
+            && summary.contains("Disallow: /backup/"),
+        "tool digest must preserve command hint and key output:\n{summary}"
+    );
+    assert!(
+        summary.contains("/data/work/.qioqio/spills/call_c2.raw.log")
+            && summary.contains("[Spilled Artifacts Index]"),
+        "tool digest must preserve M13 raw spill pointer in spill index:\n{summary}"
+    );
+}
+
+#[tokio::test]
+async fn m05_pure_tool_stream_30_turns_anti_amnesia_and_atomic_tail_boundary() {
+    use qioqio_core::{BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore};
+    use crate::m04_state_blackboard::frontier::{
+        FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let author = AgentId::from_string("planner");
+    bb.write(BlackboardEntry::new(
+        "fact.b01.lfi",
+        BlackboardLayer::Core,
+        BlackboardEntryKind::Fact,
+        json!("services.php?lang=....// confirmed LFI"),
+        author.clone(),
+    ))
+    .await
+    .unwrap();
+    FrontierMatrix::upsert_cell(bb.as_ref(), "GET /admin", "auth:unauth", 1.0, false, &author)
+        .await
+        .unwrap();
+    let ev_id = session
+        .append_event(EventEnvelope::new(
+            None,
+            author.clone(),
+            ExecutorKind::Native,
+            EventPayload::ToolResult {
+                call_id: ToolCallId::from_string("ev-closed"),
+                tool_name: "bash_pty".to_owned(),
+                output: ToolOutput::ok("HTTP/1.1 404 Not Found"),
+                duration_ms: 10,
+            },
+        ))
+        .await
+        .unwrap();
+    FrontierMatrix::record_cell_result(
+        bb.as_ref(),
+        Some(log.as_ref()),
+        FrontierCellUpdate {
+            surface_key: "GET /admin".to_owned(),
+            dimension: "auth:unauth".to_owned(),
+            outcome: FrontierUpdateKind::HardClosed,
+            scope: None,
+            evidence_event_id: ev_id.as_str().to_owned(),
+            linked_new_facts: Vec::new(),
+            notes: Some("404 confirmed".to_owned()),
+            author: author.clone(),
+        },
+        3,
+    )
+    .await
+    .unwrap();
+
+    let mut pctx = make_plugin_ctx(dir.path(), session.clone());
+    pctx.blackboard = Arc::clone(&bb);
+
+    let pm = Arc::new(PluginManager::new(2));
+    let mut reg = ToolRegistry::new();
+    pm.mount(Arc::new(ContextHygienePlugin::default()), &mut reg)
+        .unwrap();
+    let engine = HarnessEngine::with_default_dispatcher(
+        Arc::new(NoopLlm),
+        pm,
+        Arc::new(StdRwLock::new(reg)),
+    )
+    .with_config(qioqio_core::EngineConfig {
+        compaction_keep_recent: 6,
+        compaction_target_tokens: 3500,
+        ..Default::default()
+    });
+
+    // Construct 30 turns with ZERO assistant prose (pure tool-call stream).
+    let mut msgs = vec![ChatMessage::user("Solve target 10.0.189.8 with 4 flags")];
+    let push_pair = |msgs: &mut Vec<ChatMessage>, id: &str, tool: &str, args: serde_json::Value, out: &str| {
+        msgs.push(ChatMessage::assistant_tool_calls(
+            String::new(),
+            vec![ToolCallSpec::new(ToolCallId::from_string(id), tool, args)],
+        ));
+        msgs.push(ChatMessage::tool_result(
+            ToolCallId::from_string(id),
+            tool,
+            out.to_owned(),
+        ));
+    };
+
+    push_pair(
+        &mut msgs,
+        "call_1",
+        "bash_pty",
+        json!({"command": "curl -s http://10.0.189.8/robots.txt"}),
+        "User-agent: *\nDisallow: /backup/\nDisallow: /portal/",
+    );
+    push_pair(
+        &mut msgs,
+        "call_2",
+        "bash_pty",
+        json!({"command": "ls /usr/share/wordlists/common.txt"}),
+        "/usr/share/wordlists/common.txt",
+    );
+    push_pair(
+        &mut msgs,
+        "call_3",
+        "bash_pty",
+        json!({"command": "curl -s 'http://10.0.189.8/page.php?file=....//etc/passwd'"}),
+        "root:x:0:0:root:/root:/bin/bash",
+    );
+    for p in 4..=7 {
+        push_pair(
+            &mut msgs,
+            &format!("call_{p}"),
+            "mux_session",
+            json!({"action": "capture_pane", "session_id": "s1"}),
+            "(no output)",
+        );
+    }
+    push_pair(
+        &mut msgs,
+        "call_9",
+        "bash_pty",
+        json!({"command": "curl -s http://10.0.189.8/app.bundle.js"}),
+        "var x=1;\n[Spill: .spills/call_9.txt | 204800B | 1L | <script>, 3 api routes]",
+    );
+    push_pair(
+        &mut msgs,
+        "call_12",
+        "bash_pty",
+        json!({"command": "ffuf -w /usr/share/wordlists/common.txt -u http://10.0.189.8/FUZZ"}),
+        "command: ok (200 lines collapsed) [exit 0]\n[raw spill: /data/work/.qioqio/spills/call_12.raw.log (lines 1..=200, 12000 bytes)]",
+    );
+    for i in 13..=30 {
+        push_pair(
+            &mut msgs,
+            &format!("call_{i}"),
+            "bash_pty",
+            json!({"command": format!("curl -s http://10.0.189.8/probe-{i}")}),
+            &format!("HTTP/1.1 404 Not Found\nprobe-{i} miss"),
+        );
+    }
+
+    engine
+        .compact_messages(&pctx, session.as_ref(), &mut msgs)
+        .await
+        .unwrap();
+
+    assert_eq!(msgs[0].role, Role::System);
+    let summary = &msgs[0].content;
+    assert!(summary.contains("curl -s http://10.0.189.8/robots.txt"), "summary:\n{summary}");
+    assert!(summary.contains("Disallow: /backup/"), "summary:\n{summary}");
+    assert!(summary.contains("/usr/share/wordlists/common.txt"), "summary:\n{summary}");
+    assert!(summary.contains("page.php?file=....//etc/passwd"), "summary:\n{summary}");
+    assert!(summary.contains("root:x:0:0"), "summary:\n{summary}");
+    assert!(summary.contains("polled 4x, no new output"), "summary:\n{summary}");
+    assert!(summary.contains("[Spilled Artifacts Index]"), "summary:\n{summary}");
+    assert!(summary.contains(".spills/call_9.txt"), "summary:\n{summary}");
+    assert!(summary.contains("/data/work/.qioqio/spills/call_12.raw.log"), "summary:\n{summary}");
+    assert!(summary.contains("[Blackboard Verified Facts & Frontier Progress]"), "summary:\n{summary}");
+    assert!(summary.contains("fact.b01.lfi"), "summary:\n{summary}");
+    assert!(summary.contains("FrontierMatrix progress: 1/1 covered"), "summary:\n{summary}");
+    assert!(summary.contains("[HardClosed] GET /admin"), "summary:\n{summary}");
+
+    // Atomic sliding tail invariant: ZERO dangling tool_use or orphaned tool_result!
+    let tail = &msgs[1..];
+    assert!(!tail.is_empty(), "sliding tail must retain recent turns");
+    let mut open_call_ids: BTreeSet<String> = BTreeSet::new();
+    for m in tail {
+        match m.role {
+            Role::Assistant => {
+                for tc in &m.tool_calls {
+                    open_call_ids.insert(tc.call_id.as_str().to_owned());
+                }
+            }
+            Role::Tool => {
+                let id = m
+                    .tool_call_id
+                    .as_ref()
+                    .expect("tool result must have call_id")
+                    .as_str();
+                assert!(
+                    open_call_ids.remove(id),
+                    "orphaned tool_result '{id}' in compacted sliding tail: {tail:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        open_call_ids.is_empty(),
+        "dangling tool_use ids in compacted sliding tail: {open_call_ids:?}"
+    );
+}
