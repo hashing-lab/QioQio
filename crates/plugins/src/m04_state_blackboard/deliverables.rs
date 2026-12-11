@@ -116,6 +116,91 @@ pub(crate) async fn record_deliverable_inner(
     Ok((record, false))
 }
 
+/// Auto-verifies a `Pending` deliverable when the session `event_log` contains a real,
+/// non-error, non-timed-out `ToolResult` witnessing it—either matching `evidence_event_id`
+/// (by `EventId` or `call_id`) or containing the deliverable value verbatim (`len >= 8`).
+/// Hallucinated deliverables not witnessed in any real tool output remain `Pending`.
+pub(crate) async fn try_auto_verify_deliverable_from_event_log(
+    store: &dyn BlackboardStore,
+    event_log: &dyn EventLog,
+    ledger_mutex: &AsyncMutex<()>,
+    listeners: &Arc<StdMutex<CancelListeners>>,
+    record: DeliverableRecord,
+) -> CoreResult<DeliverableRecord> {
+    if record.status == DeliverableStatus::Verified {
+        return Ok(record);
+    }
+    if let Some(ev_id) = record.evidence_event_id.as_deref()
+        && let Ok(snap) = verify_evidence_event(event_log, ev_id).await
+        && !snap.should_downgrade
+    {
+        return finalize_deliverable_verification(
+            store,
+            ledger_mutex,
+            listeners,
+            &record.id,
+            DeliverableVerdict {
+                passed: true,
+                verifier: "event_log".to_owned(),
+                detail: snap
+                    .command_snapshot
+                    .unwrap_or_else(|| format!("event:{ev_id}")),
+                evidence_event_id: Some(snap.event_id),
+            },
+        )
+        .await;
+    }
+
+    let needle = record.value.trim();
+    if needle.len() < 8 {
+        return Ok(record);
+    }
+    let Ok(events) = event_log.all_events().await else {
+        return Ok(record);
+    };
+    let witness = events.iter().rev().find_map(|ev| {
+        if let qioqio_core::EventPayload::ToolResult {
+            tool_name, output, ..
+        } = &ev.payload
+        {
+            let timed_out = output
+                .metadata
+                .get("timed_out")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exit_nonzero = output
+                .metadata
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0);
+            if !output.is_error
+                && !timed_out
+                && !exit_nonzero
+                && output.content.contains(needle)
+            {
+                return Some((ev.id.as_str().to_owned(), tool_name.clone()));
+            }
+        }
+        None
+    });
+    if let Some((ev_id, tool_name)) = witness {
+        return finalize_deliverable_verification(
+            store,
+            ledger_mutex,
+            listeners,
+            &record.id,
+            DeliverableVerdict {
+                passed: true,
+                verifier: "event_log_witness".to_owned(),
+                detail: format!("witnessed in {tool_name} output ({ev_id})"),
+                evidence_event_id: Some(ev_id),
+            },
+        )
+        .await;
+    }
+    Ok(record)
+}
+
 pub(crate) async fn verify_deliverable_with_event_inner(
     store: &dyn BlackboardStore,
     event_log: &dyn EventLog,

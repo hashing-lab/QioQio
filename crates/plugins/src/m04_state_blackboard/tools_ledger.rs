@@ -173,13 +173,16 @@ pub(crate) fn parse_attempt_request_from_args(
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or(EvidenceGrade::ScopedTried);
-    let input_scope: InputScope = val
-        .get("input_scope")
-        .or_else(|| args.get("input_scope"))
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_else(|| InputScope::from_items(&[], "default"));
+    let input_scope: InputScope = match val.get("input_scope").or_else(|| args.get("input_scope")) {
+        Some(raw) => serde_json::from_value::<InputScope>(raw.clone()).unwrap_or_else(|_| {
+            let label = match raw {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            InputScope::from_items(&[label.as_str()], "agent_scope")
+        }),
+        None => InputScope::from_items(&[], "default"),
+    };
     let from_facts = parse_from_facts(args);
     let note = val
         .get("note")

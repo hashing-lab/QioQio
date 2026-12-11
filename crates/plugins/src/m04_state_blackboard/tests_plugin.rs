@@ -379,3 +379,117 @@ async fn m04_projection_compacts_frontier_cells_and_skips_undamped_prefix_stats(
     assert!(!proj.contains("frontier/prefix_stats/"), "undamped prefix_stats should not bloat projection:\n{proj}");
     assert!(!proj.contains("\"cell_key\""), "raw cell JSON should be compacted:\n{proj}");
 }
+
+#[tokio::test]
+async fn m04_deliverable_auto_verifies_on_event_log_witness_and_attempt_accepts_freeform_scope() {
+    use qioqio_core::{EventEnvelope, ExecutorKind, ToolCallNext, ToolContext, ToolOutput};
+
+    let store: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let log = Arc::new(InMemoryEventLog::new());
+    let author = AgentId::from_string("planner");
+    // Record a real successful ToolResult witnessing the genuine flag in event_log.
+    log.append(EventEnvelope::new(
+        None,
+        author.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolResult {
+            call_id: ToolCallId::from_string("call_flag_submit"),
+            tool_name: "bash_pty".to_owned(),
+            output: ToolOutput::ok("submitted: flag{real-witnessed-123456} ok=true")
+                .with_metadata("exit_code", json!(0)),
+            duration_ms: 15,
+        },
+    ))
+    .await
+    .unwrap();
+
+    let sess = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = PluginContext {
+        session_id: sess.session_id().clone(),
+        agent_id: author.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: PathBuf::from("."),
+        work_dir: PathBuf::from("."),
+        session: sess,
+        event_log: log.clone(),
+        blackboard: Arc::clone(&store),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(pctx.session_id.clone(), author, PathBuf::from("."));
+    let plugin = StateBlackboardPlugin::new(BlackboardPluginConfig::default(), Arc::clone(&store))
+        .with_ledger_options(BlackboardLedgerOptions::default().with_expose_ledger_tools(true));
+
+    // 1. Witnessed flag auto-verifies to `Verified` even if LLM passes a symbolic label.
+    let res_real = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("c-deliv-1"),
+                "bb_record_deliverable",
+                json!({
+                    "name": "b01.flag1",
+                    "kind": "flag",
+                    "value": "flag{real-witnessed-123456}",
+                    "evidence_event_id": "symbolic-label"
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("")) })),
+        )
+        .await
+        .unwrap();
+    assert!(!res_real.is_error, "{}", res_real.content);
+    let parsed_real: serde_json::Value = serde_json::from_str(&res_real.content).unwrap();
+    assert_eq!(parsed_real["deliverable"]["status"], json!("verified"));
+
+    // 2. Unwitnessed (hallucinated) flag stays `Pending`.
+    let res_fake = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("c-deliv-2"),
+                "bb_record_deliverable",
+                json!({
+                    "name": "b01.flag2",
+                    "kind": "flag",
+                    "value": "flag{hallucinated-never-seen-999}",
+                    "evidence_event_id": "fake-id"
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("")) })),
+        )
+        .await
+        .unwrap();
+    let parsed_fake: serde_json::Value = serde_json::from_str(&res_fake.content).unwrap();
+    assert_eq!(parsed_fake["deliverable"]["status"], json!("pending"));
+
+    // 3. `bb_record_attempt` accepts a free-form JSON object in `input_scope` AND call_id lookup.
+    let res_att = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("c-att-1"),
+                "bb_record_attempt",
+                json!({
+                    "target": "172.18.0.3:22",
+                    "vector": "ssh_password_spray",
+                    "grade": "scoped_tried",
+                    "evidence_event_id": "call_flag_submit",
+                    "input_scope": {"ssh_users_tried": ["admin", "devops"]}
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("")) })),
+        )
+        .await
+        .unwrap();
+    assert!(!res_att.is_error, "free-form input_scope must not fail: {}", res_att.content);
+}

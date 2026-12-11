@@ -9,6 +9,7 @@ pub mod tools;
 pub mod tools_ledger;
 pub mod tools_plan;
 pub mod tools_schedule;
+pub mod tools_todo;
 pub mod types;
 
 #[cfg(test)]
@@ -52,6 +53,10 @@ pub use governance::{
 };
 pub use tools_plan::{TASK_PLAN_BLACKBOARD_KEY, UpdatePlanTool};
 pub use tools_schedule::ScheduleTool;
+pub use tools_todo::{
+    SessionTodoItem, SessionTodoList, SessionTodoStatus, TODOS_FILE_NAME, TodoTool,
+    read_session_todos_file, save_session_todos_file, sync_plan_steps_to_session_todos,
+};
 pub use ledger::{
     VerifiedEvidenceSnapshot, check_attempt_gate, load_attempts, verify_evidence_event,
 };
@@ -67,7 +72,8 @@ pub use types::{
 
 use deliverables::{
     CancelListeners, CommandVerifyTarget, record_deliverable_inner,
-    verify_deliverable_with_command_inner, verify_deliverable_with_event_inner,
+    try_auto_verify_deliverable_from_event_log, verify_deliverable_with_command_inner,
+    verify_deliverable_with_event_inner,
 };
 use ledger::{FactWriteInput, record_attempt_with_options, record_fact_inner};
 use store_sqlite::kind_to_str;
@@ -816,6 +822,14 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 let (rec, dedup) = self
                     .record_deliverable(ctx.blackboard.as_ref(), req)
                     .await?;
+                let rec = try_auto_verify_deliverable_from_event_log(
+                    ctx.blackboard.as_ref(),
+                    ctx.event_log.as_ref(),
+                    &self.ledger_mutex,
+                    &self.cancel_listeners,
+                    rec,
+                )
+                .await?;
                 if !dedup {
                     emit_bb_mutation(
                         ctx,

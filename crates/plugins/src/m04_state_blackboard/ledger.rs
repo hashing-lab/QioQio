@@ -121,14 +121,33 @@ pub async fn verify_evidence_event(
             "evidence_event_id must not be empty".to_owned(),
         ));
     }
-    let ev = event_log
-        .get(&EventId::from_string(trimmed))
-        .await?
-        .ok_or_else(|| {
-            CoreError::NotFound(format!(
-                "evidence_event_id '{trimmed}' not found in event log"
-            ))
-        })?;
+    let all_opt;
+    let ev = match event_log.get(&EventId::from_string(trimmed)).await? {
+        Some(found) => {
+            all_opt = None;
+            found
+        }
+        None => {
+            let all = event_log.all_events().await?;
+            let found = all
+                .iter()
+                .rev()
+                .find(|e| {
+                    matches!(
+                        &e.payload,
+                        EventPayload::ToolResult { call_id, .. } if call_id.as_str() == trimmed
+                    )
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!(
+                        "evidence_event_id '{trimmed}' not found in event log"
+                    ))
+                })?;
+            all_opt = Some(all);
+            found
+        }
+    };
 
     match &ev.payload {
         EventPayload::ToolResult {
@@ -137,7 +156,10 @@ pub async fn verify_evidence_event(
             output,
             ..
         } => {
-            let all = event_log.all_events().await?;
+            let all = match all_opt {
+                Some(v) => v,
+                None => event_log.all_events().await?,
+            };
             let command_snapshot = find_paired_tool_call(&all, call_id)
                 .map(|(tn, args)| format_tool_call_snapshot(tn, args))
                 .or_else(|| Some(tool_name.clone()));
