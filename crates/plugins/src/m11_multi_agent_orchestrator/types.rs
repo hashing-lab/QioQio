@@ -175,6 +175,10 @@ pub trait CtfDeliverableVerifier: Send + Sync {
 #[derive(Clone)]
 pub struct NativeSubagentRuntime {
     pub llm: Arc<dyn LlmProvider>,
+    /// Optional dedicated LLM provider (with its own `PrefixStabilityGuard`) used by
+    /// `FrontierPump` cold probes so `spawn_subagent`'s `message_leader`-augmented tool
+    /// registry can never collide with `FrontierPump`'s prefix baseline.
+    pub probe_llm: Option<Arc<dyn LlmProvider>>,
     pub tool_registry: Arc<RwLock<ToolRegistry>>,
     pub base_plugins: Vec<Arc<dyn HarnessPlugin>>,
     pub engine_config: EngineConfig,
@@ -188,11 +192,17 @@ impl NativeSubagentRuntime {
     ) -> Self {
         Self {
             llm,
+            probe_llm: None,
             tool_registry,
             base_plugins: Vec::new(),
             engine_config: EngineConfig::default(),
             route_read_only_to_fast_model: false,
         }
+    }
+
+    pub fn with_probe_llm(mut self, probe_llm: Arc<dyn LlmProvider>) -> Self {
+        self.probe_llm = Some(probe_llm);
+        self
     }
 
     pub fn with_base_plugins(mut self, plugins: Vec<Arc<dyn HarnessPlugin>>) -> Self {

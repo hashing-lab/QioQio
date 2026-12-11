@@ -635,8 +635,9 @@ impl FrontierPump {
                     env: tool_ctx.env.clone(),
                     cancel_rx: tool_ctx.cancel.clone(),
                 };
+                let probe_llm = rt.probe_llm.as_ref().unwrap_or(&rt.llm);
                 let engine = HarnessEngine::with_default_dispatcher(
-                    Arc::clone(&rt.llm),
+                    Arc::clone(probe_llm),
                     pm,
                     Arc::clone(&rt.tool_registry),
                 )

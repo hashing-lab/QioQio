@@ -592,14 +592,28 @@ pub(crate) fn build_m11_runtime_options(
         profile,
         "worker",
         mock_script,
-        Some(rate_limit_tracker),
+        Some(Arc::clone(&rate_limit_tracker)),
     ) {
         let traced_worker = crate::policy::TracingLlmProvider::wrap_optional(
             worker_llm,
             "subagent-worker",
             llm_trace,
         );
-        opts = opts.with_native_runtime(NativeSubagentRuntime::new(traced_worker, shared_reg));
+        let mut runtime = NativeSubagentRuntime::new(traced_worker, shared_reg);
+        if let Ok((probe_llm, _)) = super::llm::build_llm_for_role_with_guard_and_tracker(
+            profile,
+            "worker",
+            mock_script,
+            Some(rate_limit_tracker),
+        ) {
+            let traced_probe = crate::policy::TracingLlmProvider::wrap_optional(
+                probe_llm,
+                "frontier-probe",
+                llm_trace,
+            );
+            runtime = runtime.with_probe_llm(traced_probe);
+        }
+        opts = opts.with_native_runtime(runtime);
     }
     opts
 }

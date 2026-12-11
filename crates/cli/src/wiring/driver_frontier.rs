@@ -31,7 +31,7 @@ use qioqio_plugins::m04_state_blackboard::deliverables::load_deliverables;
 use qioqio_plugins::m04_state_blackboard::types::DeliverableStatus;
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     FrontierPump, FrontierWaveOptions, FrontierWaveResult, ProbeExpectedJson,
-    ProbeRuntimeGuardPlugin,
+    ProbeRuntimeGuardPlugin, build_cold_probe_scope_plugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
@@ -665,6 +665,7 @@ impl FrontierDriver {
         );
         {
             let mut tmp = ToolRegistry::new();
+            pm.mount(build_cold_probe_scope_plugin(), &mut tmp)?;
             let wrap_headroom = (seed_budget.max_wall_secs / 4).clamp(45, 90);
             let soft_wrap_secs = seed_budget.max_wall_secs.saturating_sub(wrap_headroom).max(30);
             pm.mount(

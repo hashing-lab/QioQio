@@ -35,6 +35,14 @@ pub use comm::{
 };
 pub use delegate::OrchestratorSubagentDelegate;
 pub use frontier_pump_slice::{ProbeExpectedJson, ProbeRuntimeGuardPlugin};
+
+/// Builds a `CompileExec`-scoped plugin for cold exploration probes (such as Wave 0 seed probes)
+/// so they execute direct tools without recursively invoking `spawn_subagent`.
+pub fn build_cold_probe_scope_plugin() -> Arc<dyn HarnessPlugin> {
+    Arc::new(delegate::SubagentScopePlugin::new(
+        qioqio_tools::SubagentStrategy::CompileExec,
+    ))
+}
 pub use frontier_pump::{
     DEFAULT_FRONTIER_PROBE_MAX_STEPS, DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
     DEFAULT_FRONTIER_PUMP_CONCURRENCY, FrontierPump, FrontierPumpConfig, FrontierWaveOptions,
