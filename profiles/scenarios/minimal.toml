@@ -64,4 +64,6 @@ visible_tools = [
   "harness_status",
   "switch_scenario",
   "schedule",
+  "todo",
+  "update_plan",
 ]

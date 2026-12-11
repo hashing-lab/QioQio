@@ -277,8 +277,14 @@ impl AppState {
                     self.handle_schedule_slash(&arg, cx);
                     return;
                 }
-                "/task" => {
-                    let arg = trimmed.strip_prefix("/task").unwrap_or("").trim().to_owned();
+                "/task" | "/todo" | "/todos" => {
+                    let arg = trimmed
+                        .strip_prefix("/todos")
+                        .or_else(|| trimmed.strip_prefix("/todo"))
+                        .or_else(|| trimmed.strip_prefix("/task"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
                     self.handle_task_slash(&arg, cx);
                     return;
                 }

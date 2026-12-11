@@ -410,6 +410,23 @@ impl ActorState {
             qioqio_sandbox::SandboxMode::Off => "off",
         });
 
+        if self.profile.plugins.config.m04_state_blackboard.enable_frontier_matrix {
+            let raw_sink = self.session_dir.join("frontier_sink.jsonl");
+            let sink_path = if raw_sink.is_relative() {
+                std::env::current_dir()?.join(raw_sink)
+            } else {
+                raw_sink
+            };
+            self.base_ctx.env.insert(
+                qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR.to_owned(),
+                sink_path.display().to_string(),
+            );
+        } else {
+            self.base_ctx
+                .env
+                .remove(qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR);
+        }
+
         if rebuild_blackboard {
             let bb_backend = self.profile.plugins.config.m04_state_blackboard.backend;
             let bb_path = resolve_blackboard_path(None, &self.session_dir, bb_backend);
@@ -467,6 +484,7 @@ impl ActorState {
                 Some(Arc::clone(&self.persistent_sandbox) as Arc<dyn HarnessPlugin>),
                 Some(&self.llm_trace),
                 None,
+                Some(&self.session_dir),
             )?;
             let plugins = assembled.plugins;
             let tool_registry = assembled.tool_registry;

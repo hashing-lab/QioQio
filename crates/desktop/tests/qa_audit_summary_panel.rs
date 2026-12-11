@@ -283,6 +283,7 @@ fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut Te
                     reached_at_ms: None,
                 },
             ],
+            replace_all: false,
         });
     });
     ui.render(cx);
@@ -765,4 +766,152 @@ fn ui_summary_panel_displays_switches_and_persists_live_scenario(cx: &mut TestAp
         Some("cyber".to_owned())
     );
     ui.assert_visible(cx, "summary-scenario-row");
+}
+
+/// Verifies full Summary Panel Todo checklist UX:
+/// - Checking off pending items moves them into collapsible Completed group (`sum-todo-completed-toggle`)
+/// - Unchecking completed items restores them to Pending, delete (`sum-todo-del-*`) removes items
+/// - All-done state stays visible with green progress bar and `sum-todo-clear-done`
+/// - `/todo` slash commands (`add`, `done`, `clear done`, `clear`) & `replace_all: true` live updates
+/// - Hiding `Current Task` surfaces active `InProgress` item inline inside Todos (`sum-todo-active-*`)
+#[gpui_kit::test]
+fn ui_summary_panel_todo_checklist_completed_toggle_clear_and_slash_todo(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    // 1. Live `todo` tool update (`replace_all: true`) with 1 active, 2 pending, 1 completed
+    ui.store_update(cx, |s| {
+        s.apply_live_turn_event(LiveTurnEvent::PlanUpdated {
+            thread_id: tid.clone(),
+            turn_id: "turn-todo-1".into(),
+            tasks: vec![
+                ThreadTaskItem {
+                    id: "td-1".into(),
+                    thread_id: tid.clone(),
+                    title: "Done step".into(),
+                    status: TaskStepStatus::Completed,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 100,
+                },
+                ThreadTaskItem {
+                    id: "td-2".into(),
+                    thread_id: tid.clone(),
+                    title: "Active step".into(),
+                    status: TaskStepStatus::InProgress,
+                    source: TaskSource::NativePlan,
+                    detail: "in progress".into(),
+                    updated_at_ms: 100,
+                },
+                ThreadTaskItem {
+                    id: "td-3".into(),
+                    thread_id: tid.clone(),
+                    title: "Pending step A".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 100,
+                },
+                ThreadTaskItem {
+                    id: "td-4".into(),
+                    thread_id: tid.clone(),
+                    title: "Pending step B".into(),
+                    status: TaskStepStatus::Pending,
+                    source: TaskSource::User,
+                    detail: String::new(),
+                    updated_at_ms: 100,
+                },
+            ],
+            milestones: Vec::new(),
+            replace_all: true,
+        });
+    });
+    ui.render(cx);
+
+    ui.assert_visible(cx, "summary-sec-task");
+    ui.assert_visible(cx, "summary-sec-next");
+    ui.assert_visible(cx, "sum-next-td-3");
+    ui.assert_visible(cx, "sum-next-td-4");
+    ui.assert_visible(cx, "sum-todo-completed-toggle");
+    ui.assert_absent(cx, "sum-done-td-1");
+
+    // 2. Expand Completed group -> shows completed item -> click to uncheck back to Pending
+    ui.click(cx, "sum-todo-completed-toggle");
+    ui.assert_visible(cx, "sum-done-td-1");
+    ui.click(cx, "sum-done-toggle-td-1");
+    assert_eq!(
+        ui.store_read(cx, |s| s
+            .thread_tasks
+            .get(&tid)
+            .unwrap()
+            .iter()
+            .find(|t| t.id == "td-1")
+            .unwrap()
+            .status),
+        TaskStepStatus::Pending
+    );
+
+    // 3. Delete one pending item via inline `x` button
+    ui.click(cx, "sum-todo-del-td-3");
+    assert!(ui.store_read(cx, |s| !s
+        .thread_tasks
+        .get(&tid)
+        .unwrap()
+        .iter()
+        .any(|t| t.id == "td-3")));
+
+    // 4. Hiding Current Task section surfaces InProgress todo inline inside Todos
+    ui.store_update(cx, |s| {
+        s.config.summary_sections.current_task = false;
+    });
+    ui.render(cx);
+    ui.assert_absent(cx, "summary-sec-task");
+    ui.assert_visible(cx, "sum-todo-active-td-2");
+
+    // 5. Complete every remaining item -> Todos section stays visible in all-done mode with Clear button
+    ui.click(cx, "sum-todo-active-done-td-2");
+    ui.click(cx, "sum-next-toggle-td-1");
+    ui.click(cx, "sum-next-toggle-td-4");
+    ui.assert_visible(cx, "summary-sec-next");
+    ui.assert_visible(cx, "sum-done-td-1");
+    ui.assert_visible(cx, "sum-todo-clear-done");
+
+    // 6. Click Clear done -> empties completed tasks and hides empty Todos section
+    ui.click(cx, "sum-todo-clear-done");
+    ui.assert_absent(cx, "summary-sec-next");
+    assert!(ui.store_read(cx, |s| s.thread_tasks.get(&tid).is_none_or(Vec::is_empty)));
+
+    // 7. `/todo` slash commands: add, done, clear done, and replace_all clear from runtime
+    ui.app_state.update(cx, |s, cx| {
+        s.submit_prompt_and_stream("/todo add Verify todo tool".into(), cx);
+        s.submit_prompt_and_stream("/todo add Capture screenshots".into(), cx);
+        s.submit_prompt_and_stream("/todo done 1".into(), cx);
+    });
+    ui.render(cx);
+    let snap = ui.store_read(cx, |s| s.active_thread_summary().unwrap());
+    assert_eq!(snap.tasks_done, 1);
+    assert_eq!(snap.tasks_total, 2);
+    assert_eq!(snap.completed_todos.len(), 1);
+    assert_eq!(snap.next_steps.len(), 1);
+
+    ui.app_state.update(cx, |s, cx| {
+        s.submit_prompt_and_stream("/todo clear done".into(), cx);
+    });
+    ui.render(cx);
+    let snap2 = ui.store_read(cx, |s| s.active_thread_summary().unwrap());
+    assert_eq!(snap2.tasks_total, 1);
+    assert_eq!(snap2.completed_todos.len(), 0);
+
+    // Agent `todo(action="clear")` delivers `replace_all: true` with empty tasks -> clears all
+    ui.store_update(cx, |s| {
+        s.apply_live_turn_event(LiveTurnEvent::PlanUpdated {
+            thread_id: tid.clone(),
+            turn_id: "turn-todo-clear".into(),
+            tasks: Vec::new(),
+            milestones: Vec::new(),
+            replace_all: true,
+        });
+    });
+    ui.render(cx);
+    ui.assert_absent(cx, "summary-sec-next");
 }

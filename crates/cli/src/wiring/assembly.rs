@@ -128,6 +128,7 @@ pub(crate) fn assemble_plugins_and_tools(
         sandbox_plugin_override,
         None,
         None,
+        None,
     )?;
     Ok((assembled.plugins, assembled.tool_registry))
 }
@@ -151,6 +152,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     mut sandbox_plugin_override: Option<Arc<dyn HarnessPlugin>>,
     llm_trace: Option<&Arc<LlmTraceSink>>,
     hosted: Option<HostedAssembly>,
+    session_dir: Option<&Path>,
 ) -> Result<AssembledPlugins> {
     let is_hosted = hosted.is_some();
     let catalog_config = hosted.as_ref().map_or(&profile.plugins.config, |host| &host.catalog);
@@ -186,8 +188,18 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     ))?;
     let mux_manager = Arc::new(MuxSessionManager::new(MuxConfig::default(), workspace_root)?);
     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
+    let session_dir_owned = session_dir.map(Path::to_path_buf);
     reg.register_builtin(Arc::new(
-        qioqio_plugins::m04_state_blackboard::UpdatePlanTool::new(Arc::clone(&blackboard)),
+        qioqio_plugins::m04_state_blackboard::TodoTool::with_session_dir(
+            Arc::clone(&blackboard),
+            session_dir_owned.clone(),
+        ),
+    ))?;
+    reg.register_builtin(Arc::new(
+        qioqio_plugins::m04_state_blackboard::UpdatePlanTool::with_session_dir(
+            Arc::clone(&blackboard),
+            session_dir_owned,
+        ),
     ))?;
     reg.register_builtin(Arc::new(
         qioqio_plugins::m04_state_blackboard::ScheduleTool::new(),

@@ -32,8 +32,10 @@ use crate::ui::motion::{self, SessionDotKind};
 
 mod scenario_row;
 mod sections;
+mod todo_section;
 use scenario_row::{render_pill_scenario_chip, render_scenario_row};
 use sections::*;
+use todo_section::render_todos_section;
 
 /// 摘要面板展开卡片宽度（`296px`，贴近 Codex 悬浮摘要卡比例）。
 pub const SUMMARY_CARD_WIDTH_PX: f32 = 296.0;
@@ -200,7 +202,7 @@ pub fn build_summary_context_menu(
         .header(tr(locale, "Quick Add", "快速添加"))
         .item(
             "sum-menu-add-task",
-            tr(locale, "Add Next Step...", "新增下一步计划…"),
+            tr(locale, "Add Todo...", "新增待办…"),
             Some(LucideIcon::Plus),
             move |_, cx| {
                 st_add_task.update(cx, |s, cx| {
@@ -289,7 +291,7 @@ pub fn build_summary_context_menu(
         )
         .item_full(
             "sum-sec-toggle-next",
-            tr(locale, "Next Steps", "下一步计划"),
+            tr(locale, "Todos", "待办"),
             Some(LucideIcon::ListTodo),
             None,
             ContextMenuTone::Default,
@@ -503,12 +505,18 @@ fn render_summary_pill(
         .into_any_element();
     }
 
-    let progress_chip: Option<String> = if snap.milestones_total > 0 {
-        Some(format!("{}/{}", snap.milestones_reached, snap.milestones_total))
-    } else if snap.tasks_total > 0 {
-        Some(format!("{}/{}", snap.tasks_done, snap.tasks_total))
+    let (progress_chip, progress_all_done): (Option<String>, bool) = if snap.tasks_total > 0 {
+        (
+            Some(format!("{}/{}", snap.tasks_done, snap.tasks_total)),
+            snap.tasks_done == snap.tasks_total,
+        )
+    } else if snap.milestones_total > 0 {
+        (
+            Some(format!("{}/{}", snap.milestones_reached, snap.milestones_total)),
+            snap.milestones_reached == snap.milestones_total,
+        )
     } else {
-        None
+        (None, false)
     };
     let next_sched_chip = snap
         .next_schedule_ms
@@ -635,7 +643,11 @@ fn render_summary_pill(
                 div()
                     .text_size(palette.fonts.micro)
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(palette.text_secondary)
+                    .text_color(if progress_all_done {
+                        palette.success
+                    } else {
+                        palette.text_secondary
+                    })
                     .child(label),
             )
     })
@@ -695,7 +707,16 @@ fn render_summary_card(
     let show_diff = sections.diff;
     let show_task = sections.current_task && snap.current_task.is_some() && action.is_none();
     let show_schedule = sections.schedule && !snap.schedules.is_empty();
-    let show_next = sections.next_steps && (!snap.next_steps.is_empty() || adding_task);
+    let hidden_active_task = !sections.current_task
+        && snap
+            .current_task
+            .as_ref()
+            .is_some_and(|c| c.editable_task_id.is_some());
+    let show_next = sections.next_steps
+        && (!snap.next_steps.is_empty()
+            || !snap.completed_todos.is_empty()
+            || hidden_active_task
+            || adding_task);
     let show_milestones = sections.milestones && (!snap.milestones.is_empty() || adding_ms);
 
     let active_list_sections = usize::from(show_schedule)
@@ -973,11 +994,12 @@ fn render_summary_card(
 
     if show_next {
         body = body.child(bubble_divider(palette));
-        body = body.child(render_next_steps_section(
+        body = body.child(render_todos_section(
             app_state,
             quick_add_input,
             snap,
             budget,
+            hidden_active_task,
             locale,
             palette,
             cx,

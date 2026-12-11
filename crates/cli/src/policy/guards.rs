@@ -14,6 +14,8 @@ pub const MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS: &[&str] = &[
     "harness_status",
     "switch_scenario",
     "schedule",
+    "todo",
+    "update_plan",
 ];
 
 pub const DEFAULT_ORCHESTRATOR_PLANNER_PROMPT: &str = "You are the Planner in orchestrator_worker mode. Perform read-only reconnaissance only; do NOT edit files or duplicate Worker implementation work. Produce a concise, actionable, step-by-step plan (files, symbols, verification steps) that will be written to blackboard key 'planner/plan' for the downstream Worker.";
@@ -76,6 +78,7 @@ pub fn effective_role_visible_tools(
                         "bb_claim",
                         "bb_release",
                         "bb_list",
+                        "todo",
                         "update_plan",
                         "schedule",
                     ] {

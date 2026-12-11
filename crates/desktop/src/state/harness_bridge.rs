@@ -77,6 +77,7 @@ pub enum HarnessUiDelta {
         thread_id: String,
         tasks: Vec<ThreadTaskItem>,
         milestones: Vec<ThreadMilestone>,
+        replace_all: bool,
     },
     ScheduleUpdated {
         thread_id: String,
@@ -457,6 +458,7 @@ pub fn translate_server_frame_with_baseline(
                                 thread_id: thread_id.to_owned(),
                                 tasks,
                                 milestones,
+                                replace_all: false,
                             });
                         }
                     }
@@ -535,17 +537,25 @@ pub fn translate_server_frame_with_baseline(
                     duration_ms,
                 } => {
                     let mut deltas = Vec::new();
-                    if !output.is_error && tool_name == "update_plan"
+                    if !output.is_error
+                        && matches!(tool_name.as_str(), "update_plan" | "todo")
                         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&output.content)
                     {
-                        let (tasks, milestones) =
-                            parse_plan_update_payload(thread_id, TaskSource::NativePlan, &val);
-                        if !tasks.is_empty() || !milestones.is_empty() {
-                            deltas.push(HarnessUiDelta::PlanUpdated {
-                                thread_id: thread_id.to_owned(),
-                                tasks,
-                                milestones,
-                            });
+                        let replace_all = val
+                            .get("replace_all")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        if tool_name == "update_plan" || replace_all {
+                            let (tasks, milestones) =
+                                parse_plan_update_payload(thread_id, TaskSource::NativePlan, &val);
+                            if !tasks.is_empty() || !milestones.is_empty() || replace_all {
+                                deltas.push(HarnessUiDelta::PlanUpdated {
+                                    thread_id: thread_id.to_owned(),
+                                    tasks,
+                                    milestones,
+                                    replace_all,
+                                });
+                            }
                         }
                     }
                     if !output.is_error && tool_name == "schedule" {

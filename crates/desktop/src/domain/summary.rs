@@ -190,12 +190,20 @@ pub struct SummaryCurrentTask {
     pub is_live: bool,
 }
 
-/// 投影后的「下一步计划」条目。
+/// 投影后的「下一步计划 / 待办」条目。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SummaryNextStep {
     pub id: String,
     pub title: String,
     pub is_queued_message: bool,
+    pub editable_task_id: Option<String>,
+}
+
+/// 投影后的「已完成待办」条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryCompletedTodo {
+    pub id: String,
+    pub title: String,
     pub editable_task_id: Option<String>,
 }
 
@@ -229,6 +237,7 @@ pub struct ThreadSummarySnapshot {
     pub tasks_done: usize,
     pub tasks_total: usize,
     pub next_steps: Vec<SummaryNextStep>,
+    pub completed_todos: Vec<SummaryCompletedTodo>,
     pub milestones: Vec<SummaryMilestoneItem>,
     pub milestones_reached: usize,
     pub milestones_total: usize,
@@ -448,6 +457,30 @@ pub fn derive_thread_summary(
         }
     }
 
+    let completed_todos: Vec<SummaryCompletedTodo> = if !tasks.is_empty() {
+        tasks
+            .iter()
+            .filter(|t| t.status == TaskStepStatus::Completed)
+            .map(|t| SummaryCompletedTodo {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                editable_task_id: Some(t.id.clone()),
+            })
+            .collect()
+    } else if let Some((_, steps, _)) = latest_plan {
+        steps
+            .iter()
+            .filter(|s| s.completed)
+            .map(|s| SummaryCompletedTodo {
+                id: format!("plan-done-{}", s.id),
+                title: s.title.clone(),
+                editable_task_id: None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // 5. 里程碑（持久化里程碑 + 时间线检查点去重融合）
     let mut ms_items: Vec<SummaryMilestoneItem> = milestones
         .iter()
@@ -540,6 +573,7 @@ pub fn derive_thread_summary(
         tasks_done,
         tasks_total,
         next_steps,
+        completed_todos,
         milestones: ms_items,
         milestones_reached,
         milestones_total,

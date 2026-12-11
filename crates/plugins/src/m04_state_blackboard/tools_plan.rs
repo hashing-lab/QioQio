@@ -2,6 +2,7 @@
 //! 并返回标准化 JSON 载荷供 `stream-json` 与 Desktop 摘要面板实时消费。
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,11 +16,19 @@ pub const TASK_PLAN_BLACKBOARD_KEY: &str = "core:task_plan";
 
 pub struct UpdatePlanTool {
     store: Arc<dyn BlackboardStore>,
+    session_dir: Option<PathBuf>,
 }
 
 impl UpdatePlanTool {
     pub fn new(store: Arc<dyn BlackboardStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            session_dir: None,
+        }
+    }
+
+    pub fn with_session_dir(store: Arc<dyn BlackboardStore>, session_dir: Option<PathBuf>) -> Self {
+        Self { store, session_dir }
     }
 }
 
@@ -49,8 +58,18 @@ fn normalize_milestone_status(raw: Option<&str>) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn exec_update_plan(
     store: &dyn BlackboardStore,
+    args: &Value,
+    author: &AgentId,
+) -> CoreResult<ToolOutput> {
+    exec_update_plan_with_session(store, None, args, author).await
+}
+
+pub(crate) async fn exec_update_plan_with_session(
+    store: &dyn BlackboardStore,
+    session_dir: Option<&Path>,
     args: &Value,
     author: &AgentId,
 ) -> CoreResult<ToolOutput> {
@@ -140,6 +159,11 @@ pub(crate) async fn exec_update_plan(
         author.clone(),
     );
     let version = store.write(entry).await?;
+    if let Some(dir) = session_dir
+        && !steps.is_empty()
+    {
+        let _ = super::tools_todo::sync_plan_steps_to_session_todos(dir, &steps);
+    }
     Ok(ToolOutput::ok(serde_json::to_string(&payload)?)
         .with_metadata("key", json!(TASK_PLAN_BLACKBOARD_KEY))
         .with_metadata("version", json!(version)))
@@ -192,7 +216,15 @@ impl Tool for UpdatePlanTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        exec_update_plan(self.store.as_ref(), &args, &ctx.agent_id).await
+        let env_dir = ctx
+            .env
+            .get("QIOQIO_SESSION_DIR")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let dir = self.session_dir.as_deref().or(env_dir.as_deref());
+        exec_update_plan_with_session(self.store.as_ref(), dir, &args, &ctx.agent_id).await
     }
 }
 

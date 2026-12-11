@@ -13,14 +13,23 @@ const TODOS_FILE: &str = "todos.json";
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
     Pending,
+    #[serde(alias = "inprogress", alias = "active", alias = "running", alias = "wip")]
     InProgress,
+    #[serde(alias = "completed", alias = "finished")]
     Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(alias = "title", alias = "content")]
     pub text: String,
     pub status: TodoStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,8 +124,11 @@ pub fn execute_todos_slash(
                 bail!("usage: /todos add <task>");
             }
             list.items.push(TodoItem {
+                id: None,
                 text: rest.to_owned(),
                 status: TodoStatus::Pending,
+                detail: String::new(),
+                source: Some("user".to_owned()),
             });
         }
         "done" | "complete" | "check" => {

@@ -254,6 +254,8 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
                 "harness_status".to_owned(),
                 "switch_scenario".to_owned(),
                 "schedule".to_owned(),
+                "todo".to_owned(),
+                "update_plan".to_owned(),
             ]);
         }
         "code-audit" => {

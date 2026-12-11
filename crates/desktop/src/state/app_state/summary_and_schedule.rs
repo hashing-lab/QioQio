@@ -20,6 +20,8 @@ pub struct SummaryPanelExpandState {
     pub schedules_expanded: bool,
     pub next_steps_expanded: bool,
     pub milestones_expanded: bool,
+    /// 是否展开「待办清单」下的已完成条目分组。
+    pub completed_todos_expanded: bool,
     pub quick_add_target: Option<SummaryQuickAddTarget>,
     /// 当窄屏或右侧栏打开导致自动折叠为胶囊时，允许用户点击胶囊临时浮层展开查看。
     pub narrow_overlay_expanded: bool,
@@ -39,6 +41,7 @@ impl SummaryPanelExpandState {
                 self.next_steps_collapsed = !self.next_steps_collapsed;
                 if self.next_steps_collapsed {
                     self.next_steps_expanded = false;
+                    self.completed_todos_expanded = false;
                     if self.quick_add_target == Some(SummaryQuickAddTarget::Task) {
                         self.quick_add_target = None;
                     }
@@ -300,7 +303,24 @@ impl DesktopStore {
         incoming_tasks: Vec<ThreadTaskItem>,
         incoming_milestones: Vec<ThreadMilestone>,
     ) {
-        if !incoming_tasks.is_empty() {
+        self.apply_runtime_plan_update_with_mode(thread_id, incoming_tasks, incoming_milestones, false);
+    }
+
+    /// 合并或整体替换运行时（Native `todo` / `update_plan` 或 ACP `Plan`）下发的任务与里程碑。
+    /// 当 `replace_all` 为 `true`（`todo` 工具已与 `<session_dir>/todos.json` 合并并保留用户条目 `source`）时，
+    /// 以入参列表为权威状态直接覆盖（支持清空与删除）。
+    pub fn apply_runtime_plan_update_with_mode(
+        &mut self,
+        thread_id: &str,
+        incoming_tasks: Vec<ThreadTaskItem>,
+        incoming_milestones: Vec<ThreadMilestone>,
+        replace_all: bool,
+    ) {
+        if replace_all {
+            let _ = self.db.replace_thread_tasks(thread_id, &incoming_tasks);
+            self.thread_tasks.insert(thread_id.to_owned(), incoming_tasks);
+            self.mirror_thread_tasks_to_session_todos(thread_id);
+        } else if !incoming_tasks.is_empty() {
             let user_kept: Vec<ThreadTaskItem> = self
                 .thread_tasks
                 .get(thread_id)
@@ -320,6 +340,7 @@ impl DesktopStore {
             }
             let _ = self.db.replace_thread_tasks(thread_id, &merged);
             self.thread_tasks.insert(thread_id.to_owned(), merged);
+            self.mirror_thread_tasks_to_session_todos(thread_id);
         }
 
         if !incoming_milestones.is_empty() {
@@ -345,7 +366,21 @@ impl DesktopStore {
         }
     }
 
-    /// 为当前活动会话新增一条用户任务步骤（持久化 SQLite）。
+    /// 将当前线程任务清单镜像回写至 `<session_dir>/todos.json`，实现 Desktop 与 CLI/Agent 双向同步。
+    pub fn mirror_thread_tasks_to_session_todos(&self, thread_id: &str) {
+        if self.config.use_in_memory_db {
+            return;
+        }
+        let dir = self.thread_session_dir(thread_id);
+        let tasks = self
+            .thread_tasks
+            .get(thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        crate::state::live_turn::save_session_todos_tasks(&dir, tasks);
+    }
+
+    /// 为当前活动会话新增一条用户任务步骤（持久化 SQLite 并镜像 `todos.json`）。
     pub fn add_user_task(&mut self, raw_title: &str) -> Option<ThreadTaskItem> {
         let tid = self.active_thread_id.clone()?;
         let title = raw_title.trim();
@@ -364,6 +399,7 @@ impl DesktopStore {
         let list = self.thread_tasks.entry(tid.clone()).or_default();
         list.push(item.clone());
         let _ = self.db.replace_thread_tasks(&tid, list);
+        self.mirror_thread_tasks_to_session_todos(&tid);
         Some(item)
     }
 
@@ -381,6 +417,7 @@ impl DesktopStore {
         item.status = item.status.next_toggle();
         item.updated_at_ms = Utc::now().timestamp_millis();
         let _ = self.db.replace_thread_tasks(&tid, list);
+        self.mirror_thread_tasks_to_session_todos(&tid);
         true
     }
 
@@ -406,6 +443,7 @@ impl DesktopStore {
             }
         }
         let _ = self.db.replace_thread_tasks(&tid, list);
+        self.mirror_thread_tasks_to_session_todos(&tid);
         true
     }
 
@@ -422,6 +460,44 @@ impl DesktopStore {
         let removed = list.len() != before;
         if removed {
             let _ = self.db.replace_thread_tasks(&tid, list);
+            self.mirror_thread_tasks_to_session_todos(&tid);
+        }
+        removed
+    }
+
+    /// 清理当前活动会话所有已完成任务。
+    pub fn clear_completed_tasks(&mut self) -> usize {
+        let Some(tid) = self.active_thread_id.clone() else {
+            return 0;
+        };
+        let Some(list) = self.thread_tasks.get_mut(&tid) else {
+            return 0;
+        };
+        let before = list.len();
+        list.retain(|t| t.status != TaskStepStatus::Completed);
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let _ = self.db.replace_thread_tasks(&tid, list);
+            self.mirror_thread_tasks_to_session_todos(&tid);
+            self.summary_expand.completed_todos_expanded = false;
+        }
+        removed
+    }
+
+    /// 清空当前活动会话所有任务。
+    pub fn clear_all_tasks(&mut self) -> usize {
+        let Some(tid) = self.active_thread_id.clone() else {
+            return 0;
+        };
+        let Some(list) = self.thread_tasks.get_mut(&tid) else {
+            return 0;
+        };
+        let removed = list.len();
+        if removed > 0 {
+            list.clear();
+            let _ = self.db.replace_thread_tasks(&tid, list);
+            self.mirror_thread_tasks_to_session_todos(&tid);
+            self.summary_expand.completed_todos_expanded = false;
         }
         removed
     }
@@ -830,18 +906,22 @@ impl DesktopStore {
         })
     }
 
-    /// 若当前线程还没有任务但 `<session_dir>/todos.json` 存在，做一次只读补充同步。
+    /// 若当前线程还没有任务或 `<session_dir>/todos.json` 在外部被更新得更新，同步回 SQLite。
     pub fn sync_cli_todos_if_empty(&mut self, thread_id: &str) {
-        if self
-            .thread_tasks
-            .get(thread_id)
-            .is_some_and(|list| !list.is_empty())
+        let dir = self.thread_session_dir(thread_id);
+        let Some(file_mtime_ms) = crate::state::live_turn::session_todos_mtime_ms(&dir) else {
+            return;
+        };
+        let existing_latest = self.thread_tasks.get(thread_id).and_then(|list| {
+            (!list.is_empty()).then(|| list.iter().map(|t| t.updated_at_ms).max().unwrap_or(0))
+        });
+        if let Some(latest_ms) = existing_latest
+            && file_mtime_ms <= latest_ms.saturating_add(1_000)
         {
             return;
         }
-        let dir = self.thread_session_dir(thread_id);
         let cli_tasks = crate::state::live_turn::load_session_todos_tasks(thread_id, &dir);
-        if !cli_tasks.is_empty() {
+        if !cli_tasks.is_empty() || existing_latest.is_some() {
             let _ = self.db.replace_thread_tasks(thread_id, &cli_tasks);
             self.thread_tasks.insert(thread_id.to_owned(), cli_tasks);
         }
@@ -1639,11 +1719,13 @@ impl AppState {
         }
     }
 
-    /// 处理 `/task [add <text> | start <n> | done <n> | rm <n>]`。
+    /// 处理 `/todo` / `/todos` / `/task [add <text> | start <n> | done <n> | toggle <n> | rm <n> | clear [done]]`。
     pub fn handle_task_slash(&mut self, raw_arg: &str, cx: &mut Context<Self>) {
         let trimmed = raw_arg.trim();
         let locale = self.store.active_locale();
         if trimmed.is_empty() {
+            self.store.config.summary_sections.next_steps = true;
+            self.store.summary_expand.next_steps_collapsed = false;
             self.store.set_summary_panel_mode(SummaryPanelMode::Expanded);
             cx.notify();
             return;
@@ -1656,7 +1738,7 @@ impl AppState {
             "add" | "+" if !rest.is_empty() => {
                 self.store.add_user_task(rest);
             }
-            "done" | "toggle" => {
+            "done" | "complete" | "check" | "toggle" => {
                 if let Some(tid) = self.store.active_thread_id.clone()
                     && let Ok(idx) = rest.parse::<usize>()
                     && idx > 0
@@ -1670,7 +1752,7 @@ impl AppState {
                     self.store.toggle_task_status(&id);
                 }
             }
-            "start" => {
+            "start" | "wip" => {
                 if let Some(tid) = self.store.active_thread_id.clone()
                     && let Ok(idx) = rest.parse::<usize>()
                     && idx > 0
@@ -1684,7 +1766,7 @@ impl AppState {
                     self.store.promote_task_to_current(&id);
                 }
             }
-            "rm" | "delete" => {
+            "rm" | "remove" | "del" | "delete" => {
                 if let Some(tid) = self.store.active_thread_id.clone()
                     && let Ok(idx) = rest.parse::<usize>()
                     && idx > 0
@@ -1698,13 +1780,23 @@ impl AppState {
                     self.store.remove_task(&id);
                 }
             }
+            "clear" => {
+                if matches!(
+                    rest.to_ascii_lowercase().as_str(),
+                    "done" | "completed"
+                ) {
+                    self.store.clear_completed_tasks();
+                } else {
+                    self.store.clear_all_tasks();
+                }
+            }
             _ => {
                 self.store.add_user_task(trimmed);
             }
         }
         self.store.push_toast(
             ToastLevel::Success,
-            tr(locale, "Task Updated", "任务已更新"),
+            tr(locale, "Todo Updated", "待办已更新"),
             None,
         );
         cx.notify();

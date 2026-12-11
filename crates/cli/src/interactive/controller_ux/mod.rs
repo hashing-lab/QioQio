@@ -139,6 +139,11 @@ impl ActorState {
                 let status = if output.is_error { "ERR" } else { "ok" };
                 self.hud
                     .push_agent_line(agent_key, format!("tool <- {tool_name}: {status}"));
+                if !output.is_error && matches!(tool_name.as_str(), "todo" | "update_plan") {
+                    let progress = parse_tool_todo_progress(&output.content)
+                        .unwrap_or_else(|| crate::interactive::todos::TodoList::load(&self.session_dir).progress());
+                    self.emit(ControllerEvent::TodoProgressUpdated(progress));
+                }
                 changed = true;
             }
             EventPayload::ModelResponse {
@@ -790,6 +795,35 @@ fn format_sandbox_switched_text(status: &SandboxStatus, locale: Locale) -> Strin
     tr(locale, TextKey::SandboxSwitchedFmt)
         .replace("{badge}", &badge)
         .replace("{mode}", &status.mode.to_string())
+}
+
+fn parse_tool_todo_progress(raw: &str) -> Option<Option<(usize, usize)>> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Some(prog) = val.get("progress") {
+        let total = prog.get("total").and_then(serde_json::Value::as_u64)? as usize;
+        let done = prog.get("done").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+        return Some((total > 0).then_some((done, total)));
+    }
+    let arr = val
+        .get("todos")
+        .or_else(|| val.get("steps"))
+        .and_then(serde_json::Value::as_array)?;
+    if arr.is_empty() {
+        return Some(None);
+    }
+    let done = arr
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("completed" | "done" | "finished")
+            )
+        })
+        .count();
+    Some(Some((done, arr.len())))
 }
 
 mod submit;

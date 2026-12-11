@@ -73,6 +73,7 @@ pub enum LiveTurnEvent {
         turn_id: String,
         tasks: Vec<ThreadTaskItem>,
         milestones: Vec<ThreadMilestone>,
+        replace_all: bool,
     },
     ScheduleUpdated {
         thread_id: String,

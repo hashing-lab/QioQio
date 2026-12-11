@@ -258,8 +258,10 @@ pub(crate) fn write_persisted_event(
                 "spill_path": spill_path,
             }))?;
             if !output.is_error
-                && tool_name == "update_plan"
+                && matches!(tool_name.as_str(), "update_plan" | "todo")
                 && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+                && (tool_name == "update_plan"
+                    || raw_val.get("replace_all").and_then(Value::as_bool) == Some(true))
             {
                 write_line(&json!({
                     "type": "plan_update",

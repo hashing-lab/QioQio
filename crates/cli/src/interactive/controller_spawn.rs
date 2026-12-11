@@ -364,6 +364,7 @@ async fn spawn_controller_with_role_llms(
             plan: Arc::clone(&plan_plugin),
             catalog: hosted_catalog_config.clone().expect("prepared Desktop catalog config"),
         }),
+        Some(&session_dir),
     )?;
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
@@ -486,6 +487,18 @@ async fn spawn_controller_with_role_llms(
         "QIOQIO_BLACKBOARD_PATH".to_owned(),
         bb_path.display().to_string(),
     );
+    if profile.plugins.config.m04_state_blackboard.enable_frontier_matrix {
+        let raw_sink = session_dir.join("frontier_sink.jsonl");
+        let sink_path = if raw_sink.is_relative() {
+            std::env::current_dir()?.join(raw_sink)
+        } else {
+            raw_sink
+        };
+        base_env.insert(
+            qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR.to_owned(),
+            sink_path.display().to_string(),
+        );
+    }
     let base_ctx = ExecutionContext {
         session_id: session_id.clone(),
         agent_id: AgentId::from_string(effective_default_role.clone()),
@@ -652,6 +665,10 @@ async fn spawn_controller_with_role_llms(
         .set_shared_guards(Arc::clone(&actor_state.shared_guards));
     actor_state.refresh_hud_from_blackboard().await;
     actor_state.emit_hud_updated();
+    let initial_todos = crate::interactive::todos::TodoList::load(&actor_state.session_dir).progress();
+    if initial_todos.is_some() {
+        actor_state.emit(ControllerEvent::TodoProgressUpdated(initial_todos));
+    }
 
     let shared_redactor = actor_state.secret_redactor.clone();
     tokio::spawn(hitl_proxy_loop(

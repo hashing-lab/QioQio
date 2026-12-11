@@ -623,8 +623,14 @@ impl DesktopStore {
                 thread_id,
                 tasks,
                 milestones,
+                replace_all,
             } => {
-                self.apply_runtime_plan_update(&thread_id, tasks, milestones);
+                self.apply_runtime_plan_update_with_mode(
+                    &thread_id,
+                    tasks,
+                    milestones,
+                    replace_all,
+                );
             }
             HarnessUiDelta::ScheduleUpdated { .. } => {}
             HarnessUiDelta::Disconnected { reason } => {

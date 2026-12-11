@@ -152,11 +152,20 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
             shortcut: None,
         },
         SlashCommandDef {
+            command: "/todo",
+            description: tr(
+                locale,
+                "Manage session todos (add / start / done / rm / clear)",
+                "管理当前对话待办清单（新增 / 开始 / 完成 / 删除 / 清理）",
+            ),
+            shortcut: None,
+        },
+        SlashCommandDef {
             command: "/task",
             description: tr(
                 locale,
-                "Add or update a task item in the summary panel",
-                "在摘要面板中新增或更新任务步骤",
+                "Alias of /todo to add or update a todo item in the summary panel",
+                "同 /todo，在摘要面板中新增或更新待办条目",
             ),
             shortcut: None,
         },

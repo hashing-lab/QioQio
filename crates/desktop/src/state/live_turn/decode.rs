@@ -183,8 +183,12 @@ pub fn parse_stream_json_line(
                 Some("acp") => TaskSource::AcpPlan,
                 _ => TaskSource::NativePlan,
             };
+            let replace_all = plan
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let (tasks, milestones) = parse_plan_update_payload(thread_id, source, plan);
-            if tasks.is_empty() && milestones.is_empty() {
+            if tasks.is_empty() && milestones.is_empty() && !replace_all {
                 return None;
             }
             Some(LiveTurnEvent::PlanUpdated {
@@ -192,6 +196,7 @@ pub fn parse_stream_json_line(
                 turn_id: turn_id.to_owned(),
                 tasks,
                 milestones,
+                replace_all,
             })
         }
         "schedule_update" => {
@@ -510,7 +515,8 @@ pub fn parse_plan_update_payload(
     let mut milestones = Vec::new();
 
     if let Some(entries) = plan
-        .get("entries")
+        .get("todos")
+        .or_else(|| plan.get("entries"))
         .or_else(|| plan.get("steps"))
         .and_then(Value::as_array)
     {
@@ -518,6 +524,7 @@ pub fn parse_plan_update_payload(
             let Some(title) = item
                 .get("content")
                 .or_else(|| item.get("title"))
+                .or_else(|| item.get("text"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -551,12 +558,24 @@ pub fn parse_plan_update_payload(
                 .unwrap_or("")
                 .trim()
                 .to_owned();
+            let item_source = match item
+                .get("source")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("user") => TaskSource::User,
+                Some("cli_todos") => TaskSource::CliTodos,
+                Some("acp") => TaskSource::AcpPlan,
+                Some("proposed") => TaskSource::ProposedPlan,
+                _ => source,
+            };
             tasks.push(ThreadTaskItem {
                 id,
                 thread_id: thread_id.to_owned(),
                 title: title.to_owned(),
                 status,
-                source,
+                source: item_source,
                 detail,
                 updated_at_ms: now_ms,
             });
@@ -632,7 +651,7 @@ pub fn parse_plan_update_payload(
     (tasks, milestones)
 }
 
-/// Reads optional CLI `/todos` (`<session_dir>/todos.json`) as a read-only fallback source.
+/// Reads `<session_dir>/todos.json` (shared with CLI `/todos` and Agent `todo` tool).
 #[must_use]
 pub fn load_session_todos_tasks(thread_id: &str, session_dir: &Path) -> Vec<ThreadTaskItem> {
     let raw = match std::fs::read_to_string(session_dir.join("todos.json")) {
@@ -646,29 +665,192 @@ pub fn load_session_todos_tasks(thread_id: &str, session_dir: &Path) -> Vec<Thre
     let Some(items) = val.get("items").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = session_todos_mtime_ms(session_dir)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     items
         .iter()
         .enumerate()
         .filter_map(|(idx, item)| {
-            let text = item.get("text").and_then(Value::as_str)?.trim();
+            let text = item
+                .get("text")
+                .or_else(|| item.get("title"))
+                .or_else(|| item.get("content"))
+                .and_then(Value::as_str)?
+                .trim();
             if text.is_empty() {
                 return None;
             }
-            let status = match item.get("status").and_then(Value::as_str) {
-                Some("in_progress") => TaskStepStatus::InProgress,
-                Some("done") => TaskStepStatus::Completed,
+            let status = match item
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("in_progress" | "inprogress" | "active" | "running" | "wip") => {
+                    TaskStepStatus::InProgress
+                }
+                Some("done" | "completed" | "finished") => TaskStepStatus::Completed,
                 _ => TaskStepStatus::Pending,
             };
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("cli-todo-{}-{}", thread_id, idx + 1));
+            let detail = item
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let source = match item
+                .get("source")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("user") => TaskSource::User,
+                Some("agent" | "native") => TaskSource::NativePlan,
+                Some("acp") => TaskSource::AcpPlan,
+                Some("proposed") => TaskSource::ProposedPlan,
+                _ => TaskSource::CliTodos,
+            };
             Some(ThreadTaskItem {
-                id: format!("cli-todo-{}-{}", thread_id, idx + 1),
+                id,
                 thread_id: thread_id.to_owned(),
                 title: text.to_owned(),
                 status,
-                source: TaskSource::CliTodos,
-                detail: String::new(),
+                source,
+                detail,
                 updated_at_ms: now_ms,
             })
         })
         .collect()
+}
+
+/// Returns the modification timestamp (ms since Unix epoch) of `<session_dir>/todos.json`, if present.
+#[must_use]
+pub fn session_todos_mtime_ms(session_dir: &Path) -> Option<i64> {
+    let meta = std::fs::metadata(session_dir.join("todos.json")).ok()?;
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+/// Atomically mirrors Desktop thread tasks to `<session_dir>/todos.json` so CLI `/todos`
+/// and the Agent `todo` tool observe user edits immediately.
+pub fn save_session_todos_tasks(session_dir: &Path, tasks: &[ThreadTaskItem]) {
+    if std::fs::create_dir_all(session_dir).is_err() {
+        return;
+    }
+    let items: Vec<Value> = tasks
+        .iter()
+        .map(|t| {
+            let status = match t.status {
+                TaskStepStatus::Pending => "pending",
+                TaskStepStatus::InProgress => "in_progress",
+                TaskStepStatus::Completed => "done",
+            };
+            let source = match t.source {
+                TaskSource::User => "user",
+                TaskSource::NativePlan => "agent",
+                TaskSource::AcpPlan => "acp",
+                TaskSource::ProposedPlan => "proposed",
+                TaskSource::CliTodos => "cli_todos",
+            };
+            let mut obj = serde_json::json!({
+                "id": t.id,
+                "text": t.title,
+                "status": status,
+                "source": source,
+            });
+            if !t.detail.trim().is_empty()
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("detail".to_owned(), Value::String(t.detail.clone()));
+            }
+            obj
+        })
+        .collect();
+    let doc = serde_json::json!({ "items": items });
+    let Ok(body) = serde_json::to_string_pretty(&doc) else {
+        return;
+    };
+    let path = session_dir.join("todos.json");
+    let tmp = session_dir.join(format!(".todos.json.{}.tmp", uuid::Uuid::new_v4()));
+    if std::fs::write(&tmp, format!("{body}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_todos_round_trip_preserves_id_status_source_and_detail() {
+        let dir = std::env::temp_dir().join(format!("qioqio_desktop_todos_{}", uuid::Uuid::new_v4()));
+        let input = vec![
+            ThreadTaskItem {
+                id: "u-1".into(),
+                thread_id: "thr-1".into(),
+                title: "User todo".into(),
+                status: TaskStepStatus::Completed,
+                source: TaskSource::User,
+                detail: "checked".into(),
+                updated_at_ms: 10,
+            },
+            ThreadTaskItem {
+                id: "a-2".into(),
+                thread_id: "thr-1".into(),
+                title: "Agent todo".into(),
+                status: TaskStepStatus::InProgress,
+                source: TaskSource::NativePlan,
+                detail: "running".into(),
+                updated_at_ms: 20,
+            },
+        ];
+        save_session_todos_tasks(&dir, &input);
+        assert!(session_todos_mtime_ms(&dir).is_some());
+        let loaded = load_session_todos_tasks("thr-1", &dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "u-1");
+        assert_eq!(loaded[0].status, TaskStepStatus::Completed);
+        assert_eq!(loaded[0].source, TaskSource::User);
+        assert_eq!(loaded[0].detail, "checked");
+        assert_eq!(loaded[1].id, "a-2");
+        assert_eq!(loaded[1].status, TaskStepStatus::InProgress);
+        assert_eq!(loaded[1].source, TaskSource::NativePlan);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_stream_plan_update_parses_todos_and_replace_all_flag() {
+        let line = serde_json::json!({
+            "type": "plan_update",
+            "source": "native",
+            "plan": {
+                "replace_all": true,
+                "todos": [
+                    { "id": "u-1", "title": "Keep user item", "status": "completed", "source": "user" },
+                    { "id": "t-2", "title": "Next step", "status": "pending", "source": "agent" }
+                ]
+            }
+        })
+        .to_string();
+        let ev = parse_stream_json_line(&line, "thr-1", "turn-1").expect("decoded event");
+        let LiveTurnEvent::PlanUpdated {
+            tasks, replace_all, ..
+        } = ev
+        else {
+            panic!("expected PlanUpdated");
+        };
+        assert!(replace_all);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].source, TaskSource::User);
+        assert_eq!(tasks[0].status, TaskStepStatus::Completed);
+        assert_eq!(tasks[1].source, TaskSource::NativePlan);
+    }
 }

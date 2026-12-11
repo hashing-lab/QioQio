@@ -345,6 +345,7 @@ pub(super) async fn exec_run_inner(
         None,
         Some(&llm_trace),
         None,
+        Some(&session_dir),
     )?;
     if redact_enabled && let Some(m10) = &assembled.safety_guard {
         m10.redactor()
@@ -472,6 +473,18 @@ pub(super) async fn exec_run_inner(
         "QIOQIO_BLACKBOARD_PATH".to_owned(),
         bb_path.display().to_string(),
     );
+    if profile.plugins.config.m04_state_blackboard.enable_frontier_matrix {
+        let raw_sink = session_dir.join("frontier_sink.jsonl");
+        let sink_path = if raw_sink.is_relative() {
+            std::env::current_dir()?.join(raw_sink)
+        } else {
+            raw_sink
+        };
+        base_env.insert(
+            qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR.to_owned(),
+            sink_path.display().to_string(),
+        );
+    }
 
     let mut base_ctx = ExecutionContext {
         session_id: session_id.clone(),

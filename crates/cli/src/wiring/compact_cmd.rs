@@ -276,6 +276,7 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
         None,
         None,
         None,
+        Some(&session_dir),
     )?;
 
     let mut engine_config = engine_config_for_profile(&profile);

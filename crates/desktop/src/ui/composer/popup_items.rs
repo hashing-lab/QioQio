@@ -96,6 +96,7 @@ fn slash_command_meta(command: &str) -> (LucideIcon, Option<&'static str>) {
         "/checkpoint" => (LucideIcon::Archive, None),
         "/compact" => (LucideIcon::Minimize2, None),
         "/schedule" => (LucideIcon::CalendarClock, Some("[add ...]")),
+        "/todo" => (LucideIcon::ListTodo, Some("[add <text>]")),
         "/task" => (LucideIcon::ListTodo, Some("[add <text>]")),
         "/milestone" => (LucideIcon::Milestone, Some("[add <text>]")),
         "/clear" => (LucideIcon::Trash, None),
