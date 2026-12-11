@@ -33,7 +33,7 @@ pub use rtk_bridge::HostRtkBridge;
 pub use spill_valve::{
     DEFAULT_MAX_LINE_BYTES, DEFAULT_PASSTHROUGH_MAX_BYTES, VALVE_HEAD_LINES, VALVE_TAIL_LINES,
     contains_binary_garbage, detect_structural_hint, needs_physical_spill,
-    render_lossless_head_tail,
+    render_lossless_head_tail, render_lossless_head_tail_with_lines,
 };
 pub use types::{
     CommandKind, OutputCompressorConfig, PLUGIN_ID, RtkBridge, RtkRewriteRequest, SlotClockConfig,
@@ -301,7 +301,12 @@ impl HarnessPlugin for OutputCompressorPlugin {
             let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
             let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
             let hint = detect_structural_hint(&raw_content);
-            let preview = render_lossless_head_tail(&raw_content, self.config.max_line_bytes);
+            let preview = render_lossless_head_tail_with_lines(
+                &raw_content,
+                self.config.max_line_bytes,
+                self.config.valve_head_lines,
+                self.config.valve_tail_lines,
+            );
             let tag = crate::m05_context_hygiene::format_unified_spill_tag(
                 &abs_disp,
                 raw_len,

@@ -288,3 +288,23 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
     }
     assert_eq!(guard.all_specs().len(), 22, "lean cyber-tsecbench toolset keeping all bb_* tools");
 }
+
+#[test]
+fn scenario_quantitative_factors_propagate_into_engine_and_m13() {
+    let mut profile = ProfileConfig::default();
+    profile.model.context_window = Some(200_000);
+    profile.model.max_tokens = Some(16_384);
+    profile.plugins.config.m05_context_hygiene.compaction_trigger_pct = 70;
+    profile.plugins.config.m05_context_hygiene.compaction_safety_reserve_tokens = 4_096;
+    profile.plugins.config.m13_output_compressor.salvage_threshold_pct = 15;
+    profile.plugins.config.m13_output_compressor.valve_head_lines = 50;
+    profile.plugins.config.m13_output_compressor.valve_tail_lines = 25;
+
+    let engine_cfg = crate::policy::telemetry::effective_engine_config_for_profile(&profile, None);
+    assert_eq!(engine_cfg.compaction_token_threshold, Some(140_000));
+
+    let m13 = crate::wiring::plugin_configs::build_m13_plugin(&profile);
+    assert_eq!(m13.slot_clock().salvage_threshold_pct, 15);
+    assert_eq!(m13.config().valve_head_lines, 50);
+    assert_eq!(m13.config().valve_tail_lines, 25);
+}

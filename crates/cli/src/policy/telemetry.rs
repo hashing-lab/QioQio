@@ -76,20 +76,22 @@ pub(crate) fn effective_output_ceiling_tokens(
     }
 }
 
-/// Computes the unified token-budget compaction threshold:
-/// `min(context_window * 80 / 100, context_window.saturating_sub(output_ceiling + 8_192))`
+/// Computes the unified token-budget compaction threshold using configurable scenario factors:
+/// `min(context_window * trigger_pct / 100, context_window.saturating_sub(output_ceiling + safety_reserve_tokens))`
 /// unless an explicit positive `configured` override is supplied.
-pub(crate) fn autocompact_threshold_with_headroom(
+pub(crate) fn autocompact_threshold_with_factors(
     window_tokens: u64,
     output_ceiling_tokens: u32,
     configured: Option<u64>,
+    trigger_pct: u8,
+    safety_reserve_tokens: u64,
 ) -> u64 {
     if let Some(explicit) = configured.filter(|&v| v > 0) {
         return explicit;
     }
-    let pct_cap =
-        (u128::from(window_tokens) * u128::from(DEFAULT_AUTOCOMPACT_TRIGGER_PCT) / 100) as u64;
-    let reserve = u64::from(output_ceiling_tokens).saturating_add(AUTOCOMPACT_SAFETY_RESERVE_TOKENS);
+    let eff_pct = u128::from(trigger_pct.clamp(10, 98));
+    let pct_cap = (u128::from(window_tokens) * eff_pct / 100) as u64;
+    let reserve = u64::from(output_ceiling_tokens).saturating_add(safety_reserve_tokens);
     let headroom_cap = window_tokens.saturating_sub(reserve);
     if headroom_cap > 0 {
         pct_cap.min(headroom_cap).max(1)
@@ -117,10 +119,12 @@ pub(crate) fn effective_engine_config_for_profile(
     } else if m05_enabled {
         let window = effective_context_window(profile, model_override);
         let (output_ceiling, _) = effective_output_ceiling_tokens(profile, None);
-        Some(autocompact_threshold_with_headroom(
+        Some(autocompact_threshold_with_factors(
             window,
             output_ceiling,
             None,
+            m05.compaction_trigger_pct,
+            m05.compaction_safety_reserve_tokens,
         ))
     } else {
         None

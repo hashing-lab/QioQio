@@ -108,9 +108,19 @@ fn tail_chars(s: &str, count: usize) -> String {
     s.chars().skip(total - count).collect()
 }
 
-/// Renders a verbatim Head (`80` lines) + Tail (`40` lines) preview for multi-line spills,
+/// Renders a verbatim Head (`VALVE_HEAD_LINES`) + Tail (`VALVE_TAIL_LINES`) preview for multi-line spills,
 /// or a safe UTF-8 head/tail char slice when a single minified line exceeds `max_line_bytes`.
 pub fn render_lossless_head_tail(raw: &str, max_line_bytes: usize) -> String {
+    render_lossless_head_tail_with_lines(raw, max_line_bytes, VALVE_HEAD_LINES, VALVE_TAIL_LINES)
+}
+
+/// Same as [`render_lossless_head_tail`], with scenario-configurable head/tail line counts.
+pub fn render_lossless_head_tail_with_lines(
+    raw: &str,
+    max_line_bytes: usize,
+    head_lines: usize,
+    tail_lines: usize,
+) -> String {
     let has_long_line = max_line_bytes > 0 && raw.lines().any(|l| l.len() > max_line_bytes);
     if has_long_line {
         let total_chars = raw.chars().count();
@@ -125,12 +135,14 @@ pub fn render_lossless_head_tail(raw: &str, max_line_bytes: usize) -> String {
         );
     }
 
+    let head_keep = head_lines.max(1);
+    let tail_keep = tail_lines.max(1);
     let lines: Vec<&str> = raw.lines().collect();
-    if lines.len() <= VALVE_HEAD_LINES + VALVE_TAIL_LINES {
+    if lines.len() <= head_keep + tail_keep {
         return raw.to_owned();
     }
-    let head = lines[..VALVE_HEAD_LINES].join("\n");
-    let tail = lines[lines.len() - VALVE_TAIL_LINES..].join("\n");
-    let omitted = lines.len().saturating_sub(VALVE_HEAD_LINES + VALVE_TAIL_LINES);
+    let head = lines[..head_keep].join("\n");
+    let tail = lines[lines.len() - tail_keep..].join("\n");
+    let omitted = lines.len().saturating_sub(head_keep + tail_keep);
     format!("{head}\n... [{omitted} lines omitted] ...\n{tail}")
 }

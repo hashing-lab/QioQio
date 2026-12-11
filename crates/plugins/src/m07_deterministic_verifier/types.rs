@@ -99,10 +99,24 @@ pub struct DeterministicVerifierOptions {
     pub target_flags: usize,
     #[serde(default = "default_true_opt")]
     pub enforce_breakthrough_audit: bool,
+    /// Wall-clock budget occupancy (%) above which the frontier stop gate yields to salvage/harvest.
+    #[serde(default = "default_wall_budget_yield_pct")]
+    pub wall_budget_yield_pct: u8,
+    /// Token budget occupancy (%) above which the frontier stop gate yields.
+    #[serde(default = "default_token_budget_yield_pct")]
+    pub token_budget_yield_pct: u8,
 }
 
 fn default_true_opt() -> bool {
     true
+}
+
+fn default_wall_budget_yield_pct() -> u8 {
+    80
+}
+
+fn default_token_budget_yield_pct() -> u8 {
+    95
 }
 
 impl Default for DeterministicVerifierOptions {
@@ -113,6 +127,8 @@ impl Default for DeterministicVerifierOptions {
             enforce_frontier_completeness: false,
             target_flags: 0,
             enforce_breakthrough_audit: true,
+            wall_budget_yield_pct: default_wall_budget_yield_pct(),
+            token_budget_yield_pct: default_token_budget_yield_pct(),
         }
     }
 }
@@ -140,6 +156,16 @@ impl DeterministicVerifierOptions {
 
     pub fn with_enforce_breakthrough_audit(mut self, enabled: bool) -> Self {
         self.enforce_breakthrough_audit = enabled;
+        self
+    }
+
+    pub fn with_wall_budget_yield_pct(mut self, pct: u8) -> Self {
+        self.wall_budget_yield_pct = pct.clamp(1, 100);
+        self
+    }
+
+    pub fn with_token_budget_yield_pct(mut self, pct: u8) -> Self {
+        self.token_budget_yield_pct = pct.clamp(1, 100);
         self
     }
 }

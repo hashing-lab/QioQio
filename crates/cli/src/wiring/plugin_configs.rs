@@ -484,6 +484,8 @@ pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorP
         min_compress_bytes: m13.min_compress_bytes,
         min_spill_bytes: m13.min_spill_bytes,
         max_line_bytes: m13.max_line_bytes,
+        valve_head_lines: m13.valve_head_lines,
+        valve_tail_lines: m13.valve_tail_lines,
         lossless_valve_mode: m13.lossless_valve_mode,
         spill_dir_rel: m13.spill_dir.clone(),
         enable_rtk_bridge: m13.enable_rtk_bridge,
@@ -498,6 +500,7 @@ pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorP
     let slot_clock = SlotClockConfig {
         enabled: m13.slot_clock_enabled,
         total_budget_secs: Some(profile.safety.budget.max_wall_secs),
+        salvage_threshold_pct: m13.salvage_threshold_pct.min(100),
         ..SlotClockConfig::default()
     };
     Arc::new(OutputCompressorPlugin::new(cfg).with_slot_clock(slot_clock))
@@ -526,12 +529,14 @@ pub(crate) fn build_m11_runtime_options(
             default_concurrency: m11.frontier_pump_concurrency.max(1),
             default_max_steps_per_probe: m11.frontier_pump_max_steps.max(1),
             probe_model: profile.model.classifier_model.clone(),
+            probe_timeout_secs: m11.frontier_pump_timeout_secs.max(5),
             circuit_breaker_strikes: profile
                 .plugins
                 .config
                 .m04_state_blackboard
                 .circuit_breaker_strikes
                 .max(1),
+            max_probe_slice_chars: m11.frontier_pump_slice_chars.max(256),
             ..FrontierPumpConfig::default()
         };
         opts = opts.with_frontier_pump_config(pump_cfg);

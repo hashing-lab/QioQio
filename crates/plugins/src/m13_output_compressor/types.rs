@@ -88,6 +88,10 @@ pub struct OutputCompressorConfig {
     pub min_spill_bytes: usize,
     #[serde(default = "default_max_line_bytes")]
     pub max_line_bytes: usize,
+    #[serde(default = "default_valve_head_lines")]
+    pub valve_head_lines: usize,
+    #[serde(default = "default_valve_tail_lines")]
+    pub valve_tail_lines: usize,
     #[serde(default)]
     pub lossless_valve_mode: bool,
     pub spill_dir_rel: String,
@@ -104,6 +108,14 @@ fn default_max_line_bytes() -> usize {
     4_000
 }
 
+fn default_valve_head_lines() -> usize {
+    super::spill_valve::VALVE_HEAD_LINES
+}
+
+fn default_valve_tail_lines() -> usize {
+    super::spill_valve::VALVE_TAIL_LINES
+}
+
 impl Default for OutputCompressorConfig {
     fn default() -> Self {
         Self {
@@ -114,6 +126,8 @@ impl Default for OutputCompressorConfig {
             min_compress_bytes: 128,
             min_spill_bytes: 4096,
             max_line_bytes: default_max_line_bytes(),
+            valve_head_lines: default_valve_head_lines(),
+            valve_tail_lines: default_valve_tail_lines(),
             lossless_valve_mode: false,
             spill_dir_rel: ".qioqio/spills".to_owned(),
             enable_rtk_bridge: false,

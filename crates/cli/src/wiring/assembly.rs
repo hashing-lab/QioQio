@@ -392,7 +392,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         working_top_k: m04.top_k,
                         archive_top_k: m04.top_k.min(16),
                         intents_top_k: m04.top_k,
-                        max_projection_chars: 12_000,
+                        max_projection_chars: m04.max_projection_chars.max(512),
                         default_lease_secs: m04.default_lease_secs,
                         auto_project_layers,
                         enable_frontier_matrix: m04.enable_frontier_matrix,
@@ -470,7 +470,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 };
                 let verifier_opts = DeterministicVerifierOptions::default()
                     .with_enforce_frontier_completeness(m07.enforce_frontier_completeness)
-                    .with_target_flags(m07.target_flags);
+                    .with_target_flags(m07.target_flags)
+                    .with_wall_budget_yield_pct(m07.wall_budget_yield_pct)
+                    .with_token_budget_yield_pct(m07.token_budget_yield_pct);
                 let mut verifier = DeterministicVerifierPlugin::new(cfg)
                     .with_options(verifier_opts)
                     .with_mux_manager(Arc::clone(&mux_manager))

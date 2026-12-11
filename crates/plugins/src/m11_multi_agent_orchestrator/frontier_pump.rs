@@ -45,7 +45,11 @@ use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLU
 pub const DEFAULT_FRONTIER_PUMP_CONCURRENCY: usize = 3;
 pub const DEFAULT_FRONTIER_PROBE_MAX_STEPS: usize = 6;
 pub const DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS: u64 = 60;
-const MAX_PROBE_SLICE_CHARS: usize = 3_600;
+pub const MAX_PROBE_SLICE_CHARS: usize = 3_600;
+
+fn default_max_probe_slice_chars() -> usize {
+    MAX_PROBE_SLICE_CHARS
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontierPumpConfig {
@@ -56,6 +60,8 @@ pub struct FrontierPumpConfig {
     pub probe_reasoning_effort: ReasoningEffort,
     pub probe_timeout_secs: u64,
     pub circuit_breaker_strikes: u32,
+    #[serde(default = "default_max_probe_slice_chars")]
+    pub max_probe_slice_chars: usize,
 }
 
 impl Default for FrontierPumpConfig {
@@ -67,6 +73,7 @@ impl Default for FrontierPumpConfig {
             probe_reasoning_effort: ReasoningEffort::Low,
             probe_timeout_secs: DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
             circuit_breaker_strikes: DEFAULT_CIRCUIT_BREAKER_STRIKES,
+            max_probe_slice_chars: MAX_PROBE_SLICE_CHARS,
         }
     }
 }
@@ -142,6 +149,24 @@ pub fn render_probe_slice_prompt_with_facts(
     iron_rules: &[String],
     max_steps: usize,
 ) -> String {
+    render_probe_slice_prompt_with_budget(
+        cell,
+        active_assets,
+        core_facts,
+        iron_rules,
+        max_steps,
+        MAX_PROBE_SLICE_CHARS,
+    )
+}
+
+pub fn render_probe_slice_prompt_with_budget(
+    cell: &FrontierCell,
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+    max_slice_chars: usize,
+) -> String {
     let mut lines = Vec::new();
     lines.push("<frontier_probe_slice>".to_owned());
     lines.push(format!("surface_key: {}", cell.surface_key));
@@ -188,10 +213,11 @@ pub fn render_probe_slice_prompt_with_facts(
     lines.push("</frontier_probe_slice>".to_owned());
 
     let joined = lines.join("\n");
-    if joined.len() <= MAX_PROBE_SLICE_CHARS {
+    let slice_cap = max_slice_chars.max(256);
+    if joined.len() <= slice_cap {
         joined
     } else {
-        let mut end = MAX_PROBE_SLICE_CHARS;
+        let mut end = slice_cap;
         while end > 0 && !joined.is_char_boundary(end) {
             end -= 1;
         }
@@ -463,7 +489,14 @@ impl FrontierPump {
         tool_ctx: &ToolContext,
     ) -> CoreResult<ProbeSliceOutcome> {
         let prompt =
-            render_probe_slice_prompt_with_facts(&cell, active_assets, core_facts, iron_rules, max_steps);
+            render_probe_slice_prompt_with_budget(
+                &cell,
+                active_assets,
+                core_facts,
+                iron_rules,
+                max_steps,
+                self.pump_config.max_probe_slice_chars,
+            );
         let probe_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
         let probe_sid = SessionId::new();
         // Inherit parent session's configured read & writable roots (e.g. /tmp, /opt) and clean up on drop.

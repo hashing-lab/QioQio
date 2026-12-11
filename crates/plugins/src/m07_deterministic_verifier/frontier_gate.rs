@@ -44,27 +44,38 @@ fn is_frontier_gated_scenario(scenario: Option<&str>) -> bool {
     )
 }
 
-/// Wall-budget threshold aligned with `M13` `[SALVAGE_MODE]` (`remaining < 20%`,
-/// i.e. `elapsed >= 80%`) so `M07::on_stop` never fights `M13` during final harvest.
-const SALVAGE_WALL_BUDGET_PCT: u64 = 80;
-
 pub(crate) fn budget_reached_salvage_or_limit(
     limits: &qioqio_core::BudgetLimits,
     usage: &qioqio_core::BudgetUsage,
+    wall_yield_pct: u8,
+    token_yield_pct: u8,
 ) -> bool {
+    let wall_pct = u64::from(wall_yield_pct.clamp(1, 100));
+    let token_pct = u64::from(token_yield_pct.clamp(1, 100));
     let steps_hit = limits.max_steps > 0 && usage.steps >= limits.max_steps;
     let tokens_hit = limits.max_tokens > 0
-        && usage.total_tokens.saturating_mul(100) >= limits.max_tokens.saturating_mul(95);
+        && usage.total_tokens.saturating_mul(100) >= limits.max_tokens.saturating_mul(token_pct);
     let wall_hit = limits.max_wall_secs > 0
-        && usage.elapsed_secs.saturating_mul(100)
-            >= limits.max_wall_secs.saturating_mul(SALVAGE_WALL_BUDGET_PCT);
+        && usage.elapsed_secs.saturating_mul(100) >= limits.max_wall_secs.saturating_mul(wall_pct);
     steps_hit || tokens_hit || wall_hit
 }
 
 pub(crate) async fn is_session_budget_exhausted(ctx: &PluginContext) -> bool {
+    is_session_budget_exhausted_with_options(ctx, &DeterministicVerifierOptions::default()).await
+}
+
+pub(crate) async fn is_session_budget_exhausted_with_options(
+    ctx: &PluginContext,
+    options: &DeterministicVerifierOptions,
+) -> bool {
     let limits = ctx.session.budget_limits().await;
     let usage = ctx.session.budget_usage().await;
-    budget_reached_salvage_or_limit(&limits, &usage)
+    budget_reached_salvage_or_limit(
+        &limits,
+        &usage,
+        options.wall_budget_yield_pct,
+        options.token_budget_yield_pct,
+    )
 }
 
 /// Evaluates $\forall$-coverage frontier completeness and multi-stage flag goals.
@@ -80,7 +91,7 @@ pub async fn evaluate_frontier_completeness(
         return Ok(None);
     }
 
-    if is_session_budget_exhausted(ctx).await {
+    if is_session_budget_exhausted_with_options(ctx, options).await {
         return Ok(None);
     }
 
@@ -459,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_budget_yields_during_salvage_window_at_80_percent() {
+    fn wall_budget_yields_using_configurable_scenario_factors() {
         let limits = qioqio_core::BudgetLimits {
             max_steps: 128,
             max_tokens: 5_000_000,
@@ -468,15 +479,19 @@ mod tests {
         let active = qioqio_core::BudgetUsage {
             steps: 12,
             total_tokens: 500_000,
-            elapsed_secs: 959, // 79.9% -> still actively exploring
+            elapsed_secs: 959, // 79.9%
         };
-        assert!(!budget_reached_salvage_or_limit(&limits, &active));
+        assert!(!budget_reached_salvage_or_limit(&limits, &active, 80, 95));
 
         let salvage = qioqio_core::BudgetUsage {
             steps: 13,
             total_tokens: 600_000,
-            elapsed_secs: 960, // 80.0% -> matches M13 [SALVAGE_MODE]
+            elapsed_secs: 960, // 80.0%
         };
-        assert!(budget_reached_salvage_or_limit(&limits, &salvage));
+        assert!(budget_reached_salvage_or_limit(&limits, &salvage, 80, 95));
+        // Custom factor: e.g. 90% wall yield keeps exploring at 80%.
+        assert!(!budget_reached_salvage_or_limit(&limits, &salvage, 90, 95));
+        // Custom token yield factor: e.g. 10% yields at 600k/5M (12%).
+        assert!(budget_reached_salvage_or_limit(&limits, &salvage, 95, 10));
     }
 }

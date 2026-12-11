@@ -185,6 +185,7 @@ async fn m11_frontier_pump_stateless_probes_and_m07_universal_coverage_and_break
         probe_reasoning_effort: ReasoningEffort::Low,
         probe_timeout_secs: 15,
         circuit_breaker_strikes: 3,
+        ..FrontierPumpConfig::default()
     };
     let pump = FrontierPump::new(
         MultiAgentOrchestratorConfig {

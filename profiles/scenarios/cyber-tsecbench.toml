@@ -107,11 +107,14 @@ enable_frontier_matrix = true
 circuit_breaker_strikes = 3
 enable_lease_invalidation = true
 isomorphic_damping_threshold = 5
+max_projection_chars = 12000
 
 [plugins.config.m05_context_hygiene]
 compaction_message_threshold = 1000
 compaction_keep_recent = 16
 compaction_target_tokens = 8000
+compaction_trigger_pct = 80
+compaction_safety_reserve_tokens = 8192
 
 [plugins.config.m07_deterministic_verifier]
 post_tool_commands = []
@@ -120,6 +123,8 @@ max_stop_retries = 3
 fail_on_missing_verifier = false
 enforce_frontier_completeness = true
 target_flags = 0
+wall_budget_yield_pct = 80
+token_budget_yield_pct = 95
 
 [plugins.config.m10_safety_guard]
 fail_closed = false
@@ -136,6 +141,8 @@ allow_mixed_acp_native = false
 enable_frontier_pump = true
 frontier_pump_concurrency = 3
 frontier_pump_max_steps = 6
+frontier_pump_timeout_secs = 60
+frontier_pump_slice_chars = 3600
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false
@@ -143,9 +150,12 @@ enable_rtk_bridge = false
 enable_fingerprint_dedup = false
 terse_worker_mode = false
 slot_clock_enabled = true
+salvage_threshold_pct = 20
 enable_http_dom_strip = false
 lossless_valve_mode = true
 min_compress_bytes = 128
 min_spill_bytes = 16384
 max_line_bytes = 4000
+valve_head_lines = 80
+valve_tail_lines = 40
 spill_dir = ".qioqio/spills"

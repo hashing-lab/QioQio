@@ -107,12 +107,52 @@ fn default_isomorphic_damping_threshold() -> usize {
     5
 }
 
+fn default_max_projection_chars() -> usize {
+    12_000
+}
+
+fn default_compaction_trigger_pct() -> u8 {
+    80
+}
+
+fn default_compaction_safety_reserve_tokens() -> u64 {
+    8_192
+}
+
+fn default_wall_budget_yield_pct() -> u8 {
+    80
+}
+
+fn default_token_budget_yield_pct() -> u8 {
+    95
+}
+
 fn default_frontier_pump_concurrency() -> usize {
     3
 }
 
 fn default_frontier_pump_max_steps() -> usize {
     6
+}
+
+fn default_frontier_pump_timeout_secs() -> u64 {
+    60
+}
+
+fn default_frontier_pump_slice_chars() -> usize {
+    3_600
+}
+
+fn default_salvage_threshold_pct() -> u8 {
+    20
+}
+
+fn default_valve_head_lines() -> usize {
+    80
+}
+
+fn default_valve_tail_lines() -> usize {
+    40
 }
 
 fn default_true() -> bool {
@@ -179,6 +219,8 @@ pub struct M04StateBlackboardConfig {
     pub enable_lease_invalidation: bool,
     #[serde(default = "default_isomorphic_damping_threshold")]
     pub isomorphic_damping_threshold: usize,
+    #[serde(default = "default_max_projection_chars")]
+    pub max_projection_chars: usize,
 }
 
 impl Default for M04StateBlackboardConfig {
@@ -192,6 +234,7 @@ impl Default for M04StateBlackboardConfig {
             circuit_breaker_strikes: default_circuit_breaker_strikes(),
             enable_lease_invalidation: false,
             isomorphic_damping_threshold: default_isomorphic_damping_threshold(),
+            max_projection_chars: default_max_projection_chars(),
         }
     }
 }
@@ -205,6 +248,10 @@ pub struct M05ContextHygieneConfig {
     pub compaction_message_threshold: Option<usize>,
     pub compaction_keep_recent: usize,
     pub compaction_target_tokens: usize,
+    #[serde(default = "default_compaction_trigger_pct")]
+    pub compaction_trigger_pct: u8,
+    #[serde(default = "default_compaction_safety_reserve_tokens")]
+    pub compaction_safety_reserve_tokens: u64,
     pub pin_safety_rules: bool,
 }
 
@@ -216,6 +263,8 @@ impl Default for M05ContextHygieneConfig {
             compaction_message_threshold: Some(1000),
             compaction_keep_recent: 16,
             compaction_target_tokens: 4000,
+            compaction_trigger_pct: default_compaction_trigger_pct(),
+            compaction_safety_reserve_tokens: default_compaction_safety_reserve_tokens(),
             pin_safety_rules: true,
         }
     }
@@ -256,6 +305,10 @@ pub struct M07DeterministicVerifierConfig {
     pub enforce_frontier_completeness: bool,
     #[serde(default)]
     pub target_flags: usize,
+    #[serde(default = "default_wall_budget_yield_pct")]
+    pub wall_budget_yield_pct: u8,
+    #[serde(default = "default_token_budget_yield_pct")]
+    pub token_budget_yield_pct: u8,
 }
 
 impl Default for M07DeterministicVerifierConfig {
@@ -268,6 +321,8 @@ impl Default for M07DeterministicVerifierConfig {
             poc_replay_command: None,
             enforce_frontier_completeness: false,
             target_flags: 0,
+            wall_budget_yield_pct: default_wall_budget_yield_pct(),
+            token_budget_yield_pct: default_token_budget_yield_pct(),
         }
     }
 }
@@ -347,6 +402,10 @@ pub struct M11MultiAgentOrchestratorConfig {
     pub frontier_pump_concurrency: usize,
     #[serde(default = "default_frontier_pump_max_steps")]
     pub frontier_pump_max_steps: usize,
+    #[serde(default = "default_frontier_pump_timeout_secs")]
+    pub frontier_pump_timeout_secs: u64,
+    #[serde(default = "default_frontier_pump_slice_chars")]
+    pub frontier_pump_slice_chars: usize,
     /// Allow running subagents to proactively send messages back to the leader session.
     #[serde(default = "default_true")]
     pub subagent_to_leader_messaging: bool,
@@ -367,6 +426,8 @@ impl Default for M11MultiAgentOrchestratorConfig {
             enable_frontier_pump: false,
             frontier_pump_concurrency: default_frontier_pump_concurrency(),
             frontier_pump_max_steps: default_frontier_pump_max_steps(),
+            frontier_pump_timeout_secs: default_frontier_pump_timeout_secs(),
+            frontier_pump_slice_chars: default_frontier_pump_slice_chars(),
             subagent_to_leader_messaging: true,
             leader_to_subagent_steering: true,
         }
@@ -408,11 +469,17 @@ pub struct M13OutputCompressorConfig {
     pub enable_fingerprint_dedup: bool,
     pub terse_worker_mode: bool,
     pub slot_clock_enabled: bool,
+    #[serde(default = "default_salvage_threshold_pct")]
+    pub salvage_threshold_pct: u8,
     pub enable_http_dom_strip: bool,
     pub lossless_valve_mode: bool,
     pub min_compress_bytes: usize,
     pub min_spill_bytes: usize,
     pub max_line_bytes: usize,
+    #[serde(default = "default_valve_head_lines")]
+    pub valve_head_lines: usize,
+    #[serde(default = "default_valve_tail_lines")]
+    pub valve_tail_lines: usize,
     pub spill_dir: String,
 }
 
@@ -424,11 +491,14 @@ impl Default for M13OutputCompressorConfig {
             enable_fingerprint_dedup: true,
             terse_worker_mode: false,
             slot_clock_enabled: true,
+            salvage_threshold_pct: default_salvage_threshold_pct(),
             enable_http_dom_strip: false,
             lossless_valve_mode: false,
             min_compress_bytes: 128,
             min_spill_bytes: 4096,
             max_line_bytes: 4000,
+            valve_head_lines: default_valve_head_lines(),
+            valve_tail_lines: default_valve_tail_lines(),
             spill_dir: ".qioqio/spills".to_owned(),
         }
     }
