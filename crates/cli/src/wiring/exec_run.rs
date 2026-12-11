@@ -364,9 +364,14 @@ pub(super) async fn exec_run_inner(
     let tool_registry = assembled.tool_registry;
     let assembled_orchestrator = assembled.orchestrator;
     let assembled_frontier_ledger = assembled.frontier_ledger;
+    let frontier_worker_static_prefix = assembled.frontier_worker_static_prefix;
+    let forced_skill_iron_rules = assembled.forced_skill_iron_rules;
     let mut frontier_seed_plugins: Vec<Arc<dyn qioqio_core::HarnessPlugin>> = Vec::new();
     if let Some(m02) = &assembled.progressive_skills {
         frontier_seed_plugins.push(Arc::clone(m02) as Arc<dyn qioqio_core::HarnessPlugin>);
+    }
+    if let Some(skill_guard) = &assembled.static_skill_cmd_guard {
+        frontier_seed_plugins.push(Arc::clone(skill_guard));
     }
     if let Some(m10) = &assembled.safety_guard {
         frontier_seed_plugins.push(Arc::clone(m10) as Arc<dyn qioqio_core::HarnessPlugin>);
@@ -585,8 +590,15 @@ pub(super) async fn exec_run_inner(
             format!("frontier-synth-{synth_role}"),
             Arc::clone(&llm_trace),
         );
+        for rule in &forced_skill_iron_rules {
+            let _ = base_ctx.session.pin_constraint(rule.clone()).await;
+        }
+        let mut driver_cfg = FrontierDriverConfig::from_profile(&profile);
+        let planning_prefix = driver_cfg.static_system_prefix.clone();
+        driver_cfg.static_system_prefix = frontier_worker_static_prefix;
+        driver_cfg.synthesizer_system_prefix = Some(planning_prefix);
         let driver = FrontierDriver::new(
-            FrontierDriverConfig::from_profile(&profile),
+            driver_cfg,
             orch.build_frontier_pump(),
             synth_llm,
             Arc::clone(&tool_registry),

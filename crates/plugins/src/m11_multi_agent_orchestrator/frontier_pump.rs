@@ -247,6 +247,15 @@ impl FrontierPump {
         self.options.lease_manager.clone()
     }
 
+    /// Returns the dedicated cold-probe LLM provider (sharing its `PrefixStabilityGuard` across
+    /// Wave 0 seed and Wave 1..N workers) when configured on the native subagent runtime.
+    pub fn probe_llm(&self) -> Option<Arc<dyn qioqio_core::LlmProvider>> {
+        self.options
+            .native_runtime
+            .as_ref()
+            .map(|rt| Arc::clone(rt.probe_llm.as_ref().unwrap_or(&rt.llm)))
+    }
+
     pub async fn pump_wave(
         &self,
         blackboard: Arc<dyn BlackboardStore>,

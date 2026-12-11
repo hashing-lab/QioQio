@@ -33,6 +33,7 @@ pub use enforcer::{
     extract_explicit_skill_mentions, extract_iron_rules, messages_contain_forced_skill_sha,
     propagate_iron_rules_to_subagent, strip_untrusted_user_blocks,
 };
+use enforcer::compile_skill_contract;
 
 pub use rules::{
     DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, discover_skills,
@@ -192,6 +193,59 @@ pub struct ProgressiveSkillsPlugin {
     /// session boundary and the KV-cache prefix stays byte-stable. Rule/trust evaluation
     /// is never frozen.
     frozen_skills: Arc<RwLock<Option<BTreeMap<String, SkillEntry>>>>,
+}
+
+/// Static epoch-0 bundle of profile-level `force_enable` skills baked once before launching
+/// stateless cold workers (e.g. `FrontierDriver` + `FrontierPump`) so workers inherit skill
+/// playbooks, pinned `iron_rules`, and `forbid_cmd_regex` guards with zero runtime prefix drift.
+#[derive(Clone, Debug, Default)]
+pub struct ForcedSkillsStaticBundle {
+    pub prefix_block: String,
+    pub iron_rules: Vec<String>,
+    pub contracts: Vec<ActiveSkillContract>,
+    pub loaded_skills: Vec<String>,
+}
+
+/// Zero-prompt-mutation command guard enforcing compiled `forbid_cmd_regex` contracts from static
+/// `force_enable` skills inside stateless cold workers (never touches `before_model` or KV-cache).
+pub struct StaticSkillCommandGuardPlugin {
+    meta: PluginMetadata,
+    contracts: Vec<ActiveSkillContract>,
+}
+
+impl StaticSkillCommandGuardPlugin {
+    pub fn new(contracts: Vec<ActiveSkillContract>) -> Self {
+        Self {
+            meta: PluginMetadata {
+                id: "m02_static_skill_cmd_guard".to_owned(),
+                name: "static_skill_command_guard".to_owned(),
+                version: "0.1.0".to_owned(),
+                durability: Durability::Substrate,
+                description: "Enforces compiled forbid_cmd_regex contracts from baked force_enable skills in cold workers without mutating model messages or prefixes.".to_owned(),
+            },
+            contracts,
+        }
+    }
+}
+
+#[async_trait]
+impl HarnessPlugin for StaticSkillCommandGuardPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.meta
+    }
+
+    async fn wrap_tool_call<'a>(
+        &self,
+        _ctx: &PluginContext,
+        _tool_ctx: &ToolContext,
+        call: ToolCallSpec,
+        next: ToolCallNext<'a>,
+    ) -> CoreResult<ToolOutput> {
+        if let Some(block_msg) = check_forbidden_command(&self.contracts, &call) {
+            return Ok(ToolOutput::err(block_msg));
+        }
+        next.call(call).await
+    }
 }
 
 impl ProgressiveSkillsPlugin {
@@ -354,6 +408,85 @@ impl ProgressiveSkillsPlugin {
 
     pub fn policy_options(&self) -> &M02PolicyOptions {
         &self.policy_options
+    }
+
+    /// Deterministically discovers and renders profile-level `force_enable` skills into an
+    /// immutable epoch-0 static prefix block + pinned `iron_rules` + compiled `forbid_cmd_regex`
+    /// contracts without mutating runtime messages or provider KV-cache prefixes.
+    pub fn render_forced_skills_static_bundle(
+        &self,
+        workspace_root: &Path,
+        work_dir: &Path,
+    ) -> ForcedSkillsStaticBundle {
+        let force_names = self
+            .live_force_enable
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.policy_options.force_enable.clone());
+        if force_names.is_empty() {
+            return ForcedSkillsStaticBundle::default();
+        }
+        let untrusted = self.is_untrusted_repo();
+        let quarantine = self.live_quarantine_workspace_skills.load(Ordering::Relaxed);
+        let builtin_roots = self.activations.builtin_roots();
+        let catalog = rules::discover_skills_with_options(
+            workspace_root,
+            work_dir,
+            &self.config,
+            untrusted,
+            quarantine,
+            &builtin_roots,
+        );
+        let mut blocks = Vec::new();
+        let mut iron_rules = Vec::new();
+        let mut seen_rules = BTreeSet::new();
+        let mut contracts = Vec::new();
+        let mut loaded_skills = Vec::new();
+        let mut seen_names = BTreeSet::new();
+        for requested in &force_names {
+            let req = requested.trim();
+            if req.is_empty() {
+                continue;
+            }
+            let Some(entry) = catalog.skills.get(req).or_else(|| {
+                catalog
+                    .skills
+                    .values()
+                    .find(|s| s.frontmatter.name.eq_ignore_ascii_case(req))
+            }) else {
+                continue;
+            };
+            if !seen_names.insert(entry.frontmatter.name.clone()) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&entry.skill_md_path) else {
+                continue;
+            };
+            let Ok((_fm, body)) = parse_skill_md(&raw) else {
+                continue;
+            };
+            let contract = compile_skill_contract(entry, &raw, &body);
+            blocks.push(format!(
+                "<forced_skill name=\"{}\" sha256=\"{}\">\n{}\n</forced_skill>",
+                contract.name,
+                contract.sha256,
+                body.trim()
+            ));
+            for rule in &contract.iron_rules {
+                let pinned = format!("[PINNED][skill:{}] {rule}", contract.name);
+                if seen_rules.insert(pinned.clone()) {
+                    iron_rules.push(pinned);
+                }
+            }
+            loaded_skills.push(contract.name.clone());
+            contracts.push(contract);
+        }
+        ForcedSkillsStaticBundle {
+            prefix_block: blocks.join("\n\n"),
+            iron_rules,
+            contracts,
+            loaded_skills,
+        }
     }
 
     pub async fn refresh_index(&self, workspace_root: &Path, work_dir: &Path) {

@@ -134,8 +134,18 @@ pub enum ReopenScope {
     None,
     /// Reopens decayed `ScopedTried` cells matching `target_surface`.
     Target,
-    /// Cross-branch unlock: reopens decayed `ScopedTried` cells across sibling surfaces.
+    /// Cross-branch unlock: unlocks matching waiting cells and signals Synthesizer review.
     CrossSurface,
+}
+
+impl ReopenScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Target => "target",
+            Self::CrossSurface => "cross_surface",
+        }
+    }
 }
 
 /// Input for recording a verified evidence item into `M14`.

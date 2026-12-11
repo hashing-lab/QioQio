@@ -166,6 +166,18 @@ pub enum ProbeDisposition {
     Unreachable,
 }
 
+impl ProbeDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetEvaluated => "target_evaluated",
+            Self::RejectedByGateway => "rejected_by_gateway",
+            Self::MalformedInvocation => "malformed_invocation",
+            Self::AuthRequired => "auth_required",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
 /// Deterministic 64-bit length-prefixed digest of a structured [`ScopeDescriptor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ScopeDigest(pub u64);

@@ -18,18 +18,22 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use qioqio_core::BlackboardStore;
 
-use crate::m14_frontier_ledger::artifacts::ArtifactRecord;
+use crate::m14_frontier_ledger::artifacts::{ArtifactKind, ArtifactRecord};
 use crate::m14_frontier_ledger::dimensions::{extract_target_host, hosts_match};
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
 use crate::m14_frontier_ledger::ledger::{
     EvidenceKind, EvidenceRecord, InvariantScope, ProtocolInvariant, ReopenScope,
 };
-use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState};
-use crate::m14_frontier_ledger::policy::{
-    FrontierWavePhase, cell_tried_scope_keys, normalize_surface_identity,
+use crate::m14_frontier_ledger::matrix::{
+    FrontierCell, FrontierCellState, FrontierTrust, FrontierUpdateKind,
 };
-use crate::state_bridge::consts::DEFAULT_WORKER_SCRATCH_DIR_REL;
+use crate::m14_frontier_ledger::policy::{
+    FrontierWavePhase, ProbeDisposition, cell_tried_scope_keys, normalize_surface_identity,
+};
+use crate::state_bridge::consts::{
+    DEFAULT_WORKER_SCRATCH_DIR_REL, ENV_ARTIFACTS_DIR, ENV_FRONTIER_SINK,
+};
 
 pub const DEFAULT_MAX_PROBE_SLICE_BYTES: usize = 16_384;
 pub const DEFAULT_EVIDENCE_CLIP_CHARS: usize = 480;
@@ -320,8 +324,32 @@ pub fn render_probe_slice_structured(input: SliceProjectionInput<'_>) -> String 
     } else {
         ""
     };
+    let k_verified = FrontierUpdateKind::Verified.as_str();
+    let k_hard = FrontierUpdateKind::HardClosed.as_str();
+    let k_scoped = FrontierUpdateKind::ScopedTried.as_str();
+    let k_env = FrontierUpdateKind::EnvError.as_str();
+    let d_eval = ProbeDisposition::TargetEvaluated.as_str();
+    let d_auth = ProbeDisposition::AuthRequired.as_str();
+    let d_unreach = ProbeDisposition::Unreachable.as_str();
+    let d_gw = ProbeDisposition::RejectedByGateway.as_str();
+    let e_fact = EvidenceKind::VerifiedFact.as_str();
+    let e_prim = EvidenceKind::InterestingPrimitive.as_str();
+    let e_deliv = EvidenceKind::Deliverable.as_str();
+    let r_none = ReopenScope::None.as_str();
+    let r_target = ReopenScope::Target.as_str();
+    let r_cross = ReopenScope::CrossSurface.as_str();
+    let t_inf = FrontierTrust::Inferred.as_str();
+    let t_conf = FrontierTrust::Confirmed.as_str();
+    let a_kinds = format!(
+        "{}|{}|{}|{}|{}",
+        ArtifactKind::SourceDump.as_str(),
+        ArtifactKind::RawSpill.as_str(),
+        ArtifactKind::VerifiedScript.as_str(),
+        ArtifactKind::BinarySample.as_str(),
+        ArtifactKind::StructuredData.as_str()
+    );
     let footer = format!(
-        "instructions: {scope_rule}Apply every protocol_invariant. Test ONLY this single (surface_key, dimension) slice within budget. Check $QIOQIO_ARTIFACTS_DIR before re-fetching shared dumps/scripts. Append discoveries, evidence, artifact registrations, or detached leases to $QIOQIO_FRONTIER_SINK as JSONL in real time. Set \"disposition\":\"auth_required\" if this reachable surface requires higher privilege, or \"unreachable\" if host/network is unreachable. NEVER return hard_closed when only a bounded subset was sampled or when a shallow format/gateway/auth error occurred; return scoped_tried with a concrete scope_key. Use kind=\"verified_fact\" for observations/artifacts, \"interesting_primitive\" for actionable leads, and \"deliverable\" ONLY when outcome=\"verified\" and a final mission deliverable is proven. Record ONLY observed technical target mechanics in new_invariants. Set \"reopen_scope\":\"cross_surface\" ONLY if a new fact unlocks sibling surfaces. Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"disposition\":\"target_evaluated|auth_required|unreachable|rejected_by_gateway\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"none|target|cross_surface\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"source_dump|raw_spill|verified_script|binary_sample|structured_data\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"summary\":\"<concise>\"}}.\n</frontier_probe_slice>"
+        "instructions: {scope_rule}Apply every protocol_invariant. Use the global overview above for two purposes: (1) reuse pinned_deliverables, shared_artifacts (${ENV_ARTIFACTS_DIR}), and verified_evidence instead of redoing completed work; (2) think broadly to connect current findings with other assets. Execution boundary: NEVER cross into parallel independent services/hosts (emit verified cross-asset leads as kind=\"{e_prim}\" + reopen_scope=\"{r_cross}\", and inferred candidate entries to ${ENV_FRONTIER_SINK} strictly with trust=\"{t_inf}\"—NEVER write unverified guesses as \"{e_fact}\" or \"{t_conf}\"); for same-host steps tightly coupled to live transient session state, prefer committing a reproducible script/lease to ${ENV_ARTIFACTS_DIR} first, or verify the immediate next step within budget if inseparable. Stream discoveries/evidence/artifacts/leases to ${ENV_FRONTIER_SINK} in real time. Set disposition=\"{d_auth}\" if gated by privilege or \"{d_unreach}\" if unreachable. NEVER return {k_hard} on bounded samples or gateway/auth errors; return {k_scoped} with a concrete scope_key. Reserve kind=\"{e_deliv}\" ONLY when outcome=\"{k_verified}\" and a final mission deliverable is proven. Return ONLY a JSON object: {{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"summary\":\"<concise>\"}}.\n</frontier_probe_slice>"
     );
 
     let header = header_lines.join("\n");

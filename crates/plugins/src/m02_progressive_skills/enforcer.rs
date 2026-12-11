@@ -185,7 +185,7 @@ pub fn messages_contain_forced_skill_sha(messages: &[ChatMessage], skill_name: &
     messages.iter().any(|m| m.content.contains(&needle))
 }
 
-fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) -> ActiveSkillContract {
+pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) -> ActiveSkillContract {
     let sha256 = sha256_hex(raw.as_bytes());
     let mut compiled = Vec::new();
     for pat in &entry.frontmatter.forbid_cmd_regex {

@@ -55,6 +55,16 @@ pub enum FrontierTrust {
     IsolatedNoise,
 }
 
+impl FrontierTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Inferred => "inferred",
+            Self::IsolatedNoise => "isolated_noise",
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for FrontierTrust {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -250,6 +260,17 @@ pub enum FrontierUpdateKind {
     HardClosed,
     ScopedTried,
     EnvError,
+}
+
+impl FrontierUpdateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::HardClosed => "hard_closed",
+            Self::ScopedTried => "scoped_tried",
+            Self::EnvError => "env_error",
+        }
+    }
 }
 
 /// Strictly structured verdict update — zero free-text notes or next-step directives.

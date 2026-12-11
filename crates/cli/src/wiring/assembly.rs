@@ -56,10 +56,11 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
 use super::frontier_sweep::{FrontierSweepRunner, FrontierSweepTool};
 use super::plugin_configs::{
-    build_m06_sandbox_config, build_m07_post_checks, build_m07_stop_checklist, build_m08_config,
-    build_m09_config, build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin,
-    regex_escape_pattern,
+    bake_frontier_static_skills, build_m06_sandbox_config, build_m07_post_checks,
+    build_m07_stop_checklist, build_m08_config, build_m09_config, build_m11_runtime_options,
+    build_m13_plugin_with_mux, build_m14_plugin, regex_escape_pattern,
 };
+pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
 
 fn wrap_tool_deferred(registry: &mut ToolRegistry, name: &str) -> Result<()> {
@@ -94,6 +95,9 @@ pub(crate) struct AssembledPlugins {
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
+    pub frontier_worker_static_prefix: String,
+    pub forced_skill_iron_rules: Vec<String>,
+    pub static_skill_cmd_guard: Option<Arc<dyn HarnessPlugin>>,
     pub telemetry: Arc<HarnessTelemetryCollector>,
     pub scenario_switch: Arc<ScenarioSwitchController>,
 }
@@ -706,13 +710,23 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             }
             "m11_multi_agent_orchestrator" => {
                 let m11_cfg = &profile.plugins.config.m11_multi_agent_orchestrator;
+                let base_prefix = profile
+                    .model
+                    .static_system_prefix
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
+                let (worker_prefix, _, skill_cmd_guard) = if m14_enabled && !is_hosted {
+                    bake_frontier_static_skills(
+                        &base_prefix,
+                        progressive_skills_opt.as_deref(),
+                        workspace_root,
+                    )
+                } else {
+                    (base_prefix, Vec::new(), None)
+                };
                 let cfg = MultiAgentOrchestratorConfig {
                     default_model: profile.model.default_model.clone(),
-                    default_static_prefix: profile
-                        .model
-                        .static_system_prefix
-                        .clone()
-                        .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned()),
+                    default_static_prefix: worker_prefix,
                     default_budget: profile.safety.budget.to_budget_limits(),
                     // Avoid duplicate blackboard injection when M04 is already projecting active layers.
                     multi_agent_projection: blackboard_plugin_opt.is_none()
@@ -743,6 +757,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(Arc::clone(&session))));
                     if let Some(guard) = &safety_guard_opt {
                         runtime.base_plugins.push(Arc::clone(guard) as Arc<dyn HarnessPlugin>);
+                    }
+                    if let Some(skill_guard) = skill_cmd_guard {
+                        runtime.base_plugins.push(skill_guard);
                     }
                     if let Some(comp) = &output_compressor_opt {
                         runtime.base_plugins.push(Arc::clone(comp) as Arc<dyn HarnessPlugin>);
@@ -936,6 +953,22 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         }
     }
 
+    let base_prefix = profile
+        .model
+        .static_system_prefix
+        .clone()
+        .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
+    let (frontier_worker_static_prefix, forced_skill_iron_rules, static_skill_cmd_guard) =
+        if m14_enabled && !is_hosted {
+            bake_frontier_static_skills(
+                &base_prefix,
+                progressive_skills_opt.as_deref(),
+                workspace_root,
+            )
+        } else {
+            (base_prefix, Vec::new(), None)
+        };
+
     Ok(AssembledPlugins {
         plugins: pm,
         tool_registry: shared_reg,
@@ -946,55 +979,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         orchestrator: orchestrator_opt,
         blackboard_plugin: blackboard_plugin_opt,
         frontier_ledger: frontier_ledger_opt,
+        frontier_worker_static_prefix,
+        forced_skill_iron_rules,
+        static_skill_cmd_guard,
         telemetry,
         scenario_switch,
     })
-}
-
-/// Seeds session-scoped external read & writable root grants from the active profile's
-/// absolute `safety.allowed_paths` and `sandbox.writable_paths` entries (for example `/tmp`
-/// and `/opt` in `cyber-container` / `cyber` profiles), leaving workspace-only profiles untouched.
-pub(crate) fn grant_profile_path_scopes(
-    session_id: &qioqio_core::SessionId,
-    profile: &ProfileConfig,
-) {
-    let mut read_roots = Vec::new();
-    for raw in &profile.safety.allowed_paths {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() {
-            read_roots.push(p);
-        }
-    }
-
-    let mut write_roots = Vec::new();
-    let mut includes_tmp = false;
-    let sys_tmp = std::env::temp_dir();
-    for raw in &profile.sandbox.writable_paths {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() {
-            if p == Path::new("/tmp") || p == sys_tmp {
-                includes_tmp = true;
-            }
-            write_roots.push(p.clone());
-            read_roots.push(p);
-        }
-    }
-    if includes_tmp {
-        write_roots.push(sys_tmp.clone());
-        read_roots.push(sys_tmp);
-        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
-            let td = PathBuf::from(tmpdir);
-            if td.is_absolute() {
-                write_roots.push(td.clone());
-                read_roots.push(td);
-            }
-        }
-    }
-
-    if !write_roots.is_empty() {
-        qioqio_tools::approved_write_scope::grant_session_writable_roots(session_id, write_roots);
-    }
-    if !read_roots.is_empty() {
-        qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, read_roots);
-    }
 }

@@ -478,6 +478,14 @@ impl FrontierMatrix {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
+        // Guard against global reopen storms: without an explicit target hint, `CrossSurface`
+        // only unlocks waiting prerequisites (via `unlock_waiting_cells_on_evidence`) and
+        // delegates selective cross-host dispatch to the Synthesizer instead of blindly flipping
+        // every decayed `ScopedTried` cell across unrelated hosts back to `ReopenCandidate`.
+        let Some(ref target_t) = target_norm else {
+            return Ok(Vec::new());
+        };
+        let target_host = extract_target_host(target_t);
         let mut reopened = Vec::new();
         let now = Utc::now();
 
@@ -491,16 +499,20 @@ impl FrontierMatrix {
             if cell.circuit_broken && !*expandable {
                 continue;
             }
-            let matches_target = target_norm.as_deref().is_some_and(|t| {
-                let s_low = cell.surface_key.to_ascii_lowercase();
-                let p_low = cell.path_prefix.to_ascii_lowercase();
-                let d_low = cell.dimension.to_ascii_lowercase();
-                s_low.contains(t)
-                    || t.contains(&s_low)
-                    || (p_low != "/" && (p_low.contains(t) || t.contains(&p_low)))
-                    || d_low == t
-            });
-            if !is_cross_surface && !matches_target {
+            let s_low = cell.surface_key.to_ascii_lowercase();
+            let p_low = cell.path_prefix.to_ascii_lowercase();
+            let d_low = cell.dimension.to_ascii_lowercase();
+            let matches_target = s_low.contains(target_t.as_str())
+                || target_t.contains(&s_low)
+                || (p_low != "/" && (p_low.contains(target_t.as_str()) || target_t.contains(&p_low)))
+                || d_low == *target_t;
+            let matches_same_host = is_cross_surface
+                && target_host.as_deref().is_some_and(|th| {
+                    extract_target_host(&cell.surface_key)
+                        .as_deref()
+                        .is_some_and(|ch| hosts_match(ch, th))
+                });
+            if !matches_target && !matches_same_host {
                 continue;
             }
             let mut prior_scopes = scopes.clone();

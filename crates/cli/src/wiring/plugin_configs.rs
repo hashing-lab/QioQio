@@ -4,6 +4,9 @@ use std::sync::Arc;
 use ipnet::IpNet;
 use qioqio_core::{SandboxKind, SandboxProvider, SessionState, ToolRegistry, WorktreeMergeQueue};
 use qioqio_llm::RateLimitTracker;
+use qioqio_plugins::m02_progressive_skills::{
+    ProgressiveSkillsPlugin, StaticSkillCommandGuardPlugin,
+};
 use qioqio_plugins::m04_state_blackboard::StateBlackboardPlugin;
 use qioqio_plugins::m06_sandbox_isolation::SandboxIsolationConfig;
 use qioqio_plugins::m07_deterministic_verifier::VerifierCommand;
@@ -622,4 +625,76 @@ pub(crate) fn build_m11_runtime_options(
         opts = opts.with_native_runtime(runtime);
     }
     opts
+}
+
+/// Bakes profile-level `force_enable` skills once at epoch 0 into an immutable static prefix
+/// for `FrontierDriver` + `FrontierPump` cold workers, alongside pinned `iron_rules` and a
+/// zero-prompt-mutation `forbid_cmd_regex` command guard plugin.
+pub(crate) fn bake_frontier_static_skills(
+    base_prefix: &str,
+    m02: Option<&ProgressiveSkillsPlugin>,
+    workspace_root: &Path,
+) -> (String, Vec<String>, Option<Arc<dyn qioqio_core::HarnessPlugin>>) {
+    let Some(plugin) = m02 else {
+        return (base_prefix.to_owned(), Vec::new(), None);
+    };
+    let bundle = plugin.render_forced_skills_static_bundle(workspace_root, workspace_root);
+    let combined_prefix = if bundle.prefix_block.is_empty() {
+        base_prefix.to_owned()
+    } else {
+        format!("{base_prefix}\n\n{}", bundle.prefix_block)
+    };
+    let cmd_guard = (!bundle.contracts.is_empty()).then(|| {
+        Arc::new(StaticSkillCommandGuardPlugin::new(bundle.contracts))
+            as Arc<dyn qioqio_core::HarnessPlugin>
+    });
+    (combined_prefix, bundle.iron_rules, cmd_guard)
+}
+
+/// Seeds session-scoped external read & writable root grants from the active profile's
+/// absolute `safety.allowed_paths` and `sandbox.writable_paths` entries (for example `/tmp`
+/// and `/opt` in `cyber-container` / `cyber` profiles), leaving workspace-only profiles untouched.
+pub(crate) fn grant_profile_path_scopes(
+    session_id: &qioqio_core::SessionId,
+    profile: &ProfileConfig,
+) {
+    let mut read_roots = Vec::new();
+    for raw in &profile.safety.allowed_paths {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            read_roots.push(p);
+        }
+    }
+
+    let mut write_roots = Vec::new();
+    let mut includes_tmp = false;
+    let sys_tmp = std::env::temp_dir();
+    for raw in &profile.sandbox.writable_paths {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            if p == Path::new("/tmp") || p == sys_tmp {
+                includes_tmp = true;
+            }
+            write_roots.push(p.clone());
+            read_roots.push(p);
+        }
+    }
+    if includes_tmp {
+        write_roots.push(sys_tmp.clone());
+        read_roots.push(sys_tmp);
+        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+            let td = PathBuf::from(tmpdir);
+            if td.is_absolute() {
+                write_roots.push(td.clone());
+                read_roots.push(td);
+            }
+        }
+    }
+
+    if !write_roots.is_empty() {
+        qioqio_tools::approved_write_scope::grant_session_writable_roots(session_id, write_roots);
+    }
+    if !read_roots.is_empty() {
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, read_roots);
+    }
 }

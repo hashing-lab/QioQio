@@ -487,7 +487,7 @@ async fn spawn_background_synthesizer(
     let llm = Arc::clone(driver.synthesizer_llm());
     let session = Arc::clone(&base_ctx.session);
     let model = driver.config().synthesizer_model.clone();
-    let static_prefix = driver.config().static_system_prefix.clone();
+    let static_prefix = driver.effective_synthesizer_prefix().to_owned();
     let reason = trigger_reason.to_owned();
 
     Ok(tokio::spawn(async move {

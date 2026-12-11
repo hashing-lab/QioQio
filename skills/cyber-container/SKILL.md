@@ -11,9 +11,11 @@ pinned: true
 ## 1. Local Arsenal & Zero-RAG Discipline
 1. **Read `/opt/INDEX.md` First**: Before guessing tool names or paths, read `/opt/INDEX.md` once to see every preinstalled binary, exact command-name difference (`binwalk3`, `testssl`, `fdfind`, `cloudfox`, `aws`, `tccli`, `jwt_tool`, Java jars), and wordlist path.
 2. **Never Waste Time Installing Packages**: Treat the container as offline-first; do not run `apt install` or `pip install` unless explicitly instructed. Verify tool availability with `which`.
-3. **Use `rg` / `audited_rg` Instead of Guessing**:
-   - Methodology & payloads: `rg -i "<keyword>" /opt/cheatsheet` (`hacktricks`, `hacktricks-cloud`, `PayloadsAllTheThings`, `InternalAllTheThings`, `Active-Directory-Exploitation-Cheat-Sheet`).
-   - Exploit references & CVEs: `rg -il "<keyword>" /opt/pocs` (`exploitdb`, `Awesome-POC`, `exphub`, `tenable-poc`).
+3. **Fingerprint-First Local Arsenal Lookup (`rg` / `audited_rg` Instead of Guessing)**:
+   - Whenever a target reveals a concrete component/product/framework fingerprint (OA, CMS, middleware, gateway, database, admin panel), immediately query local PoCs and templates FIRST before manual guessing:
+     - Exploit references & CVEs: `rg -il "<product_or_component>" /opt/pocs` (`exploitdb`, `Awesome-POC`, `exphub`, `tenable-poc`) and `rg -il "<product_or_component>" /root/nuclei-templates` (run matched `nuclei -t <template>` directly against the target when applicable).
+     - Methodology & payloads: `rg -i "<keyword>" /opt/cheatsheet` (`hacktricks`, `hacktricks-cloud`, `PayloadsAllTheThings`, `InternalAllTheThings`, `Active-Directory-Exploitation-Cheat-Sheet`).
+   - For multi-candidate enumeration, write a wordlist file and run a single concurrent tool (`ffuf`/`hydra`) or pooled Python script rather than one-by-one commands; when new clues surface, run only the **Delta-only** newly added candidates.
 
 ## 2. Unified Easy-First -> Deep Escalation Flow
 - **Fast Triage First**: Fingerprint exposed ports, services, tech stack, auth mechanisms, and binaries immediately using direct `bash_pty` / `read` probes to capture low-hanging wins quickly.

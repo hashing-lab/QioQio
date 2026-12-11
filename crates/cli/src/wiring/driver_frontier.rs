@@ -64,6 +64,10 @@ use super::timeout_scale::{
 pub struct FrontierDriverConfig {
     pub scenario_id: String,
     pub static_system_prefix: String,
+    /// Optional dedicated planning-only static prefix for the tool-less `Synthesizer` so baked
+    /// worker bash/tool skill playbooks never nudge the Synthesizer into emitting code blocks
+    /// instead of compact JSON. Defaults to `static_system_prefix` when `None`.
+    pub synthesizer_system_prefix: Option<String>,
     pub worker_model: String,
     pub synthesizer_model: String,
     pub concurrency: usize,
@@ -92,6 +96,7 @@ impl Default for FrontierDriverConfig {
         Self {
             scenario_id: "cyber".to_owned(),
             static_system_prefix: DEFAULT_STATIC_PREFIX.to_owned(),
+            synthesizer_system_prefix: None,
             worker_model: "worker".to_owned(),
             synthesizer_model: "planner".to_owned(),
             concurrency: 3,
@@ -154,6 +159,7 @@ impl FrontierDriverConfig {
         Self {
             scenario_id: profile.scenario.id.clone(),
             static_system_prefix,
+            synthesizer_system_prefix: None,
             worker_model,
             synthesizer_model,
             concurrency: m11.frontier_pump_concurrency.max(1),
@@ -247,6 +253,13 @@ impl FrontierDriver {
 
     pub(crate) fn config(&self) -> &FrontierDriverConfig {
         &self.config
+    }
+
+    pub(crate) fn effective_synthesizer_prefix(&self) -> &str {
+        self.config
+            .synthesizer_system_prefix
+            .as_deref()
+            .unwrap_or(&self.config.static_system_prefix)
     }
 
     pub(crate) fn pump(&self) -> &FrontierPump {
@@ -672,8 +685,12 @@ impl FrontierDriver {
             env: base_ctx.env.clone(),
             cancel_rx: base_ctx.cancel_rx.clone(),
         };
+        let seed_llm = self
+            .pump
+            .probe_llm()
+            .unwrap_or_else(|| Arc::clone(&self.synthesizer_llm));
         let engine = HarnessEngine::with_default_dispatcher(
-            Arc::clone(&self.synthesizer_llm),
+            seed_llm,
             pm,
             Arc::clone(&self.tool_registry),
         );
