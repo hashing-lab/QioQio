@@ -86,6 +86,10 @@ pub struct OutputCompressorConfig {
     pub enabled_tools: BTreeSet<String>,
     pub min_compress_bytes: usize,
     pub min_spill_bytes: usize,
+    #[serde(default = "default_max_line_bytes")]
+    pub max_line_bytes: usize,
+    #[serde(default)]
+    pub lossless_valve_mode: bool,
     pub spill_dir_rel: String,
     pub enable_rtk_bridge: bool,
     pub enable_fingerprint_dedup: bool,
@@ -94,6 +98,10 @@ pub struct OutputCompressorConfig {
     pub enable_http_dom_strip: bool,
     #[serde(default)]
     pub storage_quota: StorageQuotaConfig,
+}
+
+fn default_max_line_bytes() -> usize {
+    4_000
 }
 
 impl Default for OutputCompressorConfig {
@@ -105,6 +113,8 @@ impl Default for OutputCompressorConfig {
                 .collect(),
             min_compress_bytes: 128,
             min_spill_bytes: 4096,
+            max_line_bytes: default_max_line_bytes(),
+            lossless_valve_mode: false,
             spill_dir_rel: ".qioqio/spills".to_owned(),
             enable_rtk_bridge: false,
             enable_fingerprint_dedup: true,
@@ -116,6 +126,31 @@ impl Default for OutputCompressorConfig {
 }
 
 impl OutputCompressorConfig {
+    /// Lossless physical spill valve ("dumb-pipe") preset:
+    /// - Printable non-minified output `<= 16KB` with no line `> 4,000B` passes through byte-identical.
+    /// - Oversized/minified/binary output spills raw bytes losslessly with Head(80)/Tail(40) + `[Spill: ...]`.
+    /// - Never silently mutates HTML/JS or blind-scrapes arbitrary stdout into `FrontierMatrix`.
+    pub fn lossless_valve() -> Self {
+        Self {
+            min_spill_bytes: 16_384,
+            max_line_bytes: 4_000,
+            lossless_valve_mode: true,
+            enable_http_dom_strip: false,
+            enable_rtk_bridge: false,
+            enable_fingerprint_dedup: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_lossless_valve_mode(mut self, enabled: bool) -> Self {
+        self.lossless_valve_mode = enabled;
+        self
+    }
+
+    pub fn with_max_line_bytes(mut self, bytes: usize) -> Self {
+        self.max_line_bytes = bytes;
+        self
+    }
     pub fn with_terse_worker_mode(mut self, enabled: bool) -> Self {
         self.terse_worker_mode = enabled;
         self

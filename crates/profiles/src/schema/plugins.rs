@@ -403,8 +403,10 @@ pub struct M13OutputCompressorConfig {
     pub terse_worker_mode: bool,
     pub slot_clock_enabled: bool,
     pub enable_http_dom_strip: bool,
+    pub lossless_valve_mode: bool,
     pub min_compress_bytes: usize,
     pub min_spill_bytes: usize,
+    pub max_line_bytes: usize,
     pub spill_dir: String,
 }
 
@@ -417,8 +419,10 @@ impl Default for M13OutputCompressorConfig {
             terse_worker_mode: false,
             slot_clock_enabled: true,
             enable_http_dom_strip: false,
+            lossless_valve_mode: false,
             min_compress_bytes: 128,
             min_spill_bytes: 4096,
+            max_line_bytes: 4000,
             spill_dir: ".qioqio/spills".to_owned(),
         }
     }

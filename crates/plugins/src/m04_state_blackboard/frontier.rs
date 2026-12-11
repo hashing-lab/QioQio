@@ -134,7 +134,7 @@ impl FrontierCell {
     /// High-priority remaining means non-decoy, non-circuit-broken, and still uncovered/reopenable
     /// (excluding retry-exhausted `EnvError` cells).
     pub fn is_high_priority_remaining(&self) -> bool {
-        if self.is_decoy_candidate || self.circuit_broken {
+        if self.is_decoy_candidate || self.circuit_broken || self.base_priority <= DECOY_FLOOR {
             return false;
         }
         match self.state {

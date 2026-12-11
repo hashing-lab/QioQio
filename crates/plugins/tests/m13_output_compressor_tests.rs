@@ -490,3 +490,127 @@ async fn m13_default_min_spill_bytes_is_4096_and_enforces_storage_quota_on_befor
     assert!(!qroot.join("spills/old-1.raw.log").exists());
     assert!(qroot.join("spills/old-5.raw.log").is_file());
 }
+
+#[tokio::test]
+async fn m13_lossless_valve_passthrough_and_200kb_minified_js_unified_spill() {
+    use qioqio_core::BlackboardQuery;
+    use qioqio_plugins::m05_context_hygiene::parse_spill_refs;
+
+    let dir = TempDir::new().unwrap();
+    let (pctx, tctx) = make_ctx(dir.path());
+    let plugin = OutputCompressorPlugin::new(OutputCompressorConfig::lossless_valve());
+
+    // 1. <= 16KB HTML containing comments, hidden input, and inline script passes through
+    //    100% byte-identical with ZERO blind writes to Blackboard/FrontierMatrix.
+    let small_html = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/html; charset=UTF-8\r\n",
+        "Set-Cookie: session=raw_token_123; HttpOnly\r\n\r\n",
+        "<!DOCTYPE html><html><body>\n",
+        "<!-- debug note: /internal/backup.bak -->\n",
+        "<form method=\"POST\" action=\"login.php\">\n",
+        "  <input type=\"hidden\" name=\"csrf\" value=\"tok_xyz\">\n",
+        "  <input name=\"username\">\n",
+        "</form>\n",
+        "<script>fetch('/api/v1/secret');</script>\n",
+        "</body></html>\n"
+    );
+    assert!(small_html.len() < 16_384);
+
+    let out_small = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("valve-small-html"),
+                "bash_pty",
+                json!({"command": "curl -s -i http://10.0.189.8/"}),
+            ),
+            ToolCallNext::new({
+                let raw = small_html.to_owned();
+                move |_| {
+                    let s = raw.clone();
+                    Box::pin(async move { Ok(ToolOutput::ok(s).with_metadata("exit_code", json!(0))) })
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        out_small.content, small_html,
+        "<=16KB printable HTML must pass through 100% byte-identical"
+    );
+    assert!(out_small.offloaded_path.is_none());
+    assert!(out_small.metadata.get("m13_compressed").is_none());
+    let bb_entries = pctx
+        .blackboard
+        .list(BlackboardQuery {
+            top_k: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        bb_entries.is_empty(),
+        "lossless valve must never blind-scrape stdout into FrontierMatrix: {bb_entries:?}"
+    );
+
+    // 2. 200KB single-line minified JS automatically spills losslessly and emits unified `[Spill: ...]`
+    //    marker cleanly parseable by M05 `parse_spill_refs`.
+    let minified_js = format!(
+        "var app={{api:\"/api/v1/export\",admin:\"/admin/console\"}};{};console.log('end');",
+        "a=1;b=2;c=3;".repeat(17_000)
+    );
+    assert!(minified_js.len() > 200_000);
+
+    let out_js = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("valve-min-js"),
+                "bash_pty",
+                json!({"command": "curl -s http://10.0.189.8/app.min.js"}),
+            ),
+            ToolCallNext::new({
+                let raw = minified_js.clone();
+                move |_| {
+                    let s = raw.clone();
+                    Box::pin(async move { Ok(ToolOutput::ok(s).with_metadata("exit_code", json!(0))) })
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let spill_path = out_js
+        .offloaded_path
+        .clone()
+        .expect("200KB minified JS must spill to disk");
+    assert!(spill_path.is_file());
+    assert_eq!(
+        std::fs::read_to_string(&spill_path).unwrap(),
+        minified_js,
+        "spill file must retain 100% raw bytes losslessly"
+    );
+    assert!(
+        out_js.content.len() < 4096,
+        "preview returned to LLM must stay compact, got {} bytes",
+        out_js.content.len()
+    );
+    let parsed = parse_spill_refs(&out_js.content);
+    assert_eq!(
+        parsed.len(),
+        1,
+        "M05 must parse unified [Spill: ...] marker from M13 output:\n{}",
+        out_js.content
+    );
+    let expected_abs = spill_path.to_string_lossy().replace('\\', "/");
+    assert_eq!(parsed[0].path, expected_abs);
+    assert!(
+        parsed[0].detail.contains("api-path literals") || parsed[0].detail.contains("minified"),
+        "spill hint should describe minified/api structure: {:?}",
+        parsed[0]
+    );
+}

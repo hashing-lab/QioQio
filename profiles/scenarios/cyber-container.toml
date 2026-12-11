@@ -118,12 +118,14 @@ frontier_pump_concurrency = 3
 frontier_pump_max_steps = 6
 
 [plugins.config.m13_output_compressor]
-enable_dehydrator = true
+enable_dehydrator = false
 enable_rtk_bridge = false
-enable_fingerprint_dedup = true
+enable_fingerprint_dedup = false
 terse_worker_mode = false
 slot_clock_enabled = true
-enable_http_dom_strip = true
+enable_http_dom_strip = false
+lossless_valve_mode = true
 min_compress_bytes = 128
-min_spill_bytes = 4096
+min_spill_bytes = 16384
+max_line_bytes = 4000
 spill_dir = ".qioqio/spills"

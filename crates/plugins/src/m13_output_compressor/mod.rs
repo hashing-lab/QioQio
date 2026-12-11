@@ -2,6 +2,7 @@ pub mod dehydrator;
 pub mod fingerprint;
 pub mod html_frontier;
 pub mod rtk_bridge;
+pub mod spill_valve;
 pub mod types;
 
 use std::path::PathBuf;
@@ -29,6 +30,11 @@ pub use html_frontier::{
     dehydrate_http_html, looks_like_http_or_html, upsert_discovered_surfaces,
 };
 pub use rtk_bridge::HostRtkBridge;
+pub use spill_valve::{
+    DEFAULT_MAX_LINE_BYTES, DEFAULT_PASSTHROUGH_MAX_BYTES, VALVE_HEAD_LINES, VALVE_TAIL_LINES,
+    contains_binary_garbage, detect_structural_hint, needs_physical_spill,
+    render_lossless_head_tail,
+};
 pub use types::{
     CommandKind, OutputCompressorConfig, PLUGIN_ID, RtkBridge, RtkRewriteRequest, SlotClockConfig,
 };
@@ -264,6 +270,59 @@ impl HarnessPlugin for OutputCompressorPlugin {
             .and_then(|v| i32::try_from(v).ok());
         let is_error = out.is_error;
 
+        // Lossless physical spill valve ("dumb-pipe") mode:
+        // - <= min_spill_bytes, printable, and no single line > max_line_bytes -> 100% byte-identical passthrough.
+        // - Otherwise spill 100% raw bytes and return verbatim Head(80)+Tail(40) + unified `[Spill: ...]` tag.
+        if self.config.lossless_valve_mode {
+            if !needs_physical_spill(
+                &raw_content,
+                self.config.min_spill_bytes,
+                self.config.max_line_bytes,
+            ) {
+                return Ok(out);
+            }
+            let spill_rel_dir = PathBuf::from(&self.config.spill_dir_rel);
+            let spill_abs_dir = tool_ctx.work_dir.join(&spill_rel_dir);
+            tokio::fs::create_dir_all(&spill_abs_dir).await?;
+            let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
+            let spill_abs_path = spill_abs_dir.join(&filename);
+            let spill_rel_path = spill_rel_dir.join(&filename);
+            tokio::fs::write(&spill_abs_path, raw_content.as_bytes()).await?;
+            let _ = enforce_spills_dir_quota(
+                &spill_abs_dir,
+                self.config.storage_quota.session_spills_quota_bytes,
+            );
+            let _ = enforce_local_storage_quota(
+                &ctx.workspace_root.join(".qioqio"),
+                Some(ctx.session_id.as_str()),
+                &self.config.storage_quota,
+            );
+
+            let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
+            let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
+            let hint = detect_structural_hint(&raw_content);
+            let preview = render_lossless_head_tail(&raw_content, self.config.max_line_bytes);
+            let tag = crate::m05_context_hygiene::format_unified_spill_tag(
+                &abs_disp,
+                raw_len,
+                total_lines,
+                &hint,
+            );
+            let body = format!("{preview}\n{tag}");
+            let saved = u64::try_from(raw_len.saturating_sub(body.len())).unwrap_or(0);
+            self.saved_bytes.fetch_add(saved, Ordering::Relaxed);
+            self.compressed_calls.fetch_add(1, Ordering::Relaxed);
+            out.offloaded_path = Some(spill_abs_path);
+            out.metadata.insert("m13_compressed".to_owned(), json!(true));
+            out.metadata.insert("m13_lossless_valve".to_owned(), json!(true));
+            out.metadata.insert("m13_raw_bytes".to_owned(), json!(raw_len));
+            out.metadata.insert("m13_compressed_bytes".to_owned(), json!(body.len()));
+            out.metadata.insert("m13_spill_path".to_owned(), json!(rel_disp));
+            out.metadata.insert("m13_spill_abs_path".to_owned(), json!(abs_disp));
+            out.content = body;
+            return Ok(out);
+        }
+
         let target_key = if !command.is_empty() {
             format!("{tool_name}:{command}")
         } else if !target_arg.is_empty() {
@@ -376,9 +435,14 @@ impl HarnessPlugin for OutputCompressorPlugin {
 
             let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
             let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
-            let pointer = format!(
-                "\n[raw spill: {abs_disp} (lines 1..={total_lines}, {raw_len} bytes) — inspect with read(path=\"{abs_disp}\", offset=1, limit=200)]"
+            let hint = detect_structural_hint(&raw_content);
+            let tag = crate::m05_context_hygiene::format_unified_spill_tag(
+                &abs_disp,
+                raw_len,
+                total_lines,
+                &hint,
             );
+            let pointer = format!("\n{tag}");
             out.offloaded_path = Some(spill_abs_path);
             out.metadata.insert("m13_spill_path".to_owned(), json!(rel_disp));
             out.metadata.insert("m13_spill_abs_path".to_owned(), json!(abs_disp));

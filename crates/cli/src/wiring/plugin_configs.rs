@@ -483,6 +483,8 @@ pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorP
     let mut cfg = OutputCompressorConfig {
         min_compress_bytes: m13.min_compress_bytes,
         min_spill_bytes: m13.min_spill_bytes,
+        max_line_bytes: m13.max_line_bytes,
+        lossless_valve_mode: m13.lossless_valve_mode,
         spill_dir_rel: m13.spill_dir.clone(),
         enable_rtk_bridge: m13.enable_rtk_bridge,
         enable_fingerprint_dedup: m13.enable_fingerprint_dedup,
@@ -490,7 +492,7 @@ pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorP
         enable_http_dom_strip: m13.enable_http_dom_strip,
         ..OutputCompressorConfig::default()
     };
-    if !m13.enable_dehydrator {
+    if !m13.enable_dehydrator && !m13.lossless_valve_mode {
         cfg.enabled_tools.clear();
     }
     let slot_clock = SlotClockConfig {
