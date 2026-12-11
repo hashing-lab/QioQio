@@ -374,6 +374,8 @@ pub struct M10SafetyGuardConfig {
     pub require_hitl_for_high_risk: bool,
     pub enable_ask_user: bool,
     pub redact_secrets_in_output: bool,
+    #[serde(default = "default_true")]
+    pub use_default_sensitive_globs: bool,
 }
 
 impl Default for M10SafetyGuardConfig {
@@ -383,6 +385,7 @@ impl Default for M10SafetyGuardConfig {
             require_hitl_for_high_risk: true,
             enable_ask_user: true,
             redact_secrets_in_output: true,
+            use_default_sensitive_globs: true,
         }
     }
 }
@@ -527,6 +530,10 @@ fn default_synthesizer_primitive_threshold() -> usize {
     2
 }
 
+fn default_max_slices_per_synthesis() -> usize {
+    6
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct M14FrontierLedgerConfig {
@@ -550,6 +557,8 @@ pub struct M14FrontierLedgerConfig {
     pub synthesizer_plateau_waves: u32,
     #[serde(default = "default_synthesizer_primitive_threshold")]
     pub synthesizer_primitive_threshold: usize,
+    #[serde(default = "default_max_slices_per_synthesis")]
+    pub max_slices_per_synthesis: usize,
 }
 
 impl Default for M14FrontierLedgerConfig {
@@ -565,6 +574,7 @@ impl Default for M14FrontierLedgerConfig {
             anneal_budget_remaining_pct: default_anneal_budget_remaining_pct(),
             synthesizer_plateau_waves: default_synthesizer_plateau_waves(),
             synthesizer_primitive_threshold: default_synthesizer_primitive_threshold(),
+            max_slices_per_synthesis: default_max_slices_per_synthesis(),
         }
     }
 }

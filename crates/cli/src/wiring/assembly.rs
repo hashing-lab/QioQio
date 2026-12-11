@@ -311,8 +311,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
             .chain(
-                ["m04_state_blackboard", "m14_frontier_ledger"]
-                    .into_iter(),
+                ["m04_state_blackboard", "m14_frontier_ledger"],
             )
             .chain(
                 crate::policy::telemetry::KNOWN_MODULE_IDS
@@ -599,7 +598,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         .map(PathBuf::from)
                         .collect(),
                 );
-                let mut sensitive_globs = default_sensitive_file_globs();
+                let mut sensitive_globs = m10
+                    .use_default_sensitive_globs
+                    .then(default_sensitive_file_globs)
+                    .unwrap_or_default();
                 for d in &profile.safety.denied_paths {
                     if !sensitive_globs.contains(d) {
                         sensitive_globs.push(d.clone());

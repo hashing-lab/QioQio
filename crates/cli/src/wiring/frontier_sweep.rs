@@ -141,6 +141,7 @@ impl FrontierSweepRunner {
             anneal_budget_remaining_pct: 20,
             synthesizer_plateau_waves: 3,
             synthesizer_primitive_threshold: 2,
+            max_slices_per_synthesis: 6,
             default_sink_dimensions: vec!["access".to_owned(), "input".to_owned()],
             budget: qioqio_core::BudgetLimits {
                 max_steps: max_waves.saturating_mul(max_steps_per_probe).max(8),

@@ -389,3 +389,166 @@ pub fn format_synthesis_footer(verified_fact_delta: usize) -> String {
         "[FrontierLedger +{verified_fact_delta} verified evidence records: synthesize cross-branch interactions]"
     )
 }
+
+/// Retires (marks `HardClosed`) non-verified frontier cells matching an exact surface or
+/// structural surface prefix (minimum 4 chars, never bare `"/"`), bound to an objective
+/// `evidence_event_id`. Enables symmetric pruning alongside expansion without domain heuristics.
+pub async fn retire_frontier_cells(
+    store: &dyn BlackboardStore,
+    selector: &str,
+    evidence_event_id: &str,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    let raw_sel = selector.trim();
+    let ev_id = evidence_event_id.trim();
+    if raw_sel.is_empty() || ev_id.is_empty() {
+        return Ok(0);
+    }
+    let canon_sel = super::policy::canonicalize_surface_key(raw_sel);
+    let norm_sel = super::policy::normalize_surface_identity(raw_sel);
+    let allow_prefix = raw_sel.len() >= 4 && norm_sel != "/";
+
+    let cells = super::matrix::FrontierMatrix::load_all(store).await?;
+    let mut retired = 0usize;
+    let now = Utc::now();
+    for mut cell in cells {
+        if matches!(
+            cell.state,
+            super::matrix::FrontierCellState::Verified { .. }
+                | super::matrix::FrontierCellState::HardClosed { .. }
+        ) {
+            continue;
+        }
+        let cell_norm = super::policy::normalize_surface_identity(&cell.surface_key);
+        let exact = cell.surface_key == raw_sel
+            || cell.surface_key == canon_sel
+            || cell_norm == norm_sel;
+        let prefix = allow_prefix
+            && (cell.surface_key.starts_with(raw_sel)
+                || cell.surface_key.starts_with(&canon_sel)
+                || cell_norm.starts_with(&norm_sel));
+        if !exact && !prefix {
+            continue;
+        }
+        cell.state = super::matrix::FrontierCellState::HardClosed {
+            evidence_event_id: ev_id.to_owned(),
+        };
+        cell.evidence_event_id = Some(ev_id.to_owned());
+        cell.updated_at = now;
+        super::matrix::FrontierMatrix::write_cell(store, &cell, author).await?;
+        retired += 1;
+    }
+    Ok(retired)
+}
+
+#[cfg(test)]
+mod tests {
+    use qioqio_core::{AgentId, InMemoryBlackboardStore};
+
+    use super::*;
+    use crate::m14_frontier_ledger::ledger::{
+        load_protocol_invariants, register_protocol_invariant, retire_protocol_invariant,
+    };
+    use crate::m14_frontier_ledger::matrix::{
+        FrontierCellState, FrontierMatrix, FrontierTrust, FrontierUpdateKind,
+    };
+
+    #[tokio::test]
+    async fn query_values_collapse_while_distinct_hosts_stay_separate() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("test");
+
+        let (c1, created1) = FrontierMatrix::upsert_cell_with_trust(
+            &store,
+            "GET /app.php?lang=a&c=cmd1",
+            "input",
+            1.0,
+            FrontierTrust::Confirmed,
+            Some("ev-1"),
+            None,
+            &author,
+        )
+        .await
+        .unwrap();
+        let (c2, created2) = FrontierMatrix::upsert_cell_with_trust(
+            &store,
+            "GET /app.php?c=cmd2&lang=b",
+            "input",
+            1.0,
+            FrontierTrust::Confirmed,
+            Some("ev-2"),
+            None,
+            &author,
+        )
+        .await
+        .unwrap();
+        assert!(created1);
+        assert!(!created2, "different query values on same param keys must collapse");
+        assert_eq!(c1.surface_key, "GET /app.php?c&lang");
+        assert_eq!(c1.cell_key, c2.cell_key);
+
+        let (_, h1) = FrontierMatrix::upsert_cell_with_trust(
+            &store,
+            "GET http://172.18.0.4:80/panel",
+            "access",
+            1.0,
+            FrontierTrust::Confirmed,
+            Some("ev-3"),
+            None,
+            &author,
+        )
+        .await
+        .unwrap();
+        let (_, h2) = FrontierMatrix::upsert_cell_with_trust(
+            &store,
+            "GET http://10.0.0.1:80/panel",
+            "access",
+            1.0,
+            FrontierTrust::Confirmed,
+            Some("ev-4"),
+            None,
+            &author,
+        )
+        .await
+        .unwrap();
+        assert!(h1 && h2, "distinct authorities must remain distinct frontier cells");
+        assert_eq!(FrontierMatrix::load_all(&store).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn retire_frontier_cells_and_invariants_prune_cleanly_without_root_wipe() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("synth");
+
+        FrontierMatrix::upsert_cell(&store, "http://192.168.10.20/a", "access", 1.0, false, &author)
+            .await
+            .unwrap();
+        FrontierMatrix::upsert_cell(&store, "http://192.168.10.21/b", "access", 1.0, false, &author)
+            .await
+            .unwrap();
+        FrontierMatrix::upsert_cell(&store, "http://172.18.0.4:80/panel", "access", 1.0, false, &author)
+            .await
+            .unwrap();
+        // Bare "/" must never prefix-wipe unrelated cells.
+        assert_eq!(retire_frontier_cells(&store, "/", "ev-root", &author).await.unwrap(), 0);
+        // Retiring dead subnet prefix closes only matching cells.
+        let closed = retire_frontier_cells(&store, "http://192.168.10.", "ev-dead", &author)
+            .await
+            .unwrap();
+        assert_eq!(closed, 2);
+        let kept = FrontierMatrix::get_cell(&store, "http://172.18.0.4:80/panel", "access")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(kept.state, FrontierCellState::Uncovered));
+
+        // Retiring an invariant removes it from active list and frees its slot.
+        register_protocol_invariant(&store, "old_rule", "stale assumption", Some("ev-1"), &author)
+            .await
+            .unwrap();
+        assert_eq!(load_protocol_invariants(&store).await.unwrap().len(), 1);
+        assert!(retire_protocol_invariant(&store, "old_rule", &author).await.unwrap());
+        assert!(load_protocol_invariants(&store).await.unwrap().is_empty());
+        let _ = FrontierUpdateKind::Verified;
+    }
+}

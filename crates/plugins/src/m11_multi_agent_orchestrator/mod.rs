@@ -34,7 +34,7 @@ pub use comm::{
     WaitSubagentResult, parse_acp_to_leader_line,
 };
 pub use delegate::OrchestratorSubagentDelegate;
-pub use frontier_pump_slice::ProbeRuntimeGuardPlugin;
+pub use frontier_pump_slice::{ProbeExpectedJson, ProbeRuntimeGuardPlugin};
 pub use frontier_pump::{
     DEFAULT_FRONTIER_PROBE_MAX_STEPS, DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
     DEFAULT_FRONTIER_PUMP_CONCURRENCY, FrontierPump, FrontierPumpConfig, FrontierWaveOptions,

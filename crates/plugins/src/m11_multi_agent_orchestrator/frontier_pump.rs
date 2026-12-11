@@ -50,11 +50,11 @@ use crate::m14_frontier_ledger::{FrontierLedgerPlugin, PLUGIN_ID as M14_PLUGIN_I
 
 use super::delegate::SubagentScopePlugin;
 pub use super::frontier_pump_slice::{
-    MAX_PROBE_SLICE_CHARS, ProbeFactInput, ProbeInvariantInput, ProbeRuntimeGuardPlugin,
-    ProbeVerdict, parse_probe_verdict, render_probe_slice_prompt,
-    render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_budget,
-    render_probe_slice_prompt_with_facts, render_probe_slice_prompt_with_invariants,
-    render_probe_slice_prompt_with_workdir,
+    MAX_PROBE_SLICE_CHARS, ProbeExpectedJson, ProbeFactInput, ProbeInvariantInput,
+    ProbeRuntimeGuardPlugin, ProbeVerdict, has_valid_json_object, has_valid_probe_verdict_json,
+    parse_probe_verdict, render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
+    render_probe_slice_prompt_with_budget, render_probe_slice_prompt_with_facts,
+    render_probe_slice_prompt_with_invariants, render_probe_slice_prompt_with_workdir,
 };
 use super::frontier_pump_slice::resolve_probe_evidence_id;
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
@@ -610,7 +610,8 @@ impl FrontierPump {
                                 wrap_up,
                                 self.options.parent_session.clone(),
                             )
-                            .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs)),
+                            .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs))
+                            .with_expected_json(ProbeExpectedJson::ProbeVerdict),
                         ),
                         &mut scope_reg,
                     )?;

@@ -26,9 +26,9 @@ use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
 pub use super::policy::{derive_path_prefix, is_shallow_syntax_or_gateway_error};
 use super::policy::{
     FrontierWavePhase, ProbeDisposition, ScopeDescriptor, ScopeDuplicateCheck, TriedScopeRecord,
-    check_duplicate_scope, compute_effective_priority, default_expandable_true,
-    is_bounded_subset_scope, is_expandable_scoped_cell, is_transport_failure_event,
-    normalize_surface_identity, rank_frontier_queue_with_options,
+    canonicalize_surface_key, check_duplicate_scope, compute_effective_priority,
+    default_expandable_true, is_bounded_subset_scope, is_expandable_scoped_cell,
+    is_transport_failure_event, normalize_surface_identity, rank_frontier_queue_with_options,
 };
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
@@ -273,12 +273,12 @@ pub struct FrontierUpdateResult {
 }
 
 pub fn frontier_cell_key(surface_key: &str, dimension: &str) -> String {
-    let norm_surface = surface_key.trim();
+    let norm_surface = canonicalize_surface_key(surface_key);
     let norm_dim = dimension.trim();
     let hash = fnv1a_hex(format!("{norm_surface}\0{norm_dim}").as_bytes());
     format!(
         "{FRONTIER_CELL_PREFIX}{}-{}-{}",
-        slugify(norm_surface),
+        slugify(&norm_surface),
         slugify(norm_dim),
         &hash[..10]
     )
@@ -329,7 +329,7 @@ impl FrontierMatrix {
         Ok(check_duplicate_scope(&cell, scope_key))
     }
 
-    async fn write_cell(
+    pub(super) async fn write_cell(
         store: &dyn BlackboardStore,
         cell: &FrontierCell,
         author: &AgentId,
@@ -382,7 +382,8 @@ impl FrontierMatrix {
         meta: Option<Value>,
         author: &AgentId,
     ) -> CoreResult<(FrontierCell, bool)> {
-        let surface_key = surface_key.trim();
+        let canonical = canonicalize_surface_key(surface_key);
+        let surface_key = canonical.as_str();
         let dimension = dimension.trim();
         if surface_key.is_empty() || dimension.is_empty() {
             return Err(CoreError::Blackboard(

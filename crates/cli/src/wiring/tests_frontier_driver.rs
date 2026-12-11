@@ -201,6 +201,7 @@ fn build_test_driver(
         anneal_budget_remaining_pct: 20,
         synthesizer_plateau_waves: 5,
         synthesizer_primitive_threshold: 5,
+        max_slices_per_synthesis: 6,
         default_sink_dimensions: vec!["access".to_owned()],
         budget: BudgetLimits {
             max_steps: 64,

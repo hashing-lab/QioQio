@@ -16,16 +16,7 @@ network_allowed = true
 forbid_docker_sock = true
 read_only_rootfs = false
 writable_paths = [".", "/tmp"]
-denied_paths = [
-  ".env",
-  ".env.*",
-  "**/*.pem",
-  "**/*.key",
-  "**/id_rsa*",
-  "~/.ssh/**",
-  "/etc/shadow",
-  "/var/run/docker.sock",
-]
+denied_paths = []
 env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK"]
 bash_sync_detach_ms = 25000
 max_background_jobs = 4
@@ -37,16 +28,7 @@ network_mode = "unrestricted"
 allowed_cidrs = []
 allowed_domains = []
 allowed_paths = [".", "/opt", "/usr/share/wordlists", "/usr/share/peass", "/tmp"]
-denied_paths = [
-  ".env",
-  ".env.*",
-  "**/*.pem",
-  "**/*.key",
-  "**/id_rsa*",
-  "~/.ssh/**",
-  "/etc/shadow",
-  "/var/run/docker.sock",
-]
+denied_paths = []
 denied_commands = ["rm -rf /", "mkfs", "dd if="]
 env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK"]
 hitl_required_actions = []
@@ -92,6 +74,7 @@ default_sink_dimensions = ["access", "input"]
 anneal_budget_remaining_pct = 20
 synthesizer_plateau_waves = 3
 synthesizer_primitive_threshold = 2
+max_slices_per_synthesis = 6
 
 [plugins.config.m05_context_hygiene]
 compaction_message_threshold = 1000
@@ -111,6 +94,7 @@ fail_closed = false
 require_hitl_for_high_risk = false
 enable_ask_user = false
 redact_secrets_in_output = false
+use_default_sensitive_globs = false
 
 [plugins.config.m11_multi_agent_orchestrator]
 default_topology = "blackboard_swarm"

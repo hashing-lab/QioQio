@@ -581,6 +581,38 @@ pub async fn load_protocol_invariants(
     Ok(out)
 }
 
+/// Retires (archives as superseded) an active [`ProtocolInvariant`] by key so obsolete rules
+/// free up active slots without losing audit history.
+pub async fn retire_protocol_invariant(
+    store: &dyn BlackboardStore,
+    key: &str,
+    author: &AgentId,
+) -> CoreResult<bool> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let storage_key = invariant_storage_key(trimmed);
+    let Some(mut entry) = store.read(&storage_key).await? else {
+        return Ok(false);
+    };
+    if is_entry_stale(&entry) {
+        return Ok(false);
+    }
+    if let Some(obj) = entry.value.as_object_mut() {
+        obj.insert("status".to_owned(), Value::String("superseded".to_owned()));
+        obj.insert(
+            "superseded_at".to_owned(),
+            Value::String(Utc::now().to_rfc3339()),
+        );
+    }
+    entry.layer = BlackboardLayer::Archive;
+    entry.author = author.clone();
+    entry.updated_at = Utc::now();
+    store.write(entry).await?;
+    Ok(true)
+}
+
 /// Formats a single [`FrontierCell`] line for structured projections (zero free-text).
 pub fn format_frontier_cell_line(
     cell: &FrontierCell,

@@ -42,7 +42,8 @@ pub use governance::{
     ISOMORPHIC_DAMPING_THRESHOLD, PREFIX_DAMPING_KEY_PREFIX, PrefixDampingRecord,
     asset_lease_storage_key, format_synthesis_footer, invalidate_assets_from_tool_output,
     is_entry_stale, load_active_assets, load_prefix_damping_map, mark_asset_stale,
-    observe_prefix_response, prefix_damping_storage_key, register_asset_lease, supersede_entries,
+    observe_prefix_response, prefix_damping_storage_key, register_asset_lease,
+    retire_frontier_cells, supersede_entries,
 };
 pub use ledger::{
     EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, EvidenceWriteInput, EvidenceWriteOutcome,
@@ -52,7 +53,7 @@ pub use ledger::{
     evidence_storage_key, format_evidence_log_line, format_frontier_cell_line,
     format_frontier_status_banner, invariant_storage_key, load_active_evidence,
     load_protocol_invariants, record_evidence, register_protocol_invariant,
-    render_m14_digest_anchor,
+    render_m14_digest_anchor, retire_protocol_invariant,
 };
 pub use matrix::{
     DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
@@ -64,10 +65,10 @@ pub use matrix::{
 pub use policy::{
     EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY, ProbeDisposition,
     REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest, ScopeDuplicateCheck, TriedScopeRecord,
-    cell_tried_scope_keys, check_duplicate_scope, compute_effective_priority,
-    exponential_backoff_multiplier, has_active_differential_signal, is_bounded_subset_scope,
-    is_expandable_scoped_cell, is_mutating_frontier_cell, normalize_surface_identity,
-    rank_frontier_queue, rank_frontier_queue_with_options,
+    canonicalize_surface_key, cell_tried_scope_keys, check_duplicate_scope,
+    compute_effective_priority, exponential_backoff_multiplier, has_active_differential_signal,
+    is_bounded_subset_scope, is_expandable_scoped_cell, is_mutating_frontier_cell,
+    normalize_surface_identity, rank_frontier_queue, rank_frontier_queue_with_options,
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,

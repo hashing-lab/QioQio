@@ -1,7 +1,7 @@
 //! Domain-agnostic priority decay, fine-grained scope deduplication, zero-entropy prefix
 //! damping lookup, and two-phase wave scheduling for `M14` (`FrontierMatrix`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use qioqio_core::AgentId;
@@ -103,9 +103,73 @@ pub(crate) fn matching_prefix_multiplier(
     best_mult
 }
 
+/// Pure RFC-3986 structural canonicalization for a frontier `surface_key` (zero domain words
+/// or parameter-name blacklists).
+///
+/// - Preserves non-URI identifiers (`module::symbol`, `0x401200`, file paths) verbatim.
+/// - Preserves optional uppercase verb prefix (`GET`, `POST`, ...) and `scheme://authority/path`.
+/// - For URIs with a `?` query string, strips concrete parameter values and retains only the
+///   sorted, deduplicated parameter key names (`path?k1=v1&k2=v2` -> `path?k1&k2`), so concrete
+///   payloads/arguments belong to probe `Scope` instead of exploding topological matrix cells.
+pub fn canonicalize_surface_key(surface_key: &str) -> String {
+    let trimmed = surface_key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (verb_prefix, body) = if let Some((head, rest)) = trimmed.split_once(' ') {
+        let rest_t = rest.trim();
+        if !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_uppercase())
+            && (rest_t.starts_with('/') || rest_t.contains("://"))
+        {
+            (Some(head), rest_t)
+        } else {
+            (None, trimmed)
+        }
+    } else {
+        (None, trimmed)
+    };
+
+    let is_uri_like = body.starts_with('/') || body.contains("://");
+    let canonical_body = if let Some((base, query_and_frag)) = body.split_once('?')
+        && !base.chars().any(char::is_whitespace)
+    {
+        let query = query_and_frag.split('#').next().unwrap_or("");
+        let mut keys = BTreeSet::new();
+        for pair in query.split('&') {
+            let key = pair.split('=').next().unwrap_or("").trim();
+            if !key.is_empty()
+                && key.len() <= 64
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() && c != '?' && c != '#')
+            {
+                keys.insert(key.to_owned());
+            }
+        }
+        let clean_base = base.trim_end_matches('#');
+        if keys.is_empty() {
+            clean_base.to_owned()
+        } else {
+            let joined = keys.into_iter().collect::<Vec<_>>().join("&");
+            format!("{clean_base}?{joined}")
+        }
+    } else if is_uri_like {
+        body.split('#').next().unwrap_or(body).to_owned()
+    } else {
+        body.to_owned()
+    };
+
+    match verb_prefix {
+        Some(verb) => format!("{verb} {canonical_body}"),
+        None => canonical_body,
+    }
+}
+
 /// Normalizes a surface key into a canonical comparison identity using pure URI/path syntax
 /// (zero domain keyword lists) so concurrent wave selection avoids dispatching two workers
-/// onto aliases of the same endpoint in one wave.
+/// onto aliases of the same endpoint in one wave while preserving distinct `authority`
+/// (`host[:port]`) across multi-host topologies.
 pub fn normalize_surface_identity(surface_key: &str) -> String {
     let trimmed = surface_key.trim();
     let stripped = if let Some((head, rest)) = trimmed.split_once(' ') {
@@ -123,11 +187,7 @@ pub fn normalize_surface_identity(surface_key: &str) -> String {
     };
     let mut s = stripped.to_ascii_lowercase();
     if let Some(after_scheme) = s.split("://").nth(1) {
-        if let Some((_, path)) = after_scheme.split_once('/') {
-            s = format!("/{path}");
-        } else {
-            s = after_scheme.to_owned();
-        }
+        s = after_scheme.to_owned();
     }
     let path_only = s.split(['?', '#']).next().unwrap_or(&s);
     let no_trail = path_only.trim_end_matches('/');
@@ -683,14 +743,46 @@ mod tests {
     }
 
     #[test]
-    fn surface_identity_collapses_method_and_host_aliases() {
+    fn surface_identity_collapses_method_aliases_and_preserves_authority() {
         assert_eq!(normalize_surface_identity("DIR /a/"), "/a");
         assert_eq!(normalize_surface_identity("GET /a/"), "/a");
         assert_eq!(
+            normalize_surface_identity("GET http://10.0.0.1:80/a/?x=1"),
+            "10.0.0.1:80/a"
+        );
+        assert_eq!(
+            normalize_surface_identity("POST http://10.0.0.1:80/a/"),
+            "10.0.0.1:80/a"
+        );
+        assert_ne!(
             normalize_surface_identity("http://10.0.0.1:80/a/"),
-            "/a"
+            normalize_surface_identity("http://172.18.0.4:80/a/")
         );
         assert_eq!(normalize_surface_identity("module::symbol"), "module::symbol");
+    }
+
+    #[test]
+    fn canonicalize_surface_key_strips_query_values_without_magic_strings() {
+        assert_eq!(
+            canonicalize_surface_key("GET /app.php?lang=....//var/log/a&c=id"),
+            "GET /app.php?c&lang"
+        );
+        assert_eq!(
+            canonicalize_surface_key("GET /app.php?c=env;ls&lang=foo"),
+            "GET /app.php?c&lang"
+        );
+        assert_eq!(
+            canonicalize_surface_key("GET http://172.18.0.4:80/panel?tab=users&id=99"),
+            "GET http://172.18.0.4:80/panel?id&tab"
+        );
+        assert_eq!(
+            canonicalize_surface_key("tcp://172.18.0.2:22"),
+            "tcp://172.18.0.2:22"
+        );
+        assert_eq!(
+            canonicalize_surface_key("src/auth.rs::verify_token"),
+            "src/auth.rs::verify_token"
+        );
     }
 
     #[test]

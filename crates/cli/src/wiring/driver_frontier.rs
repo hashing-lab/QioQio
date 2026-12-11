@@ -30,7 +30,8 @@ use qioqio_plugins::m01_exact_search::surface_seed::seed_code_surfaces_via_sink;
 use qioqio_plugins::m04_state_blackboard::deliverables::load_deliverables;
 use qioqio_plugins::m04_state_blackboard::types::DeliverableStatus;
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FrontierPump, FrontierWaveOptions, FrontierWaveResult, ProbeRuntimeGuardPlugin,
+    FrontierPump, FrontierWaveOptions, FrontierWaveResult, ProbeExpectedJson,
+    ProbeRuntimeGuardPlugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
@@ -38,7 +39,7 @@ use qioqio_plugins::m14_frontier_ledger::{
     count_externally_verified_deliverables, count_interesting_primitives,
     count_verified_deliverables, emit_m14_ledger_log, format_evidence_log_line,
     ingest_frontier_records, load_active_evidence, load_protocol_invariants, record_evidence,
-    register_protocol_invariant,
+    register_protocol_invariant, retire_frontier_cells, retire_protocol_invariant,
 };
 use qioqio_profiles::ProfileConfig;
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,7 @@ pub struct FrontierDriverConfig {
     pub anneal_budget_remaining_pct: u8,
     pub synthesizer_plateau_waves: u32,
     pub synthesizer_primitive_threshold: usize,
+    pub max_slices_per_synthesis: usize,
     pub default_sink_dimensions: Vec<String>,
     pub budget: BudgetLimits,
     pub auto_seed_code_surfaces: bool,
@@ -123,6 +125,7 @@ impl FrontierDriverConfig {
             anneal_budget_remaining_pct: m14.anneal_budget_remaining_pct.clamp(1, 50),
             synthesizer_plateau_waves: m14.synthesizer_plateau_waves.max(1),
             synthesizer_primitive_threshold: m14.synthesizer_primitive_threshold.max(1),
+            max_slices_per_synthesis: m14.max_slices_per_synthesis.clamp(1, 20),
             default_sink_dimensions: m14.default_sink_dimensions.clone(),
             budget,
             auto_seed_code_surfaces: profile.scenario.id == "code-audit",
@@ -671,7 +674,8 @@ impl FrontierDriver {
                         wrap_up_msg,
                         Some(Arc::clone(&base_ctx.session)),
                     )
-                    .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs)),
+                    .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs))
+                    .with_expected_json(ProbeExpectedJson::AnyJsonObject),
                 ),
                 &mut tmp,
             )?;
@@ -812,6 +816,7 @@ impl FrontierDriver {
             &existing_cells,
             &invariants,
             &evidence,
+            self.config.max_slices_per_synthesis,
         );
 
         let is_final = trigger_reason == "frontier_exhausted_final_synthesis";
@@ -845,7 +850,9 @@ impl FrontierDriver {
         };
 
         let resp = self.synthesizer_llm.complete(req).await?;
-        let directive = parse_synthesizer_directive(&resp.content);
+        let mut directive = parse_synthesizer_directive(&resp.content);
+        let slice_cap = self.config.max_slices_per_synthesis.max(1);
+        directive.new_slices.truncate(slice_cap);
         let synth_agent = AgentId::from_string("frontier-synthesizer");
         let synth_summary = directive.final_summary.clone().unwrap_or_else(|| resp.content.chars().take(220).collect());
         let synth_event_id = base_ctx
@@ -857,13 +864,32 @@ impl FrontierDriver {
                 EventPayload::VerificationResult {
                     verifier: "frontier_synthesizer".to_owned(),
                     passed: true,
-                    summary: format!("trigger={trigger_reason} +{} slices +{} inv | {synth_summary}", directive.new_slices.len(), directive.new_invariants.len()),
+                    summary: format!(
+                        "trigger={trigger_reason} +{} slices +{} inv -{} retire_cells -{} retire_inv | {synth_summary}",
+                        directive.new_slices.len(),
+                        directive.new_invariants.len(),
+                        directive.retire_cells.len(),
+                        directive.retire_invariants.len()
+                    ),
                     diagnostics: directive.new_slices.iter().take(4).map(|s| format!("slice: {} {:?}", s.uri, s.dims)).collect(),
                 },
             ))
             .await?
             .to_string();
 
+        for key in &directive.retire_invariants {
+            if let Ok(true) = retire_protocol_invariant(base_ctx.blackboard.as_ref(), key, &synth_agent).await {
+                emit_m14_ledger_log(base_ctx.session.as_ref(), &synth_agent, "m14_invariant", format!("-invariant [{key}] retired"), Vec::new()).await;
+            }
+        }
+        for rc in &directive.retire_cells {
+            if let Ok(cnt) = retire_frontier_cells(base_ctx.blackboard.as_ref(), &rc.surface, &synth_event_id, &synth_agent).await
+                && cnt > 0
+            {
+                let note = rc.reason.as_deref().unwrap_or("synthesizer_retired");
+                emit_m14_ledger_log(base_ctx.session.as_ref(), &synth_agent, "m14_cell", format!("retired {cnt} cells matching {} | {note}", rc.surface), Vec::new()).await;
+            }
+        }
         if !directive.new_slices.is_empty() {
             let dim_refs: Vec<&str> = self.config.default_sink_dimensions.iter().map(String::as_str).collect();
             let _ = ingest_frontier_records(base_ctx.blackboard.as_ref(), &directive.new_slices, &dim_refs, Some(synth_event_id.as_str()), &synth_agent).await;

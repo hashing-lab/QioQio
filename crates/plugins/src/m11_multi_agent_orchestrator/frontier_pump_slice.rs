@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use qioqio_core::{
     ChatMessage, CoreResult, Durability, EventEnvelope, EventLog, EventPayload, ExecutorKind,
     HarnessPlugin, HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionState,
-    ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    StopContext, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -295,6 +295,20 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     (start < end).then_some(&trimmed[start..=end])
 }
 
+/// Returns `true` iff `raw` contains a valid JSON object deserializing into [`ProbeVerdict`].
+pub fn has_valid_probe_verdict_json(raw: &str) -> bool {
+    extract_json_object(raw)
+        .and_then(|slice| serde_json::from_str::<ProbeVerdict>(slice).ok())
+        .is_some()
+}
+
+/// Returns `true` iff `raw` contains any syntactically valid JSON object (`{...}`).
+pub fn has_valid_json_object(raw: &str) -> bool {
+    extract_json_object(raw)
+        .and_then(|slice| serde_json::from_str::<serde_json::Map<String, Value>>(slice).ok())
+        .is_some()
+}
+
 /// Parses a structured `ProbeVerdict` from a stateless probe's final text output.
 pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
     if let Some(slice) = extract_json_object(raw)
@@ -362,10 +376,21 @@ pub(super) async fn resolve_probe_evidence_id(
     head_fallback.unwrap_or("probe-no-event").to_owned()
 }
 
+/// Expected structured output contract enforced once on early non-JSON stop inside
+/// [`ProbeRuntimeGuardPlugin::on_stop`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProbeExpectedJson {
+    #[default]
+    None,
+    ProbeVerdict,
+    AnyJsonObject,
+}
+
 /// Ephemeral cold-probe guard mounted inside `FrontierDriver` (Wave 0) and `FrontierPump` workers:
 /// 1. Enforces a guaranteed final structured-JSON wrap-up turn (without altering `static_system_prefix`
 ///    or wire `tools`, preserving ~90% KV-cache hits and Anthropic protocol validity).
-/// 2. Forwards compact `ToolCall` / `ToolResult` telemetry to the owning `parent_session` so
+/// 2. Recovers from early prose-only stops with a single warm-cache `on_stop` JSON retry.
+/// 3. Forwards compact `ToolCall` / `ToolResult` telemetry to the owning `parent_session` so
 ///    `--stream-json` and UI renderers observe live progress across cold waves.
 pub struct ProbeRuntimeGuardPlugin {
     meta: PluginMetadata,
@@ -375,6 +400,7 @@ pub struct ProbeRuntimeGuardPlugin {
     current_step: AtomicUsize,
     started_at: Instant,
     soft_wrap_after: Option<Duration>,
+    expected_json: ProbeExpectedJson,
 }
 
 impl ProbeRuntimeGuardPlugin {
@@ -399,6 +425,7 @@ impl ProbeRuntimeGuardPlugin {
             current_step: AtomicUsize::new(0),
             started_at: Instant::now(),
             soft_wrap_after: None,
+            expected_json: ProbeExpectedJson::None,
         }
     }
 
@@ -406,6 +433,13 @@ impl ProbeRuntimeGuardPlugin {
     /// headroom for the model to emit its structured JSON summary before the hard timeout.
     pub fn with_soft_wrap_after(mut self, after: Duration) -> Self {
         self.soft_wrap_after = Some(after);
+        self
+    }
+
+    /// Enforces a single warm-cache `on_stop` JSON recovery retry if the worker exits early
+    /// with prose instead of the required structured JSON payload.
+    pub fn with_expected_json(mut self, expected: ProbeExpectedJson) -> Self {
+        self.expected_json = expected;
         self
     }
 
@@ -497,5 +531,102 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 .await;
         }
         Ok(out)
+    }
+
+    async fn on_stop(
+        &self,
+        _ctx: &PluginContext,
+        stop_ctx: &StopContext,
+    ) -> CoreResult<HookDecision> {
+        if stop_ctx.stop_retry_count > 0 || self.expected_json == ProbeExpectedJson::None {
+            return Ok(HookDecision::Continue);
+        }
+        let raw = stop_ctx.last_response.as_deref().unwrap_or("");
+        let valid = match self.expected_json {
+            ProbeExpectedJson::None => true,
+            ProbeExpectedJson::ProbeVerdict => has_valid_probe_verdict_json(raw),
+            ProbeExpectedJson::AnyJsonObject => has_valid_json_object(raw),
+        };
+        if valid {
+            return Ok(HookDecision::Continue);
+        }
+        Ok(HookDecision::Retry {
+            feedback: format!(
+                "[FORMAT RECOVERY] Your previous reply did not contain a valid structured JSON object. Do NOT call any tools; reply immediately with ONLY the required JSON object summarizing your findings.\n{}",
+                self.wrap_up_prompt
+            ),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use qioqio_core::{
+        AgentId, BudgetLimits, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog,
+        SessionId,
+    };
+    use super::*;
+
+    fn test_plugin_ctx() -> PluginContext {
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let sid = SessionId::new();
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            sid.clone(),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        PluginContext {
+            session_id: sid,
+            agent_id: AgentId::from_string("probe"),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: PathBuf::from("/tmp"),
+            work_dir: PathBuf::from("/tmp"),
+            session,
+            event_log: log,
+            blackboard: Arc::new(InMemoryBlackboardStore::new()),
+            sandbox: None,
+            sandbox_handle: None,
+            metadata: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_guard_on_stop_retries_once_on_early_prose_only() {
+        let guard = ProbeRuntimeGuardPlugin::new(12, "wrap-json", None)
+            .with_expected_json(ProbeExpectedJson::ProbeVerdict);
+        let ctx = test_plugin_ctx();
+
+        let prose_stop = StopContext {
+            stop_retry_count: 0,
+            max_stop_retries: 1,
+            last_response: Some("Slice complete — all findings saved to file.".to_owned()),
+            last_head_event_id: None,
+            work_dir: PathBuf::from("/tmp"),
+            diagnostics: Vec::new(),
+        };
+        assert!(matches!(
+            guard.on_stop(&ctx, &prose_stop).await.unwrap(),
+            HookDecision::Retry { .. }
+        ));
+
+        let second_stop = StopContext {
+            stop_retry_count: 1,
+            ..prose_stop.clone()
+        };
+        assert!(matches!(
+            guard.on_stop(&ctx, &second_stop).await.unwrap(),
+            HookDecision::Continue
+        ));
+
+        let json_stop = StopContext {
+            last_response: Some(r#"{"outcome":"verified","summary":"ok"}"#.to_owned()),
+            ..prose_stop
+        };
+        assert!(matches!(
+            guard.on_stop(&ctx, &json_stop).await.unwrap(),
+            HookDecision::Continue
+        ));
     }
 }
