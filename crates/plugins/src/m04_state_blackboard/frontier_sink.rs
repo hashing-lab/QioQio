@@ -206,11 +206,32 @@ pub async fn ingest_frontier_sink_delta(
 }
 
 /// Parses `frontier_upsert` tool arguments into one or more [`FrontierSinkRecord`] entries.
+/// Leniently accepts `records` as either a JSON array or a JSON-encoded stringified array/object
+/// (a common LLM tool-calling serialization quirk).
 pub(crate) fn parse_frontier_upsert_args(args: &Value) -> CoreResult<Vec<FrontierSinkRecord>> {
-    if let Some(arr) = args.get("records").and_then(Value::as_array) {
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let rec: FrontierSinkRecord = serde_json::from_value(item.clone()).map_err(|e| {
+    if let Some(raw_records) = args.get("records") {
+        let parsed_val: Value = match raw_records {
+            Value::String(s) => serde_json::from_str(s.trim()).map_err(|e| {
+                CoreError::tool(
+                    "frontier_upsert",
+                    format!("invalid JSON string in 'records': {e}"),
+                )
+            })?,
+            other => other.clone(),
+        };
+        let items: Vec<Value> = match parsed_val {
+            Value::Array(arr) => arr,
+            Value::Object(_) => vec![parsed_val],
+            _ => {
+                return Err(CoreError::tool(
+                    "frontier_upsert",
+                    "'records' must be a JSON array (or JSON-encoded array string) of objects",
+                ));
+            }
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let rec: FrontierSinkRecord = serde_json::from_value(item).map_err(|e| {
                 CoreError::tool("frontier_upsert", format!("invalid record in 'records': {e}"))
             })?;
             out.push(rec);

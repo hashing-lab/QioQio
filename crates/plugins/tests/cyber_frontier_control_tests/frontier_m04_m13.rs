@@ -838,4 +838,28 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
         "fixed action leaf /items/admin must be exempt from sibling damping: {}",
         fixed_cell.effective_priority(&pmap)
     );
+
+    // 6. Lenient JSON-stringified `records` argument (common LLM quirk) succeeds cleanly.
+    let stringified_call = ToolCallSpec::new(
+        ToolCallId::from_string("call-upsert-str"),
+        "frontier_upsert",
+        json!({
+            "records": r#"[{"uri": "GET /api/stringified", "dims": ["access"], "trust": "confirmed"}]"#
+        }),
+    );
+    let str_out = m04
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            stringified_call,
+            ToolCallNext::new(|_call| Box::pin(async { Ok(ToolOutput::ok("noop")) })),
+        )
+        .await
+        .expect("stringified records must parse cleanly");
+    assert!(!str_out.is_error, "stringified records should succeed: {str_out:?}");
+    let str_cell = FrontierMatrix::get_cell(bb.as_ref(), "GET /api/stringified", "access")
+        .await
+        .unwrap()
+        .expect("stringified record must be stored in FrontierMatrix");
+    assert_eq!(str_cell.trust, FrontierTrust::Confirmed);
 }
