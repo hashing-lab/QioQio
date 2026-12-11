@@ -164,11 +164,55 @@ fn build_llm_for_role_with_guard_exposes_resettable_prefix_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cyber_container_disabled_tools_prunes_unused_schemas() {
-    let dir = TestTempDir::new("cyber_container_prune");
+async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset() {
+    let dir = TestTempDir::new("cyber_tsecbench_prune");
     let profiles_dir = resolve_profiles_dir(None);
-    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-container"), &[], None)
-        .expect("load cyber-container profile");
+
+    // 1) Real-world generic `cyber-container` keeps full native toolset.
+    let container_profile =
+        load_effective_profile(&profiles_dir, None, Some("cyber-container"), &[], None)
+            .expect("load cyber-container profile");
+    assert!(
+        container_profile.plugins.disabled_tools.is_empty(),
+        "cyber-container must keep full toolset for real-world engagements"
+    );
+    let log_full = Arc::new(InMemoryEventLog::new());
+    let session_full: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log_full,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let (_pm_full, reg_full) = assemble_plugins_and_tools(
+        &container_profile,
+        dir.path(),
+        session_full,
+        Arc::new(InMemoryBlackboardStore::new()),
+        None,
+        None,
+        Arc::new(ExecutorRegistry::new()),
+        None,
+        None,
+        Vec::new(),
+        Arc::new(StdinHitlApprover),
+        false,
+        false,
+        None,
+    )
+    .expect("assemble cyber-container plugins");
+    {
+        let full_guard = reg_full.read().unwrap();
+        for real_world_tool in ["apply_patch", "hashline_edit", "schedule", "code_mode", "tool_search"] {
+            assert!(
+                full_guard.contains(real_world_tool),
+                "cyber-container must retain {real_world_tool}"
+            );
+        }
+    }
+
+    // 2) Dedicated `cyber-tsecbench` prunes the 16 benchmark-unused tools cleanly.
+    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-tsecbench"), &[], None)
+        .expect("load cyber-tsecbench profile");
     assert!(!profile.plugins.disabled_tools.is_empty());
 
     let log = Arc::new(InMemoryEventLog::new());
@@ -198,7 +242,7 @@ async fn cyber_container_disabled_tools_prunes_unused_schemas() {
         false,
         None,
     )
-    .expect("assemble cyber-container plugins");
+    .expect("assemble cyber-tsecbench plugins");
 
     let guard = reg.read().unwrap();
     for pruned in [
@@ -238,5 +282,5 @@ async fn cyber_container_disabled_tools_prunes_unused_schemas() {
     ] {
         assert!(guard.contains(kept), "expected {kept} to stay registered");
     }
-    assert_eq!(guard.all_specs().len(), 18, "lean cyber-container toolset");
+    assert_eq!(guard.all_specs().len(), 18, "lean cyber-tsecbench toolset");
 }
