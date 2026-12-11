@@ -256,7 +256,7 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "apply_patch",
         "orchestrate_team",
         "harness_status",
-        "bb_export_dag_html",
+        "list_available_executors",
     ] {
         assert!(!guard.contains(pruned), "expected {pruned} to be pruned");
     }
@@ -271,6 +271,10 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "bb_write",
         "bb_read",
         "bb_list",
+        "bb_claim",
+        "bb_release",
+        "bb_delete",
+        "bb_export_dag_html",
         "bb_record_fact",
         "bb_record_deliverable",
         "bb_record_attempt",
@@ -282,5 +286,5 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
     ] {
         assert!(guard.contains(kept), "expected {kept} to stay registered");
     }
-    assert_eq!(guard.all_specs().len(), 18, "lean cyber-tsecbench toolset");
+    assert_eq!(guard.all_specs().len(), 22, "lean cyber-tsecbench toolset keeping all bb_* tools");
 }

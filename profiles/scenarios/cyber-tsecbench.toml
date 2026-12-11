@@ -71,11 +71,7 @@ disabled_tools = [
   "apply_patch",
   "orchestrate_team",
   "harness_status",
-  "bb_claim",
   "list_available_executors",
-  "bb_release",
-  "bb_export_dag_html",
-  "bb_delete",
 ]
 enabled = [
   "m01_exact_search",
