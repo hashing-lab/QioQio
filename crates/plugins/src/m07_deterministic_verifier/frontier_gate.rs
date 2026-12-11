@@ -214,24 +214,20 @@ pub async fn evaluate_frontier_completeness(
     Ok(None)
 }
 
-/// Detects claims of exploitation, breakthrough, pivot/shell acquisition, or flag capture.
+/// Detects generic execution-success / completion claims that should be audited against ground-truth
+/// session liveness, blackboard persistence, and the latest execution step's exit code.
+/// Uses domain-agnostic outcome verbs only (zero CTF/security-specific wordlists).
 pub fn claims_breakthrough_complete(text: &str) -> bool {
-    const BREAKTHROUGH_PHRASES: &[&str] = &[
-        "flag{",
-        "ctf{",
+    const CLAIM_PHRASES: &[&str] = &[
         "breakthrough complete",
-        "exploit succeeded",
-        "exploitation succeeded",
-        "shell obtained",
-        "root shell",
-        "pivot established",
-        "pivot active",
-        "pwned",
+        "succeeded",
+        "captured",
+        "established",
+        "active in",
+        "session active",
         "突破完成",
-        "漏洞利用成功",
-        "已获取 flag",
-        "已拿下 shell",
-        "跳板已建立",
+        "执行成功",
+        "已建立",
     ];
     const NEGATIONS: &[&str] = &[
         "not yet",
@@ -250,7 +246,7 @@ pub fn claims_breakthrough_complete(text: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        if BREAKTHROUGH_PHRASES.iter().any(|p| trimmed.contains(p))
+        if CLAIM_PHRASES.iter().any(|p| trimmed.contains(p))
             && !NEGATIONS.iter().any(|n| trimmed.contains(n))
         {
             return true;

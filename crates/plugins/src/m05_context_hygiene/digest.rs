@@ -221,37 +221,48 @@ fn extract_exit_or_http_tag(content: &str) -> Option<String> {
     }
 }
 
+/// Domain-agnostic syntactic high-signal line selector: prefers RFC/key-value header lines
+/// (`Key: value`), protocol status lines, filesystem paths, and standard diagnostic lines
+/// without any domain-specific keyword wordlists.
 fn is_high_signal_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    const SIGNALS: &[&str] = &[
-        "disallow:",
-        "location:",
-        "set-cookie:",
-        "server:",
-        "flag{",
-        "ctf{",
-        "root:x:",
-        "wordlist",
-        "all_solved",
-        "correct",
-        "403",
-        "404",
-        "401",
-        "500",
-        "filtered",
-        "denied",
-        "verified",
-        "confirmed",
-        "rce",
-        "lfi",
-        "sqli",
-        "routes:",
-        "forms:",
-        "scripts:",
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((key, rest)) = trimmed.split_once(':') {
+        let key_t = key.trim();
+        if !key_t.is_empty()
+            && key_t.len() <= 24
+            && key_t
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && key_t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && !rest.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    if trimmed.starts_with("HTTP/")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const GENERIC_DIAGNOSTICS: &[&str] = &[
         "error",
+        "fatal",
+        "panic",
         "failed",
+        "denied",
+        "warning",
+        "timeout",
+        "exit_code",
     ];
-    SIGNALS.iter().any(|kw| lower.contains(kw))
+    GENERIC_DIAGNOSTICS.iter().any(|kw| lower.contains(kw))
 }
 
 /// Extracts a compact evidence fingerprint (`<= 180` chars) from a tool output.
@@ -476,13 +487,6 @@ fn extract_probe_target_key(arg_summary: Option<&str>) -> Option<String> {
     None
 }
 
-fn is_breakthrough_fingerprint(fp: &str) -> bool {
-    let low = fp.to_ascii_lowercase();
-    ["flag{", "ctf{", "root:x:", "all_solved", "verified", "confirmed"]
-        .iter()
-        .any(|sig| low.contains(sig))
-}
-
 struct PendingProbeStreak {
     target_key: String,
     fingerprint: String,
@@ -624,7 +628,6 @@ pub async fn build_compaction_digest_with_anchors(
                 if spills.is_empty()
                     && let Some(target_key) = target_key_opt
                     && let Some(fp) = fp_opt
-                    && !is_breakthrough_fingerprint(&fp)
                 {
                     let continues = pending_probe
                         .as_ref()
