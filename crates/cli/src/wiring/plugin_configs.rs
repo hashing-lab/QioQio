@@ -478,6 +478,7 @@ pub(crate) fn regex_escape_pattern(raw: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorPlugin> {
     build_m13_plugin_with_mux(profile, None)
 }
