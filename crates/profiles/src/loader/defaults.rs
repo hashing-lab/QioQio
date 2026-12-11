@@ -251,6 +251,11 @@ adaptive_escalation = true
 max_debate_rounds = 2
 max_concurrent_workers = 4
 allow_mixed_acp_native = true
+frontier_pump_slice_chars = 16384
+frontier_pump_extension_steps = 8
+frontier_pump_extension_timeout_secs = 180
+frontier_pump_max_extensions = 2
+isolate_worker_cwd = true
 
 [plugins.config.m12_temporary_scaffolds]
 loop_detection_enabled = true
@@ -282,6 +287,14 @@ default_sink_dimensions = ["access", "input"]
 anneal_budget_remaining_pct = 20
 synthesizer_plateau_waves = 3
 synthesizer_primitive_threshold = 2
+synthesizer_timeout_secs = 180
+synthesizer_final_timeout_secs = 240
+max_protocol_invariants = 64
+evidence_clip_chars = 480
+lease_health_check_timeout_ms = 150
+enable_async_synthesizer = true
+enable_dimension_convergence = true
+enable_service_rebind = true
 "#;
 
 /// Result of loading a 5-layer profile together with extracted auxiliary user configuration.

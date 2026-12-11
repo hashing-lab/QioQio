@@ -535,6 +535,10 @@ pub(crate) fn build_m14_plugin(
         isomorphic_damping_threshold: m14.isomorphic_damping_threshold.max(1),
         enforce_evidence_events: m14.enforce_evidence_events,
         default_sink_dimensions: m14.default_sink_dimensions.clone(),
+        max_protocol_invariants: m14.max_protocol_invariants.max(1),
+        evidence_clip_chars: m14.evidence_clip_chars.max(120),
+        lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
+        enable_dimension_convergence: m14.enable_dimension_convergence,
     };
     Arc::new(FrontierLedgerPlugin::new(cfg, blackboard))
 }
@@ -559,6 +563,7 @@ pub(crate) fn build_m11_runtime_options(
         .with_expose_spawn_subagent_tool(true)
         .with_parent_session(session);
     if m11.enable_frontier_pump || force_frontier_pump {
+        let m14 = &profile.plugins.config.m14_frontier_ledger;
         let pump_cfg = FrontierPumpConfig {
             default_concurrency: m11.frontier_pump_concurrency.max(1),
             default_max_steps_per_probe: super::timeout_scale::effective_probe_max_steps(
@@ -568,13 +573,14 @@ pub(crate) fn build_m11_runtime_options(
             probe_timeout_secs: super::timeout_scale::effective_probe_timeout_secs(
                 m11.frontier_pump_timeout_secs.max(5),
             ),
-            circuit_breaker_strikes: profile
-                .plugins
-                .config
-                .m14_frontier_ledger
-                .circuit_breaker_strikes
-                .max(1),
+            circuit_breaker_strikes: m14.circuit_breaker_strikes.max(1),
             max_probe_slice_chars: m11.frontier_pump_slice_chars.max(256),
+            extension_steps: m11.frontier_pump_extension_steps,
+            extension_timeout_secs: m11.frontier_pump_extension_timeout_secs,
+            max_extensions: m11.frontier_pump_max_extensions,
+            isolate_worker_cwd: m11.isolate_worker_cwd,
+            evidence_clip_chars: m14.evidence_clip_chars.max(120),
+            lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
             ..FrontierPumpConfig::default()
         };
         opts = opts.with_frontier_pump_config(pump_cfg);

@@ -136,21 +136,13 @@ impl FrontierSweepRunner {
             concurrency,
             max_steps_per_probe,
             max_waves,
-            target_flags: 0,
-            allow_unverified_deliverable_early_exit: true,
-            anneal_budget_remaining_pct: 20,
-            synthesizer_plateau_waves: 3,
-            synthesizer_primitive_threshold: 2,
-            max_slices_per_synthesis: 6,
-            synth_max_cells: 60,
-            synth_max_evidence: 36,
-            default_sink_dimensions: vec!["access".to_owned(), "input".to_owned()],
             budget: qioqio_core::BudgetLimits {
                 max_steps: max_waves.saturating_mul(max_steps_per_probe).max(8),
                 max_tokens: 500_000,
                 max_wall_secs: 300,
             },
             auto_seed_code_surfaces: req.scenario == "code-audit",
+            ..FrontierDriverConfig::default()
         };
 
         let orch_cfg = MultiAgentOrchestratorConfig {

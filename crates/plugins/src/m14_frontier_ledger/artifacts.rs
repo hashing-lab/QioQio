@@ -1,0 +1,338 @@
+//! Campaign-wide shared read-only artifact store (`$QIOQIO_ARTIFACTS_DIR`) for `M14`.
+//!
+//! Cold workers run inside ephemeral isolated `$PWD` directories that are cleaned up on exit
+//! so unexecuted free-text notes never leak across waves. Objective execution artifacts
+//! (source dumps, lossless raw spills, verified `exit_code == 0` scripts, binary samples, and
+//! structured datasets) are committed into `$QIOQIO_ARTIFACTS_DIR` with read-only permissions
+//! (`0o444` / `0o555`) and indexed in `M14` for cross-wave discovery.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use qioqio_core::{
+    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
+    BlackboardStore, CoreError, CoreResult, EventId, EventLog, EventPayload, fnv1a_hex,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
+use crate::state_bridge::consts::{DEFAULT_ARTIFACTS_DIR_REL, ENV_ARTIFACTS_DIR};
+
+use super::dimensions::{hosts_match, normalize_host_key};
+use super::governance::is_entry_stale;
+
+pub const ARTIFACT_KEY_PREFIX: &str = "frontier/artifact/";
+pub const ARTIFACTS_DIR_ENV_VAR: &str = ENV_ARTIFACTS_DIR;
+
+/// Strongly typed classification of durable shared read-only execution artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    SourceDump,
+    RawSpill,
+    VerifiedScript,
+    BinarySample,
+    StructuredData,
+}
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceDump => "source_dump",
+            Self::RawSpill => "raw_spill",
+            Self::VerifiedScript => "verified_script",
+            Self::BinarySample => "binary_sample",
+            Self::StructuredData => "structured_data",
+        }
+    }
+
+    pub fn subdir(self) -> &'static str {
+        match self {
+            Self::SourceDump => "source",
+            Self::RawSpill => "spills",
+            Self::VerifiedScript => "scripts",
+            Self::BinarySample => "binaries",
+            Self::StructuredData => "data",
+        }
+    }
+
+    pub fn is_executable(self) -> bool {
+        matches!(self, Self::VerifiedScript)
+    }
+}
+
+/// Persisted `M14` index entry pointing to a read-only file inside `$QIOQIO_ARTIFACTS_DIR`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub artifact_id: String,
+    pub kind: ArtifactKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    /// Path relative to `$QIOQIO_ARTIFACTS_DIR`.
+    pub rel_path: String,
+    pub byte_len: u64,
+    pub content_hash: String,
+    pub evidence_event_id: String,
+    pub author: AgentId,
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// Typed commit request for persisting a worker-produced file into `$QIOQIO_ARTIFACTS_DIR`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactCommitRequest {
+    pub kind: ArtifactKind,
+    pub source_path: PathBuf,
+    pub target_host: Option<String>,
+    pub label: Option<String>,
+    pub evidence_event_id: String,
+    /// Required `Some(0)` for [`ArtifactKind::VerifiedScript`] to prevent committing unexecuted
+    /// prose notes or broken scripts.
+    pub tool_exit_code: Option<i32>,
+    pub author: AgentId,
+}
+
+pub fn artifact_storage_key(artifact_id: &str) -> String {
+    let trimmed = artifact_id.trim();
+    if trimmed.starts_with(ARTIFACT_KEY_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        format!("{ARTIFACT_KEY_PREFIX}{trimmed}")
+    }
+}
+
+/// Ensures the campaign-wide shared read-only artifact directory exists and returns its path.
+pub fn ensure_artifacts_dir(base_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = if base_dir.ends_with("artifacts") {
+        base_dir.to_path_buf()
+    } else {
+        base_dir.join(DEFAULT_ARTIFACTS_DIR_REL)
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn sanitize_artifact_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "artifact.dat".to_owned()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+async fn verify_script_execution_event(
+    event_log: Option<&dyn EventLog>,
+    evidence_event_id: &str,
+    tool_exit_code: Option<i32>,
+) -> CoreResult<()> {
+    if tool_exit_code != Some(0) {
+        return Err(CoreError::Blackboard(
+            "VerifiedScript artifact requires a verified tool execution with exit_code == 0"
+                .to_owned(),
+        ));
+    }
+    if let Some(log) = event_log
+        && let Ok(Some(ev)) = log.get(&EventId::from_string(evidence_event_id)).await
+        && let EventPayload::ToolResult { output, .. } = &ev.payload
+    {
+        let logged_exit = output
+            .metadata
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        if output.is_error || logged_exit.is_some_and(|c| c != 0) {
+            return Err(CoreError::Blackboard(format!(
+                "VerifiedScript artifact rejected: event '{evidence_event_id}' did not exit cleanly with code 0"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn set_readonly_permissions(path: &Path, executable: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o555 } else { 0o444 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = executable;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms)
+    }
+}
+
+/// Copies a verified worker file into `artifacts_dir` with read-only permissions (`0o444` or
+/// `0o555` for verified scripts) and indexes the [`ArtifactRecord`] in `M14`.
+pub async fn commit_artifact(
+    store: &dyn BlackboardStore,
+    event_log: Option<&dyn EventLog>,
+    artifacts_dir: &Path,
+    req: ArtifactCommitRequest,
+) -> CoreResult<ArtifactRecord> {
+    let ev_id = req.evidence_event_id.trim();
+    if ev_id.is_empty() {
+        return Err(CoreError::Blackboard(
+            "artifact commit requires non-empty evidence_event_id".to_owned(),
+        ));
+    }
+    if req.kind == ArtifactKind::VerifiedScript {
+        verify_script_execution_event(event_log, ev_id, req.tool_exit_code).await?;
+    }
+    let meta = std::fs::metadata(&req.source_path).map_err(|err| {
+        CoreError::Blackboard(format!(
+            "artifact source '{}' unreadable: {err}",
+            req.source_path.display()
+        ))
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(CoreError::Blackboard(format!(
+            "artifact source '{}' must be a non-empty regular file",
+            req.source_path.display()
+        )));
+    }
+
+    let bytes = std::fs::read(&req.source_path).map_err(|err| {
+        CoreError::Blackboard(format!(
+            "failed to read artifact source '{}': {err}",
+            req.source_path.display()
+        ))
+    })?;
+    let content_hash = fnv1a_hex(&bytes);
+    let raw_name = req
+        .label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| req.source_path.file_name().and_then(|s| s.to_str()))
+        .unwrap_or("artifact.dat");
+    let safe_name = sanitize_artifact_filename(raw_name);
+    let artifact_id = format!("{}-{}", req.kind.as_str(), &content_hash[..12]);
+    let rel_path = format!("{}/{}_{}", req.kind.subdir(), &content_hash[..8], safe_name);
+    let dest_path = artifacts_dir.join(&rel_path);
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            CoreError::Blackboard(format!(
+                "failed to create artifact subdir '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    // Write atomically via temp file + rename so concurrent readers never observe partial writes.
+    if !dest_path.exists() {
+        let tmp_name = format!(
+            ".tmp_{}_{}",
+            std::process::id(),
+            &fnv1a_hex(format!("{rel_path}\0{ev_id}").as_bytes())[..8]
+        );
+        let tmp_path = dest_path
+            .parent()
+            .unwrap_or(artifacts_dir)
+            .join(tmp_name);
+        std::fs::write(&tmp_path, &bytes).map_err(|err| {
+            CoreError::Blackboard(format!("failed to write artifact temp file: {err}"))
+        })?;
+        let _ = set_readonly_permissions(&tmp_path, req.kind.is_executable());
+        if let Err(err) = std::fs::rename(&tmp_path, &dest_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            if !dest_path.exists() {
+                return Err(CoreError::Blackboard(format!(
+                    "failed to persist artifact '{}': {err}",
+                    dest_path.display()
+                )));
+            }
+        }
+    }
+    let _ = set_readonly_permissions(&dest_path, req.kind.is_executable());
+
+    let target_host = req
+        .target_host
+        .as_deref()
+        .map(normalize_host_key)
+        .filter(|h| !h.is_empty());
+
+    let record = ArtifactRecord {
+        artifact_id: artifact_id.clone(),
+        kind: req.kind,
+        target_host,
+        rel_path,
+        byte_len: bytes.len() as u64,
+        content_hash,
+        evidence_event_id: ev_id.to_owned(),
+        author: req.author.clone(),
+        recorded_at: Utc::now(),
+    };
+
+    let entry = BlackboardEntry::new(
+        artifact_storage_key(&artifact_id),
+        BlackboardLayer::Core,
+        BlackboardEntryKind::Fact,
+        serde_json::to_value(&record)?,
+        req.author,
+    );
+    store.write(entry).await?;
+    Ok(record)
+}
+
+/// Loads all active [`ArtifactRecord`] entries sorted newest-first.
+pub async fn load_artifacts(store: &dyn BlackboardStore) -> CoreResult<Vec<ArtifactRecord>> {
+    let entries = store
+        .list(BlackboardQuery {
+            layer: None,
+            kind: None,
+            prefix: Some(ARTIFACT_KEY_PREFIX.to_owned()),
+            top_k: LEDGER_QUERY_TOP_K,
+        })
+        .await?;
+    let mut out = Vec::new();
+    for entry in entries {
+        if is_entry_stale(&entry) {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_value::<ArtifactRecord>(entry.value) {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.recorded_at
+            .cmp(&a.recorded_at)
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+    });
+    Ok(out)
+}
+
+/// Loads shared artifacts applicable to `target_host` (matching host first, then global hostless).
+pub async fn load_artifacts_for_host(
+    store: &dyn BlackboardStore,
+    target_host: Option<&str>,
+) -> CoreResult<Vec<ArtifactRecord>> {
+    let all = load_artifacts(store).await?;
+    let Some(host) = target_host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(all);
+    };
+    let mut matching = Vec::new();
+    let mut global = Vec::new();
+    for rec in all {
+        match rec.target_host.as_deref() {
+            Some(h) if hosts_match(h, host) => matching.push(rec),
+            None => global.push(rec),
+            Some(_) => {}
+        }
+    }
+    matching.extend(global);
+    Ok(matching)
+}

@@ -197,20 +197,15 @@ fn build_test_driver(
         max_steps_per_probe: 6,
         max_waves: 8,
         target_flags,
-        allow_unverified_deliverable_early_exit: true,
-        anneal_budget_remaining_pct: 20,
         synthesizer_plateau_waves: 5,
         synthesizer_primitive_threshold: 5,
-        max_slices_per_synthesis: 6,
-        synth_max_cells: 60,
-        synth_max_evidence: 36,
         default_sink_dimensions: vec!["access".to_owned()],
         budget: BudgetLimits {
             max_steps: 64,
             max_tokens: 500_000,
             max_wall_secs: 120,
         },
-        auto_seed_code_surfaces: false,
+        ..FrontierDriverConfig::default()
     };
     FrontierDriver::new(cfg, pump, guarded_llm, tool_reg, m14)
 }

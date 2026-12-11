@@ -198,6 +198,15 @@ pub async fn evaluate_frontier_completeness(
         )));
     }
 
+    if summary.waiting_prerequisite > 0
+        && (!expandable.is_empty() || summary.uncovered > 0 || summary.reopen_candidates > 0)
+    {
+        return Ok(Some(format!(
+            "FrontierMatrix still has {} cell(s) waiting on prerequisites while upstream dispatchable/expandable cells remain. Continue probing upstream surfaces to unlock waiting cells before stopping.",
+            summary.waiting_prerequisite
+        )));
+    }
+
     // Phase 2 convergence: once all expandable ScopedTried cells exhaust their expansion cap
     // with zero new clues and no uncovered/reopenable cells remain, allow clean stop instead
     // of spinning indefinitely.

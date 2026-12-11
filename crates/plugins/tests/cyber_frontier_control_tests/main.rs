@@ -35,9 +35,12 @@ pub(crate) fn make_asset(
     AssetLeaseRecord {
         id: id.to_owned(),
         kind: kind.to_owned(),
+        lease_kind: None,
         handle: handle.to_owned(),
         target: Some(target.to_owned()),
         status,
+        pid: None,
+        local_listen_addr: None,
         evidence_event_id: ev,
         superseded_by: None,
         invalidated_reason: None,

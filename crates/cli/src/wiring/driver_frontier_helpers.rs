@@ -1,20 +1,30 @@
 //! Prompt rendering, JSON payload parsing, and endpoint extraction helpers for [`FrontierDriver`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Result;
+use qioqio_core::{
+    AgentId, CacheHint, CacheMode, ChatMessage, LlmProvider, LlmRequest, ReasoningEffort,
+    SessionState, TokenUsage, ToolSpec,
+};
 use qioqio_plugins::m11_multi_agent_orchestrator::{ProbeFactInput, ProbeInvariantInput};
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierSinkRecord,
-    FrontierSummary, FrontierTrust, ProtocolInvariant,
+    FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, ProtocolInvariant,
+    emit_m14_ledger_log, extract_target_host,
 };
 use serde::Deserialize;
 
 pub(crate) const DEFAULT_SYNTH_MAX_CELLS: usize = 60;
 pub(crate) const DEFAULT_SYNTH_MAX_EVIDENCE: usize = 36;
+pub(crate) const DEFAULT_SYNTH_TIMEOUT_SECS: u64 = 180;
+pub(crate) const DEFAULT_SYNTH_FINAL_TIMEOUT_SECS: u64 = 240;
+pub(crate) const DEFAULT_SEED_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_SYNTH_MAX_DELIVERABLES: usize = 8;
 const SYNTH_ACTIVE_CELL_SHARE_PCT: usize = 60;
 const SEED_SUMMARY_CLIP_CHARS: usize = 240;
 const SYNTH_FALLBACK_SUMMARY_CLIP_CHARS: usize = 360;
+const SYNTH_DIAG_PREVIEW_CHARS: usize = 240;
 const SYNTH_VALUE_CLIP_CHARS: usize = 220;
 const MAX_GOAL_ENDPOINTS: usize = 4;
 
@@ -57,6 +67,8 @@ pub(crate) struct SeedProbePayload {
 pub(crate) struct RetireCellDirective {
     #[serde(alias = "surface_or_prefix", alias = "uri", alias = "prefix")]
     pub surface: String,
+    #[serde(default, alias = "dim")]
+    pub dimension: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -85,11 +97,9 @@ fn extract_json_slice(raw: &str) -> Option<&str> {
     }
     if let Some(start) = trimmed.find("```json") {
         let rest = &trimmed[start + 7..];
-        if let Some(end) = rest.find("```") {
-            let inner = rest[..end].trim();
-            if inner.starts_with('{') && inner.ends_with('}') {
-                return Some(inner);
-            }
+        let body = rest.find("```").map(|end| &rest[..end]).unwrap_or(rest).trim();
+        if body.starts_with('{') && body.ends_with('}') {
+            return Some(body);
         }
     }
     let start = trimmed.find('{')?;
@@ -97,42 +107,386 @@ fn extract_json_slice(raw: &str) -> Option<&str> {
     (start < end).then_some(&trimmed[start..=end])
 }
 
+fn parse_invariants_value(val: &serde_json::Value) -> Vec<ProbeInvariantInput> {
+    let mut out = Vec::new();
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Ok(inv) = serde_json::from_value::<ProbeInvariantInput>(item.clone())
+                    && !inv.key.trim().is_empty()
+                    && !inv.rule.trim().is_empty()
+                {
+                    out.push(inv);
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let rule = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Null => continue,
+                    other => other.to_string(),
+                };
+                if !k.trim().is_empty() && !rule.trim().is_empty() {
+                    out.push(ProbeInvariantInput {
+                        key: k.clone(),
+                        rule,
+                        scope: InvariantScope::Global,
+                        host: None,
+                        priority: InvariantPriority::Normal,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_slices_value(val: &serde_json::Value) -> Vec<FrontierSinkRecord> {
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Ok(rec) = serde_json::from_value::<FrontierSinkRecord>(item.clone()) {
+            out.push(rec);
+            continue;
+        }
+        // Normalize common scalar-dims variant (`"dims": "input"` -> `["input"]`) per item.
+        if let Some(mut obj) = item.as_object().cloned() {
+            if let Some(dim_str) = obj.get("dims").and_then(serde_json::Value::as_str) {
+                obj.insert(
+                    "dims".to_owned(),
+                    serde_json::Value::Array(vec![serde_json::Value::String(dim_str.to_owned())]),
+                );
+            }
+            if let Ok(rec) =
+                serde_json::from_value::<FrontierSinkRecord>(serde_json::Value::Object(obj))
+            {
+                out.push(rec);
+            }
+        }
+    }
+    out
+}
+
+fn parse_retire_cells_value(val: &serde_json::Value) -> Vec<RetireCellDirective> {
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Ok(rc) = serde_json::from_value::<RetireCellDirective>(item.clone()) {
+            if !rc.surface.trim().is_empty() {
+                out.push(rc);
+            }
+        } else if let Some(s) = item.as_str()
+            && !s.trim().is_empty()
+        {
+            out.push(RetireCellDirective {
+                surface: s.trim().to_owned(),
+                dimension: None,
+                reason: None,
+            });
+        }
+    }
+    out
+}
+
+fn parse_retire_invariants_value(val: &serde_json::Value) -> Vec<String> {
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        } else if let Some(k) = item.get("key").and_then(serde_json::Value::as_str) {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn clip_diagnostic_preview(raw: &str) -> String {
+    let compact: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    compact.chars().take(SYNTH_DIAG_PREVIEW_CHARS).collect()
+}
+
+pub(crate) fn render_synthesizer_repair_prompt(parse_err: &str) -> String {
+    format!(
+        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<surface>\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+    )
+}
+
+pub(crate) struct SynthCallParams<'a> {
+    pub model: &'a str,
+    pub static_system_prefix: &'a str,
+    pub tools: Vec<ToolSpec>,
+    pub synth_prompt: String,
+    pub is_final: bool,
+    pub timeout_ms: u64,
+}
+
+/// Calls the stateless Synthesizer with the exact frozen `static_system_prefix` + `tools` schema
+/// (zero `PrefixStabilityGuard` drift), performing at most one lightweight JSON-repair retry
+/// when the initial reply cannot be decoded into a valid [`SynthesizerDirective`].
+pub(crate) async fn complete_synthesizer_with_repair(
+    llm: &dyn LlmProvider,
+    session: &dyn SessionState,
+    synth_agent: &AgentId,
+    params: SynthCallParams<'_>,
+) -> Result<(TokenUsage, SynthesizerDirective, String)> {
+    let build_req = |messages: Vec<ChatMessage>, effort: ReasoningEffort, temp: f32| LlmRequest {
+        model: params.model.to_owned(),
+        static_system_prefix: params.static_system_prefix.to_owned(),
+        messages,
+        tools: params.tools.clone(),
+        visible_tool_mask: Some(BTreeSet::new()),
+        reasoning_effort: Some(effort),
+        cache_hint: Some(CacheHint {
+            mode: CacheMode::Ephemeral,
+            cache_key: None,
+        }),
+        temperature: Some(temp),
+        max_tokens: None,
+        timeout_ms: Some(params.timeout_ms),
+    };
+
+    let init_effort = if params.is_final {
+        ReasoningEffort::Medium
+    } else {
+        ReasoningEffort::Low
+    };
+    let resp = llm
+        .complete(build_req(
+            vec![ChatMessage::user(params.synth_prompt.clone())],
+            init_effort,
+            0.1,
+        ))
+        .await?;
+    let mut usage = resp.usage;
+
+    let (directive, final_raw) = match parse_synthesizer_directive_checked(&resp.content) {
+        Ok(dir) => (dir, resp.content),
+        Err(parse_err) => {
+            emit_m14_ledger_log(
+                session,
+                synth_agent,
+                "frontier_synthesizer",
+                format!(
+                    "WARN parse failed ({parse_err}); retrying once with JSON repair | {}",
+                    clip_diagnostic_preview(&resp.content)
+                ),
+                Vec::new(),
+            )
+            .await;
+            let repair_req = build_req(
+                vec![
+                    ChatMessage::user(params.synth_prompt),
+                    ChatMessage::assistant(resp.content.clone()),
+                    ChatMessage::user(render_synthesizer_repair_prompt(&parse_err)),
+                ],
+                ReasoningEffort::Low,
+                0.0,
+            );
+            match llm.complete(repair_req).await {
+                Ok(repaired) => {
+                    usage.accumulate(&repaired.usage);
+                    match parse_synthesizer_directive_checked(&repaired.content) {
+                        Ok(dir) => (dir, repaired.content),
+                        Err(err2) => {
+                            emit_m14_ledger_log(
+                                session,
+                                synth_agent,
+                                "frontier_synthesizer",
+                                format!(
+                                    "WARN repair retry still failed ({err2}) | {}",
+                                    clip_diagnostic_preview(&repaired.content)
+                                ),
+                                Vec::new(),
+                            )
+                            .await;
+                            (
+                                parse_synthesizer_directive(&repaired.content),
+                                repaired.content,
+                            )
+                        }
+                    }
+                }
+                Err(err2) => {
+                    emit_m14_ledger_log(
+                        session,
+                        synth_agent,
+                        "frontier_synthesizer",
+                        format!("WARN repair retry transport error: {err2}"),
+                        Vec::new(),
+                    )
+                    .await;
+                    (parse_synthesizer_directive(&resp.content), resp.content)
+                }
+            }
+        }
+    };
+    Ok((usage, directive, final_raw))
+}
+
 pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
-    extract_json_slice(raw)
-        .and_then(|s| serde_json::from_str::<SeedProbePayload>(s).ok())
-        .unwrap_or_else(|| SeedProbePayload {
+    let Some(slice) = extract_json_slice(raw) else {
+        return SeedProbePayload {
             summary: raw.trim().chars().take(SEED_SUMMARY_CLIP_CHARS).collect(),
             ..Default::default()
-        })
+        };
+    };
+    if let Ok(parsed) = serde_json::from_str::<SeedProbePayload>(slice) {
+        return parsed;
+    }
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(slice) {
+        let surfaces = map
+            .get("surfaces")
+            .map(parse_slices_value)
+            .unwrap_or_default();
+        let invariants = map
+            .get("invariants")
+            .map(parse_invariants_value)
+            .unwrap_or_default();
+        let evidence = map
+            .get("evidence")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|it| serde_json::from_value::<ProbeFactInput>(it.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let goal_complete = map
+            .get("goal_complete")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let summary = map
+            .get("summary")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
+        return SeedProbePayload {
+            surfaces,
+            invariants,
+            evidence,
+            goal_complete,
+            summary,
+        };
+    }
+    SeedProbePayload {
+        summary: raw.trim().chars().take(SEED_SUMMARY_CLIP_CHARS).collect(),
+        ..Default::default()
+    }
+}
+
+/// Resiliently parses a [`SynthesizerDirective`], accepting minor container shape variants
+/// (such as `new_invariants` as a `{key: rule}` object map or string items in `retire_cells`)
+/// while returning `Err` when the reply is not a valid directive JSON object so the caller can
+/// log diagnostics and trigger a single format-repair retry.
+pub(crate) fn parse_synthesizer_directive_checked(
+    raw: &str,
+) -> Result<SynthesizerDirective, String> {
+    let slice = extract_json_slice(raw).ok_or_else(|| "no JSON object found in reply".to_owned())?;
+    if let Ok(parsed) = serde_json::from_str::<SynthesizerDirective>(slice) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(slice)
+        {
+            const KNOWN_KEYS: &[&str] = &[
+                "new_slices",
+                "new_invariants",
+                "retire_cells",
+                "retire_invariants",
+                "goal_complete",
+                "final_summary",
+            ];
+            if KNOWN_KEYS.iter().any(|k| map.contains_key(*k)) {
+                return Ok(parsed);
+            }
+            return Err("JSON object contains none of the SynthesizerDirective keys".to_owned());
+        }
+        return Ok(parsed);
+    }
+    let val = serde_json::from_str::<serde_json::Value>(slice)
+        .map_err(|err| format!("invalid JSON syntax: {err}"))?;
+    let Some(map) = val.as_object() else {
+        return Err("top-level JSON value is not an object".to_owned());
+    };
+    const KNOWN_KEYS: &[&str] = &[
+        "new_slices",
+        "new_invariants",
+        "retire_cells",
+        "retire_invariants",
+        "goal_complete",
+        "final_summary",
+    ];
+    if !KNOWN_KEYS.iter().any(|k| map.contains_key(*k)) {
+        return Err("JSON object contains none of the SynthesizerDirective keys".to_owned());
+    }
+    Ok(SynthesizerDirective {
+        new_slices: map
+            .get("new_slices")
+            .map(parse_slices_value)
+            .unwrap_or_default(),
+        new_invariants: map
+            .get("new_invariants")
+            .map(parse_invariants_value)
+            .unwrap_or_default(),
+        retire_cells: map
+            .get("retire_cells")
+            .map(parse_retire_cells_value)
+            .unwrap_or_default(),
+        retire_invariants: map
+            .get("retire_invariants")
+            .map(parse_retire_invariants_value)
+            .unwrap_or_default(),
+        goal_complete: map
+            .get("goal_complete")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        final_summary: map
+            .get("final_summary")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+    })
 }
 
 pub(crate) fn parse_synthesizer_directive(raw: &str) -> SynthesizerDirective {
-    extract_json_slice(raw)
-        .and_then(|s| serde_json::from_str::<SynthesizerDirective>(s).ok())
-        .unwrap_or_else(|| SynthesizerDirective {
-            final_summary: (!raw.trim().is_empty())
-                .then(|| raw.trim().chars().take(SYNTH_FALLBACK_SUMMARY_CLIP_CHARS).collect()),
-            ..Default::default()
-        })
+    parse_synthesizer_directive_checked(raw).unwrap_or_else(|_| SynthesizerDirective {
+        final_summary: (!raw.trim().is_empty())
+            .then(|| raw.trim().chars().take(SYNTH_FALLBACK_SUMMARY_CLIP_CHARS).collect()),
+        ..Default::default()
+    })
 }
 
+/// Extracts protocol-agnostic target endpoints from a goal prompt:
+/// - Explicit RFC-3986 URIs (`scheme://...`) are preserved verbatim.
+/// - Bare `IPv4:port` tokens are preserved verbatim without guessing a protocol scheme.
 pub(crate) fn extract_goal_endpoints(goal_prompt: &str) -> Vec<String> {
     let mut uris = BTreeSet::new();
-    // Extract http(s)://... and IPv4:port even when adjacent to CJK punctuation or brackets.
-    if let Ok(re) =
-        regex::Regex::new(r"(?:https?://[^\s`'<>)\],;，。；、]+|\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b)")
-    {
+    if let Ok(re) = regex::Regex::new(
+        r#"(?:[a-zA-Z][a-zA-Z0-9+.-]*://[^\s`'"<>)\],;，。；、]+|\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b)"#,
+    ) {
         for m in re.find_iter(goal_prompt) {
-            let tok = m
-                .as_str()
-                .trim_end_matches(['.', '"', '\'']);
-            if tok.starts_with("http://") || tok.starts_with("https://") {
+            let tok = m.as_str().trim_end_matches(['.', '"', '\'']);
+            if tok.contains("://") {
                 uris.insert(tok.to_owned());
             } else if let Some((h, p)) = tok.split_once(':')
                 && h.split('.').all(|o| o.parse::<u8>().is_ok())
                 && p.parse::<u16>().is_ok()
             {
-                uris.insert(format!("http://{h}:{p}"));
+                uris.insert(format!("{h}:{p}"));
             }
         }
     }
@@ -175,13 +529,20 @@ fn cell_state_tag(state: &FrontierCellState) -> &'static str {
     }
 }
 
-pub(crate) fn render_synthesizer_prompt(
+/// Renders a tiered delta prompt for the stateless `Synthesizer`:
+/// - Always shows Deliverables + detailed records created after `last_synthesized_version`
+///   (and recent `InterestingPrimitive`s) up to `limits.max_evidence`.
+/// - Folds older routine `VerifiedFact`s (`ledger_version <= last_synthesized_version` or overflow)
+///   into compact per-host summaries so prompt size stays bounded past 100+ records.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_synthesizer_prompt_delta(
     goal_prompt: &str,
     trigger_reason: &str,
     summary: &FrontierSummary,
     existing_cells: &[FrontierCell],
     invariants: &[ProtocolInvariant],
     evidence: &[EvidenceRecord],
+    last_synthesized_version: u64,
     limits: SynthesizerPromptLimits,
 ) -> String {
     let max_cells = limits.max_cells.max(4);
@@ -192,14 +553,15 @@ pub(crate) fn render_synthesizer_prompt(
         format!("trigger: {trigger_reason}"),
         format!("goal: {goal_prompt}"),
         format!(
-            "frontier_summary: covered={}/{} confirmed_uncovered={} reopen={} scoped_tried={} verified={} hard_closed={}",
+            "frontier_summary: covered={}/{} confirmed_uncovered={} reopen={} scoped_tried={} verified={} hard_closed={} waiting={}",
             summary.covered,
             summary.total,
             summary.confirmed_uncovered,
             summary.reopen_candidates,
             summary.scoped_tried,
             summary.verified,
-            summary.hard_closed
+            summary.hard_closed,
+            summary.waiting_prerequisite
         ),
     ];
     if !existing_cells.is_empty() {
@@ -255,8 +617,6 @@ pub(crate) fn render_synthesizer_prompt(
         }
     }
     if !evidence.is_empty() {
-        // Show deliverables + newest records first (reverse chronological) so the Synthesizer
-        // never goes blind to recent discoveries once total evidence exceeds the prompt cap.
         let deliv_cap = DEFAULT_SYNTH_MAX_DELIVERABLES.min(max_evidence);
         let mut selected_ev: Vec<&EvidenceRecord> = Vec::with_capacity(max_evidence);
         let mut seen_ids = BTreeSet::new();
@@ -270,16 +630,34 @@ pub(crate) fn render_synthesizer_prompt(
                 selected_ev.push(rec);
             }
         }
+        // Prioritize delta records (since last_synthesized_version) + InterestingPrimitives.
         for rec in evidence.iter().rev() {
             if selected_ev.len() >= max_evidence {
                 break;
             }
-            if seen_ids.insert(rec.id.as_str()) {
+            let is_delta = last_synthesized_version == 0
+                || rec.ledger_version > last_synthesized_version
+                || rec.kind == EvidenceKind::InterestingPrimitive;
+            if is_delta && seen_ids.insert(rec.id.as_str()) {
                 selected_ev.push(rec);
             }
         }
+        // Fold remaining older routine VerifiedFacts into compact per-host summaries.
+        let mut folded_by_host: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for rec in evidence {
+            if seen_ids.contains(rec.id.as_str()) {
+                continue;
+            }
+            let host = rec
+                .target_host
+                .clone()
+                .or_else(|| rec.target_surface.as_deref().and_then(extract_target_host))
+                .unwrap_or_else(|| "global".to_owned());
+            folded_by_host.entry(host).or_default().push(rec.key.as_str());
+        }
+
         lines.push(format!(
-            "verified_evidence (newest-first, showing {}/{}):",
+            "verified_evidence (delta since v{last_synthesized_version}, showing {}/{} detailed):",
             selected_ev.len(),
             evidence.len()
         ));
@@ -305,9 +683,20 @@ pub(crate) fn render_synthesizer_prompt(
                 val_s.chars().take(SYNTH_VALUE_CLIP_CHARS).collect::<String>()
             ));
         }
+        if !folded_by_host.is_empty() {
+            lines.push("folded_prior_facts_by_host (compact summary of older routine facts):".to_owned());
+            for (host, keys) in folded_by_host {
+                let sample: Vec<&str> = keys.iter().rev().take(4).copied().collect();
+                lines.push(format!(
+                    "  - {host}: {} prior facts [{}]",
+                    keys.len(),
+                    sample.join(", ")
+                ));
+            }
+        }
     }
     lines.push(format!(
-        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `module::symbol`; NEVER put concrete payloads or commands into query values); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces or prefixes backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `module::symbol`; NEVER put concrete payloads or commands into query values); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access_state\",\"input_execution\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -317,6 +706,7 @@ pub(crate) fn render_synthesizer_prompt(
 mod tests {
     use chrono::{Duration, Utc};
     use qioqio_core::AgentId;
+    use qioqio_plugins::m14_frontier_ledger::ReopenScope;
     use serde_json::json;
 
     use super::*;
@@ -327,6 +717,9 @@ mod tests {
             key: key.to_owned(),
             kind,
             target_surface: Some(format!("http://10.0.0.1/s{idx}")),
+            target_host: Some("10.0.0.1".to_owned()),
+            reopen_scope: ReopenScope::None,
+            ledger_version: idx.max(0) as u64,
             value: json!({ "idx": idx }),
             evidence_event_id: format!("event-{idx}"),
             spill_path: None,
@@ -355,13 +748,14 @@ mod tests {
             "newest_peer_node_203_0_113_20",
         ));
 
-        let prompt = render_synthesizer_prompt(
+        let prompt = render_synthesizer_prompt_delta(
             "audit target",
             "new_verified_evidence",
             &FrontierSummary::default(),
             &[],
             &[],
             &records,
+            0,
             SynthesizerPromptLimits::default(),
         );
         assert!(prompt.contains("deliv_slot_1"));
@@ -391,5 +785,55 @@ mod tests {
         assert_eq!(dir.retire_cells.len(), 1);
         assert_eq!(dir.retire_cells[0].surface, "http://198.51.100.");
         assert_eq!(dir.retire_invariants, vec!["stale_rule_key"]);
+    }
+
+    #[test]
+    fn synthesizer_directive_tolerates_object_map_invariants_and_dimension_retire() {
+        let raw = r#"```json
+        {
+          "new_slices": [
+            {"uri": "POST http://198.51.100.3:80/auth", "dims": ["auth"], "trust": "confirmed"},
+            {"uri": "ssh://198.51.100.2:22", "dims": "access", "trust": "confirmed"}
+          ],
+          "new_invariants": {
+            "rule_a": "service listens on port 22",
+            "rule_b": "custom token header required"
+          },
+          "retire_cells": [
+            {"surface": "GET /svc?q", "dimension": "dim_a", "reason": "exhausted"},
+            "http://198.51.100.99/"
+          ],
+          "retire_invariants": [{"key": "old_k"}, "old_k2"],
+          "goal_complete": false,
+          "final_summary": "pivoting to peer"
+        }
+        ```"#;
+        let dir = parse_synthesizer_directive_checked(raw).expect("tolerant parse succeeds");
+        assert_eq!(dir.new_slices.len(), 2);
+        assert_eq!(dir.new_slices[1].dims, vec!["access"]);
+        assert_eq!(dir.new_invariants.len(), 2);
+        assert_eq!(dir.retire_cells.len(), 2);
+        assert_eq!(dir.retire_cells[0].dimension.as_deref(), Some("dim_a"));
+        assert_eq!(dir.retire_cells[1].surface, "http://198.51.100.99/");
+        assert_eq!(dir.retire_invariants, vec!["old_k", "old_k2"]);
+    }
+
+    #[test]
+    fn synthesizer_directive_checked_rejects_truncated_json_for_repair_retry() {
+        let broken = "```json\n{\"new_slices\": [{\"uri\": \"GET /a\"";
+        assert!(parse_synthesizer_directive_checked(broken).is_err());
+        let unrelated = "{\"unrelated_key\": 123}";
+        assert!(parse_synthesizer_directive_checked(unrelated).is_err());
+    }
+
+    #[test]
+    fn extract_goal_endpoints_preserves_bare_host_port_and_all_rfc_schemes() {
+        let prompt = "Targets: 198.51.100.10:2222, ssh://203.0.113.2:22, https://203.0.113.5:8443/api, tcp://198.51.100.7:9000.";
+        let eps = extract_goal_endpoints(prompt);
+        assert!(eps.contains(&"198.51.100.10:2222".to_owned()));
+        assert!(!eps.iter().any(|e| e == "http://198.51.100.10:2222"));
+        assert!(eps.contains(&"ssh://203.0.113.2:22".to_owned()));
+        assert!(eps.contains(&"https://203.0.113.5:8443/api".to_owned()));
+        assert!(eps.contains(&"tcp://198.51.100.7:9000".to_owned()));
     }
 }

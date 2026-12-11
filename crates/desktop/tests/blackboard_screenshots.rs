@@ -350,6 +350,11 @@ fn seed_showcase_data(store: &mut DesktopStore) {
                 meta: None,
                 tried_scopes: Vec::new(),
                 reopen_reason: None,
+                canonical_dimension: None,
+                sub_tags: Default::default(),
+                linked_evidence_ids: Default::default(),
+                wait_condition: Default::default(),
+                ledger_version: 0,
                 updated_at: now,
             };
             bb.write(BlackboardEntry::new(
@@ -367,9 +372,12 @@ fn seed_showcase_data(store: &mut DesktopStore) {
             AssetLeaseRecord {
                 id: "jwt-role-b".to_owned(),
                 kind: "token".to_owned(),
+                lease_kind: None,
                 handle: "jwt_role_b_9f2a***".to_owned(),
                 target: Some("POST /api/export".to_owned()),
                 status: AssetStatus::Active,
+                pid: None,
+                local_listen_addr: None,
                 evidence_event_id: Some("ev-a1b2c3d4".to_owned()),
                 superseded_by: None,
                 invalidated_reason: None,
@@ -378,9 +386,12 @@ fn seed_showcase_data(store: &mut DesktopStore) {
             AssetLeaseRecord {
                 id: "cookie-legacy".to_owned(),
                 kind: "cookie".to_owned(),
+                lease_kind: None,
                 handle: "sid_admin_old_***".to_owned(),
                 target: Some("/api/audit".to_owned()),
                 status: AssetStatus::Stale,
+                pid: None,
+                local_listen_addr: None,
                 evidence_event_id: Some("ev-401".to_owned()),
                 superseded_by: Some("jwt-role-b".to_owned()),
                 invalidated_reason: Some("收到 401 Unauthorized，已自动归档失效".to_owned()),

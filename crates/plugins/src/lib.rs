@@ -86,13 +86,18 @@ pub use m13_output_compressor::{
     dehydrate_command_output, detect_command_kind,
 };
 pub use m14_frontier_ledger::{
-    EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, EvidenceWriteInput, EvidenceWriteOutcome,
-    FRONTIER_CELL_PREFIX, FRONTIER_SINK_ENV_VAR, FrontierCell, FrontierCellState,
-    FrontierCellUpdate, FrontierLedgerConfig, FrontierLedgerPlugin, FrontierMatrix,
-    FrontierSinkRecord, FrontierSinkReport, FrontierSummary, FrontierTrust, FrontierUpdateKind,
-    FrontierUpdateResult, FrontierWavePhase, INVARIANT_KEY_PREFIX, M14FrontierSinkHandle,
-    ProbeDisposition, ProtocolInvariant, ReopenScope, ScopeDescriptor, ScopeDigest,
-    TriedScopeRecord,
+    ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
+    ArtifactRecord, AssetLeaseKind, ClaimedPoolCell, DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS,
+    DetachedLeaseManager, DetachedLeaseSpec, EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord,
+    EvidenceWriteInput, EvidenceWriteOutcome, ExplorationDimension, FRONTIER_CELL_PREFIX,
+    FRONTIER_SINK_ENV_VAR, FrontierCell, FrontierCellState, FrontierCellUpdate,
+    FrontierLedgerConfig, FrontierLedgerPlugin, FrontierMatrix, FrontierSinkRecord,
+    FrontierSinkReport, FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult,
+    FrontierWavePhase, INVARIANT_KEY_PREFIX, InvariantPriority, InvariantScope, LeaseHealth,
+    M14FrontierSinkHandle, ObservedServiceEndpoint, ProbeDisposition, ProtocolInvariant,
+    ReopenScope, RetireCellsReport, ScopeDescriptor, ScopeDigest, ServiceFingerprint,
+    ServiceIdentityRecord, ServiceRebindReport, SinkIngestContext, SinkRecordKind,
+    TriedScopeRecord, WaitCondition,
 };
 pub use state_bridge::{
     BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,

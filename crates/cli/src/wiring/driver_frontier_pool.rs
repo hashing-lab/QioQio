@@ -1,0 +1,750 @@
+//! Continuous work-stealing `JoinSet` pool, per-host write locking, and non-blocking
+//! single-flight background `Synthesizer` with optimistic `snapshot_version` merge guards
+//! for [`FrontierDriver`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+use qioqio_core::{
+    AgentId, EventEnvelope, EventPayload, ExecutionContext, ExecutorKind, ReasoningEffort,
+    RunTermination, TokenUsage, ToolContext,
+};
+use qioqio_plugins::m11_multi_agent_orchestrator::{FrontierWaveOptions, ProbeSliceOutcome};
+use qioqio_plugins::m14_frontier_ledger::{
+    FrontierMatrix, FrontierWavePhase, claim_next_pool_cell, count_interesting_primitives,
+    current_ledger_version, emit_m14_ledger_log, ingest_frontier_records, load_active_evidence,
+    load_protocol_invariants, normalize_surface_identity, register_protocol_invariant_scoped,
+    retire_frontier_cells_versioned, retire_protocol_invariant,
+};
+use serde_json::json;
+use tokio::task::{JoinHandle, JoinSet};
+
+use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
+use super::driver_frontier_helpers::{
+    SynthCallParams, SynthesizerDirective, SynthesizerPromptLimits,
+    complete_synthesizer_with_repair, render_synthesizer_prompt_delta,
+};
+use super::timeout_scale::effective_synth_timeout_ms;
+
+struct CompletedWorkerSlot {
+    phase: FrontierWavePhase,
+    host_key: String,
+    surface_norm: String,
+    is_mutating: bool,
+    annealing: bool,
+    pre_total_cells: usize,
+    outcome: ProbeSliceOutcome,
+}
+
+struct BackgroundSynthOutput {
+    trigger_reason: String,
+    snapshot_version: u64,
+    result: Result<(TokenUsage, SynthesizerDirective, String)>,
+}
+
+pub(super) struct PoolExecutionSummary {
+    pub termination: RunTermination,
+    pub goal_reached: bool,
+    pub last_synth_summary: Option<String>,
+}
+
+/// Runs the continuous `JoinSet` work-stealing pool + non-blocking single-flight background
+/// `Synthesizer` loop for [`FrontierDriver`].
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_continuous_frontier_pool(
+    driver: &FrontierDriver,
+    goal_prompt: &str,
+    base_ctx: &ExecutionContext,
+    tool_ctx: &ToolContext,
+    iron_rules: &[String],
+    started: Instant,
+    telemetry: &mut FrontierDriverTelemetry,
+    total_usage: &mut TokenUsage,
+    total_steps: &mut usize,
+) -> Result<PoolExecutionSummary> {
+    let capacity = driver.config().concurrency.max(1);
+    let max_dispatches = driver
+        .config()
+        .max_waves
+        .saturating_mul(capacity)
+        .max(driver.config().max_waves);
+    let use_background_synth = driver.config().async_synthesizer && capacity > 1;
+
+    let mut in_flight: JoinSet<Result<CompletedWorkerSlot>> = JoinSet::new();
+    let mut locked_mutating_hosts: HashSet<String> = HashSet::new();
+    let mut in_flight_host_counts: HashMap<String, usize> = HashMap::new();
+    let mut in_flight_surfaces: HashSet<String> = HashSet::new();
+    let mut in_flight_phase1: usize = 0;
+
+    let mut active_synth: Option<JoinHandle<BackgroundSynthOutput>> = None;
+    let mut last_synthesized_version: u64 = 0;
+    let mut dispatches_total: usize = 0;
+    let mut completions_total: usize = 0;
+    let mut zero_gain_completions: u32 = 0;
+    let mut last_synthesized_primitives: usize = 0;
+    let mut last_synth_completion: usize = 0;
+    let mut last_synth_summary: Option<String> = None;
+    let mut termination = RunTermination::Completed;
+    let mut goal_reached = false;
+
+    loop {
+        if base_ctx
+            .cancel_rx
+            .as_ref()
+            .is_some_and(|rx| *rx.borrow())
+        {
+            termination = RunTermination::Cancelled;
+            break;
+        }
+
+        // Collect finished background Synthesizer immediately without stalling workers.
+        if active_synth.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(handle) = active_synth.take()
+            && let Ok(synth_out) = handle.await
+            && handle_synth_output(
+                driver,
+                base_ctx,
+                synth_out,
+                telemetry,
+                total_usage,
+                total_steps,
+                &mut last_synthesized_version,
+                &mut last_synth_summary,
+                &mut goal_reached,
+            )
+            .await?
+        {
+            break;
+        }
+
+        let remaining_pct =
+            driver.remaining_budget_pct(*total_steps, total_usage.total(), started.elapsed());
+        if remaining_pct == 0 {
+            termination = RunTermination::BudgetExceeded {
+                reason: "frontier driver budget exhausted".to_owned(),
+            };
+            break;
+        }
+
+        let annealing = remaining_pct < driver.config().anneal_budget_remaining_pct;
+        if annealing {
+            telemetry.annealing_activated = true;
+        }
+
+        // Refill free worker slots immediately up to `K` without waiting for slow siblings.
+        while in_flight.len() < capacity && dispatches_total < max_dispatches {
+            let claimed = claim_next_pool_cell(
+                base_ctx.blackboard.as_ref(),
+                &tool_ctx.agent_id,
+                annealing,
+                &locked_mutating_hosts,
+                &in_flight_host_counts,
+                &in_flight_surfaces,
+                in_flight_phase1 > 0,
+            )
+            .await?;
+            let Some(slot) = claimed else {
+                break;
+            };
+            dispatches_total += 1;
+            let host_key = slot.host_key;
+            let surface_norm = normalize_surface_identity(&slot.cell.surface_key);
+            if slot.is_mutating {
+                locked_mutating_hosts.insert(host_key.clone());
+            }
+            *in_flight_host_counts.entry(host_key.clone()).or_insert(0) += 1;
+            in_flight_surfaces.insert(surface_norm.clone());
+            if slot.phase == FrontierWavePhase::BreadthFirst {
+                in_flight_phase1 += 1;
+            }
+
+            if let Some(prog) = driver.progress() {
+                prog.emit_stage(
+                    &format!("frontier-slot-{dispatches_total}"),
+                    &ExecutorKind::Native,
+                    Some(if annealing {
+                        &driver.config().synthesizer_model
+                    } else {
+                        &driver.config().worker_model
+                    }),
+                );
+            }
+
+            let pre_total_cells = FrontierMatrix::summary(base_ctx.blackboard.as_ref())
+                .await
+                .map(|s| s.total)
+                .unwrap_or(0);
+            let pump = driver.pump().clone();
+            let bb = Arc::clone(&base_ctx.blackboard);
+            let parent_sid = base_ctx.session_id.clone();
+            let tctx = tool_ctx.clone();
+            let rules = iron_rules.to_vec();
+            let max_steps = driver.config().max_steps_per_probe;
+            let wave_opts = FrontierWaveOptions {
+                concurrency: Some(capacity),
+                max_steps_per_probe: Some(max_steps),
+                freeze_inferred: annealing,
+                reasoning_effort_override: annealing.then_some(ReasoningEffort::High),
+                model_override: annealing.then(|| driver.config().synthesizer_model.clone()),
+            };
+            let phase = slot.phase;
+            let is_mutating = slot.is_mutating;
+            let cell = slot.cell;
+            in_flight.spawn(async move {
+                let outcome = pump
+                    .execute_single_cell_probe(
+                        cell,
+                        phase,
+                        &rules,
+                        max_steps,
+                        &wave_opts,
+                        bb,
+                        &parent_sid,
+                        &tctx,
+                    )
+                    .await?;
+                Ok(CompletedWorkerSlot {
+                    phase,
+                    host_key,
+                    surface_norm,
+                    is_mutating,
+                    annealing,
+                    pre_total_cells,
+                    outcome,
+                })
+            });
+        }
+
+        // If no workers are running: wait for any in-flight background Synthesizer before declaring
+        // frontier exhaustion, or invoke final synthesis if evidence exists / goal unmet.
+        if in_flight.is_empty() {
+            if let Some(handle) = active_synth.take() {
+                if let Ok(synth_out) = handle.await
+                    && handle_synth_output(
+                        driver,
+                        base_ctx,
+                        synth_out,
+                        telemetry,
+                        total_usage,
+                        total_steps,
+                        &mut last_synthesized_version,
+                        &mut last_synth_summary,
+                        &mut goal_reached,
+                    )
+                    .await?
+                {
+                    break;
+                }
+                continue;
+            }
+
+            if dispatches_total >= max_dispatches {
+                break;
+            }
+            let ev_count = load_active_evidence(base_ctx.blackboard.as_ref())
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let unmet_goal = driver.config().target_flags > 0 && !goal_reached;
+            let max_exhausted_synth = if unmet_goal { 2 } else { 1 };
+            if (ev_count > 0 || unmet_goal)
+                && telemetry.synthesizer_invocations < max_exhausted_synth
+            {
+                let synth_out = run_synthesizer_snapshot(
+                    driver,
+                    goal_prompt,
+                    base_ctx,
+                    "frontier_exhausted_final_synthesis",
+                    last_synthesized_version,
+                )
+                .await;
+                if handle_synth_output(
+                    driver,
+                    base_ctx,
+                    synth_out,
+                    telemetry,
+                    total_usage,
+                    total_steps,
+                    &mut last_synthesized_version,
+                    &mut last_synth_summary,
+                    &mut goal_reached,
+                )
+                .await?
+                {
+                    break;
+                }
+                let post_synth = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+                if post_synth.high_priority_remaining > 0 || post_synth.uncovered > 0 {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // Wait reactively for EITHER the first worker completion OR background Synthesizer completion.
+        enum NextEvent {
+            Worker(Option<std::result::Result<Result<CompletedWorkerSlot>, tokio::task::JoinError>>),
+            Synth(std::result::Result<BackgroundSynthOutput, tokio::task::JoinError>),
+        }
+
+        let next_ev = if let Some(synth_handle) = active_synth.as_mut() {
+            tokio::select! {
+                w = in_flight.join_next() => NextEvent::Worker(w),
+                s = synth_handle => {
+                    active_synth = None;
+                    NextEvent::Synth(s)
+                }
+            }
+        } else {
+            NextEvent::Worker(in_flight.join_next().await)
+        };
+
+        match next_ev {
+            NextEvent::Synth(Ok(synth_out)) => {
+                if handle_synth_output(
+                    driver,
+                    base_ctx,
+                    synth_out,
+                    telemetry,
+                    total_usage,
+                    total_steps,
+                    &mut last_synthesized_version,
+                    &mut last_synth_summary,
+                    &mut goal_reached,
+                )
+                .await?
+                {
+                    break;
+                }
+            }
+            NextEvent::Synth(Err(_)) => {}
+            NextEvent::Worker(None) => {}
+            NextEvent::Worker(Some(joined)) => {
+                let done = joined.map_err(|err| anyhow::anyhow!("frontier worker join error: {err}"))??;
+                if done.is_mutating {
+                    locked_mutating_hosts.remove(&done.host_key);
+                }
+                if let Some(cnt) = in_flight_host_counts.get_mut(&done.host_key) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        in_flight_host_counts.remove(&done.host_key);
+                    }
+                }
+                in_flight_surfaces.remove(&done.surface_norm);
+                if done.phase == FrontierWavePhase::BreadthFirst {
+                    in_flight_phase1 = in_flight_phase1.saturating_sub(1);
+                }
+
+                completions_total += 1;
+                telemetry.waves_executed += 1;
+                if telemetry.phases_visited.last() != Some(&done.phase) {
+                    telemetry.phases_visited.push(done.phase);
+                }
+                *total_steps = total_steps.saturating_add(done.outcome.used_steps.max(1));
+                total_usage.accumulate(&done.outcome.usage);
+
+                let post_summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+                emit_slot_wave_event(base_ctx, completions_total, &done, &post_summary).await;
+
+                let slot_gain = done.outcome.verified_facts_added > 0
+                    || done.outcome.reopened_cells > 0
+                    || done.outcome.invariants_added > 0
+                    || post_summary.total > done.pre_total_cells;
+                if slot_gain {
+                    zero_gain_completions = 0;
+                } else {
+                    zero_gain_completions = zero_gain_completions.saturating_add(1);
+                }
+
+                if driver.is_target_goal_satisfied(base_ctx).await? {
+                    goal_reached = true;
+                    break;
+                }
+
+                // Trigger single-flight Synthesizer on demand without blocking foreground slots.
+                if active_synth.is_none() {
+                    let primitives = count_interesting_primitives(base_ctx.blackboard.as_ref())
+                        .await
+                        .unwrap_or(0);
+                    let primitive_trigger = primitives >= driver.config().synthesizer_primitive_threshold
+                        && primitives > last_synthesized_primitives;
+                    let plateau_trigger =
+                        zero_gain_completions >= driver.config().synthesizer_plateau_waves;
+                    let new_evidence_trigger = done.outcome.verified_facts_added > 0
+                        && (last_synth_completion == 0
+                            || completions_total >= last_synth_completion.saturating_add(2)
+                            || done.outcome.reopened_cells > 0);
+
+                    if new_evidence_trigger || primitive_trigger || plateau_trigger {
+                        let trigger_reason = if new_evidence_trigger {
+                            "new_verified_evidence"
+                        } else if primitive_trigger {
+                            "interesting_primitives_threshold"
+                        } else {
+                            "plateau_zero_gain_review"
+                        };
+                        if primitive_trigger {
+                            last_synthesized_primitives = primitives;
+                        }
+                        if plateau_trigger {
+                            zero_gain_completions = 0;
+                        }
+                        last_synth_completion = completions_total;
+
+                        if use_background_synth {
+                            active_synth = Some(
+                                spawn_background_synthesizer(
+                                    driver,
+                                    goal_prompt,
+                                    base_ctx,
+                                    trigger_reason,
+                                    last_synthesized_version,
+                                )
+                                .await?,
+                            );
+                        } else {
+                            let synth_out = run_synthesizer_snapshot(
+                                driver,
+                                goal_prompt,
+                                base_ctx,
+                                trigger_reason,
+                                last_synthesized_version,
+                            )
+                            .await;
+                            if handle_synth_output(
+                                driver,
+                                base_ctx,
+                                synth_out,
+                                telemetry,
+                                total_usage,
+                                total_steps,
+                                &mut last_synthesized_version,
+                                &mut last_synth_summary,
+                                &mut goal_reached,
+                            )
+                            .await?
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    in_flight.abort_all();
+    if let Some(handle) = active_synth.take() {
+        handle.abort();
+    }
+
+    Ok(PoolExecutionSummary {
+        termination,
+        goal_reached,
+        last_synth_summary,
+    })
+}
+
+async fn spawn_background_synthesizer(
+    driver: &FrontierDriver,
+    goal_prompt: &str,
+    base_ctx: &ExecutionContext,
+    trigger_reason: &str,
+    last_synthesized_version: u64,
+) -> Result<JoinHandle<BackgroundSynthOutput>> {
+    let snapshot_version = current_ledger_version(base_ctx.blackboard.as_ref()).await?;
+    let summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+    let existing_cells = FrontierMatrix::load_all(base_ctx.blackboard.as_ref()).await?;
+    let invariants = load_protocol_invariants(base_ctx.blackboard.as_ref()).await?;
+    let evidence = load_active_evidence(base_ctx.blackboard.as_ref()).await?;
+    let synth_prompt = render_synthesizer_prompt_delta(
+        goal_prompt,
+        trigger_reason,
+        &summary,
+        &existing_cells,
+        &invariants,
+        &evidence,
+        last_synthesized_version,
+        SynthesizerPromptLimits {
+            max_cells: driver.config().synth_max_cells,
+            max_evidence: driver.config().synth_max_evidence,
+            max_slices: driver.config().max_slices_per_synthesis,
+        },
+    );
+    let is_final = trigger_reason == "frontier_exhausted_final_synthesis";
+    let tools = driver
+        .tool_registry()
+        .read()
+        .map(|r| r.all_specs())
+        .unwrap_or_default();
+    let timeout_ms = effective_synth_timeout_ms(if is_final {
+        driver.config().synthesizer_final_timeout_secs.saturating_mul(1_000)
+    } else {
+        driver.config().synthesizer_timeout_secs.saturating_mul(1_000)
+    });
+    let llm = Arc::clone(driver.synthesizer_llm());
+    let session = Arc::clone(&base_ctx.session);
+    let model = driver.config().synthesizer_model.clone();
+    let static_prefix = driver.config().static_system_prefix.clone();
+    let reason = trigger_reason.to_owned();
+
+    Ok(tokio::spawn(async move {
+        let synth_agent = AgentId::from_string("frontier-synthesizer");
+        let result = complete_synthesizer_with_repair(
+            llm.as_ref(),
+            session.as_ref(),
+            &synth_agent,
+            SynthCallParams {
+                model: &model,
+                static_system_prefix: &static_prefix,
+                tools,
+                synth_prompt,
+                is_final,
+                timeout_ms,
+            },
+        )
+        .await;
+        BackgroundSynthOutput {
+            trigger_reason: reason,
+            snapshot_version,
+            result,
+        }
+    }))
+}
+
+async fn run_synthesizer_snapshot(
+    driver: &FrontierDriver,
+    goal_prompt: &str,
+    base_ctx: &ExecutionContext,
+    trigger_reason: &str,
+    last_synthesized_version: u64,
+) -> BackgroundSynthOutput {
+    match spawn_background_synthesizer(
+        driver,
+        goal_prompt,
+        base_ctx,
+        trigger_reason,
+        last_synthesized_version,
+    )
+    .await
+    {
+        Ok(handle) => match handle.await {
+            Ok(out) => out,
+            Err(err) => BackgroundSynthOutput {
+                trigger_reason: trigger_reason.to_owned(),
+                snapshot_version: last_synthesized_version,
+                result: Err(anyhow::anyhow!("synthesizer task join error: {err}")),
+            },
+        },
+        Err(err) => BackgroundSynthOutput {
+            trigger_reason: trigger_reason.to_owned(),
+            snapshot_version: last_synthesized_version,
+            result: Err(err),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_synth_output(
+    driver: &FrontierDriver,
+    base_ctx: &ExecutionContext,
+    synth_out: BackgroundSynthOutput,
+    telemetry: &mut FrontierDriverTelemetry,
+    total_usage: &mut TokenUsage,
+    total_steps: &mut usize,
+    last_synthesized_version: &mut u64,
+    last_synth_summary: &mut Option<String>,
+    goal_reached: &mut bool,
+) -> Result<bool> {
+    let synth_agent = AgentId::from_string("frontier-synthesizer");
+    let (usage, mut directive, final_raw) = match synth_out.result {
+        Ok(ok) => ok,
+        Err(err) => {
+            emit_m14_ledger_log(
+                base_ctx.session.as_ref(),
+                &base_ctx.agent_id,
+                "frontier_synthesizer",
+                format!("synthesizer transient error (continuing pool): {err}"),
+                Vec::new(),
+            )
+            .await;
+            return Ok(false);
+        }
+    };
+
+    let slice_cap = driver.config().max_slices_per_synthesis.max(1);
+    directive.new_slices.truncate(slice_cap);
+    let synth_summary = directive
+        .final_summary
+        .clone()
+        .unwrap_or_else(|| final_raw.chars().take(220).collect());
+    let synth_event_id = base_ctx
+        .session
+        .append_event(EventEnvelope::new(
+            None,
+            synth_agent.clone(),
+            ExecutorKind::Native,
+            EventPayload::VerificationResult {
+                verifier: "frontier_synthesizer".to_owned(),
+                passed: true,
+                summary: format!(
+                    "trigger={} v{} +{} slices +{} inv -{} retire_cells -{} retire_inv | {synth_summary}",
+                    synth_out.trigger_reason,
+                    synth_out.snapshot_version,
+                    directive.new_slices.len(),
+                    directive.new_invariants.len(),
+                    directive.retire_cells.len(),
+                    directive.retire_invariants.len()
+                ),
+                diagnostics: directive
+                    .new_slices
+                    .iter()
+                    .take(4)
+                    .map(|s| format!("slice: {} {:?}", s.uri, s.dims))
+                    .collect(),
+            },
+        ))
+        .await?
+        .to_string();
+
+    for key in &directive.retire_invariants {
+        if let Ok(true) = retire_protocol_invariant(base_ctx.blackboard.as_ref(), key, &synth_agent).await
+        {
+            emit_m14_ledger_log(
+                base_ctx.session.as_ref(),
+                &synth_agent,
+                "m14_invariant",
+                format!("-invariant [{key}] retired"),
+                Vec::new(),
+            )
+            .await;
+        }
+    }
+
+    // Versioned merge guard: ignore retire_cells for any cell mutated AFTER snapshot_version!
+    for rc in &directive.retire_cells {
+        if let Ok(rep) = retire_frontier_cells_versioned(
+            base_ctx.blackboard.as_ref(),
+            &rc.surface,
+            rc.dimension.as_deref(),
+            Some(synth_out.snapshot_version),
+            &synth_event_id,
+            &synth_agent,
+        )
+        .await
+        {
+            telemetry.stale_retirements_skipped = telemetry
+                .stale_retirements_skipped
+                .saturating_add(rep.skipped_stale_version);
+            if rep.retired > 0 {
+                let note = rc.reason.as_deref().unwrap_or("synthesizer_retired");
+                emit_m14_ledger_log(
+                    base_ctx.session.as_ref(),
+                    &synth_agent,
+                    "m14_cell",
+                    format!("retired {} cells matching {} | {note}", rep.retired, rc.surface),
+                    Vec::new(),
+                )
+                .await;
+            }
+        }
+    }
+
+    if !directive.new_slices.is_empty() {
+        let dim_refs: Vec<&str> = driver
+            .config()
+            .default_sink_dimensions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let _ = ingest_frontier_records(
+            base_ctx.blackboard.as_ref(),
+            &directive.new_slices,
+            &dim_refs,
+            Some(synth_event_id.as_str()),
+            &synth_agent,
+        )
+        .await;
+    }
+
+    for inv in &directive.new_invariants {
+        if let Ok(saved) = register_protocol_invariant_scoped(
+            base_ctx.blackboard.as_ref(),
+            &inv.key,
+            &inv.rule,
+            inv.effective_scope(),
+            inv.priority,
+            Some(synth_event_id.as_str()),
+            driver.config().max_protocol_invariants,
+            &synth_agent,
+        )
+        .await
+        {
+            emit_m14_ledger_log(
+                base_ctx.session.as_ref(),
+                &synth_agent,
+                "m14_invariant",
+                format!("+invariant [{}]: {}", saved.key, saved.rule),
+                Vec::new(),
+            )
+            .await;
+        }
+    }
+
+    *last_synthesized_version = (*last_synthesized_version).max(synth_out.snapshot_version);
+    telemetry.synthesizer_invocations += 1;
+    *total_steps = total_steps.saturating_add(1);
+    total_usage.accumulate(&usage);
+    if let Some(s) = directive.final_summary {
+        *last_synth_summary = Some(s);
+    }
+    if directive.goal_complete {
+        let post_s = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+        if post_s.high_priority_remaining == 0 || driver.is_target_goal_satisfied(base_ctx).await? {
+            *goal_reached = true;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn emit_slot_wave_event(
+    base_ctx: &ExecutionContext,
+    slot_idx: usize,
+    done: &CompletedWorkerSlot,
+    post_summary: &qioqio_plugins::m14_frontier_ledger::FrontierSummary,
+) {
+    let covered_delta = usize::from(
+        !done.outcome.rejected_duplicate_scope && done.outcome.new_state.is_covered(),
+    );
+    let diag = json!({
+        "wave": slot_idx,
+        "phase": done.phase.as_str(),
+        "dispatched": 1,
+        "serialized_mutating": done.is_mutating,
+        "host_key": done.host_key,
+        "covered_delta": covered_delta,
+        "verified_facts_delta": done.outcome.verified_facts_added,
+        "extensions_granted": done.outcome.extensions_granted,
+        "high_priority_remaining": post_summary.high_priority_remaining,
+        "annealing": done.annealing,
+    })
+    .to_string();
+    let summary = format!(
+        "Slot #{slot_idx} ({}, {}) complete: +{covered_delta} covered, +{} facts, {} high-priority remaining",
+        done.outcome.surface_key,
+        done.outcome.dimension,
+        done.outcome.verified_facts_added,
+        post_summary.high_priority_remaining
+    );
+    emit_m14_ledger_log(
+        base_ctx.session.as_ref(),
+        &base_ctx.agent_id,
+        "frontier_driver_wave",
+        summary,
+        vec![diag],
+    )
+    .await;
+}

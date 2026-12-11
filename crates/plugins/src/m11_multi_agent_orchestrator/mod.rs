@@ -3,10 +3,12 @@ pub mod comm_acp;
 pub mod comm_tools;
 pub mod delegate;
 pub mod frontier_pump;
+pub mod frontier_pump_commit;
 pub mod frontier_pump_slice;
 pub mod roster_ctf;
 pub mod rosters;
 pub mod runtime;
+pub mod slice_projection;
 pub mod tools;
 pub mod types;
 
@@ -46,11 +48,16 @@ pub fn build_cold_probe_scope_plugin() -> Arc<dyn HarnessPlugin> {
     ))
 }
 pub use frontier_pump::{
-    DEFAULT_FRONTIER_PROBE_MAX_STEPS, DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
-    DEFAULT_FRONTIER_PUMP_CONCURRENCY, FrontierPump, FrontierPumpConfig, FrontierWaveOptions,
-    FrontierWaveResult, ProbeFactInput, ProbeInvariantInput, ProbeSliceOutcome, ProbeVerdict,
-    PumpFrontierWaveTool, parse_probe_verdict, render_probe_slice_prompt,
+    DEFAULT_EVIDENCE_CLIP_CHARS, DEFAULT_FRONTIER_PROBE_MAX_STEPS,
+    DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS, DEFAULT_FRONTIER_PUMP_CONCURRENCY,
+    DEFAULT_MAX_PROBE_SLICE_BYTES, DEFAULT_PROBE_EXTENSION_STEPS,
+    DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, FrontierPump,
+    FrontierPumpConfig, FrontierWaveOptions, FrontierWaveResult, IsolatedWorkerDir,
+    ProbeArtifactInput, ProbeExtensionState, ProbeFactInput, ProbeInvariantInput,
+    ProbeLiveSinkHook, ProbeProgressTracker, ProbeSliceOutcome, ProbeVerdict, PumpFrontierWaveTool,
+    SliceProjectionConfig, SliceProjectionInput, parse_probe_verdict, render_probe_slice_prompt,
     render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_invariants,
+    render_probe_slice_structured,
 };
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,

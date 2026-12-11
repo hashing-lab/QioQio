@@ -494,7 +494,7 @@ pub(super) async fn exec_run_inner(
         bb_path.display().to_string(),
     );
     if m14_enabled {
-        let raw_sink = session_dir.join("frontier_sink.jsonl");
+        let raw_sink = session_dir.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME);
         let sink_path = if raw_sink.is_relative() {
             std::env::current_dir()?.join(raw_sink)
         } else {
@@ -503,6 +503,17 @@ pub(super) async fn exec_run_inner(
         base_env.insert(
             qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR.to_owned(),
             sink_path.display().to_string(),
+        );
+        let raw_artifacts = session_dir.join("artifacts");
+        let artifacts_path = if raw_artifacts.is_relative() {
+            std::env::current_dir()?.join(raw_artifacts)
+        } else {
+            raw_artifacts
+        };
+        let _ = std::fs::create_dir_all(&artifacts_path);
+        base_env.insert(
+            qioqio_plugins::m14_frontier_ledger::ARTIFACTS_DIR_ENV_VAR.to_owned(),
+            artifacts_path.display().to_string(),
         );
     }
 

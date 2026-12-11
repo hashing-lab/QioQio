@@ -22,14 +22,19 @@ use serde_json::Value;
 use crate::m04_state_blackboard::ledger::slugify;
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
+use super::dimensions::{
+    ExplorationDimension, WaitCondition, bump_ledger_version, extract_target_host,
+    select_host_fair_top_k,
+};
 use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
 pub use super::policy::{derive_path_prefix, is_shallow_syntax_or_gateway_error};
 use super::policy::{
     FrontierWavePhase, ProbeDisposition, ScopeDescriptor, ScopeDuplicateCheck, TriedScopeRecord,
     canonicalize_surface_key, check_duplicate_scope, compute_effective_priority,
     default_expandable_true, is_bounded_subset_scope, is_expandable_scoped_cell,
-    is_transport_failure_event, normalize_surface_identity, rank_frontier_queue_with_options,
+    is_transport_failure_event, rank_frontier_queue_with_options,
 };
+use super::scheduler::{boost_upstream_privilege_cells, claim_cells, pop_fair_wave_batch};
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
 pub const DEFAULT_PRIORITY: f64 = 1.0;
@@ -160,6 +165,16 @@ pub struct FrontierCell {
     pub tried_scopes: Vec<TriedScopeRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_dimension: Option<ExplorationDimension>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sub_tags: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub linked_evidence_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub wait_condition: WaitCondition,
+    #[serde(default)]
+    pub ledger_version: u64,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -187,6 +202,7 @@ impl FrontierCell {
     pub fn is_high_priority_remaining(&self) -> bool {
         if self.effective_trust() != FrontierTrust::Confirmed
             || self.circuit_broken
+            || self.wait_condition.is_waiting()
             || self.base_priority <= DECOY_FLOOR
         {
             return false;
@@ -223,6 +239,8 @@ pub struct FrontierSummary {
     pub confirmed_uncovered: usize,
     #[serde(default)]
     pub expandable_scoped_tried: usize,
+    #[serde(default)]
+    pub waiting_prerequisite: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,10 +329,17 @@ impl FrontierMatrix {
         dimension: &str,
     ) -> CoreResult<Option<FrontierCell>> {
         let key = frontier_cell_key(surface_key, dimension);
-        let Some(entry) = store.read(&key).await? else {
-            return Ok(None);
-        };
-        Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?))
+        if let Some(entry) = store.read(&key).await? {
+            return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
+        }
+        let (canon_dim, _) = ExplorationDimension::from_raw(dimension);
+        if !dimension.trim().eq_ignore_ascii_case(canon_dim.as_str()) {
+            let canon_key = frontier_cell_key(surface_key, canon_dim.as_str());
+            if let Some(entry) = store.read(&canon_key).await? {
+                return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn check_scope_duplicate(
@@ -391,6 +416,7 @@ impl FrontierMatrix {
             ));
         }
 
+        let (canon_dim, sub_tag) = ExplorationDimension::from_raw(dimension);
         let is_decoy_candidate = trust == FrontierTrust::IsolatedNoise;
         let cell_key = frontier_cell_key(surface_key, dimension);
         let effective_base = match trust {
@@ -406,7 +432,11 @@ impl FrontierMatrix {
             }
         };
 
-        if let Some(mut existing) = Self::get_cell(store, surface_key, dimension).await? {
+        let exact_existing = store
+            .read(&cell_key)
+            .await?
+            .and_then(|e| serde_json::from_value::<FrontierCell>(e.value).ok());
+        if let Some(mut existing) = exact_existing {
             let mut changed = false;
             if trust_rank(trust) > trust_rank(existing.effective_trust()) {
                 existing.trust = trust;
@@ -423,17 +453,32 @@ impl FrontierMatrix {
                 existing.evidence_event_id = Some(ev.trim().to_owned());
                 changed = true;
             }
+            if existing.canonical_dimension.is_none() {
+                existing.canonical_dimension = Some(canon_dim);
+                changed = true;
+            }
+            if let Some(tag) = sub_tag
+                && existing.sub_tags.insert(tag)
+            {
+                changed = true;
+            }
             if existing.meta.is_none() && meta.is_some() {
                 existing.meta = meta;
                 changed = true;
             }
             if changed {
+                existing.ledger_version = bump_ledger_version(store, author).await?;
                 existing.updated_at = Utc::now();
                 Self::write_cell(store, &existing, author).await?;
             }
             return Ok((existing, false));
         }
 
+        let mut sub_tags = BTreeSet::new();
+        if let Some(tag) = sub_tag {
+            sub_tags.insert(tag);
+        }
+        let ver = bump_ledger_version(store, author).await?;
         let cell = FrontierCell {
             cell_key,
             surface_key: surface_key.to_owned(),
@@ -455,6 +500,11 @@ impl FrontierMatrix {
             meta,
             tried_scopes: Vec::new(),
             reopen_reason: None,
+            canonical_dimension: Some(canon_dim),
+            sub_tags,
+            linked_evidence_ids: BTreeSet::new(),
+            wait_condition: WaitCondition::None,
+            ledger_version: ver,
             updated_at: Utc::now(),
         };
         Self::write_cell(store, &cell, author).await?;
@@ -492,15 +542,21 @@ impl FrontierMatrix {
         max_strikes: u32,
     ) -> CoreResult<FrontierUpdateResult> {
         let max_strikes = max_strikes.max(1);
-        let (mut cell, _) = Self::upsert_cell(
-            store,
-            &update.surface_key,
-            &update.dimension,
-            DEFAULT_PRIORITY,
-            false,
-            &update.author,
-        )
-        .await?;
+        let mut cell = match Self::get_cell(store, &update.surface_key, &update.dimension).await? {
+            Some(existing) => existing,
+            None => {
+                Self::upsert_cell(
+                    store,
+                    &update.surface_key,
+                    &update.dimension,
+                    DEFAULT_PRIORITY,
+                    false,
+                    &update.author,
+                )
+                .await?
+                .0
+            }
+        };
 
         if cell.circuit_broken {
             return Ok(FrontierUpdateResult {
@@ -521,7 +577,10 @@ impl FrontierMatrix {
         };
 
         let (mut effective_outcome, downgraded_to_env_error) = if transport_drop
-            && update.outcome != FrontierUpdateKind::EnvError
+            && !matches!(
+                update.outcome,
+                FrontierUpdateKind::EnvError | FrontierUpdateKind::Verified
+            )
         {
             (FrontierUpdateKind::EnvError, true)
         } else {
@@ -697,8 +756,44 @@ impl FrontierMatrix {
             }
         }
 
+        for fact_key in &update.linked_new_facts {
+            let trimmed = fact_key.trim();
+            if !trimmed.is_empty() {
+                cell.linked_evidence_ids.insert(trimmed.to_owned());
+            }
+        }
+        let target_host_opt = extract_target_host(&cell.surface_key);
+        let auth_required_host = if update.disposition == ProbeDisposition::AuthRequired {
+            let h = target_host_opt
+                .clone()
+                .unwrap_or_else(|| cell.path_prefix.clone());
+            cell.wait_condition = WaitCondition::AwaitingHigherPrivilege {
+                target_host: h.clone(),
+            };
+            Some(h)
+        } else if update.disposition == ProbeDisposition::Unreachable {
+            let h = target_host_opt
+                .clone()
+                .unwrap_or_else(|| cell.path_prefix.clone());
+            cell.wait_condition = WaitCondition::AwaitingReachability { target_host: h };
+            None
+        } else {
+            if matches!(
+                effective_outcome,
+                FrontierUpdateKind::Verified | FrontierUpdateKind::HardClosed
+            ) {
+                cell.wait_condition = WaitCondition::None;
+            }
+            None
+        };
+
+        cell.ledger_version = bump_ledger_version(store, &update.author).await?;
         cell.updated_at = now;
         Self::write_cell(store, &cell, &update.author).await?;
+
+        if let Some(host) = auth_required_host {
+            let _ = boost_upstream_privilege_cells(store, &host, &update.author).await;
+        }
 
         Ok(FrontierUpdateResult {
             cell,
@@ -709,65 +804,6 @@ impl FrontierMatrix {
             downgraded_to_env_error,
             tripped_circuit_breaker,
         })
-    }
-
-    pub async fn reopen_on_verified_fact(
-        store: &dyn BlackboardStore,
-        fact_key: &str,
-        target_hint: Option<&str>,
-        is_cross_surface: bool,
-        author: &AgentId,
-    ) -> CoreResult<Vec<String>> {
-        let cells = Self::load_all(store).await?;
-        let target_norm = target_hint
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let mut reopened = Vec::new();
-        let now = Utc::now();
-
-        for mut cell in cells {
-            let FrontierCellState::ScopedTried {
-                scopes, expandable, ..
-            } = &cell.state
-            else {
-                continue;
-            };
-            if cell.circuit_broken && !*expandable {
-                continue;
-            }
-            let matches_target = target_norm.as_deref().is_some_and(|t| {
-                let s_low = cell.surface_key.to_ascii_lowercase();
-                let p_low = cell.path_prefix.to_ascii_lowercase();
-                let d_low = cell.dimension.to_ascii_lowercase();
-                s_low.contains(t)
-                    || t.contains(&s_low)
-                    || (p_low != "/" && (p_low.contains(t) || t.contains(&p_low)))
-                    || d_low == t
-            });
-            if !is_cross_surface && !matches_target {
-                continue;
-            }
-            let mut prior_scopes = scopes.clone();
-            for rec in &cell.tried_scopes {
-                prior_scopes.insert(rec.scope_key.clone());
-            }
-            let reason = format!("evidence:{fact_key}");
-            cell.state = FrontierCellState::ReopenCandidate {
-                reason: reason.clone(),
-                prior_scopes,
-            };
-            cell.reopen_reason = Some(reason);
-            cell.zero_gain_streak = 0;
-            cell.consecutive_scoped_strikes = 0;
-            cell.circuit_broken = false;
-            cell.circuit_break_reason = None;
-            cell.updated_at = now;
-            Self::write_cell(store, &cell, author).await?;
-            reopened.push(cell.cell_key);
-        }
-
-        Ok(reopened)
     }
 
     pub async fn peek_ranked_queue(
@@ -802,40 +838,20 @@ impl FrontierMatrix {
         if ranked.is_empty() {
             return Ok((FrontierWavePhase::Exhausted, Vec::new()));
         }
+        let empty = std::collections::HashMap::new();
+        let selected = select_host_fair_top_k(ranked, k, false, &empty);
+        Ok((phase, claim_cells(store, selected, owner).await?))
+    }
 
-        let now = Utc::now();
-        let mut selected: Vec<FrontierCell> = Vec::with_capacity(k.min(ranked.len()));
-        let mut deferred: Vec<FrontierCell> = Vec::new();
-        let mut seen_surfaces: BTreeSet<String> = BTreeSet::new();
-        for (_, cell) in ranked {
-            let ident = normalize_surface_identity(&cell.surface_key);
-            if selected.len() < k && seen_surfaces.insert(ident) {
-                selected.push(cell);
-            } else {
-                deferred.push(cell);
-            }
-        }
-        for cell in deferred {
-            if selected.len() >= k {
-                break;
-            }
-            selected.push(cell);
-        }
-
-        let mut popped = Vec::with_capacity(selected.len());
-        for mut cell in selected {
-            if let FrontierCellState::ReopenCandidate { reason, .. } = &cell.state {
-                cell.reopen_reason = Some(reason.clone());
-            }
-            cell.state = FrontierCellState::InProgress {
-                claimed_by: Some(owner.as_str().to_owned()),
-                claimed_at: now,
-            };
-            cell.updated_at = now;
-            Self::write_cell(store, &cell, owner).await?;
-            popped.push(cell);
-        }
-        Ok((phase, popped))
+    /// Atomically pops a host-fair wave batch enforcing read-only concurrent `k` vs mutating
+    /// serial `k = 1` for backward-compatible wave callers.
+    pub async fn pop_wave_batch(
+        store: &dyn BlackboardStore,
+        k: usize,
+        owner: &AgentId,
+        freeze_inferred: bool,
+    ) -> CoreResult<(FrontierWavePhase, Vec<FrontierCell>, bool)> {
+        pop_fair_wave_batch(store, k, owner, freeze_inferred).await
     }
 
     pub async fn pop_top_k_with_phase(
@@ -909,7 +925,10 @@ impl FrontierMatrix {
             if cell.is_high_priority_remaining() {
                 out.high_priority_remaining += 1;
             }
-            if is_expandable_scoped_cell(cell) {
+            if cell.wait_condition.is_waiting() {
+                out.waiting_prerequisite += 1;
+            }
+            if is_expandable_scoped_cell(cell) && !cell.wait_condition.is_waiting() {
                 out.expandable_scoped_tried += 1;
             }
             match &cell.state {

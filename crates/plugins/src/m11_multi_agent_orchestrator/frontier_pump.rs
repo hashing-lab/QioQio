@@ -9,18 +9,17 @@
 //! 3. Commits structured `EvidenceRecord`s, `ProtocolInvariant`s, `$QIOQIO_FRONTIER_SINK` deltas,
 //!    and zero-free-text `FrontierCellUpdate`s back to `M14`, then destroys worker context.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, AgentTask, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore,
-    BudgetLimits, CoreError, CoreResult, DefaultSessionState, EventLog, ExecutionContext,
-    ExecutorKindTag, ExecutorRegistry, HarnessEngine, InMemoryEventLog, PluginManager,
-    ReasoningEffort, SessionId, SessionState, TaskId, TokenUsage, Tool, ToolContext, ToolOutput,
-    ToolSpec,
+    AgentId, AgentTask, BlackboardLayer, BlackboardStore, BudgetLimits, CoreError, CoreResult,
+    DefaultSessionState, EventLog, EventPayload, ExecutionContext, ExecutorKindTag,
+    ExecutorRegistry, HarnessEngine, InMemoryEventLog, PluginManager, ReasoningEffort, SessionId,
+    SessionState, TaskId, TokenUsage, ToolContext,
 };
 use qioqio_tools::SubagentStrategy;
 use serde::{Deserialize, Serialize};
@@ -29,35 +28,43 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::m02_progressive_skills::PLUGIN_ID as M02_PLUGIN_ID;
-use crate::m04_state_blackboard::{PLUGIN_ID as M04_PLUGIN_ID, StateBlackboardPlugin};
-use crate::m14_frontier_ledger::governance::{
-    AssetLeaseRecord, load_active_assets, load_prefix_damping_map,
+use crate::m04_state_blackboard::PLUGIN_ID as M04_PLUGIN_ID;
+use crate::m14_frontier_ledger::artifacts::{
+    ARTIFACTS_DIR_ENV_VAR, ensure_artifacts_dir, load_artifacts_for_host,
 };
-use crate::m14_frontier_ledger::ledger::{
-    EvidenceKind, EvidenceWriteInput, ProtocolInvariant, ReopenScope, emit_m14_ledger_log,
-    format_evidence_log_line, load_active_evidence, load_protocol_invariants, record_evidence,
-    register_protocol_invariant,
+use crate::m14_frontier_ledger::dimensions::extract_target_host;
+use crate::m14_frontier_ledger::lease_host::{
+    DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS, load_live_verified_assets,
 };
+use crate::m14_frontier_ledger::ledger::{load_active_evidence, load_protocol_invariants};
 use crate::m14_frontier_ledger::matrix::{
-    DEFAULT_CIRCUIT_BREAKER_STRIKES, FrontierCell, FrontierCellState, FrontierCellUpdate,
-    FrontierMatrix, FrontierUpdateKind,
+    DEFAULT_CIRCUIT_BREAKER_STRIKES, FrontierCell, FrontierCellState, FrontierMatrix,
 };
-use crate::m14_frontier_ledger::policy::{
-    FrontierWavePhase, is_mutating_frontier_cell, normalize_surface_identity,
+use crate::m14_frontier_ledger::policy::FrontierWavePhase;
+use crate::m14_frontier_ledger::sink::{
+    DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, SinkIngestContext,
+    ingest_frontier_sink_delta_extended,
 };
-use crate::m14_frontier_ledger::sink::FRONTIER_SINK_ENV_VAR;
 use crate::m14_frontier_ledger::{FrontierLedgerPlugin, PLUGIN_ID as M14_PLUGIN_ID};
 
 use super::delegate::SubagentScopePlugin;
+pub use super::frontier_pump_commit::PumpFrontierWaveTool;
+use super::frontier_pump_commit::{ProbeCommitContext, commit_probe_verdict};
 pub use super::frontier_pump_slice::{
-    MAX_PROBE_SLICE_CHARS, ProbeExpectedJson, ProbeFactInput, ProbeInvariantInput,
-    ProbeRuntimeGuardPlugin, ProbeVerdict, compute_soft_wrap_after_secs, has_valid_json_object,
-    has_valid_probe_verdict_json, parse_probe_verdict, render_probe_slice_prompt,
-    render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_budget,
-    render_probe_slice_prompt_with_facts, render_probe_slice_prompt_with_invariants,
-    render_probe_slice_prompt_with_workdir,
+    MAX_PROBE_SLICE_CHARS, ProbeArtifactInput, ProbeExpectedJson, ProbeFactInput,
+    ProbeInvariantInput, ProbeRuntimeGuardPlugin, ProbeVerdict, compute_soft_wrap_after_secs,
+    has_valid_json_object, has_valid_probe_verdict_json, parse_probe_verdict,
+    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
+    render_probe_slice_prompt_with_budget, render_probe_slice_prompt_with_facts,
+    render_probe_slice_prompt_with_invariants, render_probe_slice_prompt_with_workdir,
 };
 use super::frontier_pump_slice::resolve_probe_evidence_id;
+pub use super::slice_projection::{
+    DEFAULT_EVIDENCE_CLIP_CHARS, DEFAULT_MAX_PROBE_SLICE_BYTES, DEFAULT_PROBE_EXTENSION_STEPS,
+    DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, IsolatedWorkerDir,
+    ProbeExtensionState, ProbeLiveSinkHook, ProbeProgressTracker, SliceProjectionConfig,
+    SliceProjectionInput, render_probe_slice_structured,
+};
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 
 pub const DEFAULT_FRONTIER_PUMP_CONCURRENCY: usize = 3;
@@ -65,7 +72,31 @@ pub const DEFAULT_FRONTIER_PROBE_MAX_STEPS: usize = 6;
 pub const DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS: u64 = 60;
 
 fn default_max_probe_slice_chars() -> usize {
-    MAX_PROBE_SLICE_CHARS
+    DEFAULT_MAX_PROBE_SLICE_BYTES
+}
+
+fn default_extension_steps() -> usize {
+    DEFAULT_PROBE_EXTENSION_STEPS
+}
+
+fn default_extension_timeout_secs() -> u64 {
+    DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS
+}
+
+fn default_max_extensions() -> u8 {
+    DEFAULT_PROBE_MAX_EXTENSIONS
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_evidence_clip_chars() -> usize {
+    DEFAULT_EVIDENCE_CLIP_CHARS
+}
+
+fn default_lease_health_timeout_ms() -> u64 {
+    DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +110,18 @@ pub struct FrontierPumpConfig {
     pub circuit_breaker_strikes: u32,
     #[serde(default = "default_max_probe_slice_chars")]
     pub max_probe_slice_chars: usize,
+    #[serde(default = "default_extension_steps")]
+    pub extension_steps: usize,
+    #[serde(default = "default_extension_timeout_secs")]
+    pub extension_timeout_secs: u64,
+    #[serde(default = "default_max_extensions")]
+    pub max_extensions: u8,
+    #[serde(default = "default_true")]
+    pub isolate_worker_cwd: bool,
+    #[serde(default = "default_evidence_clip_chars")]
+    pub evidence_clip_chars: usize,
+    #[serde(default = "default_lease_health_timeout_ms")]
+    pub lease_health_check_timeout_ms: u64,
 }
 
 impl Default for FrontierPumpConfig {
@@ -90,7 +133,13 @@ impl Default for FrontierPumpConfig {
             probe_reasoning_effort: ReasoningEffort::Low,
             probe_timeout_secs: DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
             circuit_breaker_strikes: DEFAULT_CIRCUIT_BREAKER_STRIKES,
-            max_probe_slice_chars: MAX_PROBE_SLICE_CHARS,
+            max_probe_slice_chars: DEFAULT_MAX_PROBE_SLICE_BYTES,
+            extension_steps: DEFAULT_PROBE_EXTENSION_STEPS,
+            extension_timeout_secs: DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS,
+            max_extensions: DEFAULT_PROBE_MAX_EXTENSIONS,
+            isolate_worker_cwd: true,
+            evidence_clip_chars: DEFAULT_EVIDENCE_CLIP_CHARS,
+            lease_health_check_timeout_ms: DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS,
         }
     }
 }
@@ -128,6 +177,8 @@ pub struct ProbeSliceOutcome {
     pub duplicate_scope_advisory: Option<String>,
     pub downgraded_to_env_error: bool,
     pub used_steps: usize,
+    #[serde(default)]
+    pub extensions_granted: u8,
     #[serde(default)]
     pub usage: TokenUsage,
     pub summary: String,
@@ -184,6 +235,18 @@ impl FrontierPump {
         }
     }
 
+    pub fn with_lease_manager(
+        mut self,
+        mgr: Arc<crate::m14_frontier_ledger::DetachedLeaseManager>,
+    ) -> Self {
+        self.options.lease_manager = Some(mgr);
+        self
+    }
+
+    pub fn lease_manager(&self) -> Option<Arc<crate::m14_frontier_ledger::DetachedLeaseManager>> {
+        self.options.lease_manager.clone()
+    }
+
     pub async fn pump_wave(
         &self,
         blackboard: Arc<dyn BlackboardStore>,
@@ -229,37 +292,15 @@ impl FrontierPump {
             .max_steps_per_probe
             .unwrap_or(self.pump_config.default_max_steps_per_probe);
 
-        // Enforce read-only concurrent K vs mutating serial K=1.
-        let (_, preview_ranked) =
-            FrontierMatrix::peek_ranked_queue_with_options(blackboard.as_ref(), wave_opts.freeze_inferred)
-                .await?;
-        let (effective_k, serialized_mutating) = if let Some((_, first)) = preview_ranked.first() {
-            if is_mutating_frontier_cell(first) {
-                (1usize, true)
-            } else {
-                let safe_prefix = preview_ranked
-                    .iter()
-                    .take(requested_k)
-                    .take_while(|(_, c)| !is_mutating_frontier_cell(c))
-                    .count()
-                    .max(1);
-                (safe_prefix, false)
-            }
-        } else {
-            (0usize, false)
-        };
-
-        let (phase, cells) = if effective_k == 0 {
-            (FrontierWavePhase::Exhausted, Vec::new())
-        } else {
-            FrontierMatrix::pop_top_k_with_options(
-                blackboard.as_ref(),
-                effective_k,
-                &tool_ctx.agent_id,
-                wave_opts.freeze_inferred,
-            )
-            .await?
-        };
+        // Atomically pop a read-only concurrent batch (skipping lower-ranked mutating cells
+        // so all K slots stay busy) or a serial K=1 batch when a mutating cell leads the queue.
+        let (phase, cells, serialized_mutating) = FrontierMatrix::pop_wave_batch(
+            blackboard.as_ref(),
+            requested_k,
+            &tool_ctx.agent_id,
+            wave_opts.freeze_inferred,
+        )
+        .await?;
 
         if cells.is_empty() {
             let summary = FrontierMatrix::summary(blackboard.as_ref()).await?;
@@ -286,79 +327,16 @@ impl FrontierPump {
             });
         }
 
-        let active_assets = load_active_assets(blackboard.as_ref()).await?;
-        let invariants = load_protocol_invariants(blackboard.as_ref()).await?;
-        let evidence_items = load_active_evidence(blackboard.as_ref()).await?;
-        let mut core_facts: Vec<String> = evidence_items
-            .iter()
-            .rev()
-            .take(6)
-            .rev()
-            .map(|e| {
-                let raw = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
-                let clipped: String = raw.chars().take(160).collect();
-                let target = e
-                    .target_surface
-                    .as_deref()
-                    .map(|t| format!(" on {t}"))
-                    .unwrap_or_default();
-                let spill = e
-                    .spill_path
-                    .as_deref()
-                    .map(|p| format!(" spill={p}"))
-                    .unwrap_or_default();
-                format!(
-                    "[{}] {}{} (ev:{}{}): {}",
-                    e.kind.as_str(),
-                    e.key,
-                    target,
-                    e.evidence_event_id,
-                    spill,
-                    clipped
-                )
-            })
-            .collect();
-        if core_facts.is_empty() {
-            core_facts = blackboard
-                .list(qioqio_core::BlackboardQuery {
-                    layer: Some(BlackboardLayer::Core),
-                    kind: None,
-                    prefix: None,
-                    top_k: 12,
-                })
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|e| {
-                    !e.key.starts_with(crate::m14_frontier_ledger::ASSET_LEASE_KEY_PREFIX)
-                        && !e.key.starts_with(crate::m14_frontier_ledger::INVARIANT_KEY_PREFIX)
-                })
-                .take(6)
-                .map(|e| {
-                    let raw = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
-                    let clipped: String = raw.chars().take(160).collect();
-                    format!("{}: {}", e.key, clipped)
-                })
-                .collect();
-        }
-
-        let sem = Arc::new(Semaphore::new(effective_k.max(1)));
-        let bb_plugin = self.options.blackboard_plugin.clone();
-        let frontier_ledger = self.options.frontier_ledger.clone();
+        let sem = Arc::new(Semaphore::new(cells.len().max(1)));
         let parent_sid = parent_session_id.clone();
 
         let mut join_set = JoinSet::new();
         for (idx, cell) in cells.into_iter().enumerate() {
             let pump = self.clone();
             let bb = Arc::clone(&blackboard);
-            let assets = active_assets.clone();
-            let invs = invariants.clone();
-            let facts = core_facts.clone();
             let rules = iron_rules.to_vec();
             let tctx = tool_ctx.clone();
             let permit_sem = Arc::clone(&sem);
-            let bb_plugin = bb_plugin.clone();
-            let frontier_ledger = frontier_ledger.clone();
             let parent_sid = parent_sid.clone();
             let wopts = wave_opts.clone();
             join_set.spawn(async move {
@@ -367,18 +345,13 @@ impl FrontierPump {
                     .await
                     .map_err(|_| CoreError::InvalidState("frontier pump semaphore closed".to_owned()))?;
                 let report = pump
-                    .execute_single_probe(
+                    .execute_single_cell_probe(
                         cell,
                         phase,
-                        &invs,
-                        &assets,
-                        &facts,
                         &rules,
                         max_steps,
                         &wopts,
                         bb,
-                        bb_plugin.as_deref(),
-                        frontier_ledger.as_deref(),
                         &parent_sid,
                         &tctx,
                     )
@@ -470,49 +443,121 @@ impl FrontierPump {
         })
     }
 
+    /// Executes a single 0-history cold worker probe against `cell` with live pre-dispatch lease
+    /// health verification, relevance-ranked non-truncatable slice projection, campaign-wide
+    /// read-only `$QIOQIO_ARTIFACTS_DIR`, ephemeral isolated `$PWD`, per-step real-time
+    /// `$QIOQIO_FRONTIER_SINK` ingestion, and progress-driven budget auto-extension.
     #[allow(clippy::too_many_arguments)]
-    async fn execute_single_probe(
+    pub async fn execute_single_cell_probe(
         &self,
         cell: FrontierCell,
         phase: FrontierWavePhase,
-        invariants: &[ProtocolInvariant],
-        active_assets: &[AssetLeaseRecord],
-        core_facts: &[String],
         iron_rules: &[String],
         max_steps: usize,
         wave_opts: &FrontierWaveOptions,
         blackboard: Arc<dyn BlackboardStore>,
-        bb_plugin: Option<&StateBlackboardPlugin>,
-        frontier_ledger: Option<&FrontierLedgerPlugin>,
         parent_session_id: &SessionId,
         tool_ctx: &ToolContext,
     ) -> CoreResult<ProbeSliceOutcome> {
-        let prompt = render_probe_slice_prompt_with_workdir(
-            &cell,
-            phase,
-            invariants,
-            active_assets,
-            core_facts,
-            iron_rules,
-            max_steps,
-            self.pump_config.max_probe_slice_chars,
-            Some(&tool_ctx.work_dir),
-        );
         let probe_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
         let probe_sid = SessionId::new();
-        let parent_reads =
-            qioqio_tools::explicit_read_grants::list_session_read_grants(parent_session_id);
-        let parent_writes =
-            qioqio_tools::approved_write_scope::list_session_writable_roots(parent_session_id);
-        if !parent_reads.is_empty() {
-            qioqio_tools::explicit_read_grants::grant_session_read_paths(&probe_sid, parent_reads);
+        let probe_agent = AgentId::from_string(format!("probe-{}", cell.cell_key));
+        let bb_plugin = self.options.blackboard_plugin.as_deref();
+        let frontier_ledger = self.options.frontier_ledger.as_deref();
+
+        // 1. Live pre-dispatch lease health check + relevance-ranked ledger snapshot.
+        let health_timeout = Duration::from_millis(self.pump_config.lease_health_check_timeout_ms.max(20));
+        let active_assets =
+            load_live_verified_assets(blackboard.as_ref(), health_timeout, &probe_agent).await?;
+        let invariants = load_protocol_invariants(blackboard.as_ref()).await?;
+        let evidence_items = load_active_evidence(blackboard.as_ref()).await?;
+        let cell_host = extract_target_host(&cell.surface_key);
+        let artifacts = load_artifacts_for_host(blackboard.as_ref(), cell_host.as_deref()).await?;
+        let fallback_core_facts: Vec<String> = if evidence_items.is_empty() {
+            blackboard
+                .list(qioqio_core::BlackboardQuery {
+                    layer: Some(BlackboardLayer::Core),
+                    kind: None,
+                    prefix: None,
+                    top_k: 12,
+                })
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| {
+                    !e.key.starts_with(crate::m14_frontier_ledger::ASSET_LEASE_KEY_PREFIX)
+                        && !e.key.starts_with(crate::m14_frontier_ledger::INVARIANT_KEY_PREFIX)
+                        && !e.key.starts_with(crate::m14_frontier_ledger::ARTIFACT_KEY_PREFIX)
+                        && !e.key.starts_with(crate::m14_frontier_ledger::SERVICE_IDENTITY_KEY_PREFIX)
+                })
+                .take(8)
+                .map(|e| {
+                    let raw = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
+                    let clipped: String = raw.chars().take(240).collect();
+                    format!("{}: {}", e.key, clipped)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // 2. Shared read-only `$QIOQIO_ARTIFACTS_DIR` + ephemeral isolated per-worker `$PWD`.
+        let artifacts_dir: Option<PathBuf> = tool_ctx
+            .env
+            .get(ARTIFACTS_DIR_ENV_VAR)
+            .map(PathBuf::from)
+            .or_else(|| ensure_artifacts_dir(&tool_ctx.work_dir).ok());
+        if let Some(dir) = &artifacts_dir {
+            let _ = std::fs::create_dir_all(dir);
         }
-        if !parent_writes.is_empty() {
-            qioqio_tools::approved_write_scope::grant_session_writable_roots(
-                &probe_sid,
-                parent_writes,
+        let isolated_dir = if self.pump_config.isolate_worker_cwd && !tool_ctx.read_only {
+            IsolatedWorkerDir::create(&tool_ctx.work_dir, probe_sid.as_str())
+                .unwrap_or_else(|_| IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone()))
+        } else {
+            IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone())
+        };
+        let worker_cwd = isolated_dir.path().to_path_buf();
+        let mut probe_env = tool_ctx.env.clone();
+        if let Some(dir) = &artifacts_dir {
+            probe_env.insert(
+                ARTIFACTS_DIR_ENV_VAR.to_owned(),
+                dir.display().to_string(),
             );
         }
+
+        let prompt = render_probe_slice_structured(SliceProjectionInput {
+            cell: &cell,
+            phase,
+            invariants: &invariants,
+            active_assets: &active_assets,
+            artifacts: &artifacts,
+            evidence: &evidence_items,
+            fallback_core_facts: &fallback_core_facts,
+            iron_rules,
+            max_steps,
+            work_dir: Some(&worker_cwd),
+            artifacts_dir: artifacts_dir.as_deref(),
+            config: SliceProjectionConfig {
+                max_slice_bytes: self.pump_config.max_probe_slice_chars.max(512),
+                evidence_clip_chars: self.pump_config.evidence_clip_chars.max(120),
+                ..SliceProjectionConfig::default()
+            },
+        });
+
+        let mut parent_reads =
+            qioqio_tools::explicit_read_grants::list_session_read_grants(parent_session_id);
+        parent_reads.push(tool_ctx.workspace_root.clone());
+        if let Some(dir) = &artifacts_dir {
+            parent_reads.push(dir.clone());
+        }
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(&probe_sid, parent_reads);
+        let mut parent_writes =
+            qioqio_tools::approved_write_scope::list_session_writable_roots(parent_session_id);
+        parent_writes.push(worker_cwd.clone());
+        qioqio_tools::approved_write_scope::grant_session_writable_roots(
+            &probe_sid,
+            parent_writes,
+        );
         struct ProbeGrantCleanup(SessionId);
         impl Drop for ProbeGrantCleanup {
             fn drop(&mut self) {
@@ -521,16 +566,29 @@ impl FrontierPump {
             }
         }
         let _probe_grant_cleanup = ProbeGrantCleanup(probe_sid.clone());
+
+        let base_wall_secs = self.pump_config.probe_timeout_secs.max(5);
+        let max_ext = self.pump_config.max_extensions;
+        let max_wall_ceiling = base_wall_secs.saturating_add(
+            self.pump_config
+                .extension_timeout_secs
+                .saturating_mul(u64::from(max_ext)),
+        );
+        let max_steps_ceiling = if max_steps == 0 {
+            0
+        } else {
+            max_steps
+                .saturating_add(
+                    self.pump_config
+                        .extension_steps
+                        .saturating_mul(usize::from(max_ext)),
+                )
+                .saturating_add(2)
+        };
         let probe_budget = BudgetLimits {
-            // Reserve +2 steps strictly for forced structured-JSON wrap-up when a step cap is set;
-            // `0` disables step cutoff (wall-clock soft wrap-up still guarantees clean JSON emit).
-            max_steps: if max_steps == 0 {
-                0
-            } else {
-                max_steps.saturating_add(2)
-            },
+            max_steps: max_steps_ceiling,
             max_tokens: self.config.default_budget.max_tokens.clamp(4_000, 250_000),
-            max_wall_secs: self.pump_config.probe_timeout_secs.max(5),
+            max_wall_secs: max_wall_ceiling,
         };
         let probe_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
             probe_sid.clone(),
@@ -538,7 +596,6 @@ impl FrontierPump {
             probe_budget,
             iron_rules.to_vec(),
         ));
-        let probe_agent = AgentId::from_string(format!("probe-{}", cell.cell_key));
 
         let effort = wave_opts
             .reasoning_effort_override
@@ -573,14 +630,47 @@ impl FrontierPump {
             metadata: task_meta,
         };
 
-        let timeout = Duration::from_secs(probe_budget.max_wall_secs);
+        let progress_tracker = Arc::new(ProbeProgressTracker::new());
+        let extension_state = Arc::new(ProbeExtensionState::new(
+            base_wall_secs,
+            self.pump_config.extension_steps,
+            self.pump_config.extension_timeout_secs,
+            max_ext,
+            Arc::clone(&progress_tracker),
+        ));
+        let sink_cursors: Arc<StdMutex<HashMap<PathBuf, u64>>> = frontier_ledger
+            .map(FrontierLedgerPlugin::sink_cursors)
+            .unwrap_or_else(|| Arc::new(StdMutex::new(HashMap::new())));
+        let default_sink_dims: Vec<String> = frontier_ledger
+            .map(|m14| m14.config().default_sink_dimensions.clone())
+            .unwrap_or_else(|| {
+                DEFAULT_SINK_DIMENSIONS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
+        let converge_dims = frontier_ledger
+            .map(|m14| m14.config().enable_dimension_convergence)
+            .unwrap_or(true);
+        let shared_deadline = Arc::clone(&extension_state.shared_deadline_secs);
+        let started_at = Instant::now();
+        let dynamic_deadline = async move {
+            loop {
+                let target_secs = shared_deadline.load(Ordering::SeqCst).max(1);
+                let target = Duration::from_secs(target_secs);
+                let elapsed = started_at.elapsed();
+                if elapsed >= target {
+                    break;
+                }
+                tokio::time::sleep((target - elapsed).min(Duration::from_millis(150))).await;
+            }
+        };
+
         let (final_output, used_steps, usage, head_event_str) =
             if let Some(rt) = &self.options.native_runtime {
                 let pm = Arc::new(PluginManager::new(1));
                 for base in &rt.base_plugins {
                     let pid = base.metadata().id.as_str();
-                    // Stateless probe MUST NOT load global blackboard/ledger projections (M04/M14),
-                    // recursive orchestrator (M11), or bulky parent playbook skills (M02).
                     if pid != PLUGIN_ID
                         && pid != M04_PLUGIN_ID
                         && pid != M14_PLUGIN_ID
@@ -599,22 +689,28 @@ impl FrontierPump {
                     let mut scope_reg = qioqio_core::ToolRegistry::new();
                     pm.mount(Arc::new(SubagentScopePlugin::new(strategy)), &mut scope_reg)?;
                     let wrap_up = format!(
-                        "[FINAL WRAP-UP STEP] Tool step budget ({max_steps}) reached for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables (use \"verified_fact\" for observations/saved files). Output ONLY the required JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}.",
+                        "[FINAL WRAP-UP STEP] Tool step budget reached for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables. Output ONLY the required JSON object.",
                         cell.surface_key, cell.dimension
                     );
-                    let soft_wrap_secs = compute_soft_wrap_after_secs(probe_budget.max_wall_secs);
-                    pm.mount(
-                        Arc::new(
-                            ProbeRuntimeGuardPlugin::new(
-                                max_steps,
-                                wrap_up,
-                                self.options.parent_session.clone(),
-                            )
-                            .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs))
-                            .with_expected_json(ProbeExpectedJson::ProbeVerdict),
-                        ),
-                        &mut scope_reg,
-                    )?;
+                    let soft_wrap_secs = compute_soft_wrap_after_secs(base_wall_secs);
+                    let guard = ProbeRuntimeGuardPlugin::new(
+                        max_steps,
+                        wrap_up,
+                        self.options.parent_session.clone(),
+                    )
+                    .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs))
+                    .with_expected_json(ProbeExpectedJson::ProbeVerdict)
+                    .with_live_sink(ProbeLiveSinkHook {
+                        blackboard: Arc::clone(&blackboard),
+                        sink_cursors: Arc::clone(&sink_cursors),
+                        default_sink_dims: default_sink_dims.clone(),
+                        artifacts_dir: artifacts_dir.clone(),
+                        lease_manager: self.options.lease_manager.clone(),
+                        converge_dimensions: converge_dims,
+                        progress: Arc::clone(&progress_tracker),
+                    })
+                    .with_extension_state(Arc::clone(&extension_state));
+                    pm.mount(Arc::new(guard), &mut scope_reg)?;
                 }
 
                 let ephemeral_bb: Arc<dyn BlackboardStore> =
@@ -623,7 +719,7 @@ impl FrontierPump {
                     session_id: probe_sid,
                     agent_id: probe_agent.clone(),
                     workspace_root: tool_ctx.workspace_root.clone(),
-                    work_dir: tool_ctx.work_dir.clone(),
+                    work_dir: worker_cwd.clone(),
                     session: probe_session,
                     event_log: Arc::clone(&probe_log),
                     blackboard: ephemeral_bb,
@@ -632,7 +728,7 @@ impl FrontierPump {
                     plugin_manager: Some(Arc::clone(&pm)),
                     tool_registry: Some(Arc::clone(&rt.tool_registry)),
                     blackboard_path: None,
-                    env: tool_ctx.env.clone(),
+                    env: probe_env.clone(),
                     cancel_rx: tool_ctx.cancel.clone(),
                 };
                 let probe_llm = rt.probe_llm.as_ref().unwrap_or(&rt.llm);
@@ -642,16 +738,21 @@ impl FrontierPump {
                     Arc::clone(&rt.tool_registry),
                 )
                 .with_config(rt.engine_config.clone());
-                match tokio::time::timeout(timeout, engine.run(task, &exec_ctx)).await {
-                    Ok(Ok(out)) => (
-                        out.final_output,
-                        out.steps,
-                        out.usage,
-                        out.head_event_id.map(|id| id.to_string()),
-                    ),
-                    Ok(Err(err)) => (format!("probe execution error: {err}"), 0, TokenUsage::default(), None),
-                    Err(_) => (
-                        format!("probe timed out after {}s", probe_budget.max_wall_secs),
+                tokio::select! {
+                    run_res = engine.run(task, &exec_ctx) => match run_res {
+                        Ok(out) => (
+                            out.final_output,
+                            out.steps,
+                            out.usage,
+                            out.head_event_id.map(|id| id.to_string()),
+                        ),
+                        Err(err) => (format!("probe execution error: {err}"), 0, TokenUsage::default(), None),
+                    },
+                    _ = dynamic_deadline => (
+                        format!(
+                            "probe timed out after {}s",
+                            extension_state.shared_deadline_secs.load(Ordering::SeqCst)
+                        ),
                         0,
                         TokenUsage::default(),
                         None,
@@ -670,7 +771,7 @@ impl FrontierPump {
                     session_id: probe_sid,
                     agent_id: probe_agent.clone(),
                     workspace_root: tool_ctx.workspace_root.clone(),
-                    work_dir: tool_ctx.work_dir.clone(),
+                    work_dir: worker_cwd.clone(),
                     session: probe_session,
                     event_log: Arc::clone(&probe_log),
                     blackboard: ephemeral_bb,
@@ -679,19 +780,24 @@ impl FrontierPump {
                     plugin_manager: None,
                     tool_registry: None,
                     blackboard_path: None,
-                    env: tool_ctx.env.clone(),
+                    env: probe_env.clone(),
                     cancel_rx: tool_ctx.cancel.clone(),
                 };
-                match tokio::time::timeout(timeout, exec.execute(task, &exec_ctx)).await {
-                    Ok(Ok(out)) => (
-                        out.final_output,
-                        out.steps,
-                        out.usage,
-                        out.head_event_id.map(|id| id.to_string()),
-                    ),
-                    Ok(Err(err)) => (format!("probe executor error: {err}"), 0, TokenUsage::default(), None),
-                    Err(_) => (
-                        format!("probe timed out after {}s", probe_budget.max_wall_secs),
+                tokio::select! {
+                    run_res = exec.execute(task, &exec_ctx) => match run_res {
+                        Ok(out) => (
+                            out.final_output,
+                            out.steps,
+                            out.usage,
+                            out.head_event_id.map(|id| id.to_string()),
+                        ),
+                        Err(err) => (format!("probe executor error: {err}"), 0, TokenUsage::default(), None),
+                    },
+                    _ = dynamic_deadline => (
+                        format!(
+                            "probe timed out after {}s",
+                            extension_state.shared_deadline_secs.load(Ordering::SeqCst)
+                        ),
                         0,
                         TokenUsage::default(),
                         None,
@@ -712,276 +818,74 @@ impl FrontierPump {
         )
         .await;
 
-        // Ingest any $QIOQIO_FRONTIER_SINK lines emitted by this probe's subprocesses.
-        let mut sink_discovered = false;
-        if let Some(sink_path) = tool_ctx.env.get(FRONTIER_SINK_ENV_VAR)
-            && let Some(m14) = frontier_ledger
-            && let Ok(rep) = m14
-                .ingest_sink_path(
-                    blackboard.as_ref(),
-                    Path::new(sink_path),
-                    Some(evidence_event_id.as_str()),
-                    &probe_agent,
-                )
-                .await
-            && rep.cells_created > 0
-        {
-            sink_discovered = true;
-        }
+        let probe_has_zero_exit = probe_log
+            .all_events()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|ev| match &ev.payload {
+                EventPayload::ToolResult { output, .. } => {
+                    !output.is_error
+                        && output
+                            .metadata
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            == 0
+                }
+                _ => false,
+            });
 
-        // Register any newly discovered verified ProtocolInvariants.
-        let mut invariants_added = 0usize;
-        for inv in &verdict.new_invariants {
-            if let Ok(saved) = register_protocol_invariant(
+        // Flush any remaining $QIOQIO_FRONTIER_SINK bytes before ephemeral $PWD cleanup.
+        let mut sink_discovered = progress_tracker.surfaces_discovered() > 0;
+        if let Some(sink_path) = probe_env.get(FRONTIER_SINK_ENV_VAR) {
+            let dim_refs: Vec<&str> = default_sink_dims.iter().map(String::as_str).collect();
+            if let Ok(rep) = ingest_frontier_sink_delta_extended(
                 blackboard.as_ref(),
-                &inv.key,
-                &inv.rule,
+                Path::new(sink_path),
+                &sink_cursors,
+                &dim_refs,
                 Some(evidence_event_id.as_str()),
                 &probe_agent,
-            )
-            .await
-            {
-                invariants_added += 1;
-                if let Some(parent) = &self.options.parent_session {
-                    emit_m14_ledger_log(
-                        parent.as_ref(),
-                        &probe_agent,
-                        "m14_invariant",
-                        format!("+invariant [{}]: {}", saved.key, saved.rule),
-                        Vec::new(),
-                    )
-                    .await;
-                }
-            }
-        }
-
-        // Commit structured EvidenceRecords (and mirrored Core entries for backward compat).
-        let mut verified_facts_added = 0usize;
-        let mut reopened_cells = 0usize;
-        let mut new_fact_keys = Vec::new();
-        for fact in &verdict.new_facts {
-            if fact.key.trim().is_empty() {
-                continue;
-            }
-            let effective_kind = if fact.kind == EvidenceKind::Deliverable
-                && verdict.outcome != FrontierUpdateKind::Verified
-            {
-                EvidenceKind::VerifiedFact
-            } else {
-                fact.kind
-            };
-            let reopen_scope = if fact.is_credential_or_pivot == Some(true) {
-                ReopenScope::CrossSurface
-            } else if fact.reopen_scope != ReopenScope::None {
-                fact.reopen_scope
-            } else if let Some(t) = fact.target.as_deref()
-                && normalize_surface_identity(t) != normalize_surface_identity(&cell.surface_key)
-            {
-                ReopenScope::Target
-            } else {
-                ReopenScope::None
-            };
-            let outcome = record_evidence(
-                blackboard.as_ref(),
-                Some(probe_log.as_ref()),
-                false,
-                EvidenceWriteInput {
-                    kind: effective_kind,
-                    key: fact.key.clone(),
-                    target_surface: fact.target.clone().or_else(|| Some(cell.surface_key.clone())),
-                    value: fact.value.clone(),
-                    evidence_event_id: evidence_event_id.clone(),
-                    spill_path: fact.spill_path.clone(),
-                    supersedes: Vec::new(),
-                    reopen_scope,
-                    author: probe_agent.clone(),
+                SinkIngestContext {
+                    event_log: Some(probe_log.as_ref()),
+                    artifacts_dir: artifacts_dir.as_deref(),
+                    work_dir: Some(&worker_cwd),
+                    tool_exit_code: probe_has_zero_exit.then_some(0),
+                    lease_manager: self.options.lease_manager.as_deref(),
+                    converge_dimensions: converge_dims,
                 },
             )
-            .await?;
-            if let Some(parent) = &self.options.parent_session {
-                emit_m14_ledger_log(
-                    parent.as_ref(),
-                    &probe_agent,
-                    "m14_evidence",
-                    format_evidence_log_line(&outcome.record),
-                    Vec::new(),
-                )
-                .await;
-            }
-            // Also keep the raw fact key readable for legacy callers/inspectors.
-            let mirror = BlackboardEntry::new(
-                fact.key.clone(),
-                BlackboardLayer::Core,
-                BlackboardEntryKind::Fact,
-                fact.value.clone(),
-                probe_agent.clone(),
-            );
-            blackboard.write(mirror).await?;
-            verified_facts_added += 1;
-            new_fact_keys.push(fact.key.clone());
-            reopened_cells += outcome.reopened_cells.len();
-        }
-        if verified_facts_added > 0 {
-            if let Some(m14) = frontier_ledger {
-                m14.record_evidence_signal(parent_session_id, verified_facts_added);
-            }
-            if let Some(plugin) = bb_plugin {
-                plugin.record_verified_fact_signal(parent_session_id, verified_facts_added);
-            }
-        }
-
-        let effective_scope = match verdict.outcome {
-            FrontierUpdateKind::ScopedTried => verdict
-                .scope
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| Some(cell.dimension.clone())),
-            _ => verdict.scope.filter(|s| !s.trim().is_empty()),
-        };
-
-        let update_res = FrontierMatrix::record_cell_result(
-            blackboard.as_ref(),
-            Some(probe_log.as_ref()),
-            FrontierCellUpdate {
-                surface_key: cell.surface_key.clone(),
-                dimension: cell.dimension.clone(),
-                outcome: verdict.outcome,
-                scope: effective_scope,
-                scope_descriptor: verdict.scope_descriptor,
-                disposition: verdict.disposition,
-                evidence_event_id: evidence_event_id.clone(),
-                linked_new_facts: new_fact_keys,
-                differential_signal: verdict.differential_signal,
-                discovered_new_surfaces: verdict.discovered_new_surfaces || sink_discovered,
-                expandable: verdict.expandable,
-                author: probe_agent,
-            },
-            self.pump_config.circuit_breaker_strikes,
-        )
-        .await?;
-
-        let prefix_map = load_prefix_damping_map(blackboard.as_ref())
             .await
-            .unwrap_or_default();
-        let effective_priority = update_res.cell.effective_priority(&prefix_map);
-        let zero_gain_streak = update_res.cell.zero_gain_streak;
-        let summary_text = if let Some(adv) = &update_res.duplicate_scope_advisory {
-            adv.clone()
-        } else {
-            verdict.summary
-        };
-        if let Some(parent) = &self.options.parent_session {
-            let st_name = match &update_res.cell.state {
-                FrontierCellState::Uncovered => "uncovered",
-                FrontierCellState::InProgress { .. } => "in_progress",
-                FrontierCellState::ScopedTried { .. } => "scoped_tried",
-                FrontierCellState::Verified { .. } => "verified",
-                FrontierCellState::HardClosed { .. } => "hard_closed",
-                FrontierCellState::ReopenCandidate { .. } => "reopen_candidate",
-                FrontierCellState::EnvError { .. } => "env_error",
-            };
-            emit_m14_ledger_log(
-                parent.as_ref(),
-                &AgentId::from_string(update_res.cell.cell_key.clone()),
-                "m14_cell",
-                format!(
-                    "({}, {}) -> {} prio={:.3} facts=+{} inv=+{} | {}",
-                    cell.surface_key,
-                    cell.dimension,
-                    st_name,
-                    effective_priority,
-                    verified_facts_added,
-                    invariants_added,
-                    summary_text.chars().take(160).collect::<String>()
-                ),
-                Vec::new(),
-            )
-            .await;
+                && rep.cells_created > 0
+            {
+                sink_discovered = true;
+            }
         }
 
-        // `probe_log` and `probe_session` are dropped immediately (stateless burn-after-write).
-        Ok(ProbeSliceOutcome {
-            surface_key: cell.surface_key,
-            dimension: cell.dimension,
-            new_state: update_res.cell.state,
-            effective_priority,
-            zero_gain_streak,
+        let outcome = commit_probe_verdict(ProbeCommitContext {
+            cell,
+            cell_host,
+            verdict,
             evidence_event_id,
-            verified_facts_added,
-            invariants_added,
-            reopened_cells,
-            circuit_broken: update_res.cell.circuit_broken,
-            rejected_duplicate_scope: update_res.rejected_duplicate_scope,
-            rejected_shallow_hard_close: update_res.rejected_shallow_hard_close,
-            duplicate_scope_advisory: update_res.duplicate_scope_advisory,
-            downgraded_to_env_error: update_res.downgraded_to_env_error,
+            probe_has_zero_exit,
+            sink_discovered,
+            artifacts_dir: artifacts_dir.as_deref(),
+            worker_cwd: &worker_cwd,
+            probe_log: &probe_log,
+            blackboard: &blackboard,
+            bb_plugin,
+            frontier_ledger,
+            parent_session: self.options.parent_session.as_ref(),
+            parent_session_id,
+            probe_agent,
+            circuit_breaker_strikes: self.pump_config.circuit_breaker_strikes,
             used_steps,
+            extensions_granted: extension_state.granted_count(),
             usage,
-            summary: summary_text,
         })
-    }
-}
-
-/// Tool `pump_frontier_wave(concurrency?, max_steps_per_probe?)` exposed by `M11`.
-pub struct PumpFrontierWaveTool {
-    pub(crate) pump: FrontierPump,
-    pub(crate) fallback_blackboard: Arc<dyn BlackboardStore>,
-}
-
-#[async_trait]
-impl Tool for PumpFrontierWaveTool {
-    fn spec(&self) -> ToolSpec {
-        let mut schema = BTreeMap::new();
-        schema.insert("type".to_owned(), json!("object"));
-        schema.insert(
-            "properties".to_owned(),
-            json!({
-                "concurrency": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 8,
-                    "description": "Number of top-priority non-mutating frontier slices to pop and probe concurrently (default 3; mutating surfaces serialize automatically)."
-                },
-                "max_steps_per_probe": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 12,
-                    "description": "Hard step ceiling per stateless local probe (default 6)."
-                }
-            }),
-        );
-        ToolSpec::new(
-            "pump_frontier_wave",
-            "Deterministically pops top-K cells from M14 FrontierMatrix, executes bounded stateless cold probes with shared KV-cache prefix, commits verified evidence/outcomes back to M14, and returns a compact wave delta.",
-            schema,
-        )
-        .with_read_only(false)
-        .with_tags(vec!["frontier".to_owned(), "multi_agent".to_owned()])
-    }
-
-    fn is_concurrency_safe(&self) -> bool {
-        false
-    }
-
-    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let concurrency = args
-            .get("concurrency")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok());
-        let max_steps = args
-            .get("max_steps_per_probe")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok());
-        let wave = self
-            .pump
-            .pump_wave(
-                Arc::clone(&self.fallback_blackboard),
-                &ctx.session_id,
-                ctx,
-                concurrency,
-                max_steps,
-                &[],
-            )
-            .await?;
-        Ok(ToolOutput::ok(serde_json::to_string_pretty(&wave)?))
+        .await;
+        drop(isolated_dir);
+        outcome
     }
 }

@@ -16,14 +16,14 @@ forbid_docker_sock = true
 read_only_rootfs = true
 writable_paths = []
 denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
-env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR"]
 
 [safety]
 fail_closed = true
 network_mode = "offline"
 allowed_paths = ["."]
 denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
-env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR"]
 hitl_required_actions = ["file_write", "shell_exec"]
 pinned_constraints = [
   "AUDIT MODE: Do not mutate repository source files without explicit approval.",
@@ -106,3 +106,4 @@ allow_mixed_acp_native = true
 enable_frontier_pump = true
 frontier_pump_concurrency = 3
 frontier_pump_max_steps = 6
+isolate_worker_cwd = false

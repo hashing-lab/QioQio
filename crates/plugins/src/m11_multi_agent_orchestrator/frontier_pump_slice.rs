@@ -1,8 +1,9 @@
 //! Stateless `<frontier_probe_slice>` prompt rendering, verdict parsing, and
 //! evidence resolution helpers for `M11::FrontierPump` backed by `M14`.
 
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -14,14 +15,23 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::m14_frontier_ledger::artifacts::ArtifactKind;
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
-use crate::m14_frontier_ledger::ledger::{EvidenceKind, ProtocolInvariant, ReopenScope};
-use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState, FrontierUpdateKind};
-use crate::m14_frontier_ledger::policy::{
-    FrontierWavePhase, ProbeDisposition, ScopeDescriptor, cell_tried_scope_keys,
+use crate::m14_frontier_ledger::ledger::{
+    EvidenceKind, InvariantPriority, InvariantScope, ProtocolInvariant, ReopenScope,
+};
+use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierUpdateKind};
+use crate::m14_frontier_ledger::policy::{FrontierWavePhase, ProbeDisposition, ScopeDescriptor};
+use crate::m14_frontier_ledger::sink::{
+    FRONTIER_SINK_ENV_VAR, SinkIngestContext, ingest_frontier_sink_delta_extended,
 };
 
-pub const MAX_PROBE_SLICE_CHARS: usize = 3_600;
+use super::slice_projection::{
+    DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook, SliceProjectionConfig,
+    SliceProjectionInput, render_probe_slice_structured,
+};
+
+pub const MAX_PROBE_SLICE_CHARS: usize = DEFAULT_MAX_PROBE_SLICE_BYTES;
 pub const SOFT_WRAP_HEADROOM_DIVISOR: u64 = 4;
 pub const MIN_WRAP_HEADROOM_SECS: u64 = 45;
 pub const MAX_WRAP_HEADROOM_SECS: u64 = 90;
@@ -57,6 +67,34 @@ pub struct ProbeFactInput {
 pub struct ProbeInvariantInput {
     pub key: String,
     pub rule: String,
+    #[serde(default)]
+    pub scope: InvariantScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub priority: InvariantPriority,
+}
+
+impl ProbeInvariantInput {
+    pub fn effective_scope(&self) -> InvariantScope {
+        if let Some(h) = self.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            InvariantScope::service_host(h)
+        } else {
+            self.scope.clone()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeArtifactInput {
+    #[serde(alias = "artifact_kind")]
+    pub kind: ArtifactKind,
+    #[serde(alias = "path")]
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +112,8 @@ pub struct ProbeVerdict {
     pub new_facts: Vec<ProbeFactInput>,
     #[serde(default)]
     pub new_invariants: Vec<ProbeInvariantInput>,
+    #[serde(default)]
+    pub new_artifacts: Vec<ProbeArtifactInput>,
     #[serde(default)]
     pub differential_signal: bool,
     #[serde(default)]
@@ -193,101 +233,23 @@ pub fn render_probe_slice_prompt_with_workdir(
     max_slice_chars: usize,
     work_dir: Option<&std::path::Path>,
 ) -> String {
-    let mut lines = Vec::new();
-    lines.push("<frontier_probe_slice>".to_owned());
-    lines.push(format!("surface_key: {}", cell.surface_key));
-    lines.push(format!("dimension: {}", cell.dimension));
-    lines.push(format!("wave_phase: {}", phase.as_str()));
-    if max_steps == 0 {
-        lines.push("max_steps: unlimited (bounded by wall-clock soft wrap-up)".to_owned());
-    } else {
-        lines.push(format!("max_steps: {max_steps}"));
-    }
-    if let Some(dir) = work_dir {
-        lines.push(format!(
-            "work_dir: {} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)",
-            dir.display()
-        ));
-    }
-
-    let reopen_reason = match &cell.state {
-        FrontierCellState::ReopenCandidate { reason, .. } => Some(reason.as_str()),
-        _ => cell.reopen_reason.as_deref(),
-    };
-    if let Some(reason) = reopen_reason {
-        lines.push(format!("reopen_reason: {reason}"));
-    }
-
-    if !invariants.is_empty() {
-        lines.push("protocol_invariants (verified target constraints):".to_owned());
-        for inv in invariants.iter().take(10) {
-            lines.push(format!("  - {}: {}", inv.key, inv.rule));
-        }
-    }
-
-    if !cell.tried_scopes.is_empty() {
-        lines.push("already_tried_scopes (NEVER repeat any listed scope_key):".to_owned());
-        for rec in cell.tried_scopes.iter().take(8) {
-            lines.push(format!(
-                "  - {} (evidence_event_id={})",
-                rec.scope_key, rec.evidence_event_id
-            ));
-        }
-    } else {
-        let fallback_scopes = cell_tried_scope_keys(cell);
-        if !fallback_scopes.is_empty() {
-            lines.push(format!(
-                "prior_scopes_tested: {}",
-                fallback_scopes.join(", ")
-            ));
-        }
-    }
-
-    if !active_assets.is_empty() {
-        lines.push("active_assets:".to_owned());
-        for asset in active_assets.iter().take(8) {
-            lines.push(format!(
-                "  - [{}] {} ({})",
-                asset.kind, asset.id, asset.handle
-            ));
-        }
-    } else {
-        lines.push("active_assets: none".to_owned());
-    }
-    if !core_facts.is_empty() {
-        lines.push("verified_evidence:".to_owned());
-        for fact in core_facts.iter().take(6) {
-            lines.push(format!("  - {fact}"));
-        }
-    }
-    if !iron_rules.is_empty() {
-        lines.push("iron_rules:".to_owned());
-        for rule in iron_rules.iter().take(6) {
-            lines.push(format!("  - {rule}"));
-        }
-    }
-
-    let scope_rule = if phase == FrontierWavePhase::DeepeningRecall {
-        "Phase 2 deepening: select a strictly distinct non-overlapping scope from already_tried_scopes. "
-    } else {
-        ""
-    };
-    lines.push(format!(
-        "instructions: {scope_rule}Apply every protocol_invariant. Test ONLY this single (surface_key, dimension) slice within budget. Append newly discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL if available. NEVER return hard_closed when only a bounded subset was sampled or when a shallow format/gateway error occurred; return scoped_tried with a concrete scope_key. Use kind=\"verified_fact\" for observations/artifacts, \"interesting_primitive\" for actionable leads, and \"deliverable\" ONLY when outcome=\"verified\" and a final mission deliverable is proven. Record ONLY observed technical target mechanics in new_invariants (NEVER restate scope or safety policies). Set \"reopen_scope\":\"cross_surface\" ONLY if a new fact unlocks sibling surfaces; leave omitted/\"none\" for ordinary observations. Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"none|target|cross_surface\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}."
-    ));
-    lines.push("</frontier_probe_slice>".to_owned());
-
-    let joined = lines.join("\n");
-    let slice_cap = max_slice_chars.max(256);
-    if joined.len() <= slice_cap {
-        joined
-    } else {
-        let mut end = slice_cap;
-        while end > 0 && !joined.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}\n</frontier_probe_slice>", &joined[..end])
-    }
+    render_probe_slice_structured(SliceProjectionInput {
+        cell,
+        phase,
+        invariants,
+        active_assets,
+        artifacts: &[],
+        evidence: &[],
+        fallback_core_facts: core_facts,
+        iron_rules,
+        max_steps,
+        work_dir,
+        artifacts_dir: None,
+        config: SliceProjectionConfig {
+            max_slice_bytes: max_slice_chars.max(256),
+            ..SliceProjectionConfig::default()
+        },
+    })
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -352,6 +314,7 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         evidence_event_id: None,
         new_facts: Vec::new(),
         new_invariants: Vec::new(),
+        new_artifacts: Vec::new(),
         differential_signal: false,
         discovered_new_surfaces: false,
         expandable: None,
@@ -408,13 +371,15 @@ pub enum ProbeExpectedJson {
 ///    `--stream-json` and UI renderers observe live progress across cold waves.
 pub struct ProbeRuntimeGuardPlugin {
     meta: PluginMetadata,
-    tool_step_budget: Option<usize>,
+    tool_step_budget: AtomicUsize,
     wrap_up_prompt: String,
     parent_session: Option<Arc<dyn SessionState>>,
     current_step: AtomicUsize,
     started_at: Instant,
-    soft_wrap_after: Option<Duration>,
+    soft_wrap_after_secs: AtomicU64,
     expected_json: ProbeExpectedJson,
+    live_sink: Option<ProbeLiveSinkHook>,
+    extension: Option<Arc<ProbeExtensionState>>,
 }
 
 impl ProbeRuntimeGuardPlugin {
@@ -429,24 +394,27 @@ impl ProbeRuntimeGuardPlugin {
             meta: PluginMetadata {
                 id: "m11_probe_runtime_guard".to_owned(),
                 name: "M11 Cold Probe Wrap-Up & Telemetry Guard".to_owned(),
-                version: "0.1.0".to_owned(),
+                version: "0.2.0".to_owned(),
                 durability: Durability::Substrate,
-                description: "Guarantees structured JSON wrap-up before step or wall-clock budget cutoff and streams compact tool progress to the parent session.".to_owned(),
+                description: "Guarantees structured JSON wrap-up, real-time per-step sink ingestion, progress-driven budget auto-extension, and compact tool telemetry.".to_owned(),
             },
-            tool_step_budget: (tool_step_budget > 0).then_some(tool_step_budget),
+            tool_step_budget: AtomicUsize::new(tool_step_budget),
             wrap_up_prompt: wrap_up_prompt.into(),
             parent_session,
             current_step: AtomicUsize::new(0),
             started_at: Instant::now(),
-            soft_wrap_after: None,
+            soft_wrap_after_secs: AtomicU64::new(0),
             expected_json: ProbeExpectedJson::None,
+            live_sink: None,
+            extension: None,
         }
     }
 
     /// Triggers wrap-up gracefully once wall-clock elapsed time reaches `after`, leaving
     /// headroom for the model to emit its structured JSON summary before the hard timeout.
-    pub fn with_soft_wrap_after(mut self, after: Duration) -> Self {
-        self.soft_wrap_after = Some(after);
+    pub fn with_soft_wrap_after(self, after: Duration) -> Self {
+        self.soft_wrap_after_secs
+            .store(after.as_secs().max(1), Ordering::SeqCst);
         self
     }
 
@@ -457,11 +425,43 @@ impl ProbeRuntimeGuardPlugin {
         self
     }
 
+    /// Enables real-time per-step `$QIOQIO_FRONTIER_SINK` ingestion after every tool call so
+    /// mid-probe timeouts never discard discoveries from earlier steps.
+    pub fn with_live_sink(mut self, hook: ProbeLiveSinkHook) -> Self {
+        self.live_sink = Some(hook);
+        self
+    }
+
+    /// Enables progress-driven automatic step & wall-clock budget extension on verified `M14` gains.
+    pub fn with_extension_state(mut self, state: Arc<ProbeExtensionState>) -> Self {
+        self.extension = Some(state);
+        self
+    }
+
     fn should_wrap_up(&self, step: usize) -> bool {
-        self.tool_step_budget.is_some_and(|cap| step >= cap)
-            || self
-                .soft_wrap_after
-                .is_some_and(|limit| self.started_at.elapsed() >= limit)
+        let cap = self.tool_step_budget.load(Ordering::SeqCst);
+        let soft_secs = self.soft_wrap_after_secs.load(Ordering::SeqCst);
+        let step_hit = cap > 0 && step >= cap;
+        let time_hit = soft_secs > 0 && self.started_at.elapsed().as_secs() >= soft_secs;
+        if !(step_hit || time_hit) {
+            return false;
+        }
+        if let Some(ext) = &self.extension
+            && let Some((add_steps, new_wall_secs)) = ext.try_extend()
+        {
+            if cap > 0 {
+                self.tool_step_budget.fetch_add(add_steps, Ordering::SeqCst);
+            }
+            if soft_secs > 0 {
+                let next_soft = compute_soft_wrap_after_secs(new_wall_secs);
+                self.soft_wrap_after_secs.store(next_soft, Ordering::SeqCst);
+            }
+            let updated_cap = self.tool_step_budget.load(Ordering::SeqCst);
+            let updated_soft = self.soft_wrap_after_secs.load(Ordering::SeqCst);
+            return (updated_cap > 0 && step >= updated_cap)
+                || (updated_soft > 0 && self.started_at.elapsed().as_secs() >= updated_soft);
+        }
+        true
     }
 }
 
@@ -527,6 +527,46 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         }
         let started = Instant::now();
         let out = next.call(call).await?;
+        // Per-step real-time sink ingestion so discoveries/evidence/artifacts/leases are
+        // persisted immediately into M14 and never lost if a later step times out.
+        if let Some(hook) = &self.live_sink
+            && let Some(sink_path) = _tool_ctx.env.get(FRONTIER_SINK_ENV_VAR)
+        {
+            let dim_refs: Vec<&str> = hook
+                .default_sink_dims
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let exit_code = out
+                .metadata
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .or_else(|| (!out.is_error).then_some(0));
+            if let Ok(rep) = ingest_frontier_sink_delta_extended(
+                hook.blackboard.as_ref(),
+                Path::new(sink_path),
+                &hook.sink_cursors,
+                &dim_refs,
+                Some(call_id.as_str()),
+                &ctx.agent_id,
+                SinkIngestContext {
+                    event_log: Some(ctx.event_log.as_ref()),
+                    artifacts_dir: hook.artifacts_dir.as_deref(),
+                    work_dir: Some(&_tool_ctx.work_dir),
+                    tool_exit_code: exit_code,
+                    lease_manager: hook.lease_manager.as_deref(),
+                    converge_dimensions: hook.converge_dimensions,
+                },
+            )
+            .await
+            {
+                let gains = rep.objective_gains();
+                if gains > 0 {
+                    hook.progress.record_gains(gains, rep.cells_created);
+                }
+            }
+        }
         if let Some(parent) = &self.parent_session {
             let mut summary_out = out.clone();
             summary_out.content = clip_probe_output(&out.content, 2_048);

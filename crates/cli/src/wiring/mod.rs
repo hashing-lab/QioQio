@@ -15,6 +15,7 @@ pub mod daemon_bridge;
 pub mod debate;
 pub mod driver_frontier;
 pub(crate) mod driver_frontier_helpers;
+pub(crate) mod driver_frontier_pool;
 pub mod driver_session;
 pub mod eval_cmd;
 pub mod exec_run;
@@ -40,6 +41,12 @@ mod tests_acp_hardening;
 mod tests_acp_it6;
 #[cfg(test)]
 mod tests_frontier_driver;
+#[cfg(test)]
+mod tests_frontier_resilience;
+#[cfg(test)]
+mod tests_frontier_upgrade;
+#[cfg(test)]
+mod tests_frontier_upgrade_pool;
 #[cfg(test)]
 mod tests_replay;
 

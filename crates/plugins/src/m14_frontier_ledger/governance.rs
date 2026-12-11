@@ -17,6 +17,10 @@ use serde_json::{Value, json};
 use crate::m04_state_blackboard::ledger::slugify;
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
+use super::dimensions::{ExplorationDimension, bump_ledger_version};
+use super::lease_host::AssetLeaseKind;
+use super::scheduler::unlock_waiting_cells_on_lease;
+
 pub const PREFIX_DAMPING_KEY_PREFIX: &str = "frontier/prefix_stats/";
 pub const ASSET_LEASE_KEY_PREFIX: &str = "frontier/asset/";
 pub const ISOMORPHIC_DAMPING_THRESHOLD: usize = 5;
@@ -134,10 +138,16 @@ pub enum AssetStatus {
 pub struct AssetLeaseRecord {
     pub id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_kind: Option<AssetLeaseKind>,
     pub handle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub status: AssetStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_listen_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +170,9 @@ pub async fn register_asset_lease(
     mut record: AssetLeaseRecord,
     author: &AgentId,
 ) -> CoreResult<AssetLeaseRecord> {
+    if record.lease_kind.is_none() {
+        record.lease_kind = Some(AssetLeaseKind::from_kind_str(&record.kind));
+    }
     record.updated_at = Utc::now();
     let key = asset_lease_storage_key(&record.id);
     let layer = if record.status == AssetStatus::Active {
@@ -175,6 +188,9 @@ pub async fn register_asset_lease(
         author.clone(),
     );
     store.write(entry).await?;
+    if record.status == AssetStatus::Active {
+        let _ = unlock_waiting_cells_on_lease(store, &record, author).await;
+    }
     Ok(record)
 }
 
@@ -390,26 +406,62 @@ pub fn format_synthesis_footer(verified_fact_delta: usize) -> String {
     )
 }
 
+fn parse_scoped_cell_selector<'a>(
+    raw: &'a str,
+    explicit_dim: Option<&'a str>,
+) -> (&'a str, Option<&'a str>) {
+    let trimmed = raw.trim();
+    if let Some(dim) = explicit_dim.map(str::trim).filter(|d| !d.is_empty()) {
+        return (trimmed, Some(dim));
+    }
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        && let Some((surface_part, dim_part)) = inner.rsplit_once(',')
+    {
+        let s = surface_part.trim();
+        let d = dim_part.trim();
+        if !s.is_empty()
+            && !d.is_empty()
+            && !d.chars().any(char::is_whitespace)
+            && !d.contains('/')
+        {
+            return (s, Some(d));
+        }
+    }
+    (trimmed, None)
+}
+
+/// Outcome returned by [`retire_frontier_cells_versioned`] distinguishing cells retired from
+/// stale retirement requests rejected by the optimistic `snapshot_version` guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetireCellsReport {
+    pub retired: usize,
+    pub skipped_stale_version: usize,
+}
+
 /// Retires (marks `HardClosed`) non-verified frontier cells matching an exact surface or
-/// structural surface prefix (minimum 4 chars, never bare `"/"`), bound to an objective
-/// `evidence_event_id`. Enables symmetric pruning alongside expansion without domain heuristics.
-pub async fn retire_frontier_cells(
+/// structural surface prefix (minimum 4 chars, never bare `"/"`), optionally narrowed to a single
+/// `dimension`, guarding against concurrent stale retirements when `max_cell_version` is provided
+/// (cells mutated after `snapshot_version`, i.e. `cell.ledger_version > snapshot_version`, are
+/// preserved untouched).
+pub async fn retire_frontier_cells_versioned(
     store: &dyn BlackboardStore,
     selector: &str,
+    dimension: Option<&str>,
+    max_cell_version: Option<u64>,
     evidence_event_id: &str,
     author: &AgentId,
-) -> CoreResult<usize> {
-    let raw_sel = selector.trim();
+) -> CoreResult<RetireCellsReport> {
+    let (raw_sel, target_dim) = parse_scoped_cell_selector(selector, dimension);
     let ev_id = evidence_event_id.trim();
     if raw_sel.is_empty() || ev_id.is_empty() {
-        return Ok(0);
+        return Ok(RetireCellsReport::default());
     }
     let canon_sel = super::policy::canonicalize_surface_key(raw_sel);
     let norm_sel = super::policy::normalize_surface_identity(raw_sel);
     let allow_prefix = raw_sel.len() >= 4 && norm_sel != "/";
 
     let cells = super::matrix::FrontierMatrix::load_all(store).await?;
-    let mut retired = 0usize;
+    let mut report = RetireCellsReport::default();
     let now = Utc::now();
     for mut cell in cells {
         if matches!(
@@ -418,6 +470,16 @@ pub async fn retire_frontier_cells(
                 | super::matrix::FrontierCellState::HardClosed { .. }
         ) {
             continue;
+        }
+        if let Some(dim) = target_dim {
+            let exact_dim = cell.dimension.eq_ignore_ascii_case(dim);
+            let canon_match = cell.canonical_dimension.is_some_and(|cd| {
+                cd == ExplorationDimension::from_raw(dim).0
+                    && cell.dimension.eq_ignore_ascii_case(cd.as_str())
+            });
+            if !exact_dim && !canon_match {
+                continue;
+            }
         }
         let cell_norm = super::policy::normalize_surface_identity(&cell.surface_key);
         let exact = cell.surface_key == raw_sel
@@ -430,15 +492,88 @@ pub async fn retire_frontier_cells(
         if !exact && !prefix {
             continue;
         }
+        if let Some(snapshot_ver) = max_cell_version
+            && cell.ledger_version > snapshot_ver
+        {
+            report.skipped_stale_version += 1;
+            continue;
+        }
         cell.state = super::matrix::FrontierCellState::HardClosed {
             evidence_event_id: ev_id.to_owned(),
         };
         cell.evidence_event_id = Some(ev_id.to_owned());
+        cell.ledger_version = bump_ledger_version(store, author).await?;
         cell.updated_at = now;
         super::matrix::FrontierMatrix::write_cell(store, &cell, author).await?;
-        retired += 1;
+        report.retired += 1;
     }
-    Ok(retired)
+    Ok(report)
+}
+
+/// Retires (marks `HardClosed`) non-verified frontier cells matching an exact surface or
+/// structural surface prefix (minimum 4 chars, never bare `"/"`), optionally narrowed to a single
+/// `dimension`, bound to an objective `evidence_event_id`.
+pub async fn retire_frontier_cells_scoped(
+    store: &dyn BlackboardStore,
+    selector: &str,
+    dimension: Option<&str>,
+    evidence_event_id: &str,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    Ok(retire_frontier_cells_versioned(
+        store,
+        selector,
+        dimension,
+        None,
+        evidence_event_id,
+        author,
+    )
+    .await?
+    .retired)
+}
+
+/// Retires (marks `HardClosed`) non-verified frontier cells matching an exact surface or
+/// structural surface prefix (minimum 4 chars, never bare `"/"`), bound to an objective
+/// `evidence_event_id`. Enables symmetric pruning alongside expansion without domain heuristics.
+pub async fn retire_frontier_cells(
+    store: &dyn BlackboardStore,
+    selector: &str,
+    evidence_event_id: &str,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    retire_frontier_cells_scoped(store, selector, None, evidence_event_id, author).await
+}
+
+/// Recovers frontier cells orphaned in `InProgress` by a previously terminated/killed driver
+/// process when a single authoritative `FrontierDriver` starts or resumes a session.
+pub async fn recover_orphaned_in_progress_cells(
+    store: &dyn BlackboardStore,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    let cells = super::matrix::FrontierMatrix::load_all(store).await?;
+    let mut recovered = 0usize;
+    let now = Utc::now();
+    for mut cell in cells {
+        if !matches!(cell.state, super::matrix::FrontierCellState::InProgress { .. }) {
+            continue;
+        }
+        cell.state = if cell.tried_scopes.is_empty() {
+            super::matrix::FrontierCellState::Uncovered
+        } else {
+            super::matrix::FrontierCellState::ReopenCandidate {
+                reason: "recovered_orphaned_in_progress".to_owned(),
+                prior_scopes: cell
+                    .tried_scopes
+                    .iter()
+                    .map(|r| r.scope_key.clone())
+                    .collect(),
+            }
+        };
+        cell.updated_at = now;
+        super::matrix::FrontierMatrix::write_cell(store, &cell, author).await?;
+        recovered += 1;
+    }
+    Ok(recovered)
 }
 
 #[cfg(test)]
@@ -550,5 +685,238 @@ mod tests {
         assert!(retire_protocol_invariant(&store, "old_rule", &author).await.unwrap());
         assert!(load_protocol_invariants(&store).await.unwrap().is_empty());
         let _ = FrontierUpdateKind::Verified;
+    }
+
+    #[tokio::test]
+    async fn retire_frontier_cells_scoped_handles_explicit_dimension_and_tuple_selector() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("synth");
+        FrontierMatrix::upsert_cell(&store, "GET /svc?q", "dim_a", 1.0, false, &author)
+            .await
+            .unwrap();
+        FrontierMatrix::upsert_cell(&store, "GET /svc?q", "dim_b", 1.0, false, &author)
+            .await
+            .unwrap();
+        FrontierMatrix::upsert_cell(&store, "GET /svc?q", "dim_c", 1.0, false, &author)
+            .await
+            .unwrap();
+
+        let n1 = retire_frontier_cells(&store, "(GET /svc?q, dim_a)", "ev-1", &author)
+            .await
+            .unwrap();
+        assert_eq!(n1, 1);
+        assert!(matches!(
+            FrontierMatrix::get_cell(&store, "GET /svc?q", "dim_a")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            FrontierCellState::HardClosed { .. }
+        ));
+        assert_eq!(
+            FrontierMatrix::get_cell(&store, "GET /svc?q", "dim_b")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            FrontierCellState::Uncovered
+        );
+
+        let n2 = retire_frontier_cells_scoped(
+            &store,
+            "GET /svc?q",
+            Some("dim_b"),
+            "ev-2",
+            &author,
+        )
+        .await
+        .unwrap();
+        assert_eq!(n2, 1);
+        assert!(matches!(
+            FrontierMatrix::get_cell(&store, "GET /svc?q", "dim_b")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            FrontierCellState::HardClosed { .. }
+        ));
+        assert_eq!(
+            FrontierMatrix::get_cell(&store, "GET /svc?q", "dim_c")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            FrontierCellState::Uncovered
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_verdict_and_clean_exit_body_never_falsely_downgrade_to_env_error() {
+        use qioqio_core::{
+            EventEnvelope, EventLog, EventPayload, ExecutorKind, InMemoryEventLog, ToolCallId,
+            ToolOutput,
+        };
+        use crate::m14_frontier_ledger::matrix::FrontierCellUpdate;
+
+        let store = InMemoryBlackboardStore::new();
+        let log = InMemoryEventLog::new();
+        let author = AgentId::from_string("probe");
+
+        // 1. Clean exit (is_error=false, exit_code=0) whose target response body mentions
+        //    "Connection reset by peer" must NOT trigger a transport failure downgrade even on
+        //    HardClosed/ScopedTried.
+        let mut ok_meta = std::collections::BTreeMap::new();
+        ok_meta.insert("exit_code".to_owned(), serde_json::json!(0));
+        let clean_ev = EventEnvelope::new(
+            None,
+            author.clone(),
+            ExecutorKind::Native,
+            EventPayload::ToolResult {
+                call_id: ToolCallId::from_string("c1"),
+                tool_name: "bash_pty".to_owned(),
+                output: ToolOutput {
+                    content: "HTTP/1.1 200 OK\nUpstream reply: Connection reset by peer".to_owned(),
+                    is_error: false,
+                    metadata: ok_meta,
+                    offloaded_path: None,
+                },
+                duration_ms: 25,
+            },
+        );
+        let clean_id = clean_ev.id.to_string();
+        log.append(clean_ev).await.unwrap();
+
+        let res_clean = FrontierMatrix::record_cell_result(
+            &store,
+            Some(&log),
+            FrontierCellUpdate::new(
+                "GET /relay?url",
+                "input",
+                FrontierUpdateKind::ScopedTried,
+                clean_id,
+                author.clone(),
+            )
+            .with_scope("probe_scheme_a"),
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(!res_clean.downgraded_to_env_error);
+        assert!(matches!(
+            res_clean.cell.state,
+            FrontierCellState::ScopedTried { .. }
+        ));
+
+        // 2. Explicit Verified verdict must NEVER be downgraded to EnvError even if the final
+        //    auxiliary tool step hit a transport error.
+        let err_ev = EventEnvelope::new(
+            log.head().await.unwrap(),
+            author.clone(),
+            ExecutorKind::Native,
+            EventPayload::ToolResult {
+                call_id: ToolCallId::from_string("c2"),
+                tool_name: "bash_pty".to_owned(),
+                output: ToolOutput {
+                    content: "curl: (28) Operation timed out".to_owned(),
+                    is_error: true,
+                    metadata: std::collections::BTreeMap::new(),
+                    offloaded_path: None,
+                },
+                duration_ms: 5000,
+            },
+        );
+        let err_id = err_ev.id.to_string();
+        log.append(err_ev).await.unwrap();
+
+        let res_verified = FrontierMatrix::record_cell_result(
+            &store,
+            Some(&log),
+            FrontierCellUpdate::new(
+                "GET /relay?url",
+                "access",
+                FrontierUpdateKind::Verified,
+                err_id,
+                author.clone(),
+            ),
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(!res_verified.downgraded_to_env_error);
+        assert!(matches!(
+            res_verified.cell.state,
+            FrontierCellState::Verified { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn recover_orphaned_in_progress_cells_restores_dispatchability_on_resume() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("driver");
+        FrontierMatrix::upsert_cell(&store, "GET /alpha", "input", 1.0, false, &author)
+            .await
+            .unwrap();
+        let (_, claimed) = FrontierMatrix::pop_top_k_with_phase(&store, 1, &author)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(matches!(
+            FrontierMatrix::get_cell(&store, "GET /alpha", "input")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            FrontierCellState::InProgress { .. }
+        ));
+
+        let n = recover_orphaned_in_progress_cells(&store, &author)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            FrontierMatrix::get_cell(&store, "GET /alpha", "input")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            FrontierCellState::Uncovered
+        );
+    }
+
+    #[tokio::test]
+    async fn pop_wave_batch_skips_lower_mutating_cell_to_saturate_read_only_concurrency() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("pump");
+        FrontierMatrix::upsert_cell(&store, "GET /lead", "read", 1.25, false, &author)
+            .await
+            .unwrap();
+        // Alphabetically ahead of /ro_c and /ro_d at prio 1.0, and tagged mutating ("write").
+        FrontierMatrix::upsert_cell(&store, "GET /aa_target", "file_write", 1.0, false, &author)
+            .await
+            .unwrap();
+        FrontierMatrix::upsert_cell(&store, "GET /ro_c", "input", 1.0, false, &author)
+            .await
+            .unwrap();
+        FrontierMatrix::upsert_cell(&store, "GET /ro_d", "access", 1.0, false, &author)
+            .await
+            .unwrap();
+
+        // Wave 1: lead is read-only -> skips mutating cell and fills all 3 slots concurrently.
+        let (_, batch1, ser1) = FrontierMatrix::pop_wave_batch(&store, 3, &author, false)
+            .await
+            .unwrap();
+        assert!(!ser1);
+        assert_eq!(batch1.len(), 3);
+        let keys1: Vec<&str> = batch1.iter().map(|c| c.surface_key.as_str()).collect();
+        assert_eq!(keys1, vec!["GET /lead", "GET /ro_c", "GET /ro_d"]);
+
+        // Wave 2: mutating cell now leads -> strictly serialized K=1.
+        let (_, batch2, ser2) = FrontierMatrix::pop_wave_batch(&store, 3, &author, false)
+            .await
+            .unwrap();
+        assert!(ser2);
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].surface_key, "GET /aa_target");
+        assert_eq!(batch2[0].dimension, "file_write");
     }
 }

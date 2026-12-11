@@ -26,16 +26,48 @@ use crate::m04_state_blackboard::ledger::{slugify, verify_evidence_event};
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 use crate::state_bridge::{MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor};
 
+use super::dimensions::{bump_ledger_version, extract_target_host, normalize_host_key};
 use super::governance::{
     PrefixDampingRecord, is_entry_stale, load_prefix_damping_map, supersede_entries,
 };
 use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
 use super::policy::{FrontierWavePhase, cell_tried_scope_keys, rank_frontier_queue};
+use super::scheduler::{link_evidence_to_matching_cells, unlock_waiting_cells_on_evidence};
 
 pub const EVIDENCE_KEY_PREFIX: &str = "frontier/evidence/";
 pub const INVARIANT_KEY_PREFIX: &str = "frontier/invariant/";
-pub const MAX_PROTOCOL_INVARIANTS: usize = 10;
+pub const MAX_PROTOCOL_INVARIANTS: usize = 64;
 pub const MAX_PROTOCOL_INVARIANT_CHARS: usize = 120;
+
+/// Scope determining which cold probe slices receive a [`ProtocolInvariant`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "scope", content = "host", rename_all = "snake_case")]
+pub enum InvariantScope {
+    #[default]
+    Global,
+    ServiceHost(String),
+}
+
+impl InvariantScope {
+    pub fn service_host(host: impl Into<String>) -> Self {
+        let norm = normalize_host_key(&host.into());
+        if norm.is_empty() {
+            Self::Global
+        } else {
+            Self::ServiceHost(norm)
+        }
+    }
+}
+
+/// Priority tier governing [`ProtocolInvariant`] selection under tight slice budgets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvariantPriority {
+    #[default]
+    Normal,
+    High,
+    Critical,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +100,12 @@ pub struct EvidenceRecord {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(default)]
+    pub reopen_scope: ReopenScope,
+    #[serde(default)]
+    pub ledger_version: u64,
     pub value: Value,
     pub evidence_event_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +167,10 @@ pub struct ProtocolInvariant {
     pub id: String,
     pub key: String,
     pub rule: String,
+    #[serde(default)]
+    pub scope: InvariantScope,
+    #[serde(default)]
+    pub priority: InvariantPriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_event_id: Option<String>,
     pub author: AgentId,
@@ -197,12 +239,19 @@ pub async fn record_evidence(
         .target_surface
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let target_host = target_surface
+        .as_deref()
+        .and_then(extract_target_host);
+    let ledger_version = bump_ledger_version(store, &input.author).await?;
 
     let record = EvidenceRecord {
-        id,
+        id: id.clone(),
         kind: input.kind,
         key: key.to_owned(),
         target_surface: target_surface.clone(),
+        target_host,
+        reopen_scope: input.reopen_scope,
+        ledger_version,
         value: input.value.clone(),
         evidence_event_id: evidence_event_id.to_owned(),
         spill_path,
@@ -247,7 +296,7 @@ pub async fn record_evidence(
         Vec::new()
     };
 
-    let reopened_cells = match input.reopen_scope {
+    let mut reopened_cells = match input.reopen_scope {
         ReopenScope::None => Vec::new(),
         ReopenScope::Target => {
             FrontierMatrix::reopen_on_verified_fact(
@@ -270,6 +319,21 @@ pub async fn record_evidence(
             .await?
         }
     };
+    if let Some(target) = target_surface.as_deref() {
+        let _ = link_evidence_to_matching_cells(store, target, &record.id, &input.author).await;
+    }
+    let unlocked = unlock_waiting_cells_on_evidence(
+        store,
+        &record,
+        input.reopen_scope,
+        &input.author,
+    )
+    .await?;
+    for k in unlocked {
+        if !reopened_cells.contains(&k) {
+            reopened_cells.push(k);
+        }
+    }
     if input.kind == EvidenceKind::InterestingPrimitive
         && input.reopen_scope != ReopenScope::None
         && let Some(target) = target_surface.as_deref()
@@ -494,12 +558,37 @@ pub async fn count_externally_verified_deliverables(
     Ok(distinct.len())
 }
 
-/// Registers or updates a global [`ProtocolInvariant`] (`<= 120` chars, max `10` active slots).
+/// Registers or updates a global [`ProtocolInvariant`] (`<= 120` chars).
 pub async fn register_protocol_invariant(
     store: &dyn BlackboardStore,
     key: &str,
     rule: &str,
     evidence_event_id: Option<&str>,
+    author: &AgentId,
+) -> CoreResult<ProtocolInvariant> {
+    register_protocol_invariant_scoped(
+        store,
+        key,
+        rule,
+        InvariantScope::Global,
+        InvariantPriority::Normal,
+        evidence_event_id,
+        MAX_PROTOCOL_INVARIANTS,
+        author,
+    )
+    .await
+}
+
+/// Registers or updates a scoped, prioritized [`ProtocolInvariant`] (`<= 120` chars).
+#[allow(clippy::too_many_arguments)]
+pub async fn register_protocol_invariant_scoped(
+    store: &dyn BlackboardStore,
+    key: &str,
+    rule: &str,
+    scope: InvariantScope,
+    priority: InvariantPriority,
+    evidence_event_id: Option<&str>,
+    max_invariants: usize,
     author: &AgentId,
 ) -> CoreResult<ProtocolInvariant> {
     let key = key.trim();
@@ -521,15 +610,20 @@ pub async fn register_protocol_invariant(
         )));
     }
 
+    let capacity = max_invariants.max(1);
     let storage_key = invariant_storage_key(key);
     let existing = load_protocol_invariants(store).await?;
     let already_exists = existing.iter().any(|inv| invariant_storage_key(&inv.key) == storage_key);
-    if !already_exists && existing.len() >= MAX_PROTOCOL_INVARIANTS {
+    if !already_exists && existing.len() >= capacity {
         return Err(CoreError::Blackboard(format!(
-            "protocol invariant capacity reached ({MAX_PROTOCOL_INVARIANTS}/{MAX_PROTOCOL_INVARIANTS}); overwrite an existing invariant key instead"
+            "protocol invariant capacity reached ({capacity}/{capacity}); overwrite or retire an existing invariant key instead"
         )));
     }
 
+    let norm_scope = match scope {
+        InvariantScope::Global => InvariantScope::Global,
+        InvariantScope::ServiceHost(h) => InvariantScope::service_host(h),
+    };
     let inv = ProtocolInvariant {
         id: storage_key
             .strip_prefix(INVARIANT_KEY_PREFIX)
@@ -537,6 +631,8 @@ pub async fn register_protocol_invariant(
             .to_owned(),
         key: key.to_owned(),
         rule: rule.to_owned(),
+        scope: norm_scope,
+        priority,
         evidence_event_id: evidence_event_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -555,7 +651,7 @@ pub async fn register_protocol_invariant(
     Ok(inv)
 }
 
-/// Loads all active [`ProtocolInvariant`] entries (capped at [`MAX_PROTOCOL_INVARIANTS`]).
+/// Loads all active [`ProtocolInvariant`] entries sorted by `(priority DESC, updated_at DESC, key ASC)`.
 pub async fn load_protocol_invariants(
     store: &dyn BlackboardStore,
 ) -> CoreResult<Vec<ProtocolInvariant>> {
@@ -564,7 +660,7 @@ pub async fn load_protocol_invariants(
             layer: None,
             kind: None,
             prefix: Some(INVARIANT_KEY_PREFIX.to_owned()),
-            top_k: MAX_PROTOCOL_INVARIANTS * 4,
+            top_k: LEDGER_QUERY_TOP_K,
         })
         .await?;
     let mut out = Vec::new();
@@ -576,8 +672,12 @@ pub async fn load_protocol_invariants(
             out.push(inv);
         }
     }
-    out.sort_by(|a, b| a.key.cmp(&b.key));
-    out.truncate(MAX_PROTOCOL_INVARIANTS);
+    out.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.key.cmp(&b.key))
+    });
     Ok(out)
 }
 

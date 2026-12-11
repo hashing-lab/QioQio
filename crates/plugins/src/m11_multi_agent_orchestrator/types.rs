@@ -16,7 +16,7 @@ use super::frontier_pump::FrontierPumpConfig;
 use crate::m04_state_blackboard::{DeliverableRecord, StateBlackboardPlugin};
 use crate::m07_deterministic_verifier::VerifierCommand;
 use crate::m08_clean_critic::{DevilsAdvocateVerifier, FalsificationReport};
-use crate::m14_frontier_ledger::FrontierLedgerPlugin;
+use crate::m14_frontier_ledger::{DetachedLeaseManager, FrontierLedgerPlugin};
 
 pub const PLUGIN_ID: &str = "m11_multi_agent_orchestrator";
 
@@ -232,6 +232,7 @@ pub struct OrchestratorRuntimeOptions {
     pub parent_session: Option<Arc<dyn SessionState>>,
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
+    pub lease_manager: Option<Arc<DetachedLeaseManager>>,
     pub ctf_verifier_command: Option<VerifierCommand>,
     pub ctf_deliverable_verifier: Option<Arc<dyn CtfDeliverableVerifier>>,
 }
@@ -253,6 +254,7 @@ impl Default for OrchestratorRuntimeOptions {
             parent_session: None,
             blackboard_plugin: None,
             frontier_ledger: None,
+            lease_manager: None,
             ctf_verifier_command: None,
             ctf_deliverable_verifier: None,
         }
@@ -328,6 +330,11 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_frontier_ledger(mut self, plugin: Arc<FrontierLedgerPlugin>) -> Self {
         self.frontier_ledger = Some(plugin);
+        self
+    }
+
+    pub fn with_lease_manager(mut self, mgr: Arc<DetachedLeaseManager>) -> Self {
+        self.lease_manager = Some(mgr);
         self
     }
 

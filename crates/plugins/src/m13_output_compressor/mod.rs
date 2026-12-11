@@ -394,9 +394,12 @@ impl HarnessPlugin for OutputCompressorPlugin {
                         AssetLeaseRecord {
                             id: asset_id,
                             kind: "target_origin".to_owned(),
+                            lease_kind: None,
                             handle: origin.clone(),
                             target: Some(origin.clone()),
                             status: AssetStatus::Active,
+                            pid: None,
+                            local_listen_addr: None,
                             evidence_event_id: None,
                             superseded_by: None,
                             invalidated_reason: None,

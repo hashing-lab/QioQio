@@ -145,7 +145,19 @@ fn default_frontier_pump_timeout_secs() -> u64 {
 }
 
 fn default_frontier_pump_slice_chars() -> usize {
-    3_600
+    16_384
+}
+
+fn default_frontier_pump_extension_steps() -> usize {
+    8
+}
+
+fn default_frontier_pump_extension_timeout_secs() -> u64 {
+    180
+}
+
+fn default_frontier_pump_max_extensions() -> u8 {
+    2
 }
 
 fn default_salvage_threshold_pct() -> u8 {
@@ -408,6 +420,14 @@ pub struct M11MultiAgentOrchestratorConfig {
     pub frontier_pump_timeout_secs: u64,
     #[serde(default = "default_frontier_pump_slice_chars")]
     pub frontier_pump_slice_chars: usize,
+    #[serde(default = "default_frontier_pump_extension_steps")]
+    pub frontier_pump_extension_steps: usize,
+    #[serde(default = "default_frontier_pump_extension_timeout_secs")]
+    pub frontier_pump_extension_timeout_secs: u64,
+    #[serde(default = "default_frontier_pump_max_extensions")]
+    pub frontier_pump_max_extensions: u8,
+    #[serde(default = "default_true")]
+    pub isolate_worker_cwd: bool,
     /// Allow running subagents to proactively send messages back to the leader session.
     #[serde(default = "default_true")]
     pub subagent_to_leader_messaging: bool,
@@ -430,6 +450,10 @@ impl Default for M11MultiAgentOrchestratorConfig {
             frontier_pump_max_steps: default_frontier_pump_max_steps(),
             frontier_pump_timeout_secs: default_frontier_pump_timeout_secs(),
             frontier_pump_slice_chars: default_frontier_pump_slice_chars(),
+            frontier_pump_extension_steps: default_frontier_pump_extension_steps(),
+            frontier_pump_extension_timeout_secs: default_frontier_pump_extension_timeout_secs(),
+            frontier_pump_max_extensions: default_frontier_pump_max_extensions(),
+            isolate_worker_cwd: true,
             subagent_to_leader_messaging: true,
             leader_to_subagent_steering: true,
         }
@@ -542,6 +566,26 @@ fn default_synth_max_evidence() -> usize {
     36
 }
 
+fn default_synthesizer_timeout_secs() -> u64 {
+    180
+}
+
+fn default_synthesizer_final_timeout_secs() -> u64 {
+    240
+}
+
+fn default_max_protocol_invariants() -> usize {
+    64
+}
+
+fn default_evidence_clip_chars() -> usize {
+    480
+}
+
+fn default_lease_health_check_timeout_ms() -> u64 {
+    150
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct M14FrontierLedgerConfig {
@@ -571,6 +615,22 @@ pub struct M14FrontierLedgerConfig {
     pub synth_max_cells: usize,
     #[serde(default = "default_synth_max_evidence")]
     pub synth_max_evidence: usize,
+    #[serde(default = "default_synthesizer_timeout_secs")]
+    pub synthesizer_timeout_secs: u64,
+    #[serde(default = "default_synthesizer_final_timeout_secs")]
+    pub synthesizer_final_timeout_secs: u64,
+    #[serde(default = "default_max_protocol_invariants")]
+    pub max_protocol_invariants: usize,
+    #[serde(default = "default_evidence_clip_chars")]
+    pub evidence_clip_chars: usize,
+    #[serde(default = "default_lease_health_check_timeout_ms")]
+    pub lease_health_check_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub enable_async_synthesizer: bool,
+    #[serde(default = "default_true")]
+    pub enable_dimension_convergence: bool,
+    #[serde(default = "default_true")]
+    pub enable_service_rebind: bool,
 }
 
 impl Default for M14FrontierLedgerConfig {
@@ -589,6 +649,14 @@ impl Default for M14FrontierLedgerConfig {
             max_slices_per_synthesis: default_max_slices_per_synthesis(),
             synth_max_cells: default_synth_max_cells(),
             synth_max_evidence: default_synth_max_evidence(),
+            synthesizer_timeout_secs: default_synthesizer_timeout_secs(),
+            synthesizer_final_timeout_secs: default_synthesizer_final_timeout_secs(),
+            max_protocol_invariants: default_max_protocol_invariants(),
+            evidence_clip_chars: default_evidence_clip_chars(),
+            lease_health_check_timeout_ms: default_lease_health_check_timeout_ms(),
+            enable_async_synthesizer: true,
+            enable_dimension_convergence: true,
+            enable_service_rebind: true,
         }
     }
 }

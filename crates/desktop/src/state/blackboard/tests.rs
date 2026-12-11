@@ -197,6 +197,11 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             meta: None,
             tried_scopes: Vec::new(),
             reopen_reason: None,
+            canonical_dimension: None,
+            sub_tags: Default::default(),
+            linked_evidence_ids: Default::default(),
+            wait_condition: Default::default(),
+            ledger_version: 0,
             updated_at: now,
         };
         store
@@ -213,9 +218,12 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
         let asset = AssetLeaseRecord {
             id: "cookie-admin".to_owned(),
             kind: "cookie".to_owned(),
+            lease_kind: None,
             handle: "sess_admin_***".to_owned(),
             target: Some("POST /api/export".to_owned()),
             status: AssetStatus::Stale,
+            pid: None,
+            local_listen_addr: None,
             evidence_event_id: Some("ev-401".to_owned()),
             superseded_by: None,
             invalidated_reason: Some("401 Unauthorized".to_owned()),

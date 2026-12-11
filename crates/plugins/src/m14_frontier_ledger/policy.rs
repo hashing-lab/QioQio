@@ -1,7 +1,7 @@
 //! Domain-agnostic priority decay, fine-grained scope deduplication, zero-entropy prefix
 //! damping lookup, and two-phase wave scheduling for `M14` (`FrontierMatrix`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use qioqio_core::AgentId;
@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::m04_state_blackboard::ledger::verify_evidence_event;
 
+use super::dimensions::canonicalize_surface_key_structural;
 use super::governance::PrefixDampingRecord;
 use super::matrix::{
     DECOY_FLOOR, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierTrust,
@@ -19,6 +20,9 @@ use super::matrix::{
 
 /// Exponential priority decay factor per consecutive zero-gain `ScopedTried` attempt.
 pub const EXPONENTIAL_DECAY_BASE: f64 = 0.25;
+/// Exponential priority decay factor per consecutive `EnvError` retry so timed-out or flaky
+/// surfaces defer behind fresh uncovered cells instead of monopolizing queue head.
+pub const ENV_ERROR_DECAY_BASE: f64 = 0.5;
 /// Positive priority floor so decayed expandable cells defer behind uncovered cells without eviction.
 pub const MIN_DECAYED_PRIORITY: f64 = 0.005;
 /// Priority boost applied to `ReopenCandidate` cells so newly evidence-backed targets jump to head.
@@ -104,66 +108,9 @@ pub(crate) fn matching_prefix_multiplier(
 }
 
 /// Pure RFC-3986 structural canonicalization for a frontier `surface_key` (zero domain words
-/// or parameter-name blacklists).
-///
-/// - Preserves non-URI identifiers (`module::symbol`, `0x401200`, file paths) verbatim.
-/// - Preserves optional uppercase verb prefix (`GET`, `POST`, ...) and `scheme://authority/path`.
-/// - For URIs with a `?` query string, strips concrete parameter values and retains only the
-///   sorted, deduplicated parameter key names (`path?k1=v1&k2=v2` -> `path?k1&k2`), so concrete
-///   payloads/arguments belong to probe `Scope` instead of exploding topological matrix cells.
+/// or parameter-name blacklists). Delegates to [`canonicalize_surface_key_structural`].
 pub fn canonicalize_surface_key(surface_key: &str) -> String {
-    let trimmed = surface_key.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let (verb_prefix, body) = if let Some((head, rest)) = trimmed.split_once(' ') {
-        let rest_t = rest.trim();
-        if !head.is_empty()
-            && head.chars().all(|c| c.is_ascii_uppercase())
-            && (rest_t.starts_with('/') || rest_t.contains("://"))
-        {
-            (Some(head), rest_t)
-        } else {
-            (None, trimmed)
-        }
-    } else {
-        (None, trimmed)
-    };
-
-    let is_uri_like = body.starts_with('/') || body.contains("://");
-    let canonical_body = if let Some((base, query_and_frag)) = body.split_once('?')
-        && !base.chars().any(char::is_whitespace)
-    {
-        let query = query_and_frag.split('#').next().unwrap_or("");
-        let mut keys = BTreeSet::new();
-        for pair in query.split('&') {
-            let key = pair.split('=').next().unwrap_or("").trim();
-            if !key.is_empty()
-                && key.len() <= 64
-                && key
-                    .chars()
-                    .all(|c| c.is_ascii_graphic() && c != '?' && c != '#')
-            {
-                keys.insert(key.to_owned());
-            }
-        }
-        let clean_base = base.trim_end_matches('#');
-        if keys.is_empty() {
-            clean_base.to_owned()
-        } else {
-            let joined = keys.into_iter().collect::<Vec<_>>().join("&");
-            format!("{clean_base}?{joined}")
-        }
-    } else if is_uri_like {
-        body.split('#').next().unwrap_or(body).to_owned()
-    } else {
-        body.to_owned()
-    };
-
-    match verb_prefix {
-        Some(verb) => format!("{verb} {canonical_body}"),
-        None => canonical_body,
-    }
+    canonicalize_surface_key_structural(surface_key)
 }
 
 /// Normalizes a surface key into a canonical comparison identity using pure URI/path syntax
@@ -210,6 +157,13 @@ pub enum ProbeDisposition {
     RejectedByGateway,
     /// Local tool/CLI invocation error or malformed input (never rules out the target).
     MalformedInvocation,
+    /// Reachable surface gated behind authentication/higher privilege; transitions cell to
+    /// `WaitCondition::AwaitingHigherPrivilege` and boosts upstream auth/pivot cells.
+    #[serde(alias = "auth_blocked", alias = "unauthorized", alias = "forbidden")]
+    AuthRequired,
+    /// Target host/network currently unreachable; transitions cell to `WaitCondition::AwaitingReachability`.
+    #[serde(alias = "host_unreachable", alias = "network_unreachable")]
+    Unreachable,
 }
 
 /// Deterministic 64-bit length-prefixed digest of a structured [`ScopeDescriptor`].
@@ -378,9 +332,20 @@ pub fn exponential_backoff_multiplier(zero_gain_streak: u32) -> f64 {
     }
 }
 
+/// Computes `0.5^retries` for `EnvError` cells so flaky or timed-out surfaces yield behind
+/// fresh `Uncovered` cells instead of starving queue dispatch.
+pub fn env_error_backoff_multiplier(retries: u32) -> f64 {
+    if retries == 0 {
+        1.0
+    } else {
+        ENV_ERROR_DECAY_BASE.powi(retries.min(16) as i32)
+    }
+}
+
 /// Computes effective scheduling priority combining `FrontierTrust`, `ReopenCandidate` boost,
-/// zero-gain exponential backoff (`0.25^zero_gain_streak`, floored at `0.005`), and sibling
-/// zero-entropy prefix damping (`0.1x`, exempting fixed action leaves).
+/// zero-gain exponential backoff (`0.25^zero_gain_streak`), `EnvError` retry backoff
+/// (`0.5^retries`, both floored at `0.005`), and sibling zero-entropy prefix damping (`0.1x`,
+/// exempting fixed action leaves).
 pub fn compute_effective_priority(
     cell: &FrontierCell,
     prefix_map: &BTreeMap<String, PrefixDampingRecord>,
@@ -404,8 +369,14 @@ pub fn compute_effective_priority(
         matching_prefix_multiplier(&cell.path_prefix, prefix_map)
     };
 
-    if !is_reopen && cell.zero_gain_streak > 0 {
-        let decay = exponential_backoff_multiplier(cell.zero_gain_streak);
+    let env_error_retries = match cell.state {
+        FrontierCellState::EnvError { retries, .. } => retries,
+        _ => 0,
+    };
+
+    if !is_reopen && (cell.zero_gain_streak > 0 || env_error_retries > 0) {
+        let decay = exponential_backoff_multiplier(cell.zero_gain_streak)
+            * env_error_backoff_multiplier(env_error_retries);
         (score * decay * prefix_mult).max(MIN_DECAYED_PRIORITY)
     } else {
         score * prefix_mult
@@ -581,7 +552,7 @@ pub fn rank_frontier_queue_with_options(
     let mut decoy_dispatchable = Vec::new();
 
     for cell in cells {
-        if cell.circuit_broken {
+        if cell.circuit_broken || cell.wait_condition.is_waiting() {
             continue;
         }
         let trust = cell.effective_trust();
@@ -650,6 +621,11 @@ pub(super) async fn is_transport_failure_event(
             .unwrap_or(false)
         {
             return true;
+        }
+        let exit_code = output.metadata.get("exit_code").and_then(Value::as_i64);
+        let tool_failed = output.is_error || exit_code.is_some_and(|c| c != 0);
+        if !tool_failed {
+            return false;
         }
         let lower = output.content.to_ascii_lowercase();
         const TRANSPORT_SIGNALS: &[&str] = &[
@@ -798,5 +774,56 @@ mod tests {
         assert_ne!(da.digest(), db.digest());
         assert_ne!(da.canonical_scope_key(), db.canonical_scope_key());
         assert_eq!(da.digest(), da.clone().digest());
+    }
+
+    #[test]
+    fn env_error_retries_decay_below_fresh_uncovered_cells() {
+        let now = Utc::now();
+        let make_cell = |surface: &str, prio: f64, state: FrontierCellState| FrontierCell {
+            cell_key: format!("k:{surface}"),
+            surface_key: surface.to_owned(),
+            dimension: "input".to_owned(),
+            path_prefix: "/".to_owned(),
+            state,
+            base_priority: prio,
+            is_decoy_candidate: false,
+            trust: FrontierTrust::Confirmed,
+            consecutive_scoped_strikes: 0,
+            zero_gain_streak: 0,
+            circuit_broken: false,
+            circuit_break_reason: None,
+            last_fact_version: None,
+            evidence_event_id: None,
+            meta: None,
+            tried_scopes: Vec::new(),
+            reopen_reason: None,
+            canonical_dimension: None,
+            sub_tags: std::collections::BTreeSet::new(),
+            linked_evidence_ids: std::collections::BTreeSet::new(),
+            wait_condition: crate::m14_frontier_ledger::dimensions::WaitCondition::None,
+            ledger_version: 0,
+            updated_at: now,
+        };
+        let flaky = make_cell(
+            "GET /slow",
+            1.25,
+            FrontierCellState::EnvError {
+                retries: 1,
+                last_event_id: Some("ev-1".to_owned()),
+            },
+        );
+        let fresh = make_cell("GET /fresh", 1.0, FrontierCellState::Uncovered);
+        let prefix_map = BTreeMap::new();
+        let p_flaky = compute_effective_priority(&flaky, &prefix_map);
+        let p_fresh = compute_effective_priority(&fresh, &prefix_map);
+        assert!(
+            (p_flaky - 0.625).abs() < 1e-9,
+            "expected 1.25 * 0.5 = 0.625, got {p_flaky}"
+        );
+        assert!(p_fresh > p_flaky);
+        let (phase, ranked) = rank_frontier_queue(vec![flaky, fresh], &prefix_map);
+        assert_eq!(phase, FrontierWavePhase::BreadthFirst);
+        assert_eq!(ranked[0].1.surface_key, "GET /fresh");
+        assert_eq!(ranked[1].1.surface_key, "GET /slow");
     }
 }

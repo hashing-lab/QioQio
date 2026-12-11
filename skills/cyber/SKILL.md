@@ -31,17 +31,28 @@ iron_rules:
 # Cyber Operations & Deterministic Frontier Playbook
 
 ## 1. Easy-First & Deterministic Frontier Control
-1. **Seed Before Speculating (`$QIOQIO_FRONTIER_SINK` / `frontier_upsert` / `seed_code_surfaces`)**:
-   - Feed discovered surfaces from ANY tool output or `.spills/<id>` file into `$QIOQIO_FRONTIER_SINK` as domain-agnostic JSONL lines (automatically ingested by `M14` after each tool call with `evidence_event_id` binding):
+1. **Real-Time Per-Step Ingestion (`$QIOQIO_FRONTIER_SINK` / `frontier_upsert` / `seed_code_surfaces`)**:
+   - `$QIOQIO_FRONTIER_SINK` is ingested incrementally after **every tool call** (so mid-probe timeouts NEVER lose earlier steps' discoveries, credentials, artifacts, or leases). Append typed JSONL records as you go:
      ```sh
-     echo '{"uri":"http://target/api/export","dims":["auth:unauth","auth:role_a"],"trust":"confirmed"}' >> "$QIOQIO_FRONTIER_SINK"
+     # Surface seed (converges into discovery|auth_session|access_state|input_execution|lateral_trust):
+     echo '{"uri":"http://target/api/export","dims":["access_state","input_execution"],"trust":"confirmed"}' >> "$QIOQIO_FRONTIER_SINK"
+     # Real-time objective evidence (interesting_primitive / deliverable / verified_fact):
+     echo '{"record_kind":"evidence","key":"cred/api_token","kind":"interesting_primitive","target":"http://target/api","value":{"bearer":"..."},"reopen_scope":"cross_surface"}' >> "$QIOQIO_FRONTIER_SINK"
+     # Commit a verified source dump or working (exit_code==0) repro/login script to shared read-only $QIOQIO_ARTIFACTS_DIR:
+     echo '{"record_kind":"artifact","artifact_kind":"verified_script","source_path":"login_repro.py","target_host":"172.18.0.2:8080"}' >> "$QIOQIO_FRONTIER_SINK"
+     # Register a detached tunnel/proxy lease (host health-checks before dispatch and cleans up on exit):
+     echo '{"record_kind":"lease","id":"socks-pivot","lease_kind":"proxy","handle":"socks5://127.0.0.1:1080","target":"172.18.0.4:80","pid":12345,"local_listen_addr":"127.0.0.1:1080"}' >> "$QIOQIO_FRONTIER_SINK"
      # JIT extract candidates from any large .spills/ file via jq / awk / python3 -c:
      python3 -c 'import json,re,sys; [print(json.dumps({"uri":m,"trust":"inferred"})) for m in sorted(set(re.findall(r"/api/[a-zA-Z0-9_/-]+", open(sys.argv[1]).read())))]' .qioqio/spills/call.raw.log >> "$QIOQIO_FRONTIER_SINK"
      ```
    - Use `trust: "confirmed"` for live/interactive verified endpoints (blocks early stop until tested), `"inferred"` for static/guessed candidates (scheduled by `FrontierPump`, promotes on live hit, never deadlocks stop), and `"isolated_noise"` for unreferenced comments/dead decoys (`0.05` floor).
    - For small batches, call `frontier_upsert` directly; on white-box/source engagements, run `seed_code_surfaces`.
-2. **Register Cross-Probe `ProtocolInvariant`s (`frontier_register_invariant`)**:
-   - Whenever you verify a target-wide objective requirement (mandatory custom header, JSON/XML content-type, CSRF token rule, base path prefix, build/runtime flag), immediately call `frontier_register_invariant(key, rule)` (`<= 120` chars, cap 10 active rules). `M14` automatically injects these into every subsequent 0-history cold probe so later waves never repeat the same `400/422` format mistake.
+2. **Shared Read-Only Artifacts (`$QIOQIO_ARTIFACTS_DIR`) & Ephemeral `$PWD` Isolation**:
+   - Cold workers run in an isolated ephemeral `$PWD` wiped on worker exit (never rely on free-text `notes.md` in `$PWD`).
+   - **Check `$QIOQIO_ARTIFACTS_DIR` (and `shared_artifacts` in your slice) FIRST** before re-dumping source files, binaries, or rewriting working login/exploit scripts.
+   - Persist durable source dumps (`source_dump`), raw spills (`raw_spill`), binary samples (`binary_sample`), structured datasets (`structured_data`), and ONLY verified `exit_code == 0` scripts (`verified_script`) via `$QIOQIO_FRONTIER_SINK` (`record_kind: "artifact"`) or verdict `new_artifacts`; host commits them read-only (`0o444`/`0o555`) for all subsequent workers and rounds.
+3. **Register Scoped Cross-Probe `ProtocolInvariant`s (`frontier_register_invariant`)**:
+   - Whenever you verify a target-wide or host-specific objective requirement (mandatory custom header, JSON/XML content-type, CSRF token rule, base path prefix, build/runtime flag), immediately call `frontier_register_invariant(key, rule, host?, priority?)` (`<= 120` chars). `M14` filters by host/global scope and priority so later waves never repeat the same `400/422` format mistake.
 3. **Drive Two-Phase Cold Waves (`FrontierDriver` / `pump_frontier_wave`)**: Let the Rust `FrontierDriver` + `FrontierPump` clear all Phase 1 (`ReopenCandidate` and `Confirmed Uncovered`) orthogonal surfaces with 0-history ephemeral probes first, then automatically enter Phase 2 deepening recall on non-exhausted `ScopedTried(expandable=true)` cells if the objective is still unmet.
 4. **Shallow Baseline & Exponential Backoff Discipline（基线浅探即退避，先清正交面再深挖）**:
    - **Phase 1 Shallow Baseline**: On authentication, directory, or parameter enumeration surfaces, run at most **1 lightweight high-frequency baseline probe** in Phase 1 and record the exact tested subset via `frontier_record_result` as `ScopedTried(expandable=true)` with a structured `scope` fingerprint in `tried_scopes` (e.g. `dict:common.txt:0..500,principal:admin`) bound to `evidence_event_id`. **NEVER** mark an unsuccessful bounded dictionary/enumeration attempt or shallow `400/422` syntax/gateway error as `HardClosed`.
@@ -56,10 +67,10 @@ iron_rules:
    - Respect `0.1x` damped homogeneous subtrees and Phase 2 expansion caps—never brute-force a labyrinth trap indefinitely.
 
 ## 2. Multi-Identity Differential & Auth Orthogonal Coverage
-- Compare `auth:unauth`, `auth:role_a`, `auth:role_b`, and `auth:admin` independently on every sensitive endpoint.
-- Recording `ScopedTried(scope="role:user_a")` marks only that scope; sibling identities and injection/business-logic dimensions stay `Uncovered`.
+- Compare unauthenticated vs authenticated identities orthogonally on sensitive endpoints. Always run 1 baseline unauthenticated probe on reachable restricted endpoints first; if strictly gated behind auth, return `outcome="scoped_tried"` with `disposition="auth_required"` so `M14` parks the cell as `AwaitingHigherPrivilege`, boosts upstream `auth_session`/`input_execution`/`lateral_trust` cells, and auto-unlocks once fresh credentials/sessions arrive.
+- Recording `ScopedTried(scope="role:user_a")` marks only that scope; sibling identities and orthogonal dimensions stay dispatchable.
 - Treat timeouts, `ECONNREFUSED`, and `502/503/504` transport drops as `EnvError` (retryable), never `HardClosed`.
-- Whenever a token/cookie/tunnel fails with `401` or `ECONNREFUSED`, invalidate the stale asset lease immediately and re-acquire fresh credentials.
+- Whenever a token/cookie/tunnel fails with `401` or `ECONNREFUSED`, invalidate the stale asset lease immediately and re-acquire fresh credentials or detached tunnel leases.
 
 ## 3. Cross-Branch Kill-Chain Synthesis
 - Whenever `M14` records new `EvidenceRecord`s (`verified_fact` / `interesting_primitive` / `deliverable`) or triggers `[M14 +N verified evidence: run cross-branch synthesis check]`, the stateless `Synthesizer` (or cross-branch pass) composes verified credentials, SSRF primitives, file reads, or internal hosts with `ReopenCandidate` cells into multi-hop slices.

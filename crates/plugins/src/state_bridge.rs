@@ -19,8 +19,14 @@ use serde_json::Value;
 pub mod consts {
     /// Environment variable pointing subprocesses to the append-only JSONL frontier sink file.
     pub const ENV_FRONTIER_SINK: &str = "QIOQIO_FRONTIER_SINK";
+    /// Environment variable pointing cold workers to the campaign-wide shared read-only artifact store.
+    pub const ENV_ARTIFACTS_DIR: &str = "QIOQIO_ARTIFACTS_DIR";
     /// Default workspace-relative directory for lossless raw tool output spills.
     pub const DEFAULT_SPILLS_DIR_REL: &str = ".qioqio/spills";
+    /// Default runtime-relative directory for campaign-wide shared read-only artifacts.
+    pub const DEFAULT_ARTIFACTS_DIR_REL: &str = ".qioqio/artifacts";
+    /// Default runtime-relative directory holding ephemeral per-worker isolated `$PWD` directories.
+    pub const DEFAULT_WORKER_SCRATCH_DIR_REL: &str = ".qioqio/worker_scratch";
     /// Default filename for the session-scoped frontier sink JSONL sidecar.
     pub const FRONTIER_SINK_FILENAME: &str = "frontier_sink.jsonl";
 }

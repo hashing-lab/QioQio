@@ -11,13 +11,19 @@
 //! - Streams `$QIOQIO_FRONTIER_SINK` JSONL sidecar deltas incrementally after every tool call.
 //! - Implements `state_bridge::{StopGateProvider, DigestAnchorProvider, FrontierSinkHandle}`.
 
+pub mod artifacts;
+pub mod dimensions;
 pub mod governance;
+pub mod lease_host;
 pub mod ledger;
 pub mod matrix;
 pub mod policy;
+pub mod scheduler;
+pub mod service_registry;
 pub mod sink;
+pub mod tools;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -27,7 +33,7 @@ use qioqio_core::{
     AgentId, AgentRunOutcome, BlackboardLayer, BlackboardOp, BlackboardStore, ChatMessage,
     CoreError, CoreResult, Durability, EventEnvelope, EventLog, EventPayload, HarnessPlugin,
     HookDecision, ModelHookContext, PluginContext, PluginMetadata, Tool, ToolCallNext,
-    ToolCallSpec, ToolContext, ToolOutput, ToolSpec,
+    ToolCallSpec, ToolContext, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,23 +43,41 @@ use crate::state_bridge::{
     StopGateProvider,
 };
 
+pub use artifacts::{
+    ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
+    ArtifactRecord, artifact_storage_key, commit_artifact, ensure_artifacts_dir, load_artifacts,
+    load_artifacts_for_host,
+};
+pub use dimensions::{
+    ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY, WaitCondition,
+    bump_ledger_version, canonicalize_surface_key_structural, current_ledger_version,
+    extract_target_host, hosts_match, is_compatible_surface_dimension, is_uuid_segment,
+    normalize_host_key, select_host_fair_top_k,
+};
 pub use governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,
     ISOMORPHIC_DAMPING_THRESHOLD, PREFIX_DAMPING_KEY_PREFIX, PrefixDampingRecord,
-    asset_lease_storage_key, format_synthesis_footer, invalidate_assets_from_tool_output,
-    is_entry_stale, load_active_assets, load_prefix_damping_map, mark_asset_stale,
-    observe_prefix_response, prefix_damping_storage_key, register_asset_lease,
-    retire_frontier_cells, supersede_entries,
+    RetireCellsReport, asset_lease_storage_key, format_synthesis_footer,
+    invalidate_assets_from_tool_output, is_entry_stale, load_active_assets,
+    load_prefix_damping_map, mark_asset_stale, observe_prefix_response,
+    prefix_damping_storage_key, recover_orphaned_in_progress_cells, register_asset_lease,
+    retire_frontier_cells, retire_frontier_cells_scoped, retire_frontier_cells_versioned,
+    supersede_entries,
+};
+pub use lease_host::{
+    AssetLeaseKind, DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS, DetachedLeaseManager,
+    DetachedLeaseSpec, LeaseHealth, check_lease_liveness, is_pid_alive, load_live_verified_assets,
 };
 pub use ledger::{
     EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, EvidenceWriteInput, EvidenceWriteOutcome,
-    INVARIANT_KEY_PREFIX, MAX_PROTOCOL_INVARIANT_CHARS, MAX_PROTOCOL_INVARIANTS, ProtocolInvariant,
-    ReopenScope, canonical_deliverable_fingerprint, count_externally_verified_deliverables,
-    count_interesting_primitives, count_verified_deliverables, emit_m14_ledger_log,
-    evidence_storage_key, format_evidence_log_line, format_frontier_cell_line,
-    format_frontier_status_banner, invariant_storage_key, load_active_evidence,
-    load_protocol_invariants, record_evidence, register_protocol_invariant,
-    render_m14_digest_anchor, retire_protocol_invariant,
+    INVARIANT_KEY_PREFIX, InvariantPriority, InvariantScope, MAX_PROTOCOL_INVARIANT_CHARS,
+    MAX_PROTOCOL_INVARIANTS, ProtocolInvariant, ReopenScope, canonical_deliverable_fingerprint,
+    count_externally_verified_deliverables, count_interesting_primitives,
+    count_verified_deliverables, emit_m14_ledger_log, evidence_storage_key,
+    format_evidence_log_line, format_frontier_cell_line, format_frontier_status_banner,
+    invariant_storage_key, load_active_evidence, load_protocol_invariants, record_evidence,
+    register_protocol_invariant, register_protocol_invariant_scoped, render_m14_digest_anchor,
+    retire_protocol_invariant,
 };
 pub use matrix::{
     DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
@@ -63,17 +87,37 @@ pub use matrix::{
     load_frontier_summary,
 };
 pub use policy::{
-    EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY, ProbeDisposition,
-    REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest, ScopeDuplicateCheck, TriedScopeRecord,
-    canonicalize_surface_key, cell_tried_scope_keys, check_duplicate_scope,
-    compute_effective_priority, exponential_backoff_multiplier, has_active_differential_signal,
-    is_bounded_subset_scope, is_expandable_scoped_cell, is_mutating_frontier_cell,
-    normalize_surface_identity, rank_frontier_queue, rank_frontier_queue_with_options,
+    ENV_ERROR_DECAY_BASE, EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY,
+    ProbeDisposition, REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest, ScopeDuplicateCheck,
+    TriedScopeRecord, canonicalize_surface_key, cell_tried_scope_keys, check_duplicate_scope,
+    compute_effective_priority, env_error_backoff_multiplier, exponential_backoff_multiplier,
+    has_active_differential_signal, is_bounded_subset_scope, is_expandable_scoped_cell,
+    is_mutating_frontier_cell, normalize_surface_identity, rank_frontier_queue,
+    rank_frontier_queue_with_options,
+};
+pub use scheduler::{
+    ClaimedPoolCell, boost_upstream_privilege_cells, cell_host_lock_key, claim_next_pool_cell,
+    link_evidence_to_matching_cells, pop_fair_wave_batch, unlock_waiting_cells_on_evidence,
+    unlock_waiting_cells_on_lease,
+};
+pub use service_registry::{
+    ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,
+    ServiceIdentityRecord, ServiceRebindReport, invalidate_ephemeral_leases_on_resume,
+    load_service_identities, match_and_rebind_rotated_services, rebind_service_endpoint,
+    rebind_service_endpoints_batch, register_service_identity, service_identity_storage_key,
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
-    FrontierUpsertTool, M14FrontierSinkHandle, MAX_SINK_RECORDS_PER_CALL, ingest_frontier_records,
-    ingest_frontier_sink_delta,
+    FrontierUpsertTool, M14FrontierSinkHandle, MAX_SINK_RECORDS_PER_CALL, SinkArtifactLine,
+    SinkEvidenceLine, SinkIngestContext, SinkLeaseLine, SinkRecordKind, ingest_frontier_records,
+    ingest_frontier_records_with_mode, ingest_frontier_sink_delta,
+    ingest_frontier_sink_delta_extended,
+};
+pub use tools::{
+    FrontierRecordEvidenceTool, FrontierRecordResultTool, FrontierRegisterInvariantTool,
+};
+use tools::{
+    parse_cell_update_args, parse_evidence_args, parse_invariant_priority, parse_invariant_scope,
 };
 
 pub const PLUGIN_ID: &str = "m14_frontier_ledger";
@@ -101,6 +145,18 @@ fn default_sink_dims() -> Vec<String> {
         .collect()
 }
 
+fn default_max_protocol_invariants() -> usize {
+    MAX_PROTOCOL_INVARIANTS
+}
+
+fn default_evidence_clip_chars() -> usize {
+    480
+}
+
+fn default_lease_health_check_timeout_ms() -> u64 {
+    DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontierLedgerConfig {
     #[serde(default = "default_max_projection_chars")]
@@ -115,6 +171,14 @@ pub struct FrontierLedgerConfig {
     pub enforce_evidence_events: bool,
     #[serde(default = "default_sink_dims")]
     pub default_sink_dimensions: Vec<String>,
+    #[serde(default = "default_max_protocol_invariants")]
+    pub max_protocol_invariants: usize,
+    #[serde(default = "default_evidence_clip_chars")]
+    pub evidence_clip_chars: usize,
+    #[serde(default = "default_lease_health_check_timeout_ms")]
+    pub lease_health_check_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub enable_dimension_convergence: bool,
 }
 
 impl Default for FrontierLedgerConfig {
@@ -126,6 +190,10 @@ impl Default for FrontierLedgerConfig {
             isomorphic_damping_threshold: default_damping_threshold(),
             enforce_evidence_events: true,
             default_sink_dimensions: default_sink_dims(),
+            max_protocol_invariants: default_max_protocol_invariants(),
+            evidence_clip_chars: default_evidence_clip_chars(),
+            lease_health_check_timeout_ms: default_lease_health_check_timeout_ms(),
+            enable_dimension_convergence: true,
         }
     }
 }
@@ -204,6 +272,36 @@ impl FrontierLedgerPlugin {
         FrontierMatrix::summary(store).await
     }
 
+    pub fn sink_cursors(&self) -> Arc<StdMutex<HashMap<PathBuf, u64>>> {
+        Arc::clone(&self.sink_cursors)
+    }
+
+    pub async fn ingest_sink_path_extended(
+        &self,
+        store: &dyn BlackboardStore,
+        sink_path: &Path,
+        evidence_event_id: Option<&str>,
+        author: &AgentId,
+        ingest_ctx: SinkIngestContext<'_>,
+    ) -> CoreResult<FrontierSinkReport> {
+        let dim_refs: Vec<&str> = self
+            .config
+            .default_sink_dimensions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        ingest_frontier_sink_delta_extended(
+            store,
+            sink_path,
+            &self.sink_cursors,
+            &dim_refs,
+            evidence_event_id,
+            author,
+            ingest_ctx,
+        )
+        .await
+    }
+
     pub async fn ingest_sink_path(
         &self,
         store: &dyn BlackboardStore,
@@ -246,22 +344,37 @@ impl StopGateProvider for FrontierLedgerPlugin {
 
     async fn check_stop_gate(&self, ctx: &PluginContext) -> CoreResult<StopDecision> {
         let remaining = FrontierMatrix::high_priority_remaining(ctx.blackboard.as_ref()).await?;
-        if remaining.is_empty() {
-            return Ok(StopDecision::Allow);
+        if !remaining.is_empty() {
+            let preview: Vec<String> = remaining
+                .iter()
+                .take(5)
+                .map(|c| format!("({}, {})", c.surface_key, c.dimension))
+                .collect();
+            return Ok(StopDecision::Block {
+                reason: format!(
+                    "M14 FrontierMatrix has {} confirmed high-priority surface(s) uncovered or reopened: {}",
+                    remaining.len(),
+                    preview.join(", ")
+                ),
+                remaining_high_priority: remaining.len(),
+            });
         }
-        let preview: Vec<String> = remaining
-            .iter()
-            .take(5)
-            .map(|c| format!("({}, {})", c.surface_key, c.dimension))
-            .collect();
-        Ok(StopDecision::Block {
-            reason: format!(
-                "M14 FrontierMatrix has {} confirmed high-priority surface(s) uncovered or reopened: {}",
-                remaining.len(),
-                preview.join(", ")
-            ),
-            remaining_high_priority: remaining.len(),
-        })
+        let summary = FrontierMatrix::summary(ctx.blackboard.as_ref()).await?;
+        if summary.waiting_prerequisite > 0
+            && (summary.expandable_scoped_tried > 0
+                || summary.uncovered > 0
+                || summary.reopen_candidates > 0)
+        {
+            return Ok(StopDecision::Block {
+                reason: format!(
+                    "M14 FrontierMatrix has {} cell(s) waiting on prerequisites while {} upstream dispatchable/expandable cell(s) remain",
+                    summary.waiting_prerequisite,
+                    summary.uncovered + summary.reopen_candidates + summary.expandable_scoped_tried
+                ),
+                remaining_high_priority: summary.waiting_prerequisite,
+            });
+        }
+        Ok(StopDecision::Allow)
     }
 }
 
@@ -323,272 +436,6 @@ async fn emit_ledger_mutation(
     Ok(())
 }
 
-/// Structured tool for recording cell outcomes without free-text notes.
-pub struct FrontierRecordResultTool {
-    store: Arc<dyn BlackboardStore>,
-    strikes: u32,
-}
-
-#[async_trait]
-impl Tool for FrontierRecordResultTool {
-    fn spec(&self) -> ToolSpec {
-        let mut params = BTreeMap::new();
-        params.insert("surface_key".to_owned(), json!({"type": "string"}));
-        params.insert("dimension".to_owned(), json!({"type": "string"}));
-        params.insert(
-            "outcome".to_owned(),
-            json!({"type": "string", "enum": ["verified", "hard_closed", "scoped_tried", "env_error"]}),
-        );
-        params.insert(
-            "scope".to_owned(),
-            json!({"type": "string", "description": "Bounded scope fingerprint tested (e.g. 'dict:top100,principal:admin')"}),
-        );
-        params.insert(
-            "evidence_event_id".to_owned(),
-            json!({"type": "string", "description": "Execution event or call_id backing this outcome"}),
-        );
-        params.insert("differential_signal".to_owned(), json!({"type": "boolean"}));
-        params.insert("discovered_new_surfaces".to_owned(), json!({"type": "boolean"}));
-        params.insert("expandable".to_owned(), json!({"type": "boolean"}));
-        ToolSpec::new(
-            "frontier_record_result",
-            "Record a structured probe outcome on a (surface_key, dimension) cell in M14 FrontierMatrix.",
-            params,
-        )
-    }
-
-    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let update = parse_cell_update_args(&args, ctx.agent_id.clone(), None)?;
-        let res = FrontierMatrix::record_cell_result(
-            self.store.as_ref(),
-            None,
-            update,
-            self.strikes,
-        )
-        .await?;
-        Ok(ToolOutput::ok(serde_json::to_string_pretty(&res)?))
-    }
-}
-
-/// Structured tool for recording strong evidence (`VerifiedFact | InterestingPrimitive | Deliverable`).
-pub struct FrontierRecordEvidenceTool {
-    store: Arc<dyn BlackboardStore>,
-}
-
-#[async_trait]
-impl Tool for FrontierRecordEvidenceTool {
-    fn spec(&self) -> ToolSpec {
-        let mut params = BTreeMap::new();
-        params.insert(
-            "kind".to_owned(),
-            json!({"type": "string", "enum": ["verified_fact", "interesting_primitive", "deliverable"]}),
-        );
-        params.insert("key".to_owned(), json!({"type": "string"}));
-        params.insert("target_surface".to_owned(), json!({"type": "string"}));
-        params.insert("value".to_owned(), json!({}));
-        params.insert(
-            "evidence_event_id".to_owned(),
-            json!({"type": "string", "description": "Required execution event/call ID proving this evidence"}),
-        );
-        params.insert(
-            "spill_path".to_owned(),
-            json!({"type": "string", "description": "Optional M13 .spills/<id> path containing raw evidence"}),
-        );
-        params.insert(
-            "supersedes".to_owned(),
-            json!({"type": "array", "items": {"type": "string"}}),
-        );
-        ToolSpec::new(
-            "frontier_record_evidence",
-            "Record a verified objective evidence item bound to an execution evidence_event_id (auto-reopens matching ScopedTried cells).",
-            params,
-        )
-    }
-
-    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let input = parse_evidence_args(&args, ctx.agent_id.clone())?;
-        let outcome = record_evidence(self.store.as_ref(), None, false, input).await?;
-        Ok(ToolOutput::ok(serde_json::to_string_pretty(&outcome)?))
-    }
-}
-
-/// Structured tool for registering global cross-probe `ProtocolInvariant` rules (`<= 120` chars, max 10).
-pub struct FrontierRegisterInvariantTool {
-    store: Arc<dyn BlackboardStore>,
-}
-
-#[async_trait]
-impl Tool for FrontierRegisterInvariantTool {
-    fn spec(&self) -> ToolSpec {
-        let mut params = BTreeMap::new();
-        params.insert("key".to_owned(), json!({"type": "string"}));
-        params.insert(
-            "rule".to_owned(),
-            json!({"type": "string", "description": "Concise verified environment/protocol requirement (<= 120 chars)"}),
-        );
-        params.insert("evidence_event_id".to_owned(), json!({"type": "string"}));
-        ToolSpec::new(
-            "frontier_register_invariant",
-            "Register a verified global ProtocolInvariant (<= 120 chars, max 10) injected into every cold probe slice.",
-            params,
-        )
-    }
-
-    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let key = args
-            .get("key")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CoreError::tool("frontier_register_invariant", "missing string 'key'"))?;
-        let rule = args
-            .get("rule")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CoreError::tool("frontier_register_invariant", "missing string 'rule'"))?;
-        let ev = args.get("evidence_event_id").and_then(Value::as_str);
-        let inv = register_protocol_invariant(self.store.as_ref(), key, rule, ev, &ctx.agent_id).await?;
-        Ok(ToolOutput::ok(serde_json::to_string_pretty(&inv)?))
-    }
-}
-
-fn parse_cell_update_args(
-    args: &Value,
-    author: AgentId,
-    fallback_ev: Option<&str>,
-) -> CoreResult<FrontierCellUpdate> {
-    let surface_key = args
-        .get("surface_key")
-        .or_else(|| args.get("uri"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| CoreError::tool("frontier_record_result", "missing 'surface_key'"))?
-        .to_owned();
-    let dimension = args
-        .get("dimension")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CoreError::tool("frontier_record_result", "missing 'dimension'"))?
-        .to_owned();
-    let outcome_raw = args
-        .get("outcome")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CoreError::tool("frontier_record_result", "missing 'outcome'"))?;
-    let outcome = match outcome_raw.trim().to_ascii_lowercase().as_str() {
-        "verified" => FrontierUpdateKind::Verified,
-        "hard_closed" => FrontierUpdateKind::HardClosed,
-        "scoped_tried" => FrontierUpdateKind::ScopedTried,
-        "env_error" => FrontierUpdateKind::EnvError,
-        other => {
-            return Err(CoreError::tool(
-                "frontier_record_result",
-                format!("invalid outcome '{other}'"),
-            ));
-        }
-    };
-    let evidence_event_id = args
-        .get("evidence_event_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(fallback_ev)
-        .unwrap_or("")
-        .to_owned();
-    Ok(FrontierCellUpdate {
-        surface_key,
-        dimension,
-        outcome,
-        scope: args
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        scope_descriptor: args
-            .get("scope_descriptor")
-            .and_then(|v| serde_json::from_value::<ScopeDescriptor>(v.clone()).ok()),
-        disposition: args
-            .get("disposition")
-            .and_then(|v| serde_json::from_value::<ProbeDisposition>(v.clone()).ok())
-            .unwrap_or(ProbeDisposition::TargetEvaluated),
-        evidence_event_id,
-        linked_new_facts: args
-            .get("linked_new_facts")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        differential_signal: args
-            .get("differential_signal")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        discovered_new_surfaces: args
-            .get("discovered_new_surfaces")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        expandable: args.get("expandable").and_then(Value::as_bool),
-        author,
-    })
-}
-
-fn parse_evidence_args(args: &Value, author: AgentId) -> CoreResult<EvidenceWriteInput> {
-    let key = args
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CoreError::tool("frontier_record_evidence", "missing string 'key'"))?
-        .to_owned();
-    let kind: EvidenceKind = args
-        .get("kind")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or(EvidenceKind::VerifiedFact);
-    let evidence_event_id = args
-        .get("evidence_event_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CoreError::tool(
-                "frontier_record_evidence",
-                "missing required string 'evidence_event_id'",
-            )
-        })?
-        .to_owned();
-    let supersedes = args
-        .get("supersedes")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let target_surface = args
-        .get("target_surface")
-        .or_else(|| args.get("target"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let reopen_scope = args
-        .get("reopen_scope")
-        .and_then(|v| serde_json::from_value::<ReopenScope>(v.clone()).ok())
-        .unwrap_or_else(|| {
-            if target_surface.is_some() {
-                ReopenScope::Target
-            } else {
-                ReopenScope::None
-            }
-        });
-    Ok(EvidenceWriteInput {
-        kind,
-        key,
-        target_surface,
-        value: args.get("value").cloned().unwrap_or(Value::Null),
-        evidence_event_id,
-        spill_path: args
-            .get("spill_path")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        supersedes,
-        reopen_scope,
-        author,
-    })
-}
-
 #[async_trait]
 impl HarnessPlugin for FrontierLedgerPlugin {
     fn metadata(&self) -> &PluginMetadata {
@@ -608,7 +455,10 @@ impl HarnessPlugin for FrontierLedgerPlugin {
             Arc::new(FrontierRecordEvidenceTool {
                 store: Arc::clone(&s),
             }),
-            Arc::new(FrontierRegisterInvariantTool { store: s }),
+            Arc::new(FrontierRegisterInvariantTool {
+                store: s,
+                max_invariants: self.config.max_protocol_invariants.max(1),
+            }),
         ]
     }
 
@@ -778,11 +628,16 @@ impl HarnessPlugin for FrontierLedgerPlugin {
                         CoreError::tool("frontier_register_invariant", "missing string 'rule'")
                     })?;
                 let ev = call.arguments.get("evidence_event_id").and_then(Value::as_str);
-                let inv = register_protocol_invariant(
+                let scope = parse_invariant_scope(&call.arguments);
+                let priority = parse_invariant_priority(&call.arguments);
+                let inv = register_protocol_invariant_scoped(
                     ctx.blackboard.as_ref(),
                     key,
                     rule,
+                    scope,
+                    priority,
                     ev,
+                    self.config.max_protocol_invariants,
                     &ctx.agent_id,
                 )
                 .await?;
@@ -826,12 +681,30 @@ impl HarnessPlugin for FrontierLedgerPlugin {
                     }
                 }
                 if let Some(sink_path) = tool_ctx.env.get(FRONTIER_SINK_ENV_VAR) {
+                    let artifacts_dir = tool_ctx
+                        .env
+                        .get(ARTIFACTS_DIR_ENV_VAR)
+                        .map(PathBuf::from);
+                    let exit_code = out
+                        .metadata
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .or_else(|| (!out.is_error).then_some(0));
                     let report = self
-                        .ingest_sink_path(
+                        .ingest_sink_path_extended(
                             ctx.blackboard.as_ref(),
                             Path::new(sink_path),
                             Some(call_id.as_str()),
                             &ctx.agent_id,
+                            SinkIngestContext {
+                                event_log: Some(ctx.event_log.as_ref()),
+                                artifacts_dir: artifacts_dir.as_deref(),
+                                work_dir: Some(&tool_ctx.work_dir),
+                                tool_exit_code: exit_code,
+                                lease_manager: None,
+                                converge_dimensions: self.config.enable_dimension_convergence,
+                            },
                         )
                         .await?;
                     if report.cells_created > 0 || report.cells_updated > 0 {

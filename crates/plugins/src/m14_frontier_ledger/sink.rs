@@ -1,15 +1,15 @@
 //! Domain-agnostic `$QIOQIO_FRONTIER_SINK` JSONL sidecar ingestion, `frontier_upsert` tool,
 //! and `state_bridge::FrontierSinkHandle` implementation for `M14`.
 //!
-//! Any subprocess, JIT pipeline (`jq`/`awk`/`python3 -c`), or internal indexer (`M01`) can
-//! append schema-agnostic JSONL records to `$QIOQIO_FRONTIER_SINK`:
-//! ```json
-//! {"uri": "http://target/api/export", "dims": ["auth:unauth", "auth:role_a"], "trust": "confirmed", "meta": {"src": "probe"}}
-//! ```
-//! After each tool call completes, `M14` incrementally ingests newly appended bytes using a
-//! per-path byte cursor, binds the tool call's `evidence_event_id`, caps ingestion at
-//! [`MAX_SINK_RECORDS_PER_CALL`] (`500`), and silently skips malformed lines so tool execution
-//! can never break.
+//! Supports 4 typed JSONL record kinds appended by subprocesses or workers in real time:
+//! - Default / `"record_kind": "surface"`: `{"uri": "...", "dims": [...], "trust": "confirmed"}`
+//! - `"record_kind": "evidence"`: `{"record_kind": "evidence", "key": "...", "kind": "interesting_primitive", "target": "...", "value": ...}`
+//! - `"record_kind": "artifact"`: `{"record_kind": "artifact", "artifact_kind": "source_dump|verified_script|...", "source_path": "...", "target_host": "..."}`
+//! - `"record_kind": "lease"`: `{"record_kind": "lease", "id": "...", "lease_kind": "tunnel|proxy|session_credential", "handle": "...", "pid": 1234, "local_listen_addr": "127.0.0.1:1080"}`
+//!
+//! After EVERY tool call completes, `M14` and cold-probe runtime guards incrementally ingest newly
+//! appended bytes using a per-path byte cursor so mid-probe timeouts NEVER lose earlier steps'
+//! discoveries, credentials, artifacts, or leases.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
@@ -17,21 +17,28 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use qioqio_core::{
-    AgentId, BlackboardStore, CoreError, CoreResult, Tool, ToolContext, ToolOutput, ToolSpec,
+    AgentId, BlackboardStore, CoreError, CoreResult, EventLog, Tool, ToolContext, ToolOutput,
+    ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::state_bridge::{BridgeSinkRecord, BridgeSinkReport, FrontierSinkHandle};
 
+use super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact};
+use super::dimensions::WaitCondition;
+use super::governance::{AssetLeaseRecord, AssetStatus, register_asset_lease};
+use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
+use super::ledger::{EvidenceKind, EvidenceWriteInput, ReopenScope, record_evidence};
 use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, INFERRED_PRIORITY,
 };
 
 pub const FRONTIER_SINK_ENV_VAR: &str = crate::state_bridge::consts::ENV_FRONTIER_SINK;
 pub const MAX_SINK_RECORDS_PER_CALL: usize = 500;
-pub const DEFAULT_SINK_DIMENSIONS: &[&str] = &["access", "input"];
+pub const DEFAULT_SINK_DIMENSIONS: &[&str] = &["access_state", "input_execution"];
 
 fn default_sink_trust() -> FrontierTrust {
     FrontierTrust::Inferred
@@ -54,7 +61,18 @@ where
     })
 }
 
-/// Canonical JSONL record accepted by `$QIOQIO_FRONTIER_SINK`, `M01` indexers, and `frontier_upsert`.
+/// Typed sink record discriminator for multi-kind `$QIOQIO_FRONTIER_SINK` JSONL ingestion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkRecordKind {
+    #[default]
+    Surface,
+    Evidence,
+    Artifact,
+    Lease,
+}
+
+/// Canonical JSONL surface record accepted by `$QIOQIO_FRONTIER_SINK`, `M01` indexers, and `frontier_upsert`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FrontierSinkRecord {
     #[serde(alias = "surface", alias = "surface_key", alias = "target")]
@@ -74,6 +92,58 @@ pub struct FrontierSinkRecord {
     pub meta: Option<Value>,
 }
 
+/// Typed real-time evidence JSONL line appended to `$QIOQIO_FRONTIER_SINK`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SinkEvidenceLine {
+    pub key: String,
+    #[serde(default)]
+    pub kind: EvidenceKind,
+    #[serde(default, alias = "target_surface")]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub value: Value,
+    #[serde(default)]
+    pub spill_path: Option<String>,
+    #[serde(default)]
+    pub reopen_scope: ReopenScope,
+    #[serde(default)]
+    pub supersedes: Vec<String>,
+}
+
+/// Typed real-time shared artifact registration line appended to `$QIOQIO_FRONTIER_SINK`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkArtifactLine {
+    #[serde(alias = "kind")]
+    pub artifact_kind: ArtifactKind,
+    #[serde(alias = "path")]
+    pub source_path: String,
+    #[serde(default)]
+    pub target_host: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Typed real-time asset/tunnel lease registration line appended to `$QIOQIO_FRONTIER_SINK`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkLeaseLine {
+    pub id: String,
+    #[serde(default = "default_lease_kind_str")]
+    pub kind: String,
+    #[serde(default)]
+    pub lease_kind: Option<AssetLeaseKind>,
+    pub handle: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub local_listen_addr: Option<String>,
+}
+
+fn default_lease_kind_str() -> String {
+    "other".to_owned()
+}
+
 /// Summary returned by incremental sink ingestion or batch `frontier_upsert`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontierSinkReport {
@@ -83,6 +153,55 @@ pub struct FrontierSinkReport {
     pub truncated_over_cap: usize,
     pub cells_created: usize,
     pub cells_updated: usize,
+    #[serde(default)]
+    pub rejected_incompatible: usize,
+    #[serde(default)]
+    pub evidence_recorded: usize,
+    #[serde(default)]
+    pub primitives_recorded: usize,
+    #[serde(default)]
+    pub deliverables_recorded: usize,
+    #[serde(default)]
+    pub artifacts_committed: usize,
+    #[serde(default)]
+    pub leases_registered: usize,
+}
+
+impl FrontierSinkReport {
+    /// Returns the total count of objective new discoveries (new surfaces, primitives,
+    /// deliverables, or live leases) used by progress-driven probe budget auto-extension.
+    pub fn objective_gains(&self) -> usize {
+        self.cells_created
+            .saturating_add(self.primitives_recorded)
+            .saturating_add(self.deliverables_recorded)
+            .saturating_add(self.leases_registered)
+    }
+}
+
+/// Optional host execution context supplied to [`ingest_frontier_sink_delta_extended`] so
+/// per-step real-time ingestion can validate script exit codes, commit shared read-only
+/// artifacts, and track detached lease PIDs.
+#[derive(Clone, Copy)]
+pub struct SinkIngestContext<'a> {
+    pub event_log: Option<&'a dyn EventLog>,
+    pub artifacts_dir: Option<&'a Path>,
+    pub work_dir: Option<&'a Path>,
+    pub tool_exit_code: Option<i32>,
+    pub lease_manager: Option<&'a DetachedLeaseManager>,
+    pub converge_dimensions: bool,
+}
+
+impl Default for SinkIngestContext<'_> {
+    fn default() -> Self {
+        Self {
+            event_log: None,
+            artifacts_dir: None,
+            work_dir: None,
+            tool_exit_code: None,
+            lease_manager: None,
+            converge_dimensions: true,
+        }
+    }
 }
 
 fn default_priority_for_trust(trust: FrontierTrust) -> f64 {
@@ -101,13 +220,26 @@ fn parse_bridge_trust(raw: &str) -> FrontierTrust {
     }
 }
 
-/// Shared ingestion core used by `$QIOQIO_FRONTIER_SINK`, `M01::seed_code_surfaces`, and `frontier_upsert`.
+/// Shared ingestion core used by `$QIOQIO_FRONTIER_SINK`, `M01::seed_code_surfaces`, and
+/// `frontier_upsert`. Converges dimensions cleanly into the 5 canonical orthogonal buckets.
 pub async fn ingest_frontier_records(
     store: &dyn BlackboardStore,
     records: &[FrontierSinkRecord],
     default_dims: &[&str],
     evidence_event_id: Option<&str>,
     author: &AgentId,
+) -> CoreResult<FrontierSinkReport> {
+    ingest_frontier_records_with_mode(store, records, default_dims, evidence_event_id, author, true)
+        .await
+}
+
+pub async fn ingest_frontier_records_with_mode(
+    store: &dyn BlackboardStore,
+    records: &[FrontierSinkRecord],
+    default_dims: &[&str],
+    evidence_event_id: Option<&str>,
+    author: &AgentId,
+    converge_dimensions: bool,
 ) -> CoreResult<FrontierSinkReport> {
     let fallback_dims: &[&str] = if default_dims.is_empty() {
         DEFAULT_SINK_DIMENSIONS
@@ -145,22 +277,62 @@ pub async fn ingest_frontier_records(
             .filter(|p| p.is_finite() && *p > 0.0)
             .map(|p| p.clamp(DECOY_FLOOR, 2.0))
             .unwrap_or_else(|| default_priority_for_trust(rec.trust));
+        let linked: Vec<String> = rec
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("linked_evidence_ids"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wait_cond: WaitCondition = rec
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("wait_condition"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(WaitCondition::None);
+
         for dim in &dims {
-            let (_, created) = FrontierMatrix::upsert_cell_with_trust(
-                store,
-                uri,
-                dim,
-                prio,
-                rec.trust,
-                evidence_event_id,
-                rec.meta.clone(),
-                author,
-            )
-            .await?;
-            if created {
-                report.cells_created += 1;
+            if converge_dimensions {
+                match FrontierMatrix::upsert_canonical_cell(
+                    store,
+                    uri,
+                    dim,
+                    prio,
+                    rec.trust,
+                    evidence_event_id,
+                    rec.meta.clone(),
+                    &linked,
+                    wait_cond.clone(),
+                    author,
+                )
+                .await?
+                {
+                    Some((_, true)) => report.cells_created += 1,
+                    Some((_, false)) => report.cells_updated += 1,
+                    None => report.rejected_incompatible += 1,
+                }
             } else {
-                report.cells_updated += 1;
+                let (_, created) = FrontierMatrix::upsert_cell_with_trust(
+                    store,
+                    uri,
+                    dim,
+                    prio,
+                    rec.trust,
+                    evidence_event_id,
+                    rec.meta.clone(),
+                    author,
+                )
+                .await?;
+                if created {
+                    report.cells_created += 1;
+                } else {
+                    report.cells_updated += 1;
+                }
             }
         }
         report.records_ingested += 1;
@@ -169,8 +341,7 @@ pub async fn ingest_frontier_records(
     Ok(report)
 }
 
-/// Incrementally reads newly appended JSONL lines from `sink_path` starting at the tracked byte
-/// cursor, capping ingestion at [`MAX_SINK_RECORDS_PER_CALL`] and skipping malformed lines safely.
+/// Backward-compatible wrapper around [`ingest_frontier_sink_delta_extended`].
 pub async fn ingest_frontier_sink_delta(
     store: &dyn BlackboardStore,
     sink_path: &Path,
@@ -179,12 +350,38 @@ pub async fn ingest_frontier_sink_delta(
     evidence_event_id: Option<&str>,
     author: &AgentId,
 ) -> CoreResult<FrontierSinkReport> {
+    ingest_frontier_sink_delta_extended(
+        store,
+        sink_path,
+        cursors,
+        default_dims,
+        evidence_event_id,
+        author,
+        SinkIngestContext::default(),
+    )
+    .await
+}
+
+/// Incrementally reads newly appended JSONL lines from `sink_path` starting at the tracked byte
+/// cursor, ingesting typed surface seeds, evidence records, shared read-only artifacts, and live
+/// leases immediately after every tool call.
+pub async fn ingest_frontier_sink_delta_extended(
+    store: &dyn BlackboardStore,
+    sink_path: &Path,
+    cursors: &StdMutex<HashMap<PathBuf, u64>>,
+    default_dims: &[&str],
+    evidence_event_id: Option<&str>,
+    author: &AgentId,
+    ingest_ctx: SinkIngestContext<'_>,
+) -> CoreResult<FrontierSinkReport> {
     let Ok(meta) = std::fs::metadata(sink_path) else {
         return Ok(FrontierSinkReport::default());
     };
     let file_len = meta.len();
     let start_offset = {
-        let g = cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = g.get(sink_path).copied().unwrap_or(0);
         if file_len < prev { 0 } else { prev }
     };
@@ -203,41 +400,176 @@ pub async fn ingest_frontier_sink_delta(
     let mut raw_buf = Vec::new();
     let _ = file.take(MAX_DELTA_READ_BYTES).read_to_end(&mut raw_buf);
     {
-        let mut g = cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.insert(sink_path.to_path_buf(), file_len);
     }
 
     let text = String::from_utf8_lossy(&raw_buf);
-    let mut parsed = Vec::new();
-    let mut lines_scanned = 0usize;
-    let mut malformed_skipped = 0usize;
-    let mut truncated_over_cap = 0usize;
+    let mut parsed_surfaces = Vec::new();
+    let mut report = FrontierSinkReport::default();
+    let ev_fallback = evidence_event_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sink-step");
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        lines_scanned += 1;
-        match serde_json::from_str::<FrontierSinkRecord>(line) {
-            Ok(rec) if !rec.uri.trim().is_empty() => {
-                if parsed.len() < MAX_SINK_RECORDS_PER_CALL {
-                    parsed.push(rec);
-                } else {
-                    truncated_over_cap += 1;
+        report.lines_scanned += 1;
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            report.malformed_skipped += 1;
+            continue;
+        };
+        let kind: SinkRecordKind = val
+            .get("record_kind")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(SinkRecordKind::Surface);
+
+        match kind {
+            SinkRecordKind::Surface => match serde_json::from_value::<FrontierSinkRecord>(val) {
+                Ok(rec) if !rec.uri.trim().is_empty() => {
+                    if parsed_surfaces.len() < MAX_SINK_RECORDS_PER_CALL {
+                        parsed_surfaces.push(rec);
+                    } else {
+                        report.truncated_over_cap += 1;
+                    }
                 }
-            }
-            _ => {
-                malformed_skipped += 1;
-            }
+                _ => report.malformed_skipped += 1,
+            },
+            SinkRecordKind::Evidence => match serde_json::from_value::<SinkEvidenceLine>(val) {
+                Ok(ev_line) if !ev_line.key.trim().is_empty() => {
+                    if let Ok(out) = record_evidence(
+                        store,
+                        ingest_ctx.event_log,
+                        false,
+                        EvidenceWriteInput {
+                            kind: ev_line.kind,
+                            key: ev_line.key,
+                            target_surface: ev_line.target,
+                            value: ev_line.value,
+                            evidence_event_id: ev_fallback.to_owned(),
+                            spill_path: ev_line.spill_path,
+                            supersedes: ev_line.supersedes,
+                            reopen_scope: ev_line.reopen_scope,
+                            author: author.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        report.records_ingested += 1;
+                        report.evidence_recorded += 1;
+                        match out.record.kind {
+                            EvidenceKind::InterestingPrimitive => report.primitives_recorded += 1,
+                            EvidenceKind::Deliverable => report.deliverables_recorded += 1,
+                            EvidenceKind::VerifiedFact => {}
+                        }
+                    } else {
+                        report.malformed_skipped += 1;
+                    }
+                }
+                _ => report.malformed_skipped += 1,
+            },
+            SinkRecordKind::Artifact => match serde_json::from_value::<SinkArtifactLine>(val) {
+                Ok(art) if !art.source_path.trim().is_empty() => {
+                    if let Some(artifacts_dir) = ingest_ctx.artifacts_dir {
+                        let raw_p = PathBuf::from(art.source_path.trim());
+                        let resolved = if raw_p.is_relative() {
+                            ingest_ctx
+                                .work_dir
+                                .map(|wd| wd.join(&raw_p))
+                                .unwrap_or(raw_p)
+                        } else {
+                            raw_p
+                        };
+                        if commit_artifact(
+                            store,
+                            ingest_ctx.event_log,
+                            artifacts_dir,
+                            ArtifactCommitRequest {
+                                kind: art.artifact_kind,
+                                source_path: resolved,
+                                target_host: art.target_host,
+                                label: art.label,
+                                evidence_event_id: ev_fallback.to_owned(),
+                                tool_exit_code: ingest_ctx.tool_exit_code,
+                                author: author.clone(),
+                            },
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            report.records_ingested += 1;
+                            report.artifacts_committed += 1;
+                        } else {
+                            report.malformed_skipped += 1;
+                        }
+                    } else {
+                        report.malformed_skipped += 1;
+                    }
+                }
+                _ => report.malformed_skipped += 1,
+            },
+            SinkRecordKind::Lease => match serde_json::from_value::<SinkLeaseLine>(val) {
+                Ok(lease) if !lease.id.trim().is_empty() && !lease.handle.trim().is_empty() => {
+                    let typed_kind = lease
+                        .lease_kind
+                        .unwrap_or_else(|| AssetLeaseKind::from_kind_str(&lease.kind));
+                    if let Some(pid) = lease.pid
+                        && let Some(mgr) = ingest_ctx.lease_manager
+                    {
+                        mgr.track_external_pid(lease.id.clone(), pid);
+                    }
+                    let rec = AssetLeaseRecord {
+                        id: lease.id,
+                        kind: if lease.kind == "other" {
+                            typed_kind.as_str().to_owned()
+                        } else {
+                            lease.kind
+                        },
+                        lease_kind: Some(typed_kind),
+                        handle: lease.handle,
+                        target: lease.target,
+                        status: AssetStatus::Active,
+                        pid: lease.pid,
+                        local_listen_addr: lease.local_listen_addr,
+                        evidence_event_id: Some(ev_fallback.to_owned()),
+                        superseded_by: None,
+                        invalidated_reason: None,
+                        updated_at: Utc::now(),
+                    };
+                    if register_asset_lease(store, rec, author).await.is_ok() {
+                        report.records_ingested += 1;
+                        report.leases_registered += 1;
+                    } else {
+                        report.malformed_skipped += 1;
+                    }
+                }
+                _ => report.malformed_skipped += 1,
+            },
         }
     }
 
-    let mut report =
-        ingest_frontier_records(store, &parsed, default_dims, evidence_event_id, author).await?;
-    report.lines_scanned = lines_scanned;
-    report.malformed_skipped += malformed_skipped;
-    report.truncated_over_cap += truncated_over_cap;
+    if !parsed_surfaces.is_empty() {
+        let surf_rep = ingest_frontier_records_with_mode(
+            store,
+            &parsed_surfaces,
+            default_dims,
+            evidence_event_id,
+            author,
+            ingest_ctx.converge_dimensions,
+        )
+        .await?;
+        report.records_ingested += surf_rep.records_ingested;
+        report.malformed_skipped += surf_rep.malformed_skipped;
+        report.truncated_over_cap += surf_rep.truncated_over_cap;
+        report.cells_created += surf_rep.cells_created;
+        report.cells_updated += surf_rep.cells_updated;
+        report.rejected_incompatible += surf_rep.rejected_incompatible;
+    }
     Ok(report)
 }
 
@@ -348,7 +680,7 @@ impl Tool for FrontierUpsertTool {
             json!({
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Optional orthogonal test/audit dimensions (defaults to ['access', 'input'])"
+                "description": "Optional orthogonal dimensions (converged into discovery|auth_session|access_state|input_execution|lateral_trust)"
             }),
         );
         params.insert(
