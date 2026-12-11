@@ -29,7 +29,6 @@ fn collect_pty_session(
             || !matches!(owner.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
         {
             cancelled = true;
-            let _ = session.kill_tree();
             break None;
         }
         if let Some(st) = session.wait_exit(Duration::from_millis(15)).map_err(CoreError::Io)? {
@@ -37,7 +36,6 @@ fn collect_pty_session(
         }
         if start.elapsed() >= timeout {
             timed_out = true;
-            let _ = session.kill_tree();
             break None;
         }
     };
@@ -45,6 +43,8 @@ fn collect_pty_session(
         std::thread::sleep(Duration::from_millis(20));
     }
     let raw = session.output();
+    // `PtySession::drop` executes `kill_tree()` once; calling it explicitly above as well
+    // ran the staged SIGTERM/SIGKILL/session-wait teardown twice on every timeout/cancel.
     drop(session);
 
     let truncated = raw.len() > max_output_bytes;
