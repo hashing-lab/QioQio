@@ -210,11 +210,11 @@ pub(super) fn to_genai_options(
             .with_capture_usage(true)
             .with_capture_content(true)
             .with_capture_tool_calls(true);
-        if let Some(timeout_ms) = req.timeout_ms {
-            let dur = Duration::from_millis(timeout_ms);
-            opts = opts
-                .with_stream_header_timeout(dur)
-                .with_stream_read_timeout(dur);
+        if let Some(header_ms) = config.handshake_timeout_ms.or(req.timeout_ms) {
+            opts = opts.with_stream_header_timeout(Duration::from_millis(header_ms));
+        }
+        if let Some(read_ms) = config.stream_idle_timeout_ms.or(req.timeout_ms) {
+            opts = opts.with_stream_read_timeout(Duration::from_millis(read_ms));
         }
     }
 

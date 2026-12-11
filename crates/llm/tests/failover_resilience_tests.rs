@@ -372,3 +372,72 @@ async fn stream_idle_timeout_aborts_stalled_midstream() {
     }
     assert!(saw_timeout, "expected stream idle timeout error");
 }
+
+#[tokio::test]
+async fn active_stream_survives_past_request_timeout_when_idle_timeout_is_set() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active_url = format!("http://{addr}/v1");
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut buf = String::new();
+            while reader.read_line(&mut buf).await.unwrap_or(0) > 0 {
+                if buf.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut sock = reader.into_inner();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.flush().await;
+            // Stream 6 chunks spaced 60ms apart (~360ms total > request.timeout_ms=200ms).
+            for i in 0..6 {
+                let chunk = format!(
+                    "data: {{\"id\":\"s\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"c{i}\"}},\"finish_reason\":null}}]}}\n\n"
+                );
+                let _ = sock.write_all(chunk.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            let done = concat!(
+                "data: {\"id\":\"s\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = sock.write_all(done.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+    });
+
+    let provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("active-long-stream")
+            .with_handshake_timeout_ms(200)
+            .with_stream_idle_timeout_ms(200)
+            .with_endpoint(
+                EndpointOverride::new()
+                    .with_base_url(active_url)
+                    .with_adapter_kind("openai")
+                    .with_api_key("k")
+                    .with_model_override("m"),
+            ),
+    )
+    .unwrap();
+
+    let mut req = sample_request("openai::m");
+    req.timeout_ms = Some(200);
+    let mut rx = provider.stream(req).await.unwrap();
+    let mut final_content = String::new();
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(qioqio_core::LlmStreamChunk::Done(resp)) => {
+                final_content = resp.content;
+            }
+            Ok(_) => {}
+            Err(e) => panic!("active stream should not time out while chunks flow: {e}"),
+        }
+    }
+    assert_eq!(final_content, "c0c1c2c3c4c5");
+}

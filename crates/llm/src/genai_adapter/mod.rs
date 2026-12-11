@@ -259,7 +259,14 @@ impl LlmProvider for GenaiLlmProvider {
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
         let mut attempt = self.plan_request(&request).await;
         let (handshake_deadline, handshake_ms) = self.handshake_deadline(&request);
-        let stream_deadline = Self::deadline(&request);
+        // When `stream_idle_timeout_ms` is active, chunk liveness governs the open stream
+        // so long thinking/generation streams are not killed mid-stream at the handshake
+        // wall deadline (`request.timeout_ms`).
+        let stream_deadline = if self.config.stream_idle_timeout_ms.is_some() {
+            None
+        } else {
+            Self::deadline(&request)
+        };
         let mut budget = self.probe_budget();
         let handshake = loop {
             match self
