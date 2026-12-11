@@ -489,7 +489,7 @@ mod tests {
 
         let (_, h1) = FrontierMatrix::upsert_cell_with_trust(
             &store,
-            "GET http://172.18.0.4:80/panel",
+            "GET http://203.0.113.4:80/service",
             "access",
             1.0,
             FrontierTrust::Confirmed,
@@ -501,7 +501,7 @@ mod tests {
         .unwrap();
         let (_, h2) = FrontierMatrix::upsert_cell_with_trust(
             &store,
-            "GET http://10.0.0.1:80/panel",
+            "GET http://198.51.100.1:80/service",
             "access",
             1.0,
             FrontierTrust::Confirmed,
@@ -520,23 +520,23 @@ mod tests {
         let store = InMemoryBlackboardStore::new();
         let author = AgentId::from_string("synth");
 
-        FrontierMatrix::upsert_cell(&store, "http://192.168.10.20/a", "access", 1.0, false, &author)
+        FrontierMatrix::upsert_cell(&store, "http://198.51.100.20/a", "access", 1.0, false, &author)
             .await
             .unwrap();
-        FrontierMatrix::upsert_cell(&store, "http://192.168.10.21/b", "access", 1.0, false, &author)
+        FrontierMatrix::upsert_cell(&store, "http://198.51.100.21/b", "access", 1.0, false, &author)
             .await
             .unwrap();
-        FrontierMatrix::upsert_cell(&store, "http://172.18.0.4:80/panel", "access", 1.0, false, &author)
+        FrontierMatrix::upsert_cell(&store, "http://203.0.113.4:80/service", "access", 1.0, false, &author)
             .await
             .unwrap();
         // Bare "/" must never prefix-wipe unrelated cells.
         assert_eq!(retire_frontier_cells(&store, "/", "ev-root", &author).await.unwrap(), 0);
-        // Retiring dead subnet prefix closes only matching cells.
-        let closed = retire_frontier_cells(&store, "http://192.168.10.", "ev-dead", &author)
+        // Retiring unreachable prefix closes only matching cells.
+        let closed = retire_frontier_cells(&store, "http://198.51.100.", "ev-dead", &author)
             .await
             .unwrap();
         assert_eq!(closed, 2);
-        let kept = FrontierMatrix::get_cell(&store, "http://172.18.0.4:80/panel", "access")
+        let kept = FrontierMatrix::get_cell(&store, "http://203.0.113.4:80/service", "access")
             .await
             .unwrap()
             .unwrap();

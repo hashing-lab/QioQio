@@ -747,16 +747,16 @@ mod tests {
         assert_eq!(normalize_surface_identity("DIR /a/"), "/a");
         assert_eq!(normalize_surface_identity("GET /a/"), "/a");
         assert_eq!(
-            normalize_surface_identity("GET http://10.0.0.1:80/a/?x=1"),
-            "10.0.0.1:80/a"
+            normalize_surface_identity("GET http://198.51.100.1:80/a/?x=1"),
+            "198.51.100.1:80/a"
         );
         assert_eq!(
-            normalize_surface_identity("POST http://10.0.0.1:80/a/"),
-            "10.0.0.1:80/a"
+            normalize_surface_identity("POST http://198.51.100.1:80/a/"),
+            "198.51.100.1:80/a"
         );
         assert_ne!(
-            normalize_surface_identity("http://10.0.0.1:80/a/"),
-            normalize_surface_identity("http://172.18.0.4:80/a/")
+            normalize_surface_identity("http://198.51.100.1:80/a/"),
+            normalize_surface_identity("http://203.0.113.4:80/a/")
         );
         assert_eq!(normalize_surface_identity("module::symbol"), "module::symbol");
     }
@@ -764,20 +764,20 @@ mod tests {
     #[test]
     fn canonicalize_surface_key_strips_query_values_without_magic_strings() {
         assert_eq!(
-            canonicalize_surface_key("GET /app.php?lang=....//var/log/a&c=id"),
-            "GET /app.php?c&lang"
+            canonicalize_surface_key("GET /item?a=val1&b=val2"),
+            "GET /item?a&b"
         );
         assert_eq!(
-            canonicalize_surface_key("GET /app.php?c=env;ls&lang=foo"),
-            "GET /app.php?c&lang"
+            canonicalize_surface_key("GET /item?b=other2&a=other1"),
+            "GET /item?a&b"
         );
         assert_eq!(
-            canonicalize_surface_key("GET http://172.18.0.4:80/panel?tab=users&id=99"),
-            "GET http://172.18.0.4:80/panel?id&tab"
+            canonicalize_surface_key("GET http://203.0.113.4:80/view?tab=users&id=99"),
+            "GET http://203.0.113.4:80/view?id&tab"
         );
         assert_eq!(
-            canonicalize_surface_key("tcp://172.18.0.2:22"),
-            "tcp://172.18.0.2:22"
+            canonicalize_surface_key("tcp://203.0.113.2:2222"),
+            "tcp://203.0.113.2:2222"
         );
         assert_eq!(
             canonicalize_surface_key("src/auth.rs::verify_token"),

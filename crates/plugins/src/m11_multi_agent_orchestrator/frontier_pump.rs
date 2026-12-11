@@ -51,10 +51,11 @@ use crate::m14_frontier_ledger::{FrontierLedgerPlugin, PLUGIN_ID as M14_PLUGIN_I
 use super::delegate::SubagentScopePlugin;
 pub use super::frontier_pump_slice::{
     MAX_PROBE_SLICE_CHARS, ProbeExpectedJson, ProbeFactInput, ProbeInvariantInput,
-    ProbeRuntimeGuardPlugin, ProbeVerdict, has_valid_json_object, has_valid_probe_verdict_json,
-    parse_probe_verdict, render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
-    render_probe_slice_prompt_with_budget, render_probe_slice_prompt_with_facts,
-    render_probe_slice_prompt_with_invariants, render_probe_slice_prompt_with_workdir,
+    ProbeRuntimeGuardPlugin, ProbeVerdict, compute_soft_wrap_after_secs, has_valid_json_object,
+    has_valid_probe_verdict_json, parse_probe_verdict, render_probe_slice_prompt,
+    render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_budget,
+    render_probe_slice_prompt_with_facts, render_probe_slice_prompt_with_invariants,
+    render_probe_slice_prompt_with_workdir,
 };
 use super::frontier_pump_slice::resolve_probe_evidence_id;
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
@@ -598,11 +599,10 @@ impl FrontierPump {
                     let mut scope_reg = qioqio_core::ToolRegistry::new();
                     pm.mount(Arc::new(SubagentScopePlugin::new(strategy)), &mut scope_reg)?;
                     let wrap_up = format!(
-                        "[FINAL WRAP-UP STEP] Tool step budget ({max_steps}) reached for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission objectives/flags (use \"verified_fact\" for recon/saved files). Output ONLY the required JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}.",
+                        "[FINAL WRAP-UP STEP] Tool step budget ({max_steps}) reached for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables (use \"verified_fact\" for observations/saved files). Output ONLY the required JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}.",
                         cell.surface_key, cell.dimension
                     );
-                    let wrap_headroom = (probe_budget.max_wall_secs / 4).clamp(45, 90);
-                    let soft_wrap_secs = probe_budget.max_wall_secs.saturating_sub(wrap_headroom).max(30);
+                    let soft_wrap_secs = compute_soft_wrap_after_secs(probe_budget.max_wall_secs);
                     pm.mount(
                         Arc::new(
                             ProbeRuntimeGuardPlugin::new(

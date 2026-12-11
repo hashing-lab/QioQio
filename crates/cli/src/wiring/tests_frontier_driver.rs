@@ -202,6 +202,8 @@ fn build_test_driver(
         synthesizer_plateau_waves: 5,
         synthesizer_primitive_threshold: 5,
         max_slices_per_synthesis: 6,
+        synth_max_cells: 60,
+        synth_max_evidence: 36,
         default_sink_dimensions: vec!["access".to_owned()],
         budget: BudgetLimits {
             max_steps: 64,

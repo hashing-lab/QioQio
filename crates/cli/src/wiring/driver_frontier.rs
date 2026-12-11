@@ -31,7 +31,7 @@ use qioqio_plugins::m04_state_blackboard::deliverables::load_deliverables;
 use qioqio_plugins::m04_state_blackboard::types::DeliverableStatus;
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     FrontierPump, FrontierWaveOptions, FrontierWaveResult, ProbeExpectedJson,
-    ProbeRuntimeGuardPlugin, build_cold_probe_scope_plugin,
+    ProbeRuntimeGuardPlugin, build_cold_probe_scope_plugin, compute_soft_wrap_after_secs,
 };
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
@@ -49,8 +49,9 @@ use crate::progress::ProgressReporter;
 
 use super::DEFAULT_STATIC_PREFIX;
 use super::driver_frontier_helpers::{
-    SynthesizerDirective, extract_fallback_root_surfaces, extract_goal_endpoints,
-    parse_seed_payload, parse_synthesizer_directive, render_synthesizer_prompt,
+    SynthesizerDirective, SynthesizerPromptLimits, extract_fallback_root_surfaces,
+    extract_goal_endpoints, parse_seed_payload, parse_synthesizer_directive,
+    render_synthesizer_prompt,
 };
 use super::timeout_scale::{
     effective_probe_max_steps, effective_seed_timeout_secs, effective_synth_timeout_ms,
@@ -73,6 +74,8 @@ pub struct FrontierDriverConfig {
     pub synthesizer_plateau_waves: u32,
     pub synthesizer_primitive_threshold: usize,
     pub max_slices_per_synthesis: usize,
+    pub synth_max_cells: usize,
+    pub synth_max_evidence: usize,
     pub default_sink_dimensions: Vec<String>,
     pub budget: BudgetLimits,
     pub auto_seed_code_surfaces: bool,
@@ -126,6 +129,8 @@ impl FrontierDriverConfig {
             synthesizer_plateau_waves: m14.synthesizer_plateau_waves.max(1),
             synthesizer_primitive_threshold: m14.synthesizer_primitive_threshold.max(1),
             max_slices_per_synthesis: m14.max_slices_per_synthesis.clamp(1, 20),
+            synth_max_cells: m14.synth_max_cells.clamp(8, 200),
+            synth_max_evidence: m14.synth_max_evidence.clamp(8, 128),
             default_sink_dimensions: m14.default_sink_dimensions.clone(),
             budget,
             auto_seed_code_surfaces: profile.scenario.id == "code-audit",
@@ -661,13 +666,12 @@ impl FrontierDriver {
             }
         }
         let wrap_up_msg = format!(
-            "[FINAL WRAP-UP STEP] Wave 0 recon tool budget ({seed_tool_steps}) reached. Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission objectives/flags (use \"verified_fact\" for recon/saved files). Reply immediately with ONLY this JSON object summarizing EVERY concrete surface/endpoint, verified protocol invariant, and evidence discovered above: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}."
+            "[FINAL WRAP-UP STEP] Wave 0 discovery tool budget ({seed_tool_steps}) reached. Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables (use \"verified_fact\" for observations/saved files). Reply immediately with ONLY this JSON object summarizing EVERY concrete surface/endpoint, verified protocol invariant, and evidence discovered above: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}."
         );
         {
             let mut tmp = ToolRegistry::new();
             pm.mount(build_cold_probe_scope_plugin(), &mut tmp)?;
-            let wrap_headroom = (seed_budget.max_wall_secs / 4).clamp(45, 90);
-            let soft_wrap_secs = seed_budget.max_wall_secs.saturating_sub(wrap_headroom).max(30);
+            let soft_wrap_secs = compute_soft_wrap_after_secs(seed_budget.max_wall_secs);
             pm.mount(
                 Arc::new(
                     ProbeRuntimeGuardPlugin::new(
@@ -689,7 +693,7 @@ impl FrontierDriver {
             seed_tool_steps.to_string()
         };
         let prompt = format!(
-            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_steps_label}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial reconnaissance to discover concrete attack surfaces, observed technical protocol invariants, and initial evidence. Append discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL (or call frontier_upsert / frontier_register_invariant) as you go. Record ONLY observed target technical mechanics in invariants (NEVER restate scope or safety policies). OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for exploitable clues, and reserve kind=\"deliverable\" STRICTLY for verified final mission objectives.\n</frontier_seed_probe>"
+            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_steps_label}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial discovery to map concrete target surfaces, observed technical protocol invariants, and initial evidence. Append discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL (or call frontier_upsert / frontier_register_invariant) as you go. Record ONLY observed target technical mechanics in invariants (NEVER restate scope or safety policies). OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for high-value leads, and reserve kind=\"deliverable\" STRICTLY for verified final mission deliverables.\n</frontier_seed_probe>"
         );
         let task = AgentTask {
             task_id: TaskId::new(),
@@ -817,7 +821,11 @@ impl FrontierDriver {
             &existing_cells,
             &invariants,
             &evidence,
-            self.config.max_slices_per_synthesis,
+            SynthesizerPromptLimits {
+                max_cells: self.config.synth_max_cells,
+                max_evidence: self.config.synth_max_evidence,
+                max_slices: self.config.max_slices_per_synthesis,
+            },
         );
 
         let is_final = trigger_reason == "frontier_exhausted_final_synthesis";

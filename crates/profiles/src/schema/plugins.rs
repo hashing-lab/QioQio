@@ -534,6 +534,14 @@ fn default_max_slices_per_synthesis() -> usize {
     6
 }
 
+fn default_synth_max_cells() -> usize {
+    60
+}
+
+fn default_synth_max_evidence() -> usize {
+    36
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct M14FrontierLedgerConfig {
@@ -559,6 +567,10 @@ pub struct M14FrontierLedgerConfig {
     pub synthesizer_primitive_threshold: usize,
     #[serde(default = "default_max_slices_per_synthesis")]
     pub max_slices_per_synthesis: usize,
+    #[serde(default = "default_synth_max_cells")]
+    pub synth_max_cells: usize,
+    #[serde(default = "default_synth_max_evidence")]
+    pub synth_max_evidence: usize,
 }
 
 impl Default for M14FrontierLedgerConfig {
@@ -575,6 +587,8 @@ impl Default for M14FrontierLedgerConfig {
             synthesizer_plateau_waves: default_synthesizer_plateau_waves(),
             synthesizer_primitive_threshold: default_synthesizer_primitive_threshold(),
             max_slices_per_synthesis: default_max_slices_per_synthesis(),
+            synth_max_cells: default_synth_max_cells(),
+            synth_max_evidence: default_synth_max_evidence(),
         }
     }
 }

@@ -9,6 +9,33 @@ use qioqio_plugins::m14_frontier_ledger::{
 };
 use serde::Deserialize;
 
+pub(crate) const DEFAULT_SYNTH_MAX_CELLS: usize = 60;
+pub(crate) const DEFAULT_SYNTH_MAX_EVIDENCE: usize = 36;
+const DEFAULT_SYNTH_MAX_DELIVERABLES: usize = 8;
+const SYNTH_ACTIVE_CELL_SHARE_PCT: usize = 60;
+const SEED_SUMMARY_CLIP_CHARS: usize = 240;
+const SYNTH_FALLBACK_SUMMARY_CLIP_CHARS: usize = 360;
+const SYNTH_VALUE_CLIP_CHARS: usize = 220;
+const MAX_GOAL_ENDPOINTS: usize = 4;
+
+/// Typed structural prompt projection limits for the stateless `Synthesizer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SynthesizerPromptLimits {
+    pub max_cells: usize,
+    pub max_evidence: usize,
+    pub max_slices: usize,
+}
+
+impl Default for SynthesizerPromptLimits {
+    fn default() -> Self {
+        Self {
+            max_cells: DEFAULT_SYNTH_MAX_CELLS,
+            max_evidence: DEFAULT_SYNTH_MAX_EVIDENCE,
+            max_slices: 6,
+        }
+    }
+}
+
 /// Structured output expected from the 0-history cold Seed Probe.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct SeedProbePayload {
@@ -74,7 +101,7 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
     extract_json_slice(raw)
         .and_then(|s| serde_json::from_str::<SeedProbePayload>(s).ok())
         .unwrap_or_else(|| SeedProbePayload {
-            summary: raw.trim().chars().take(240).collect(),
+            summary: raw.trim().chars().take(SEED_SUMMARY_CLIP_CHARS).collect(),
             ..Default::default()
         })
 }
@@ -83,7 +110,8 @@ pub(crate) fn parse_synthesizer_directive(raw: &str) -> SynthesizerDirective {
     extract_json_slice(raw)
         .and_then(|s| serde_json::from_str::<SynthesizerDirective>(s).ok())
         .unwrap_or_else(|| SynthesizerDirective {
-            final_summary: (!raw.trim().is_empty()).then(|| raw.trim().chars().take(360).collect()),
+            final_summary: (!raw.trim().is_empty())
+                .then(|| raw.trim().chars().take(SYNTH_FALLBACK_SUMMARY_CLIP_CHARS).collect()),
             ..Default::default()
         })
 }
@@ -108,7 +136,7 @@ pub(crate) fn extract_goal_endpoints(goal_prompt: &str) -> Vec<String> {
             }
         }
     }
-    uris.into_iter().take(4).collect()
+    uris.into_iter().take(MAX_GOAL_ENDPOINTS).collect()
 }
 
 pub(crate) fn extract_fallback_root_surfaces(
@@ -154,8 +182,11 @@ pub(crate) fn render_synthesizer_prompt(
     existing_cells: &[FrontierCell],
     invariants: &[ProtocolInvariant],
     evidence: &[EvidenceRecord],
-    max_slices_per_synthesis: usize,
+    limits: SynthesizerPromptLimits,
 ) -> String {
+    let max_cells = limits.max_cells.max(4);
+    let max_evidence = limits.max_evidence.max(4);
+    let slice_cap = limits.max_slices.max(1);
     let mut lines = vec![
         "<frontier_synthesizer_slice>".to_owned(),
         format!("trigger: {trigger_reason}"),
@@ -197,9 +228,10 @@ pub(crate) fn render_synthesizer_prompt(
             .collect();
         covered_cells.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
 
-        let mut selected: Vec<&FrontierCell> = Vec::with_capacity(60);
-        selected.extend(active_cells.into_iter().take(36));
-        let rem = 60usize.saturating_sub(selected.len());
+        let active_cap = (max_cells * SYNTH_ACTIVE_CELL_SHARE_PCT / 100).max(1);
+        let mut selected: Vec<&FrontierCell> = Vec::with_capacity(max_cells);
+        selected.extend(active_cells.into_iter().take(active_cap));
+        let rem = max_cells.saturating_sub(selected.len());
         selected.extend(covered_cells.into_iter().take(rem));
 
         lines.push(format!(
@@ -225,21 +257,21 @@ pub(crate) fn render_synthesizer_prompt(
     if !evidence.is_empty() {
         // Show deliverables + newest records first (reverse chronological) so the Synthesizer
         // never goes blind to recent discoveries once total evidence exceeds the prompt cap.
-        const MAX_SYNTH_EVIDENCE: usize = 36;
-        let mut selected_ev: Vec<&EvidenceRecord> = Vec::with_capacity(MAX_SYNTH_EVIDENCE);
+        let deliv_cap = DEFAULT_SYNTH_MAX_DELIVERABLES.min(max_evidence);
+        let mut selected_ev: Vec<&EvidenceRecord> = Vec::with_capacity(max_evidence);
         let mut seen_ids = BTreeSet::new();
         for rec in evidence
             .iter()
             .rev()
             .filter(|r| r.kind == EvidenceKind::Deliverable)
-            .take(8)
+            .take(deliv_cap)
         {
             if seen_ids.insert(rec.id.as_str()) {
                 selected_ev.push(rec);
             }
         }
         for rec in evidence.iter().rev() {
-            if selected_ev.len() >= MAX_SYNTH_EVIDENCE {
+            if selected_ev.len() >= max_evidence {
                 break;
             }
             if seen_ids.insert(rec.id.as_str()) {
@@ -270,11 +302,10 @@ pub(crate) fn render_synthesizer_prompt(
                 target,
                 rec.evidence_event_id,
                 spill,
-                val_s.chars().take(220).collect::<String>()
+                val_s.chars().take(SYNTH_VALUE_CLIP_CHARS).collect::<String>()
             ));
         }
     }
-    let slice_cap = max_slices_per_synthesis.max(1);
     lines.push(format!(
         "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `module::symbol`; NEVER put concrete payloads or commands into query values); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces or prefixes backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
@@ -321,7 +352,7 @@ mod tests {
         records.push(mk_evidence(
             50,
             EvidenceKind::InterestingPrimitive,
-            "newest_internal_host_172_18_0_4",
+            "newest_peer_node_203_0_113_20",
         ));
 
         let prompt = render_synthesizer_prompt(
@@ -331,10 +362,10 @@ mod tests {
             &[],
             &[],
             &records,
-            6,
+            SynthesizerPromptLimits::default(),
         );
         assert!(prompt.contains("deliv_slot_1"));
-        assert!(prompt.contains("newest_internal_host_172_18_0_4"));
+        assert!(prompt.contains("newest_peer_node_203_0_113_20"));
         assert!(prompt.contains("fact_49"));
         assert!(
             !prompt.contains("fact_01"),
@@ -347,18 +378,18 @@ mod tests {
     fn synthesizer_directive_parses_retire_cells_and_invariants() {
         let raw = r#"```json
         {
-          "new_slices": [{"uri": "GET http://172.18.0.4:80/panel", "dims": ["access"], "trust": "confirmed"}],
+          "new_slices": [{"uri": "GET http://203.0.113.20:8080/service", "dims": ["access"], "trust": "confirmed"}],
           "new_invariants": [],
-          "retire_cells": [{"surface": "http://192.168.10.", "reason": "unreachable subnet"}],
+          "retire_cells": [{"surface": "http://198.51.100.", "reason": "unreachable peer prefix"}],
           "retire_invariants": ["stale_rule_key"],
           "goal_complete": false,
-          "final_summary": "pivoting to internal host"
+          "final_summary": "advancing to discovered peer"
         }
         ```"#;
         let dir = parse_synthesizer_directive(raw);
         assert_eq!(dir.new_slices.len(), 1);
         assert_eq!(dir.retire_cells.len(), 1);
-        assert_eq!(dir.retire_cells[0].surface, "http://192.168.10.");
+        assert_eq!(dir.retire_cells[0].surface, "http://198.51.100.");
         assert_eq!(dir.retire_invariants, vec!["stale_rule_key"]);
     }
 }

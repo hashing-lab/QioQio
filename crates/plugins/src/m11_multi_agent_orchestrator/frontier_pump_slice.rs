@@ -22,6 +22,20 @@ use crate::m14_frontier_ledger::policy::{
 };
 
 pub const MAX_PROBE_SLICE_CHARS: usize = 3_600;
+pub const SOFT_WRAP_HEADROOM_DIVISOR: u64 = 4;
+pub const MIN_WRAP_HEADROOM_SECS: u64 = 45;
+pub const MAX_WRAP_HEADROOM_SECS: u64 = 90;
+pub const MIN_SOFT_WRAP_AFTER_SECS: u64 = 30;
+
+/// Computes the wall-clock soft wrap-up offset for a bounded cold probe, reserving enough
+/// headroom before `max_wall_secs` for the final structured JSON wrap-up turn.
+pub fn compute_soft_wrap_after_secs(max_wall_secs: u64) -> u64 {
+    let headroom =
+        (max_wall_secs / SOFT_WRAP_HEADROOM_DIVISOR).clamp(MIN_WRAP_HEADROOM_SECS, MAX_WRAP_HEADROOM_SECS);
+    max_wall_secs
+        .saturating_sub(headroom)
+        .max(MIN_SOFT_WRAP_AFTER_SECS)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeFactInput {

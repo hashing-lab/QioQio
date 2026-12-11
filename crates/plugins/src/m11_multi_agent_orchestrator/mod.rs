@@ -34,7 +34,9 @@ pub use comm::{
     WaitSubagentResult, parse_acp_to_leader_line,
 };
 pub use delegate::OrchestratorSubagentDelegate;
-pub use frontier_pump_slice::{ProbeExpectedJson, ProbeRuntimeGuardPlugin};
+pub use frontier_pump_slice::{
+    ProbeExpectedJson, ProbeRuntimeGuardPlugin, compute_soft_wrap_after_secs,
+};
 
 /// Builds a `CompileExec`-scoped plugin for cold exploration probes (such as Wave 0 seed probes)
 /// so they execute direct tools without recursively invoking `spawn_subagent`.
