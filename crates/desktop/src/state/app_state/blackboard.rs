@@ -4,9 +4,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use qioqio_core::{BlackboardEntryKind, BlackboardLayer};
-use qioqio_plugins::m04_state_blackboard::{
-    ATTEMPT_KEY_PREFIX, DELIVERABLE_KEY_PREFIX, FRONTIER_CELL_PREFIX,
-};
+use qioqio_plugins::m04_state_blackboard::{ATTEMPT_KEY_PREFIX, DELIVERABLE_KEY_PREFIX};
+use qioqio_plugins::m14_frontier_ledger::FRONTIER_CELL_PREFIX;
 
 use crate::domain::{ModuleScope, RightDockTab, ToastLevel};
 use crate::i18n::tr;

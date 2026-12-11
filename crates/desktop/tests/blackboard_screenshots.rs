@@ -23,10 +23,12 @@ use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore, IntentClaim,
 };
 use qioqio_plugins::m04_state_blackboard::{
-    ATTEMPT_KEY_PREFIX, AssetLeaseRecord, AssetStatus, AttemptRecord, AttemptStatus,
-    DELIVERABLE_KEY_PREFIX, DeliverableRecord, DeliverableStatus, EvidenceGrade, FrontierCell,
-    FrontierCellState, InputScope, PrefixDampingRecord, SqliteWalStore, asset_lease_storage_key,
-    frontier_cell_key, prefix_damping_storage_key,
+    ATTEMPT_KEY_PREFIX, AttemptRecord, AttemptStatus, DELIVERABLE_KEY_PREFIX, DeliverableRecord,
+    DeliverableStatus, EvidenceGrade, InputScope, SqliteWalStore,
+};
+use qioqio_plugins::m14_frontier_ledger::{
+    AssetLeaseRecord, AssetStatus, FrontierCell, FrontierCellState, FrontierTrust,
+    PrefixDampingRecord, asset_lease_storage_key, frontier_cell_key, prefix_damping_storage_key,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -338,7 +340,7 @@ fn seed_showcase_data(store: &mut DesktopStore) {
                 state,
                 base_priority: 0.92,
                 is_decoy_candidate: false,
-                trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
+                trust: FrontierTrust::Confirmed,
                 consecutive_scoped_strikes: if broken { 3 } else { 0 },
                 zero_gain_streak: if broken { 3 } else { 0 },
                 circuit_broken: broken,
@@ -346,9 +348,7 @@ fn seed_showcase_data(store: &mut DesktopStore) {
                 last_fact_version: Some(2),
                 evidence_event_id: None,
                 meta: None,
-                notes: Some(format!("覆盖节点 {surf} × {dim}")),
                 tried_scopes: Vec::new(),
-                pending_hypotheses: Vec::new(),
                 reopen_reason: None,
                 updated_at: now,
             };

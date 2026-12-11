@@ -11,10 +11,10 @@ use qioqio_core::{
     ToolCallId, ToolCallNext, ToolCallSpec, ToolOutput, ToolRegistry,
 };
 use qioqio_plugins::m01_exact_search::surface_seed::seed_code_surfaces;
-use qioqio_plugins::m04_state_blackboard::{
-    AssetLeaseRecord, AssetStatus, BlackboardPluginConfig, DECOY_FLOOR, FrontierCellState,
-    FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind, ISOMORPHIC_DAMPING_FACTOR,
-    StateBlackboardPlugin, load_active_assets, observe_prefix_response, register_asset_lease,
+use qioqio_plugins::m14_frontier_ledger::{
+    AssetLeaseRecord, AssetStatus, DECOY_FLOOR, FrontierCellState, FrontierCellUpdate,
+    FrontierLedgerConfig, FrontierLedgerPlugin, FrontierMatrix, FrontierUpdateKind,
+    ISOMORPHIC_DAMPING_FACTOR, load_active_assets, observe_prefix_response, register_asset_lease,
 };
 use qioqio_plugins::m13_output_compressor::{OutputCompressorConfig, OutputCompressorPlugin};
 use serde_json::json;
@@ -62,8 +62,7 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
             ev_403,
             author.clone(),
         )
-        .with_scope("role:user_a")
-        .with_notes("403 as user_a"),
+        .with_scope("role:user_a"),
         3,
     )
     .await
@@ -113,20 +112,19 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
         FrontierCellState::EnvError { retries: 1, .. }
     ));
 
-    // 4. Mount M04 plugin with FrontierMatrix + Lease Invalidation enabled.
-    let m04 = Arc::new(StateBlackboardPlugin::new(
-        BlackboardPluginConfig {
-            enable_frontier_matrix: true,
+    // 4. Mount M14 plugin with FrontierMatrix + Lease Invalidation enabled.
+    let m14 = Arc::new(FrontierLedgerPlugin::new(
+        FrontierLedgerConfig {
             circuit_breaker_strikes: 3,
             enable_lease_invalidation: true,
             isomorphic_damping_threshold: 5,
-            ..BlackboardPluginConfig::default()
+            ..FrontierLedgerConfig::default()
         },
         Arc::clone(&bb) as Arc<dyn BlackboardStore>,
     ));
     let mut reg = ToolRegistry::new();
     let pm = PluginManager::new(3);
-    pm.mount(Arc::clone(&m04) as Arc<dyn HarnessPlugin>, &mut reg)
+    pm.mount(Arc::clone(&m14) as Arc<dyn HarnessPlugin>, &mut reg)
         .unwrap();
 
     // Register active JWT lease and verify 401 Unauthorized marks it Stale via wrap_tool_call.
@@ -168,7 +166,7 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
         arguments: json!({ "command": "curl -H 'Authorization: Bearer tok_old_111' http://api.ctf.local/export" }),
         opaque_state: None,
     };
-    let _ = m04
+    let _ = m14
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -188,20 +186,20 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
         "401 Unauthorized must atomically mark old token lease Stale"
     );
 
-    // 5. Write a new credential Verified Fact through M04's bb_write hook (with `supersedes`) ->
-    //    auto-reopens `role_a` ScopedTried -> ReopenCandidate, and triggers cross-branch
-    //    kill-chain synthesis tail note on next turn.
-    let res = m04
+    // 5. Write a new credential Verified Fact through M14's frontier_record_evidence hook
+    //    (with `supersedes`) -> auto-reopens `role_a` ScopedTried -> ReopenCandidate, and
+    //    triggers cross-branch synthesis signal on next turn.
+    let res = m14
         .wrap_tool_call(
             &pctx,
             &tctx,
             ToolCallSpec {
-                call_id: ToolCallId::from_string("c-bbw"),
-                name: "bb_write".to_owned(),
+                call_id: ToolCallId::from_string("c-evw"),
+                name: "frontier_record_evidence".to_owned(),
                 arguments: json!({
+                    "kind": "verified_fact",
                     "key": "auth/admin_jwt",
-                    "layer": "core",
-                    "kind": "fact",
+                    "target_surface": "POST /api/export",
                     "value": { "token": "Bearer tok_admin_222", "role": "admin" },
                     "evidence_event_id": ev_login,
                     "supersedes": ["frontier/asset/asset-jwt-old"]
@@ -212,7 +210,7 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
         )
         .await
         .unwrap();
-    assert!(!res.is_error, "bb_write failed: {}", res.content);
+    assert!(!res.is_error, "frontier_record_evidence failed: {}", res.content);
 
     let role_a_after = FrontierMatrix::get_cell(bb.as_ref(), "POST /api/export", "auth:role_a")
         .await
@@ -235,7 +233,7 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
         verified: false,
         termination: RunTermination::Completed,
     };
-    m04.after_agent(&pctx, &mut outcome).await.unwrap();
+    m14.after_agent(&pctx, &mut outcome).await.unwrap();
 
     let static_prefix = "STATIC_PREFIX_MUST_NOT_CHANGE";
     let mut messages = vec![ChatMessage::user("next turn")];
@@ -250,14 +248,14 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
         visible_tool_mask: &mut visible_mask,
         pinned_constraints: &[],
     };
-    m04.before_model(&pctx, &mut model_ctx).await.unwrap();
+    m14.before_model(&pctx, &mut model_ctx).await.unwrap();
     let joined = messages
         .iter()
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        joined.contains("[Blackboard +1 verified facts: 优先执行跨分支杀伤链合成检查]"),
+        joined.contains("[M14 +1 verified evidence: run cross-branch synthesis check]"),
         "expected cross-branch synthesis footer, got: {joined}"
     );
     assert!(
@@ -472,8 +470,8 @@ async fn m04_three_strike_circuit_breaker_isomorphic_damping_and_m13_anti_labyri
 #[test]
 fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
     use chrono::Utc;
-    use qioqio_plugins::m04_state_blackboard::frontier::{FrontierCell, FrontierCellState};
-    use qioqio_plugins::m04_state_blackboard::governance::{AssetLeaseRecord, AssetStatus};
+    use qioqio_plugins::m14_frontier_ledger::governance::{AssetLeaseRecord, AssetStatus};
+    use qioqio_plugins::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState};
     use qioqio_plugins::m11_multi_agent_orchestrator::frontier_pump::render_probe_slice_prompt_with_facts;
     use qioqio_plugins::m13_output_compressor::dehydrate_http_html;
 
@@ -489,7 +487,7 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         state: FrontierCellState::Uncovered,
         base_priority: 1.0,
         is_decoy_candidate: false,
-        trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
+        trust: qioqio_plugins::m14_frontier_ledger::FrontierTrust::Confirmed,
         consecutive_scoped_strikes: 0,
         zero_gain_streak: 0,
         circuit_broken: false,
@@ -497,9 +495,7 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         last_fact_version: None,
         evidence_event_id: None,
         meta: None,
-        notes: None,
         tried_scopes: Vec::new(),
-        pending_hypotheses: Vec::new(),
         reopen_reason: None,
         updated_at: Utc::now(),
     };
@@ -518,7 +514,7 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
     let slice = render_probe_slice_prompt_with_facts(&cell, &assets, &facts, &[], 6);
     assert!(slice.contains("target_origin"), "slice missing target_origin:\n{slice}");
     assert!(slice.contains("http://10.0.189.8:8080"), "slice missing origin URL:\n{slice}");
-    assert!(slice.contains("verified_facts:"), "slice missing verified_facts:\n{slice}");
+    assert!(slice.contains("verified_evidence:"), "slice missing verified_evidence:\n{slice}");
     assert!(slice.contains("cred/employee"), "slice missing core fact:\n{slice}");
 }
 
@@ -613,9 +609,9 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
         EventEnvelope, EventLog, EventPayload, HookDecision, PluginContext, StopContext,
         ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
     };
-    use qioqio_plugins::m04_state_blackboard::{
-        BlackboardPluginConfig, FRONTIER_SINK_ENV_VAR, FrontierCellUpdate, FrontierMatrix,
-        FrontierTrust, FrontierUpdateKind, StateBlackboardPlugin, load_prefix_damping_map,
+    use qioqio_plugins::m14_frontier_ledger::{
+        FRONTIER_SINK_ENV_VAR, FrontierCellUpdate, FrontierLedgerConfig, FrontierLedgerPlugin,
+        FrontierMatrix, FrontierTrust, FrontierUpdateKind, load_prefix_damping_map,
         observe_prefix_response,
     };
     use qioqio_plugins::m07_deterministic_verifier::{
@@ -653,17 +649,11 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
         sink_file.display().to_string(),
     );
 
-    let m04 = StateBlackboardPlugin::new(
-        BlackboardPluginConfig {
-            enable_frontier_matrix: true,
-            ..BlackboardPluginConfig::default()
-        },
-        Arc::clone(&bb),
-    );
+    let m14 = FrontierLedgerPlugin::new(FrontierLedgerConfig::default(), Arc::clone(&bb));
 
     // 1. Subprocess appends confirmed, inferred, isolated_noise, and malformed lines to $QIOQIO_FRONTIER_SINK.
     let sink_for_tool = sink_file.clone();
-    let out1 = m04
+    let out1 = m14
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -692,7 +682,7 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
         .await
         .unwrap();
     assert!(!out1.is_error, "malformed sink line must never break tool output");
-    assert_eq!(out1.metadata.get("m04_frontier_sink_created"), Some(&json!(3)));
+    assert_eq!(out1.metadata.get("m14_frontier_sink_created"), Some(&json!(3)));
 
     let c_conf = FrontierMatrix::get_cell(bb.as_ref(), "GET /api/orders", "auth:unauth")
         .await
@@ -718,7 +708,7 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
     assert!(!c_noise.is_high_priority_remaining());
 
     // 2. Second tool call only ingests newly appended bytes (byte-offset cursor).
-    let out2 = m04
+    let out2 = m14
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -731,7 +721,7 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
         )
         .await
         .unwrap();
-    assert!(out2.metadata.get("m04_frontier_sink_created").is_none());
+    assert!(out2.metadata.get("m14_frontier_sink_created").is_none());
 
     // 3. M07::on_stop BLOCKS while Confirmed cell is uncovered.
     let m07 = DeterministicVerifierPlugin::new(DeterministicVerifierConfig {
@@ -781,8 +771,7 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
             FrontierUpdateKind::HardClosed,
             ev_close.as_str(),
             author.clone(),
-        )
-        .with_notes("closed"),
+        ),
         3,
     )
     .await
@@ -847,7 +836,7 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
             "records": r#"[{"uri": "GET /api/stringified", "dims": ["access"], "trust": "confirmed"}]"#
         }),
     );
-    let str_out = m04
+    let str_out = m14
         .wrap_tool_call(
             &pctx,
             &tctx,

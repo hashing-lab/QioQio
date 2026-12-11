@@ -13,7 +13,7 @@ use qioqio_core::{
 };
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
-use qioqio_plugins::m04_state_blackboard::{FrontierMatrix, load_frontier_summary};
+use qioqio_plugins::m14_frontier_ledger::{FrontierMatrix, load_frontier_summary};
 use qioqio_profiles::ProfileConfig;
 use serde_json::Value;
 
@@ -452,7 +452,10 @@ impl HarnessTelemetryCollector {
             .filter(|e| e.kind == BlackboardEntryKind::Finding)
             .count();
 
-        if !enabled_set.contains("m04_state_blackboard") || entries.is_empty() {
+        if !(enabled_set.contains("m04_state_blackboard")
+            || enabled_set.contains("m14_frontier_ledger"))
+            || entries.is_empty()
+        {
             return (total, findings, 0);
         }
 

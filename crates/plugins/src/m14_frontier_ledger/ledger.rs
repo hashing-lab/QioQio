@@ -1,0 +1,557 @@
+//! Strong evidence ledger (`EvidenceRecord`) and cross-probe protocol invariants
+//! (`ProtocolInvariant`) for `M14` (`m14_frontier_ledger`).
+//!
+//! Guarantees:
+//! - Every [`EvidenceRecord`] MUST bind a real execution `evidence_event_id` (optionally referencing
+//!   an `M13` `.spills/<id>` raw artifact path).
+//! - New evidence matching a decayed `ScopedTried` surface (or cross-surface pivot/credential
+//!   evidence) immediately flips matching cells to `ReopenCandidate` (`priority > 1.0`).
+//! - [`ProtocolInvariant`] stores verified environment/protocol constraints (`<= 120` chars each,
+//!   max `10` active entries) injected into every stateless cold probe slice so short-lived workers
+//!   never repeat identical `400/422` format mistakes.
+//! - Zero free-text notes, todos, or subjective next-step directives anywhere in the ledger.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use qioqio_core::{
+    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
+    BlackboardStore, CoreError, CoreResult, EventLog, fnv1a_hex,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::m04_state_blackboard::ledger::{slugify, verify_evidence_event};
+use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
+use crate::state_bridge::{MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor};
+
+use super::governance::{
+    PrefixDampingRecord, is_entry_stale, load_prefix_damping_map, supersede_entries,
+};
+use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
+use super::policy::{
+    FrontierWavePhase, cell_tried_scope_keys, is_cross_surface_reopen_evidence,
+    rank_frontier_queue,
+};
+
+pub const EVIDENCE_KEY_PREFIX: &str = "frontier/evidence/";
+pub const INVARIANT_KEY_PREFIX: &str = "frontier/invariant/";
+pub const MAX_PROTOCOL_INVARIANTS: usize = 10;
+pub const MAX_PROTOCOL_INVARIANT_CHARS: usize = 120;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    #[default]
+    #[serde(alias = "fact", alias = "verified")]
+    VerifiedFact,
+    #[serde(alias = "primitive", alias = "weak_primitive", alias = "anomaly")]
+    InterestingPrimitive,
+    #[serde(alias = "artifact", alias = "objective")]
+    Deliverable,
+}
+
+impl EvidenceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifiedFact => "verified_fact",
+            Self::InterestingPrimitive => "interesting_primitive",
+            Self::Deliverable => "deliverable",
+        }
+    }
+}
+
+/// Strictly structured objective evidence record bound to an execution event ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceRecord {
+    pub id: String,
+    #[serde(default)]
+    pub kind: EvidenceKind,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_surface: Option<String>,
+    pub value: Value,
+    pub evidence_event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_path: Option<String>,
+    #[serde(default = "default_active_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    pub author: AgentId,
+    pub recorded_at: DateTime<Utc>,
+}
+
+fn default_active_status() -> String {
+    "active".to_owned()
+}
+
+/// Input for recording a verified evidence item into `M14`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvidenceWriteInput {
+    pub kind: EvidenceKind,
+    pub key: String,
+    pub target_surface: Option<String>,
+    pub value: Value,
+    pub evidence_event_id: String,
+    pub spill_path: Option<String>,
+    pub supersedes: Vec<String>,
+    pub author: AgentId,
+}
+
+/// Result returned when recording an [`EvidenceRecord`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceWriteOutcome {
+    pub record: EvidenceRecord,
+    pub storage_key: String,
+    pub reopened_cells: Vec<String>,
+    pub superseded_keys: Vec<String>,
+}
+
+/// Global objective protocol/environment rule shared across all stateless cold probes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolInvariant {
+    pub id: String,
+    pub key: String,
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_event_id: Option<String>,
+    pub author: AgentId,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub fn evidence_storage_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.starts_with(EVIDENCE_KEY_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        let hash = fnv1a_hex(trimmed.as_bytes());
+        format!("{EVIDENCE_KEY_PREFIX}{}-{}", slugify(trimmed), &hash[..8])
+    }
+}
+
+pub fn invariant_storage_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.starts_with(INVARIANT_KEY_PREFIX) {
+        trimmed.to_owned()
+    } else {
+        let hash = fnv1a_hex(trimmed.as_bytes());
+        format!("{INVARIANT_KEY_PREFIX}{}-{}", slugify(trimmed), &hash[..8])
+    }
+}
+
+/// Records an objective [`EvidenceRecord`], verifying `evidence_event_id`, archiving superseded
+/// keys, and immediately reopening matching decayed `ScopedTried` cells.
+pub async fn record_evidence(
+    store: &dyn BlackboardStore,
+    event_log: Option<&dyn EventLog>,
+    enforce_evidence_events: bool,
+    input: EvidenceWriteInput,
+) -> CoreResult<EvidenceWriteOutcome> {
+    let key = input.key.trim();
+    if key.is_empty() {
+        return Err(CoreError::Blackboard(
+            "evidence key must not be empty".to_owned(),
+        ));
+    }
+    let evidence_event_id = input.evidence_event_id.trim();
+    if evidence_event_id.is_empty() {
+        return Err(CoreError::Blackboard(
+            "evidence_event_id is required for M14 evidence records".to_owned(),
+        ));
+    }
+    if enforce_evidence_events {
+        let log = event_log.ok_or_else(|| {
+            CoreError::Blackboard(
+                "event_log is required to verify M14 evidence_event_id".to_owned(),
+            )
+        })?;
+        verify_evidence_event(log, evidence_event_id).await?;
+    }
+
+    let storage_key = evidence_storage_key(key);
+    let id = storage_key
+        .strip_prefix(EVIDENCE_KEY_PREFIX)
+        .unwrap_or(&storage_key)
+        .to_owned();
+    let spill_path = input
+        .spill_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let target_surface = input
+        .target_surface
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let record = EvidenceRecord {
+        id,
+        kind: input.kind,
+        key: key.to_owned(),
+        target_surface: target_surface.clone(),
+        value: input.value.clone(),
+        evidence_event_id: evidence_event_id.to_owned(),
+        spill_path,
+        status: default_active_status(),
+        supersedes: input.supersedes.clone(),
+        author: input.author.clone(),
+        recorded_at: Utc::now(),
+    };
+
+    let entry = BlackboardEntry::new(
+        storage_key.clone(),
+        BlackboardLayer::Core,
+        BlackboardEntryKind::Fact,
+        serde_json::to_value(&record)?,
+        input.author.clone(),
+    );
+    store.write(entry).await?;
+
+    let superseded_keys = if !input.supersedes.is_empty() {
+        let expanded: Vec<String> = input
+            .supersedes
+            .iter()
+            .flat_map(|old| {
+                let canonical = evidence_storage_key(old);
+                if canonical == old.trim() {
+                    vec![canonical]
+                } else {
+                    vec![old.trim().to_owned(), canonical]
+                }
+            })
+            .collect();
+        supersede_entries(
+            store,
+            &expanded,
+            &storage_key,
+            Some(evidence_event_id),
+            &input.author,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let cross_surface = is_cross_surface_reopen_evidence(key, &input.value);
+    let reopened_cells = FrontierMatrix::reopen_on_verified_fact(
+        store,
+        key,
+        target_surface.as_deref(),
+        cross_surface,
+        &input.author,
+    )
+    .await?;
+
+    Ok(EvidenceWriteOutcome {
+        record,
+        storage_key,
+        reopened_cells,
+        superseded_keys,
+    })
+}
+
+/// Loads all active (non-stale, non-superseded) [`EvidenceRecord`] items.
+pub async fn load_active_evidence(store: &dyn BlackboardStore) -> CoreResult<Vec<EvidenceRecord>> {
+    let entries = store
+        .list(BlackboardQuery {
+            layer: None,
+            kind: None,
+            prefix: Some(EVIDENCE_KEY_PREFIX.to_owned()),
+            top_k: LEDGER_QUERY_TOP_K,
+        })
+        .await?;
+    let mut records = Vec::new();
+    for entry in entries {
+        if is_entry_stale(&entry) {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_value::<EvidenceRecord>(entry.value)
+            && rec.status.eq_ignore_ascii_case("active")
+        {
+            records.push(rec);
+        }
+    }
+    records.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then_with(|| a.key.cmp(&b.key)));
+    Ok(records)
+}
+
+pub async fn count_interesting_primitives(store: &dyn BlackboardStore) -> CoreResult<usize> {
+    let records = load_active_evidence(store).await?;
+    Ok(records
+        .iter()
+        .filter(|r| r.kind == EvidenceKind::InterestingPrimitive)
+        .count())
+}
+
+pub async fn count_verified_deliverables(store: &dyn BlackboardStore) -> CoreResult<usize> {
+    let records = load_active_evidence(store).await?;
+    Ok(records
+        .iter()
+        .filter(|r| r.kind == EvidenceKind::Deliverable)
+        .count())
+}
+
+/// Registers or updates a global [`ProtocolInvariant`] (`<= 120` chars, max `10` active slots).
+pub async fn register_protocol_invariant(
+    store: &dyn BlackboardStore,
+    key: &str,
+    rule: &str,
+    evidence_event_id: Option<&str>,
+    author: &AgentId,
+) -> CoreResult<ProtocolInvariant> {
+    let key = key.trim();
+    let rule = rule.trim();
+    if key.is_empty() {
+        return Err(CoreError::Blackboard(
+            "protocol invariant key must not be empty".to_owned(),
+        ));
+    }
+    if rule.is_empty() {
+        return Err(CoreError::Blackboard(
+            "protocol invariant rule must not be empty".to_owned(),
+        ));
+    }
+    let char_len = rule.chars().count();
+    if char_len > MAX_PROTOCOL_INVARIANT_CHARS {
+        return Err(CoreError::Blackboard(format!(
+            "protocol invariant rule exceeds {MAX_PROTOCOL_INVARIANT_CHARS} chars (got {char_len}); keep invariants concise and objective"
+        )));
+    }
+
+    let storage_key = invariant_storage_key(key);
+    let existing = load_protocol_invariants(store).await?;
+    let already_exists = existing.iter().any(|inv| invariant_storage_key(&inv.key) == storage_key);
+    if !already_exists && existing.len() >= MAX_PROTOCOL_INVARIANTS {
+        return Err(CoreError::Blackboard(format!(
+            "protocol invariant capacity reached ({MAX_PROTOCOL_INVARIANTS}/{MAX_PROTOCOL_INVARIANTS}); overwrite an existing invariant key instead"
+        )));
+    }
+
+    let inv = ProtocolInvariant {
+        id: storage_key
+            .strip_prefix(INVARIANT_KEY_PREFIX)
+            .unwrap_or(&storage_key)
+            .to_owned(),
+        key: key.to_owned(),
+        rule: rule.to_owned(),
+        evidence_event_id: evidence_event_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        author: author.clone(),
+        updated_at: Utc::now(),
+    };
+    let entry = BlackboardEntry::new(
+        storage_key,
+        BlackboardLayer::Core,
+        BlackboardEntryKind::Fact,
+        serde_json::to_value(&inv)?,
+        author.clone(),
+    );
+    store.write(entry).await?;
+    Ok(inv)
+}
+
+/// Loads all active [`ProtocolInvariant`] entries (capped at [`MAX_PROTOCOL_INVARIANTS`]).
+pub async fn load_protocol_invariants(
+    store: &dyn BlackboardStore,
+) -> CoreResult<Vec<ProtocolInvariant>> {
+    let entries = store
+        .list(BlackboardQuery {
+            layer: None,
+            kind: None,
+            prefix: Some(INVARIANT_KEY_PREFIX.to_owned()),
+            top_k: MAX_PROTOCOL_INVARIANTS * 4,
+        })
+        .await?;
+    let mut out = Vec::new();
+    for entry in entries {
+        if is_entry_stale(&entry) {
+            continue;
+        }
+        if let Ok(inv) = serde_json::from_value::<ProtocolInvariant>(entry.value) {
+            out.push(inv);
+        }
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out.truncate(MAX_PROTOCOL_INVARIANTS);
+    Ok(out)
+}
+
+/// Formats a single [`FrontierCell`] line for structured projections (zero free-text).
+pub fn format_frontier_cell_line(
+    cell: &FrontierCell,
+    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+) -> String {
+    let eff_prio = cell.effective_priority(prefix_map);
+    let trust_tag = match cell.effective_trust() {
+        FrontierTrust::Confirmed => "confirmed",
+        FrontierTrust::Inferred => "inferred",
+        FrontierTrust::IsolatedNoise => "isolated_noise",
+    };
+    let tried = cell_tried_scope_keys(cell);
+    let scopes_suffix = if tried.is_empty() {
+        String::new()
+    } else {
+        format!(" tried=[{}]", tried.join(", "))
+    };
+    let streak_suffix = if cell.zero_gain_streak > 0 {
+        format!(" zero_gain={}", cell.zero_gain_streak)
+    } else {
+        String::new()
+    };
+    let state_label = match &cell.state {
+        FrontierCellState::Uncovered => "uncovered".to_owned(),
+        FrontierCellState::InProgress { .. } => "in_progress".to_owned(),
+        FrontierCellState::Verified { evidence_event_id } => {
+            format!("verified(ev:{evidence_event_id})")
+        }
+        FrontierCellState::HardClosed { evidence_event_id } => {
+            format!("hard_closed(ev:{evidence_event_id})")
+        }
+        FrontierCellState::ScopedTried {
+            expandable,
+            attempts,
+            ..
+        } => {
+            if *expandable {
+                format!("scoped_tried(expandable,n={attempts})")
+            } else {
+                format!("scoped_tried(closed,n={attempts})")
+            }
+        }
+        FrontierCellState::EnvError { retries, .. } => format!("env_error(r={retries})"),
+        FrontierCellState::ReopenCandidate { reason, .. } => format!("reopen({reason})"),
+    };
+    format!(
+        "- frontier[{}] ({}, {}) prio={:.4} state={}{}{}",
+        trust_tag, cell.surface_key, cell.dimension, eff_prio, state_label, streak_suffix, scopes_suffix
+    )
+}
+
+/// Formats a compact objective frontier status banner showing current phase and top dispatch queue.
+pub fn format_frontier_status_banner(
+    cells: &[FrontierCell],
+    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+) -> Option<String> {
+    if cells.is_empty() {
+        return None;
+    }
+    let (phase, ranked) = rank_frontier_queue(cells.to_vec(), prefix_map);
+    let phase_label = match phase {
+        FrontierWavePhase::BreadthFirst => "phase1_breadth_first",
+        FrontierWavePhase::DeepeningRecall => "phase2_deepening_recall",
+        FrontierWavePhase::Exhausted => "exhausted",
+    };
+    let mut lines = vec![format!(
+        "[Frontier Scheduler | phase={phase_label} | total_cells={} | queue={}]",
+        cells.len(),
+        ranked.len()
+    )];
+    if !ranked.is_empty() {
+        lines.push("Next ranked slices (objective priority order):".to_owned());
+        for (idx, (prio, cell)) in ranked.iter().take(5).enumerate() {
+            let tried = cell_tried_scope_keys(cell);
+            let tried_note = if tried.is_empty() {
+                String::new()
+            } else {
+                format!(" | exclude tried=[{}]", tried.join(", "))
+            };
+            let state_hint = match &cell.state {
+                FrontierCellState::ReopenCandidate { reason, .. } => {
+                    format!("reopen:{reason}")
+                }
+                FrontierCellState::ScopedTried { .. } => "deepen_new_scope".to_owned(),
+                FrontierCellState::EnvError { retries, .. } => format!("retry_env({retries})"),
+                _ => "uncovered".to_owned(),
+            };
+            lines.push(format!(
+                "  {}. ({}, {}) prio={:.4} [{}]{}",
+                idx + 1,
+                cell.surface_key,
+                cell.dimension,
+                prio,
+                state_hint,
+                tried_note
+            ));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+/// Renders a compact (`<= 300`-token) `M14` digest anchor for `M05::pre_compact`.
+pub async fn render_m14_digest_anchor(store: &dyn BlackboardStore) -> CoreResult<Option<String>> {
+    let summary = FrontierMatrix::summary(store).await?;
+    let evidence = load_active_evidence(store).await?;
+    let invariants = load_protocol_invariants(store).await?;
+    if summary.total == 0 && evidence.is_empty() && invariants.is_empty() {
+        return Ok(None);
+    }
+
+    let mut lines = vec![format!(
+        "[M14 Frontier Ledger | covered={}/{} | confirmed_uncovered={} | reopen={} | scoped_tried={} | hard_closed={}]",
+        summary.covered,
+        summary.total,
+        summary.confirmed_uncovered,
+        summary.reopen_candidates,
+        summary.scoped_tried,
+        summary.hard_closed
+    )];
+
+    if !invariants.is_empty() {
+        lines.push("Protocol Invariants:".to_owned());
+        for inv in invariants.iter().take(6) {
+            lines.push(format!("- {}: {}", inv.key, inv.rule));
+        }
+    }
+
+    if !evidence.is_empty() {
+        lines.push("Verified Evidence:".to_owned());
+        for rec in evidence.iter().rev().take(8).rev() {
+            let val_s = match &rec.value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let spill = rec
+                .spill_path
+                .as_deref()
+                .map(|p| format!(" spill={p}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [{}] {} (ev:{}{}): {}",
+                rec.kind.as_str(),
+                rec.key,
+                rec.evidence_event_id,
+                spill,
+                clip_digest_anchor(&val_s, 100)
+            ));
+        }
+    }
+
+    let cells = FrontierMatrix::load_all(store).await?;
+    let prefix_map = load_prefix_damping_map(store).await.unwrap_or_default();
+    let decayed: Vec<&FrontierCell> = cells
+        .iter()
+        .filter(|c| matches!(c.state, FrontierCellState::ScopedTried { .. }) && c.zero_gain_streak > 0)
+        .take(5)
+        .collect();
+    if !decayed.is_empty() {
+        lines.push("Deferred ScopedTried:".to_owned());
+        for cell in decayed {
+            let tried = cell_tried_scope_keys(cell);
+            let prio = cell.effective_priority(&prefix_map);
+            lines.push(format!(
+                "- ({}/{}) tried=[{}] zero_gain={} prio={:.4}",
+                cell.surface_key,
+                cell.dimension,
+                tried.join(", "),
+                cell.zero_gain_streak,
+                prio
+            ));
+        }
+    }
+
+    Ok(Some(clip_digest_anchor(
+        &lines.join("\n"),
+        MAX_DIGEST_ANCHOR_CHARS,
+    )))
+}

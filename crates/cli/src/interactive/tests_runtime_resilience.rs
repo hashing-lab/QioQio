@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use iocraft::prelude::{KeyCode, KeyEvent, KeyEventKind};
 use qioqio_core::{AgentId, EventEnvelope, EventPayload, ExecutorKind, ToolCallId, ToolOutput};
-use qioqio_plugins::m04_state_blackboard::{FrontierMatrix, load_frontier_summary};
+use qioqio_plugins::m14_frontier_ledger::{FrontierMatrix, load_frontier_summary};
 use serde_json::{Value, json};
 
 use super::controller::{ControllerConfig, ControllerEvent, InteractiveSessionController};

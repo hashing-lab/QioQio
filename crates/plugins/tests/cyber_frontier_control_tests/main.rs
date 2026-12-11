@@ -13,7 +13,7 @@ use qioqio_core::{
     AgentId, BlackboardStore, EventEnvelope, EventLog, EventPayload, ExecutorKind,
     InMemoryEventLog, PluginContext, SessionId, SessionState, ToolCallId, ToolContext, ToolOutput,
 };
-use qioqio_plugins::m04_state_blackboard::{AssetLeaseRecord, AssetStatus};
+use qioqio_plugins::m14_frontier_ledger::{AssetLeaseRecord, AssetStatus};
 use serde_json::json;
 
 pub(crate) fn repo_root() -> PathBuf {

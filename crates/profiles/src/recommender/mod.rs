@@ -539,7 +539,21 @@ fn build_compact_classifier_prompt(input: &RecommendInput) -> String {
 pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
     let normalized = normalize_scenario_name(scenario_profile);
     let ids: &[&str] = match normalized.as_str() {
-        "infinity" => crate::schema::KNOWN_PLUGIN_IDS,
+        "infinity" => &[
+            "m01_exact_search",
+            "m02_progressive_skills",
+            "m03_deferred_tools",
+            "m04_state_blackboard",
+            "m05_context_hygiene",
+            "m06_sandbox_isolation",
+            "m07_deterministic_verifier",
+            "m08_clean_critic",
+            "m09_model_router",
+            "m10_safety_guard",
+            "m11_multi_agent_orchestrator",
+            "m12_temporary_scaffolds",
+            "m13_output_compressor",
+        ],
         "minimal" => &[
             "m02_progressive_skills",
             "m05_context_hygiene",
@@ -550,7 +564,6 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
         "cyber" => &[
             "m01_exact_search",
             "m02_progressive_skills",
-            "m04_state_blackboard",
             "m05_context_hygiene",
             "m06_sandbox_isolation",
             "m07_deterministic_verifier",
@@ -558,12 +571,12 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m10_safety_guard",
             "m11_multi_agent_orchestrator",
             "m13_output_compressor",
+            "m14_frontier_ledger",
         ],
         "code-audit" => &[
             "m01_exact_search",
             "m02_progressive_skills",
             "m03_deferred_tools",
-            "m04_state_blackboard",
             "m05_context_hygiene",
             "m07_deterministic_verifier",
             "m08_clean_critic",
@@ -571,6 +584,8 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m10_safety_guard",
             "m11_multi_agent_orchestrator",
             "m12_temporary_scaffolds",
+            "m13_output_compressor",
+            "m14_frontier_ledger",
         ],
         "general-collab-proposal" => &[
             "m02_progressive_skills",

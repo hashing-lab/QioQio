@@ -16,6 +16,7 @@ use super::frontier_pump::FrontierPumpConfig;
 use crate::m04_state_blackboard::{DeliverableRecord, StateBlackboardPlugin};
 use crate::m07_deterministic_verifier::VerifierCommand;
 use crate::m08_clean_critic::{DevilsAdvocateVerifier, FalsificationReport};
+use crate::m14_frontier_ledger::FrontierLedgerPlugin;
 
 pub const PLUGIN_ID: &str = "m11_multi_agent_orchestrator";
 
@@ -220,6 +221,7 @@ pub struct OrchestratorRuntimeOptions {
     pub sandbox_provider: Option<Arc<dyn SandboxProvider>>,
     pub parent_session: Option<Arc<dyn SessionState>>,
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     pub ctf_verifier_command: Option<VerifierCommand>,
     pub ctf_deliverable_verifier: Option<Arc<dyn CtfDeliverableVerifier>>,
 }
@@ -240,6 +242,7 @@ impl Default for OrchestratorRuntimeOptions {
             sandbox_provider: None,
             parent_session: None,
             blackboard_plugin: None,
+            frontier_ledger: None,
             ctf_verifier_command: None,
             ctf_deliverable_verifier: None,
         }
@@ -310,6 +313,11 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_blackboard_plugin(mut self, plugin: Arc<StateBlackboardPlugin>) -> Self {
         self.blackboard_plugin = Some(plugin);
+        self
+    }
+
+    pub fn with_frontier_ledger(mut self, plugin: Arc<FrontierLedgerPlugin>) -> Self {
+        self.frontier_ledger = Some(plugin);
         self
     }
 

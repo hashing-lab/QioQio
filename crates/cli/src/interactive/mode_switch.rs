@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use qioqio_core::SandboxKind;
 use qioqio_profiles::{
-    CANONICAL_SCENARIOS, CliOverrides, NetworkPolicy, ProfileConfig, RecommendInput,
+    CANONICAL_SCENARIOS, CliOverrides, DriverKind, NetworkPolicy, ProfileConfig, RecommendInput,
     TaskRecommender, TopologyKind, normalize_scenario_name,
 };
 
@@ -253,6 +253,7 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
                 "audited_rg".to_owned(),
                 "harness_status".to_owned(),
                 "switch_scenario".to_owned(),
+                "frontier_sweep".to_owned(),
                 "schedule".to_owned(),
                 "todo".to_owned(),
                 "update_plan".to_owned(),
@@ -260,15 +261,20 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
         }
         "code-audit" => {
             p.scenario.topology = TopologyKind::BlackboardSwarm;
+            p.scenario.driver = DriverKind::Frontier;
             p.scenario.default_role = "reviewer".to_owned();
             p.scenario.verification_required = true;
             p.sandbox.kind = SandboxKind::Local;
             p.sandbox.read_only_rootfs = true;
             p.sandbox.writable_paths.clear();
             p.safety.hitl_required_actions = vec!["file_write".to_owned(), "shell_exec".to_owned()];
+            p.plugins.enabled = qioqio_profiles::default_plugins_for_scenario("code-audit");
+            p.plugins.config.m07_deterministic_verifier.enforce_frontier_completeness = true;
+            p.plugins.config.m11_multi_agent_orchestrator.enable_frontier_pump = true;
         }
         "cyber" => {
             p.scenario.topology = TopologyKind::BlackboardSwarm;
+            p.scenario.driver = DriverKind::Frontier;
             p.scenario.default_role = "planner".to_owned();
             p.scenario.verification_required = true;
             p.sandbox.kind = SandboxKind::Docker;
@@ -288,10 +294,10 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
                 "exploit_exec".to_owned(),
                 "credential_use".to_owned(),
             ];
+            p.plugins.enabled = qioqio_profiles::default_plugins_for_scenario("cyber");
             p.plugins.config.m02_progressive_skills.force_enable = vec!["cyber".to_owned()];
             p.plugins.config.m02_progressive_skills.quarantine_workspace_skills = true;
-            p.plugins.config.m04_state_blackboard.enable_frontier_matrix = true;
-            p.plugins.config.m04_state_blackboard.enable_lease_invalidation = true;
+            p.plugins.config.m14_frontier_ledger.enable_lease_invalidation = true;
             p.plugins.config.m07_deterministic_verifier.enforce_frontier_completeness = true;
             p.plugins.config.m11_multi_agent_orchestrator.enable_frontier_pump = true;
             p.plugins.config.m13_output_compressor.enable_http_dom_strip = true;

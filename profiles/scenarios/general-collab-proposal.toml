@@ -7,6 +7,7 @@ id = "general-collab-proposal"
 topology = "group_debate"
 default_role = "planner"
 verification_required = false
+driver = "session"
 
 [sandbox]
 kind = "local"

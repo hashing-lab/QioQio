@@ -401,26 +401,6 @@ pub(crate) async fn record_attempt_with_options(
             block_reason: gate.reason,
         });
     }
-    if record.grade == EvidenceGrade::ScopedTried
-        && !record.input_scope.summary.trim().is_empty()
-    {
-        let dup = super::frontier::FrontierMatrix::check_scope_duplicate(
-            store,
-            &record.target,
-            &record.vector,
-            &record.input_scope.summary,
-        )
-        .await?;
-        if dup.is_duplicate {
-            return Ok(AttemptWriteOutcome {
-                recorded: false,
-                deduplicated_or_blocked: true,
-                downgraded_to_env_error,
-                record,
-                block_reason: dup.advisory,
-            });
-        }
-    }
 
     let key = format!("{ATTEMPT_KEY_PREFIX}{id}");
     let entry = BlackboardEntry::new(

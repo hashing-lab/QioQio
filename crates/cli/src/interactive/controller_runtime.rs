@@ -410,7 +410,13 @@ impl ActorState {
             qioqio_sandbox::SandboxMode::Off => "off",
         });
 
-        if self.profile.plugins.config.m04_state_blackboard.enable_frontier_matrix {
+        let m14_active = self
+            .profile
+            .plugins
+            .effective_enabled()
+            .iter()
+            .any(|id| id == "m14_frontier_ledger");
+        if m14_active {
             let raw_sink = self.session_dir.join("frontier_sink.jsonl");
             let sink_path = if raw_sink.is_relative() {
                 std::env::current_dir()?.join(raw_sink)
@@ -418,17 +424,21 @@ impl ActorState {
                 raw_sink
             };
             self.base_ctx.env.insert(
-                qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR.to_owned(),
+                qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR.to_owned(),
                 sink_path.display().to_string(),
             );
         } else {
             self.base_ctx
                 .env
-                .remove(qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR);
+                .remove(qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR);
         }
 
         if rebuild_blackboard {
-            let bb_backend = self.profile.plugins.config.m04_state_blackboard.backend;
+            let bb_backend = if m14_active {
+                self.profile.plugins.config.m14_frontier_ledger.backend
+            } else {
+                self.profile.plugins.config.m04_state_blackboard.backend
+            };
             let bb_path = resolve_blackboard_path(None, &self.session_dir, bb_backend);
             let new_bb = open_blackboard_store(bb_backend, &bb_path)?;
             self.bb_backend = bb_backend;

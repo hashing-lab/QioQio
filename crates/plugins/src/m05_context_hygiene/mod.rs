@@ -13,6 +13,7 @@ pub use sticky_goal::{
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -25,6 +26,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::state_bridge::DigestAnchorProvider;
 use crate::storage_quota::{
     DEFAULT_SESSION_SPILLS_QUOTA_BYTES, StorageQuotaConfig, enforce_local_storage_quota,
     enforce_spills_dir_quota,
@@ -64,6 +66,7 @@ pub struct ContextHygienePlugin {
     config: ContextHygieneConfig,
     compiled_patterns: Vec<Regex>,
     spill_seq: AtomicU64,
+    digest_anchor_providers: Vec<Arc<dyn DigestAnchorProvider>>,
 }
 
 impl ContextHygienePlugin {
@@ -90,7 +93,13 @@ impl ContextHygienePlugin {
             config,
             compiled_patterns,
             spill_seq: AtomicU64::new(0),
+            digest_anchor_providers: Vec::new(),
         }
+    }
+
+    pub fn with_digest_anchor_provider(mut self, provider: Arc<dyn DigestAnchorProvider>) -> Self {
+        self.digest_anchor_providers.push(provider);
+        self
     }
 
     pub fn config(&self) -> &ContextHygieneConfig {
@@ -270,11 +279,21 @@ impl HarnessPlugin for ContextHygienePlugin {
             &compact_ctx.pinned_constraints,
         );
 
-        let raw_summary = digest::build_compaction_digest(
+        let mut anchor_blocks = Vec::new();
+        for provider in &self.digest_anchor_providers {
+            if let Ok(Some(anchor)) = provider.render_digest_anchor(ctx).await
+                && !anchor.trim().is_empty()
+            {
+                anchor_blocks.push(anchor);
+            }
+        }
+
+        let raw_summary = digest::build_compaction_digest_with_anchors(
             &compact_ctx.messages,
             compact_ctx.pinned_constraints.len(),
             sticky_goal.as_deref(),
             ctx.blackboard.as_ref(),
+            &anchor_blocks,
         )
         .await;
 

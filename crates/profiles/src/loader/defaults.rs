@@ -44,6 +44,7 @@ id = "software-dev"
 topology = "single"
 default_role = "worker"
 verification_required = true
+driver = "session"
 
 [evolution]
 distill_on_verified_recovery = true
@@ -269,6 +270,18 @@ slot_clock_enabled = true
 min_compress_bytes = 128
 min_spill_bytes = 4096
 spill_dir = ".qioqio/spills"
+
+[plugins.config.m14_frontier_ledger]
+backend = "sqlite_wal"
+circuit_breaker_strikes = 3
+enable_lease_invalidation = true
+isomorphic_damping_threshold = 5
+enforce_evidence_events = true
+max_projection_chars = 6000
+default_sink_dimensions = ["access", "input"]
+anneal_budget_remaining_pct = 20
+synthesizer_plateau_waves = 3
+synthesizer_primitive_threshold = 2
 "#;
 
 /// Result of loading a 5-layer profile together with extracted auxiliary user configuration.

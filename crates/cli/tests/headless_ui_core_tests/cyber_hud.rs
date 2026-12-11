@@ -16,7 +16,7 @@ use qioqio_core::{
     AgentId, BlackboardStore, EventLog, InMemoryBlackboardStore, InMemoryEventLog, SessionId, Tool,
     ToolContext, ToolRegistry,
 };
-use qioqio_plugins::m04_state_blackboard::{
+use qioqio_plugins::m14_frontier_ledger::{
     FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind,
 };
 use qioqio_plugins::m10_safety_guard::FailClosedHitlApprover;
@@ -48,7 +48,6 @@ fn cyber_scenario_loads_with_all_frontier_modules_and_aliases() {
     for expected in [
         "m01_exact_search",
         "m02_progressive_skills",
-        "m04_state_blackboard",
         "m05_context_hygiene",
         "m06_sandbox_isolation",
         "m07_deterministic_verifier",
@@ -56,19 +55,24 @@ fn cyber_scenario_loads_with_all_frontier_modules_and_aliases() {
         "m10_safety_guard",
         "m11_multi_agent_orchestrator",
         "m13_output_compressor",
+        "m14_frontier_ledger",
     ] {
         assert!(
             enabled.iter().any(|id| id == expected),
             "cyber.toml must enable {expected}, got {enabled:?}"
         );
     }
+    assert!(
+        !enabled.iter().any(|id| id == "m04_state_blackboard"),
+        "cyber.toml must NOT mount m04_state_blackboard alongside m14_frontier_ledger"
+    );
 
     let cfg = &cyber.plugins.config;
+    assert_eq!(cyber.scenario.driver, qioqio_profiles::DriverKind::Frontier);
     assert_eq!(cfg.m02_progressive_skills.force_enable, vec!["cyber"]);
     assert!(cfg.m02_progressive_skills.quarantine_workspace_skills);
-    assert!(cfg.m04_state_blackboard.enable_frontier_matrix);
-    assert_eq!(cfg.m04_state_blackboard.circuit_breaker_strikes, 3);
-    assert!(cfg.m04_state_blackboard.enable_lease_invalidation);
+    assert_eq!(cfg.m14_frontier_ledger.circuit_breaker_strikes, 3);
+    assert!(cfg.m14_frontier_ledger.enable_lease_invalidation);
     assert!(cfg.m07_deterministic_verifier.enforce_frontier_completeness);
     assert!(cfg.m11_multi_agent_orchestrator.enable_frontier_pump);
     assert!(cfg.m13_output_compressor.enable_http_dom_strip);

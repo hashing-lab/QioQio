@@ -8,6 +8,9 @@ use qioqio_core::{
 };
 use serde_json::{Value, json};
 
+use super::slots::{
+    BlackboardSlotKind, SlotWriteRequest, archive_superseded_entry, write_slot_entry,
+};
 use super::store_sqlite::{str_to_kind, str_to_layer};
 use super::types::clamp_intent_lease_secs;
 
@@ -63,6 +66,52 @@ pub(crate) async fn exec_bb_write(
         .get("key")
         .and_then(Value::as_str)
         .ok_or_else(|| CoreError::tool("bb_write", "missing required string 'key'"))?;
+    let supersede_key = args
+        .get("supersede_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(slot_raw) = args.get("slot").and_then(Value::as_str) {
+        let slot = BlackboardSlotKind::parse(slot_raw)?;
+        let value = args.get("value").cloned().unwrap_or(Value::Null);
+        let critical = args
+            .get("critical")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let outcome = write_slot_entry(
+            store,
+            SlotWriteRequest {
+                slot,
+                key: key.to_owned(),
+                value,
+                supersede_key,
+                critical,
+                author: author.clone(),
+            },
+        )
+        .await?;
+        let layer = slot.default_layer();
+        let storage_key = outcome.record.storage_key.clone();
+        let mut out = ToolOutput::ok(
+            json!({
+                "slot": slot.as_str(),
+                "key": outcome.record.key,
+                "storage_key": storage_key,
+                "layer": layer,
+                "version": outcome.version,
+                "archived_superseded_key": outcome.archived_superseded_key,
+            })
+            .to_string(),
+        )
+        .with_metadata("version", json!(outcome.version));
+        if let Some(archived) = outcome.archived_superseded_key {
+            out = out.with_metadata("archived_superseded_key", json!(archived));
+        }
+        return Ok((out, Some((storage_key, layer))));
+    }
+
     let layer = args
         .get("layer")
         .and_then(Value::as_str)
@@ -90,12 +139,28 @@ pub(crate) async fn exec_bb_write(
         }
     }
 
+    let archived_superseded = if let Some(old_key) = supersede_key.as_deref() {
+        archive_superseded_entry(store, old_key, None, key, author).await?
+    } else {
+        None
+    };
+
     let entry = BlackboardEntry::new(key, layer, kind, value, author.clone());
     let version = store.write(entry).await?;
-    let out = ToolOutput::ok(
-        json!({"key": key, "layer": layer, "kind": kind, "version": version}).to_string(),
+    let mut out = ToolOutput::ok(
+        json!({
+            "key": key,
+            "layer": layer,
+            "kind": kind,
+            "version": version,
+            "archived_superseded_key": archived_superseded,
+        })
+        .to_string(),
     )
     .with_metadata("version", json!(version));
+    if let Some(archived) = archived_superseded {
+        out = out.with_metadata("archived_superseded_key", json!(archived));
+    }
     Ok((out, Some((key.to_owned(), layer))))
 }
 
@@ -246,6 +311,19 @@ impl Tool for BbWriteTool {
             "properties".to_owned(),
             json!({
                 "key": {"type": "string"},
+                "slot": {
+                    "type": "string",
+                    "enum": ["constraints", "interface_contracts", "accepted_decisions", "open_conflicts", "artifacts"],
+                    "description": "Structured semantic slot for keyed collaborative blackboard entries."
+                },
+                "supersede_key": {
+                    "type": "string",
+                    "description": "Optional prior key to archive as Superseded when writing this updated slot/entry."
+                },
+                "critical": {
+                    "type": "boolean",
+                    "description": "Mark an open_conflicts slot as critical so M07 stop gate blocks until resolved."
+                },
                 "layer": {"type": "string", "enum": ["core", "working", "archive"]},
                 "kind": {"type": "string", "enum": ["fact", "intent", "hint", "finding"]},
                 "target": {"type": "string"},

@@ -7,6 +7,7 @@ id = "cyber"
 topology = "blackboard_swarm"
 default_role = "planner"
 verification_required = false
+driver = "frontier"
 
 [sandbox]
 kind = "local"
@@ -79,13 +80,13 @@ disabled_tools = [
 enabled = [
   "m01_exact_search",
   "m02_progressive_skills",
-  "m04_state_blackboard",
   "m05_context_hygiene",
   "m07_deterministic_verifier",
   "m09_model_router",
   "m10_safety_guard",
   "m11_multi_agent_orchestrator",
   "m13_output_compressor",
+  "m14_frontier_ledger",
 ]
 
 [plugins.config.m01_exact_search]
@@ -101,16 +102,17 @@ quarantine_workspace_skills = true
 [plugins.config.m03_deferred_tools]
 enable_codemode = false
 
-[plugins.config.m04_state_blackboard]
+[plugins.config.m14_frontier_ledger]
 backend = "sqlite_wal"
-top_k = 32
-default_lease_secs = 120
-auto_project_layers = ["core", "working"]
-enable_frontier_matrix = true
 circuit_breaker_strikes = 3
 enable_lease_invalidation = true
 isomorphic_damping_threshold = 5
+enforce_evidence_events = true
 max_projection_chars = 12000
+default_sink_dimensions = ["access", "input"]
+anneal_budget_remaining_pct = 20
+synthesizer_plateau_waves = 3
+synthesizer_primitive_threshold = 2
 
 [plugins.config.m05_context_hygiene]
 compaction_message_threshold = 1000

@@ -10,15 +10,15 @@ pub mod validate;
 
 pub use evolution::{CurateMode, EvolutionConfig, MIN_CURATE_COOLDOWN_HOURS};
 pub use model_roles::{
-    AcpTemplate, FailoverConfig, ModelDefaultsConfig, ReasoningSandwichConfig, RoleBinding,
-    ScenarioMetaConfig,
+    AcpTemplate, DriverKind, FailoverConfig, ModelDefaultsConfig, ReasoningSandwichConfig,
+    RoleBinding, ScenarioMetaConfig,
 };
 pub use plugins::{
     M01ExactSearchConfig, M02ProgressiveSkillsConfig, M03DeferredToolsConfig,
     M04StateBlackboardConfig, M05ContextHygieneConfig, M06SandboxIsolationConfig,
     M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
-    M13OutputCompressorConfig, PluginConfigs, PluginsConfig,
+    M13OutputCompressorConfig, M14FrontierLedgerConfig, PluginConfigs, PluginsConfig,
 };
 pub use safety_sandbox::{BudgetProfileConfig, SafetyConfig, SandboxConfig};
 
@@ -38,6 +38,7 @@ pub const KNOWN_PLUGIN_IDS: &[&str] = &[
     "m11_multi_agent_orchestrator",
     "m12_temporary_scaffolds",
     "m13_output_compressor",
+    "m14_frontier_ledger",
 ];
 
 pub const SCAFFOLD_PLUGIN_IDS: &[&str] = &["m12_temporary_scaffolds"];

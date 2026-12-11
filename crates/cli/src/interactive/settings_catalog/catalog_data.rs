@@ -509,6 +509,17 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         kv_impact: KvCacheImpact::Live,
         durability: Some(DurabilityBadge::Capability),
     },
+    SettingEntryMeta {
+        id: "m14_frontier_ledger",
+        aliases: &["m14", "frontier_ledger", "frontier"],
+        section: SettingsSection::Plugins,
+        title_en: "M14 Frontier Ledger",
+        title_zh: "M14 前沿与证据账本",
+        desc_en: "Zero free-text coverage matrix, evidence ledger, protocol invariants & sink",
+        desc_zh: "零自由文本前沿覆盖矩阵、证据账本、协议不变量与旁路汇流（探索态专属）",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Substrate),
+    },
     // 3. Pluggable Infrastructure & Role Executors
     SettingEntryMeta {
         id: "sandbox_backend",

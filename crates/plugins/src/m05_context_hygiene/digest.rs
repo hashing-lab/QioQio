@@ -17,15 +17,15 @@ use qioqio_core::{
 };
 use regex::Regex;
 
-use crate::m04_state_blackboard::frontier::{
-    FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierMatrix,
-};
-use crate::m04_state_blackboard::frontier_policy::{
-    cell_tried_scope_keys, compute_effective_priority,
-};
-use crate::m04_state_blackboard::governance::{
+use crate::m14_frontier_ledger::governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, PREFIX_DAMPING_KEY_PREFIX,
     is_entry_stale, load_prefix_damping_map,
+};
+use crate::m14_frontier_ledger::matrix::{
+    FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierMatrix,
+};
+use crate::m14_frontier_ledger::policy::{
+    cell_tried_scope_keys, compute_effective_priority,
 };
 
 const MAX_ARG_CHARS: usize = 120;
@@ -403,15 +403,12 @@ async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> Option<Strin
     let hard_closed_ledger: Vec<String> = frontier_cells
         .iter()
         .filter_map(|c| match &c.state {
-            FrontierCellState::HardClosed { .. } => {
-                let note = c.notes.as_deref().unwrap_or("closed");
-                Some(format!(
-                    "- [HardClosed] {} [{}]: {}",
-                    c.surface_key,
-                    c.dimension,
-                    head_chars_safe(note, 60)
-                ))
-            }
+            FrontierCellState::HardClosed { evidence_event_id } => Some(format!(
+                "- [HardClosed] {} [{}]: ev={}",
+                c.surface_key,
+                c.dimension,
+                head_chars_safe(evidence_event_id, 48)
+            )),
             _ => None,
         })
         .take(10)
@@ -514,6 +511,18 @@ pub async fn build_compaction_digest(
     pinned_count: usize,
     sticky_goal: Option<&str>,
     blackboard: &dyn BlackboardStore,
+) -> String {
+    build_compaction_digest_with_anchors(messages, pinned_count, sticky_goal, blackboard, &[]).await
+}
+
+/// Builds the full deterministic compaction summary body, embedding `DigestAnchorProvider`
+/// snapshots (`<= 300` tokens each) at the header when present.
+pub async fn build_compaction_digest_with_anchors(
+    messages: &[ChatMessage],
+    pinned_count: usize,
+    sticky_goal: Option<&str>,
+    blackboard: &dyn BlackboardStore,
+    provider_anchors: &[String],
 ) -> String {
     let primary_prompt = messages
         .iter()
@@ -685,7 +694,11 @@ pub async fn build_compaction_digest(
             .join("\n")
     };
 
-    let bb_section = render_blackboard_snapshot(blackboard).await;
+    let bb_section = if !provider_anchors.is_empty() {
+        Some(provider_anchors.join("\n\n"))
+    } else {
+        render_blackboard_snapshot(blackboard).await
+    };
 
     let mut sections = vec![
         format!(

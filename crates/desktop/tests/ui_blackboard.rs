@@ -15,10 +15,12 @@ use qioqio_core::{
     IntentClaim,
 };
 use qioqio_plugins::m04_state_blackboard::{
-    ATTEMPT_KEY_PREFIX, AssetLeaseRecord, AssetStatus, AttemptRecord, AttemptStatus,
-    DELIVERABLE_KEY_PREFIX, DeliverableRecord, DeliverableStatus, EvidenceGrade, FrontierCell,
-    FrontierCellState, InputScope, PrefixDampingRecord, SqliteWalStore, asset_lease_storage_key,
-    frontier_cell_key, prefix_damping_storage_key,
+    ATTEMPT_KEY_PREFIX, AttemptRecord, AttemptStatus, DELIVERABLE_KEY_PREFIX, DeliverableRecord,
+    DeliverableStatus, EvidenceGrade, InputScope, SqliteWalStore,
+};
+use qioqio_plugins::m14_frontier_ledger::{
+    AssetLeaseRecord, AssetStatus, FrontierCell, FrontierCellState, FrontierTrust,
+    PrefixDampingRecord, asset_lease_storage_key, frontier_cell_key, prefix_damping_storage_key,
 };
 use serde_json::json;
 
@@ -158,7 +160,7 @@ fn seed_rich_sqlite_blackboard(
                 },
                 base_priority: 1.0,
                 is_decoy_candidate: false,
-                trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
+                trust: FrontierTrust::Confirmed,
                 consecutive_scoped_strikes: 0,
                 zero_gain_streak: 0,
                 circuit_broken: false,
@@ -166,9 +168,7 @@ fn seed_rich_sqlite_blackboard(
                 last_fact_version: Some(1),
                 evidence_event_id: None,
                 meta: None,
-                notes: Some("Cross-tenant IDOR verified".to_owned()),
                 tried_scopes: Vec::new(),
-                pending_hypotheses: Vec::new(),
                 reopen_reason: None,
                 updated_at: now,
             },
@@ -186,7 +186,7 @@ fn seed_rich_sqlite_blackboard(
                 },
                 base_priority: 0.85,
                 is_decoy_candidate: false,
-                trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
+                trust: FrontierTrust::Confirmed,
                 consecutive_scoped_strikes: 3,
                 zero_gain_streak: 3,
                 circuit_broken: true,
@@ -194,9 +194,7 @@ fn seed_rich_sqlite_blackboard(
                 last_fact_version: Some(1),
                 evidence_event_id: None,
                 meta: None,
-                notes: None,
                 tried_scopes: Vec::new(),
-                pending_hypotheses: Vec::new(),
                 reopen_reason: None,
                 updated_at: now,
             },
@@ -211,7 +209,7 @@ fn seed_rich_sqlite_blackboard(
                 },
                 base_priority: 0.95,
                 is_decoy_candidate: false,
-                trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
+                trust: FrontierTrust::Confirmed,
                 consecutive_scoped_strikes: 1,
                 zero_gain_streak: 0,
                 circuit_broken: false,
@@ -219,9 +217,7 @@ fn seed_rich_sqlite_blackboard(
                 last_fact_version: Some(1),
                 evidence_event_id: None,
                 meta: None,
-                notes: None,
                 tried_scopes: Vec::new(),
-                pending_hypotheses: Vec::new(),
                 reopen_reason: None,
                 updated_at: now,
             },

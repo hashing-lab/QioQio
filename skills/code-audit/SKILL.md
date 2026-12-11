@@ -1,0 +1,44 @@
+---
+name: code-audit
+description: "Deterministic white-box security code audit playbook backed by M14 FrontierLedger and FrontierDriver: AST/static surface seeding via seed_code_surfaces and $QIOQIO_FRONTIER_SINK, cross-probe ProtocolInvariants, shallow baseline backoff, and file:line evidence verification."
+tags: [code-audit, security-review, static-analysis, sast, audit, whitebox, vulnerability]
+triggers: [code audit, security audit, vulnerability review, audit codebase, taint, access control, auth bypass]
+unlock_tools:
+  - seed_code_surfaces
+  - frontier_upsert
+  - frontier_record_result
+  - frontier_record_evidence
+  - frontier_register_invariant
+  - pump_frontier_wave
+on_stop_check:
+  - frontier_completeness
+iron_rules:
+  - "MUST seed the entry-point denominator deterministically via seed_code_surfaces or $QIOQIO_FRONTIER_SINK before deep-diving individual files."
+  - "MUST bind every reported finding or closure to concrete file:line citations and a real evidence_event_id via frontier_record_evidence / frontier_record_result."
+  - "NEVER mark a surface HardClosed after shallow syntax/build/tool errors or partial single-branch checks; record ScopedTried(expandable=true) with the exact checked scope fingerprint."
+  - "MUST register verified repository build, test, or middleware invariants via frontier_register_invariant (<=120 chars) so subsequent 0-history probes inherit them automatically."
+---
+
+# White-Box Code Audit & M14 Frontier Playbook
+
+## 1. Deterministic Surface Seeding (`seed_code_surfaces` & `$QIOQIO_FRONTIER_SINK`)
+1. **Enumerate the Denominator First**:
+   - Run `seed_code_surfaces` on the target workspace to register public routes, RPC handlers, exported functions, and contract entry points into `M14::FrontierMatrix` automatically.
+   - For custom frameworks, DSLs, or large `.spills/` analysis dumps, stream additional nodes directly into `$QIOQIO_FRONTIER_SINK` as JSONL:
+     ```sh
+     echo '{"uri":"src/api/billing.rs::refund","dims":["access_control","state_integrity"],"trust":"confirmed"}' >> "$QIOQIO_FRONTIER_SINK"
+     ```
+   - Mark verified reachable entry points as `"trust":"confirmed"` (blocks early stop until audited), static string/config hints as `"trust":"inferred"` (scheduled without deadlocking stop), and dead/commented code as `"trust":"isolated_noise"`.
+
+## 2. Cross-Probe `ProtocolInvariant`s
+- As soon as you verify a repository-wide technical invariant (auth middleware wiring, custom build/test flags, feature gates, sanitizer/framework rules), register it via `frontier_register_invariant(key, rule)` (`<= 120` chars, cap 10 active entries).
+- Every 0-history cold audit probe automatically receives these invariants inside `<frontier_probe_slice>`, eliminating repeated build/config mistakes across waves.
+
+## 3. Shallow Baseline & Exponential Backoff Discipline
+- **Phase 1 Breadth Sweep**: Audit each `Confirmed Uncovered` entry point with a focused check covering authority/access control, input validation/taint sinks, and state/accounting invariants.
+  - Record confirmed vulnerabilities via `frontier_record_evidence(kind="verified_fact" | "deliverable", ...)` citing exact `path:line` + `evidence_event_id` (and `.spills/` path for large traces).
+  - Record subtle non-exploitable anomalies (missing checks, unsafe assumptions, weak preconditions) via `frontier_record_evidence(kind="interesting_primitive", ...)` so the stateless `Synthesizer` can chain cross-module primitives.
+  - If a partial/scoped check yields zero findings, record `frontier_record_result(outcome="scoped_tried", scope="<checked_aspect>", expandable=true)` so the cell decays (`0.25^k`) behind remaining `Uncovered` surfaces instead of stalling breadth.
+  - Only mark `HardClosed` when the complete security property is proven enforced in code (never on build failure, missing dependency, or single-path inspection).
+- **Phase 2 Deepening Recall**: Once all `Confirmed Uncovered` entry points are covered, `FrontierDriver` automatically recalls non-exhausted `ScopedTried(expandable=true)` surfaces for deeper cross-file dataflow, race/reentrancy, or boundary analysis using strictly non-overlapping `scope` keys.
+- **Zero Free-Text Handoff**: `M14` prohibits free-text scratchpads or subjective TODOs across cold waves; every handoff travels strictly through `EvidenceRecord`s, `ProtocolInvariant`s, and `FrontierMatrix` state.

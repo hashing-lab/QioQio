@@ -206,8 +206,10 @@ impl ModulePreset {
     pub fn enables(self, module_id: &str) -> bool {
         match self {
             Self::Minimal => is_minimal_default_enabled(module_id),
-            Self::SoftwareDev => module_id != "m08_clean_critic",
-            Self::Full => true,
+            Self::SoftwareDev => {
+                module_id != "m08_clean_critic" && module_id != "m14_frontier_ledger"
+            }
+            Self::Full => module_id != "m14_frontier_ledger",
             Self::SafetyOnly => {
                 matches!(module_id, "m06_sandbox_isolation" | "m10_safety_guard")
             }
@@ -664,6 +666,19 @@ pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
         durability: ModuleDurability::Capability,
         kv_impact: ModuleKvImpact::Live,
         default_enabled: true,
+    },
+    ModuleSpec {
+        code: "M14",
+        id: "m14_frontier_ledger",
+        title_en: "Frontier Ledger",
+        title_zh: "纯血前沿与证据账本",
+        desc_en: "Zero-free-text 2-D FrontierMatrix, EvidenceRecord & ProtocolInvariants",
+        desc_zh: "零自由文本二维覆盖矩阵、强证据账本与跨探针协议不变量（与 M04 物理隔离）",
+        detail_en: "Drives cold-instance exploration with confidence-gated FrontierMatrix cells, exponential zero-gain backoff, and $QIOQIO_FRONTIER_SINK ingestion.",
+        detail_zh: "专为探索与审计驱动设计的纯血前沿状态账本，支持置信度门控、指数退避与 $QIOQIO_FRONTIER_SINK 旁路汇流。",
+        durability: ModuleDurability::Substrate,
+        kv_impact: ModuleKvImpact::ResetPrefix,
+        default_enabled: false,
     },
 ];
 

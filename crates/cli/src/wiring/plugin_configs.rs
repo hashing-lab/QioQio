@@ -15,6 +15,7 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 use qioqio_plugins::m13_output_compressor::{
     OutputCompressorConfig, OutputCompressorPlugin, SlotClockConfig,
 };
+use qioqio_plugins::m14_frontier_ledger::{FrontierLedgerConfig, FrontierLedgerPlugin};
 use qioqio_profiles::{M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig};
 use qioqio_sandbox::{
     DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider, LocalSandboxConfig,
@@ -518,12 +519,29 @@ pub(crate) fn build_m13_plugin_with_mux(
     Arc::new(plugin)
 }
 
+pub(crate) fn build_m14_plugin(
+    profile: &ProfileConfig,
+    blackboard: Arc<dyn qioqio_core::BlackboardStore>,
+) -> Arc<FrontierLedgerPlugin> {
+    let m14 = &profile.plugins.config.m14_frontier_ledger;
+    let cfg = FrontierLedgerConfig {
+        max_projection_chars: m14.max_projection_chars.max(512),
+        circuit_breaker_strikes: m14.circuit_breaker_strikes.max(1),
+        enable_lease_invalidation: m14.enable_lease_invalidation,
+        isomorphic_damping_threshold: m14.isomorphic_damping_threshold.max(1),
+        enforce_evidence_events: m14.enforce_evidence_events,
+        default_sink_dimensions: m14.default_sink_dimensions.clone(),
+    };
+    Arc::new(FrontierLedgerPlugin::new(cfg, blackboard))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_m11_runtime_options(
     profile: &ProfileConfig,
     session: Arc<dyn SessionState>,
     sandbox_provider: Option<Arc<dyn SandboxProvider>>,
     blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     rate_limit_tracker: Arc<RateLimitTracker>,
     shared_reg: Arc<std::sync::RwLock<ToolRegistry>>,
     mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
@@ -545,7 +563,7 @@ pub(crate) fn build_m11_runtime_options(
             circuit_breaker_strikes: profile
                 .plugins
                 .config
-                .m04_state_blackboard
+                .m14_frontier_ledger
                 .circuit_breaker_strikes
                 .max(1),
             max_probe_slice_chars: m11.frontier_pump_slice_chars.max(256),
@@ -558,6 +576,9 @@ pub(crate) fn build_m11_runtime_options(
     }
     if let Some(bb) = blackboard_plugin {
         opts = opts.with_blackboard_plugin(bb);
+    }
+    if let Some(m14) = frontier_ledger {
+        opts = opts.with_frontier_ledger(m14);
     }
     if let Ok((worker_llm, _)) = super::llm::build_llm_for_role_with_guard_and_tracker(
         profile,

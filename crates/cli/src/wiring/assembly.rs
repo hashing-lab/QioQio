@@ -32,6 +32,8 @@ use qioqio_plugins::m12_temporary_scaffolds::{
     TemporaryScaffoldsConfig, TemporaryScaffoldsPlugin,
 };
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
+use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
+use qioqio_plugins::state_bridge::{DigestAnchorProvider, StopGateProvider};
 use qioqio_profiles::ProfileConfig;
 use qioqio_tools::{
     ApplyPatchTool, AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig,
@@ -52,9 +54,11 @@ use crate::policy::{
 };
 use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
+use super::frontier_sweep::{FrontierSweepRunner, FrontierSweepTool};
 use super::plugin_configs::{
-    build_m06_sandbox_config, build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
-    build_m11_runtime_options, build_m13_plugin_with_mux, regex_escape_pattern,
+    build_m06_sandbox_config, build_m07_post_checks, build_m07_stop_checklist, build_m08_config,
+    build_m09_config, build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin,
+    regex_escape_pattern,
 };
 use super::profile::resolve_builtin_skills_dir;
 
@@ -89,6 +93,7 @@ pub(crate) struct AssembledPlugins {
     pub output_compressor: Option<Arc<OutputCompressorPlugin>>,
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     pub telemetry: Arc<HarnessTelemetryCollector>,
     pub scenario_switch: Arc<ScenarioSwitchController>,
 }
@@ -196,18 +201,23 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     ))?;
     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
     let session_dir_owned = session_dir.map(Path::to_path_buf);
-    reg.register_builtin(Arc::new(
-        qioqio_plugins::m04_state_blackboard::TodoTool::with_session_dir(
-            Arc::clone(&blackboard),
-            session_dir_owned.clone(),
-        ),
-    ))?;
-    reg.register_builtin(Arc::new(
-        qioqio_plugins::m04_state_blackboard::UpdatePlanTool::with_session_dir(
-            Arc::clone(&blackboard),
-            session_dir_owned,
-        ),
-    ))?;
+    let m04_enabled = enabled_ids.iter().any(|id| id == "m04_state_blackboard");
+    let m14_enabled = enabled_ids.iter().any(|id| id == "m14_frontier_ledger");
+    let m14_only = m14_enabled && !m04_enabled && !is_hosted;
+    if !m14_only {
+        reg.register_builtin(Arc::new(
+            qioqio_plugins::m04_state_blackboard::TodoTool::with_session_dir(
+                Arc::clone(&blackboard),
+                session_dir_owned.clone(),
+            ),
+        ))?;
+        reg.register_builtin(Arc::new(
+            qioqio_plugins::m04_state_blackboard::UpdatePlanTool::with_session_dir(
+                Arc::clone(&blackboard),
+                session_dir_owned,
+            ),
+        ))?;
+    }
     reg.register_builtin(Arc::new(
         qioqio_plugins::m04_state_blackboard::ScheduleTool::new(),
     ))?;
@@ -230,6 +240,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut safety_guard_opt: Option<Arc<SafetyGuardPlugin>> = None;
     let mut progressive_skills_opt: Option<Arc<ProgressiveSkillsPlugin>> = None;
     let mut blackboard_plugin_opt: Option<Arc<StateBlackboardPlugin>> = None;
+    let mut frontier_ledger_opt: Option<Arc<FrontierLedgerPlugin>> = None;
     let mut deterministic_verifier_opt: Option<Arc<DeterministicVerifierPlugin>> = None;
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
@@ -274,6 +285,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             "m04_state_blackboard",
             "m07_deterministic_verifier",
             "m11_multi_agent_orchestrator",
+            "m14_frontier_ledger",
         ]
         .into_iter()
         .filter(|id| !enabled_ids.iter().any(|e| e == id))
@@ -288,11 +300,30 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
+    // Mount M04/M14 ahead of M01/M05/M07/M11 so bridge handles are available cleanly.
+    mount_plan.sort_by_key(|(id, _)| match id.as_str() {
+        "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
+        _ => 1u8,
+    });
     if is_hosted {
-        // M13 must see tool output after M10 redacts it, including spill contents.
         mount_plan = std::iter::once("m13_output_compressor")
-            .chain(crate::policy::telemetry::KNOWN_MODULE_IDS.iter().copied()
-                .filter(|id| *id != "m13_output_compressor"))
+            .chain(
+                ["m04_state_blackboard", "m14_frontier_ledger"]
+                    .into_iter(),
+            )
+            .chain(
+                crate::policy::telemetry::KNOWN_MODULE_IDS
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        !matches!(
+                            *id,
+                            "m13_output_compressor"
+                                | "m04_state_blackboard"
+                                | "m14_frontier_ledger"
+                        )
+                    }),
+            )
             .map(|id| (id.to_owned(), !enabled_ids.iter().any(|enabled| enabled == id)))
             .collect();
     }
@@ -322,20 +353,21 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         match plugin_id.as_str() {
             "m01_exact_search" => {
                 let m01 = &catalog_config.m01_exact_search;
-                let plugin: Arc<dyn HarnessPlugin> = Arc::new(ExactSearchPlugin::new(ExactSearchConfig {
+                let mut m01_plugin = ExactSearchPlugin::new(ExactSearchConfig {
                     rg_binary: PathBuf::from(&m01.rg_binary),
                     ast_grep_binary: m01
                         .enable_ast_grep
                         .then(|| PathBuf::from(&m01.ast_grep_binary)),
                     enable_ast_grep: m01.enable_ast_grep,
-                    enable_surface_seed: !is_hosted
-                        && (is_standby || profile.plugins.config.m04_state_blackboard.enable_frontier_matrix
-                            || matches!(profile.scenario.id.as_str(), "cyber" | "code-audit")),
+                    enable_surface_seed: !is_hosted && frontier_ledger_opt.is_some(),
                     default_max_results: m01.max_results,
                     timeout_ms: 15_000,
                     allow_outside_workdir: false,
-                }));
-                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
+                });
+                if let Some(m14) = &frontier_ledger_opt {
+                    m01_plugin = m01_plugin.with_frontier_sink(m14.sink_handle());
+                }
+                mount_maybe_standby(&pm, &mut reg, Arc::new(m01_plugin), is_standby)?;
             }
             "m02_progressive_skills" => {
                 let m02 = &profile.plugins.config.m02_progressive_skills;
@@ -402,24 +434,20 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         max_projection_chars: m04.max_projection_chars.max(512),
                         default_lease_secs: m04.default_lease_secs,
                         auto_project_layers,
-                        enable_frontier_matrix: m04.enable_frontier_matrix,
-                        circuit_breaker_strikes: m04.circuit_breaker_strikes,
-                        enable_lease_invalidation: m04.enable_lease_invalidation,
-                        isomorphic_damping_threshold: m04.isomorphic_damping_threshold,
+                        block_on_open_conflicts: m04.block_on_open_conflicts,
                     },
                     Arc::clone(&blackboard),
                 );
-                if m04.enable_frontier_matrix {
-                    plugin = plugin.with_ledger_options(
-                        qioqio_plugins::m04_state_blackboard::BlackboardLedgerOptions::default()
-                            .with_expose_ledger_tools(true),
-                    );
-                }
                 if is_hosted {
                     plugin = plugin.with_evidence_review_footer();
                 }
                 let plugin = Arc::new(plugin);
                 blackboard_plugin_opt = Some(Arc::clone(&plugin));
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
+            }
+            "m14_frontier_ledger" => {
+                let plugin = build_m14_plugin(profile, Arc::clone(&blackboard));
+                frontier_ledger_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m05_context_hygiene" => {
@@ -440,7 +468,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 if !m05.pin_safety_rules {
                     cfg.policy_constraint_patterns.clear();
                 }
-                mount_maybe_standby(&pm, &mut reg, Arc::new(ContextHygienePlugin::new(cfg)), is_standby)?;
+                let mut m05_plugin = ContextHygienePlugin::new(cfg);
+                if m04_enabled && let Some(m04) = &blackboard_plugin_opt {
+                    m05_plugin =
+                        m05_plugin.with_digest_anchor_provider(Arc::clone(m04) as Arc<dyn DigestAnchorProvider>);
+                }
+                if m14_enabled && let Some(m14) = &frontier_ledger_opt {
+                    m05_plugin =
+                        m05_plugin.with_digest_anchor_provider(Arc::clone(m14) as Arc<dyn DigestAnchorProvider>);
+                }
+                mount_maybe_standby(&pm, &mut reg, Arc::new(m05_plugin), is_standby)?;
             }
             "m06_sandbox_isolation" => {
                 if let Some(plugin) = sandbox_plugin_override.take() {
@@ -486,6 +523,15 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .with_hitl(Arc::clone(&hitl));
                 if is_hosted {
                     verifier = verifier.without_frontier_gate();
+                } else if !is_standby {
+                    if m04_enabled && let Some(m04) = &blackboard_plugin_opt {
+                        verifier = verifier
+                            .with_stop_gate_provider(Arc::clone(m04) as Arc<dyn StopGateProvider>);
+                    }
+                    if m14_enabled && let Some(m14) = &frontier_ledger_opt {
+                        verifier = verifier
+                            .with_stop_gate_provider(Arc::clone(m14) as Arc<dyn StopGateProvider>);
+                    }
                 }
                 let verifier = Arc::new(verifier);
                 deterministic_verifier_opt = Some(Arc::clone(&verifier));
@@ -680,6 +726,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     Arc::clone(&session),
                     sandbox_provider.clone(),
                     blackboard_plugin_opt.clone(),
+                    frontier_ledger_opt.clone(),
                     Arc::clone(&rate_limit_tracker),
                     Arc::clone(&shared_reg),
                     mock_script,
@@ -809,13 +856,39 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     scenario_switch.bind_live_plugins(
         progressive_skills_opt.clone(),
         output_compressor_opt.clone(),
-        blackboard_plugin_opt.clone(),
+        frontier_ledger_opt.clone(),
         deterministic_verifier_opt.clone(),
     );
     reg.register_builtin(Arc::new(HarnessStatusTool::new(Arc::clone(&telemetry))))?;
     reg.register_builtin(Arc::new(SwitchScenarioTool::new(Arc::clone(
         &scenario_switch,
     ))))?;
+    if !is_hosted
+        && matches!(profile.scenario.id.as_str(), "minimal" | "infinity")
+        && let Ok((sweep_llm, _)) = super::llm::build_llm_for_role_with_guard_and_tracker(
+            profile,
+            "worker",
+            mock_script,
+            Some(Arc::clone(&rate_limit_tracker)),
+        )
+    {
+        let static_prefix = profile
+            .model
+            .static_system_prefix
+            .clone()
+            .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
+        let runner = FrontierSweepRunner::new(
+            static_prefix,
+            Arc::clone(&sweep_llm),
+            sweep_llm,
+            profile.model.default_model.clone(),
+            profile.model.default_model.clone(),
+            Arc::clone(&session),
+            Arc::clone(&shared_reg),
+            Arc::clone(&executor_registry),
+        );
+        reg.register_builtin(Arc::new(FrontierSweepTool::new(runner)))?;
+    }
     pm.mount(
         Arc::new(HarnessIntrospectionPlugin::new(Arc::clone(&telemetry))) as Arc<dyn HarnessPlugin>,
         &mut reg,
@@ -861,6 +934,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         output_compressor: output_compressor_opt,
         orchestrator: orchestrator_opt,
         blackboard_plugin: blackboard_plugin_opt,
+        frontier_ledger: frontier_ledger_opt,
         telemetry,
         scenario_switch,
     })

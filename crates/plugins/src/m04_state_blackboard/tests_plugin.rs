@@ -314,20 +314,64 @@ fn m04_expose_ledger_tools_opt_in_preserves_default_6_tools() {
 }
 
 #[tokio::test]
-async fn m04_projection_compacts_frontier_cells_and_skips_undamped_prefix_stats() {
+async fn m04_keyed_slots_supersede_stop_gate_and_digest_anchor() {
+    use crate::state_bridge::{DigestAnchorProvider, StopDecision, StopGateProvider};
+    use super::{BlackboardSlotKind, SlotWriteRequest};
+
     let store: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
     let author = AgentId::from_string("planner");
-    super::FrontierMatrix::register_surface(
-        store.as_ref(),
-        "GET /login.php",
-        &["auth:unauth", "auth:role_a"],
-        1.0,
-        false,
-        &author,
-    )
-    .await
-    .unwrap();
-    super::observe_prefix_response(store.as_ref(), "/login.php", "h1", false, 5, &author)
+    let plugin = StateBlackboardPlugin::new(
+        BlackboardPluginConfig {
+            block_on_open_conflicts: true,
+            ..BlackboardPluginConfig::default()
+        },
+        Arc::clone(&store),
+    );
+
+    let draft = plugin
+        .write_slot(
+            store.as_ref(),
+            SlotWriteRequest {
+                slot: BlackboardSlotKind::InterfaceContracts,
+                key: "api_v1_draft".to_owned(),
+                value: json!("POST /v1/sync"),
+                supersede_key: None,
+                critical: false,
+                author: author.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let final_contract = plugin
+        .write_slot(
+            store.as_ref(),
+            SlotWriteRequest {
+                slot: BlackboardSlotKind::InterfaceContracts,
+                key: "api_v2_final".to_owned(),
+                value: json!("POST /v2/sync"),
+                supersede_key: Some(draft.record.storage_key.clone()),
+                critical: false,
+                author: author.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        final_contract.archived_superseded_key.as_deref(),
+        Some(draft.record.storage_key.as_str())
+    );
+    plugin
+        .write_slot(
+            store.as_ref(),
+            SlotWriteRequest {
+                slot: BlackboardSlotKind::OpenConflicts,
+                key: "schema_mismatch".to_owned(),
+                value: json!("breaking column rename"),
+                supersede_key: None,
+                critical: true,
+                author: author.clone(),
+            },
+        )
         .await
         .unwrap();
 
@@ -351,14 +395,7 @@ async fn m04_projection_compacts_frontier_cells_and_skips_undamped_prefix_stats(
         sandbox_handle: None,
         metadata: BTreeMap::new(),
     };
-    let plugin = StateBlackboardPlugin::new(
-        BlackboardPluginConfig {
-            enable_frontier_matrix: true,
-            ..BlackboardPluginConfig::default()
-        },
-        store,
-    );
-    let mut messages = vec![ChatMessage::user("audit")];
+    let mut messages = vec![ChatMessage::user("build")];
     let mut mask = None;
     let pinned = Vec::new();
     let mut mctx = ModelHookContext {
@@ -372,12 +409,18 @@ async fn m04_projection_compacts_frontier_cells_and_skips_undamped_prefix_stats(
     };
     plugin.before_model(&pctx, &mut mctx).await.unwrap();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].content, "audit");
     let proj = &messages[1].content;
-    assert!(proj.contains("[Frontier Status] 2 high-priority"), "got:\n{proj}");
-    assert!(proj.contains("frontier: GET /login.php [auth:unauth] state=uncovered"), "got:\n{proj}");
-    assert!(!proj.contains("frontier/prefix_stats/"), "undamped prefix_stats should not bloat projection:\n{proj}");
-    assert!(!proj.contains("\"cell_key\""), "raw cell JSON should be compacted:\n{proj}");
+    assert!(proj.contains("[Active Semantic Slots]"), "got:\n{proj}");
+    assert!(proj.contains("api_v2_final"), "got:\n{proj}");
+    assert!(!proj.contains("api_v1_draft"), "superseded slot must not appear in active projection:\n{proj}");
+    assert!(proj.contains("schema_mismatch"), "got:\n{proj}");
+
+    let gate = plugin.check_stop_gate(&pctx).await.unwrap();
+    assert!(matches!(gate, StopDecision::Block { remaining_high_priority: 1, .. }));
+
+    let anchor = plugin.render_digest_anchor(&pctx).await.unwrap().expect("anchor");
+    assert!(anchor.contains("api_v2_final"));
+    assert!(!anchor.contains("api_v1_draft"));
 }
 
 #[tokio::test]

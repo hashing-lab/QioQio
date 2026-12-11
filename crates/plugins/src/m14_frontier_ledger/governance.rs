@@ -1,10 +1,8 @@
-//! Cybernetic governance primitives for `M04`:
-//! - Isomorphic subtree damping (`0.1x` weight penalty after `>= 5` identical skeleton hashes
-//!   with zero new topology / zero new facts under the same path prefix)
-//! - Positive asset lease invalidation (marks Cookies/Tokens/Tunnels `Stale` and archives
-//!   them out of active projection on `401 Unauthorized`, `ECONNREFUSED`, or explicit
-//!   `supersedes: [fact_id]`)
-//! - Cross-branch kill-chain synthesis footer formatting
+//! Frontier governance primitives for `M14`:
+//! - Isomorphic subtree damping (`0.1x` weight penalty after `>= 5` identical response
+//!   skeletons under the same URI namespace prefix with zero new evidence)
+//! - Active asset lease lifecycle & stale invalidation on auth/transport failures
+//!   (`401 Unauthorized`, `ECONNREFUSED`, or explicit superseding evidence)
 
 use std::collections::BTreeMap;
 
@@ -16,8 +14,8 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::ledger::slugify;
-use super::types::LEDGER_QUERY_TOP_K;
+use crate::m04_state_blackboard::ledger::slugify;
+use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
 pub const PREFIX_DAMPING_KEY_PREFIX: &str = "frontier/prefix_stats/";
 pub const ASSET_LEASE_KEY_PREFIX: &str = "frontier/asset/";
@@ -78,11 +76,8 @@ pub async fn load_prefix_damping_map(
     Ok(map)
 }
 
-/// Records one response skeleton observation under `path_prefix`.
-///
-/// When `>= threshold` (default 5) consecutive child probes under the same `path_prefix`
-/// return the identical `skeleton_hash` with zero new topology and zero new facts,
-/// multiplies the subtree's scheduling weight by `0.1`.
+/// Observes a response skeleton hash under `path_prefix`. After `>= threshold` (default 5)
+/// consecutive identical skeletons with zero new topology/evidence, applies `0.1x` damping.
 pub async fn observe_prefix_response(
     store: &dyn BlackboardStore,
     path_prefix: &str,
@@ -138,9 +133,7 @@ pub enum AssetStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetLeaseRecord {
     pub id: String,
-    /// E.g. `"cookie"`, `"token"`, `"tunnel"`, `"credential"`, `"pivot"`.
     pub kind: String,
-    /// Compact non-secret or handle identifier exposed to stateless probes.
     pub handle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
@@ -241,7 +234,6 @@ pub async fn mark_asset_stale(
         return Ok(true);
     }
 
-    // Fallback for generic fact entries superseded by key.
     let stale_val = match existing.value {
         Value::Object(mut map) => {
             map.insert("status".to_owned(), json!("stale"));
@@ -273,8 +265,6 @@ pub async fn mark_asset_stale(
     Ok(true)
 }
 
-/// Atomically marks every fact/asset listed in `supersedes` as `Stale` and archives it
-/// out of active `Core`/`Working` projections.
 pub async fn supersede_entries(
     store: &dyn BlackboardStore,
     supersedes: &[String],
@@ -289,7 +279,6 @@ pub async fn supersede_entries(
             continue;
         }
         let reason = format!("superseded by '{replacement_key}'");
-        // Try literal key first, then asset prefix key.
         let hit = if store.read(trimmed).await?.is_some() {
             mark_asset_stale(
                 store,
@@ -318,8 +307,8 @@ pub async fn supersede_entries(
     Ok(invalidated)
 }
 
-/// Scans tool output (and optionally the invoked command) for `401 Unauthorized` or
-/// `ECONNREFUSED` signals, invalidating affected active Cookie/Token/Tunnel leases.
+/// Scans tool output for auth (`401`) or transport (`ECONNREFUSED`) invalidation signals,
+/// archiving stale active asset leases.
 pub async fn invalidate_assets_from_tool_output(
     store: &dyn BlackboardStore,
     command_hint: &str,
@@ -334,8 +323,8 @@ pub async fn invalidate_assets_from_tool_output(
         || lower_out.contains("http/2 401")
         || lower_out.contains("http/1.0 401")
         || lower_out.contains("status: 401");
-    let is_conn_refused = lower_out.contains("econnrefused")
-        || lower_out.contains("connection refused");
+    let is_conn_refused =
+        lower_out.contains("econnrefused") || lower_out.contains("connection refused");
 
     if !is_401 && !is_conn_refused {
         return Ok(Vec::new());
@@ -384,20 +373,19 @@ pub async fn invalidate_assets_from_tool_output(
     Ok(invalidated)
 }
 
-/// Returns `true` if a blackboard entry has been marked `Stale` and must be excluded from
-/// active projections.
 pub fn is_entry_stale(entry: &BlackboardEntry) -> bool {
     entry.layer == BlackboardLayer::Archive
         || entry
             .value
             .get("status")
             .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("stale"))
+            .is_some_and(|s| {
+                s.eq_ignore_ascii_case("stale") || s.eq_ignore_ascii_case("superseded")
+            })
 }
 
-/// Formats the single-line dynamic tail note triggered after a wave records `+N` Verified Facts.
 pub fn format_synthesis_footer(verified_fact_delta: usize) -> String {
     format!(
-        "[Blackboard +{verified_fact_delta} verified facts: 优先执行跨分支杀伤链合成检查]"
+        "[FrontierLedger +{verified_fact_delta} verified evidence records: synthesize cross-branch interactions]"
     )
 }

@@ -16,11 +16,13 @@ use qioqio_core::{
     InMemoryBlackboardStore, IntentClaim,
 };
 use qioqio_plugins::m04_state_blackboard::{
-    ASSET_LEASE_KEY_PREFIX, ATTEMPT_KEY_PREFIX, AssetLeaseRecord, AssetStatus, AttemptRecord,
-    Blackboard, BlackboardDagEdge, BlackboardDagNode, DELIVERABLE_KEY_PREFIX, DeliverableRecord,
-    FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierSummary, JsonlGitConfig,
-    JsonlGitStore, PREFIX_DAMPING_KEY_PREFIX, PrefixDampingRecord, SqliteWalStore,
+    ATTEMPT_KEY_PREFIX, AttemptRecord, Blackboard, BlackboardDagEdge, BlackboardDagNode,
+    DELIVERABLE_KEY_PREFIX, DeliverableRecord, JsonlGitConfig, JsonlGitStore, SqliteWalStore,
     TASK_PLAN_BLACKBOARD_KEY, build_blackboard_snapshot, export_dag_html,
+};
+use qioqio_plugins::m14_frontier_ledger::{
+    ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, FRONTIER_CELL_PREFIX, FrontierCell,
+    FrontierCellState, FrontierSummary, PREFIX_DAMPING_KEY_PREFIX, PrefixDampingRecord,
 };
 use serde_json::Value;
 use tokio::runtime::Runtime;
@@ -526,7 +528,7 @@ fn summarize_frontier_cells(cells: &[FrontierCell]) -> FrontierSummary {
             FrontierCellState::ScopedTried { .. } => s.scoped_tried += 1,
             FrontierCellState::Uncovered => {
                 s.uncovered += 1;
-                if cell.effective_trust() == qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed
+                if cell.effective_trust() == qioqio_plugins::m14_frontier_ledger::FrontierTrust::Confirmed
                     && !cell.circuit_broken
                 {
                     s.confirmed_uncovered += 1;

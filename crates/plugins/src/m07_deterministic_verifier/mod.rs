@@ -18,6 +18,7 @@ use qioqio_tools::MuxSessionManager;
 use serde_json::{Value, json};
 
 use crate::m10_safety_guard::HitlApprover;
+use crate::state_bridge::{StopDecision, StopGateProvider};
 
 pub use anti_hallucination::{
     VerificationEvidence, audit_stop_lineage, claims_verification_pass, is_verification_command,
@@ -47,6 +48,7 @@ pub struct DeterministicVerifierPlugin {
     hitl: Option<Arc<dyn HitlApprover>>,
     mux_liveness: Option<MuxLivenessChecker>,
     mux_manager: Option<Arc<MuxSessionManager>>,
+    stop_gate_providers: Vec<Arc<dyn StopGateProvider>>,
     writes_observed: Mutex<HashSet<(SessionId, AgentId)>>,
 }
 
@@ -77,8 +79,14 @@ impl DeterministicVerifierPlugin {
             hitl: None,
             mux_liveness: None,
             mux_manager: None,
+            stop_gate_providers: Vec::new(),
             writes_observed: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_stop_gate_provider(mut self, provider: Arc<dyn StopGateProvider>) -> Self {
+        self.stop_gate_providers.push(provider);
+        self
     }
 
     pub fn with_mux_liveness_checker(mut self, checker: MuxLivenessChecker) -> Self {
@@ -407,6 +415,32 @@ impl HarnessPlugin for DeterministicVerifierPlugin {
                     "[DeterministicVerifier] Anti-hallucination audit rejected stop: {reason}"
                 ),
             });
+        }
+
+        if !self.stop_gate_providers.is_empty()
+            && !frontier_gate::is_session_budget_exhausted_with_options(ctx, &effective_opts).await
+            && !frontier_gate::is_target_flags_satisfied(ctx, &effective_opts).await?
+        {
+            for provider in &self.stop_gate_providers {
+                if let StopDecision::Block { reason, .. } = provider.check_stop_gate(ctx).await? {
+                    ctx.session
+                        .append_event(EventEnvelope::new(
+                            None,
+                            ctx.agent_id.clone(),
+                            ctx.executor_kind.clone(),
+                            EventPayload::VerificationResult {
+                                verifier: format!("m07_stop_gate:{}", provider.provider_id()),
+                                passed: false,
+                                summary: reason.clone(),
+                                diagnostics: vec![reason.clone()],
+                            },
+                        ))
+                        .await?;
+                    return Ok(HookDecision::Retry {
+                        feedback: format!("[DeterministicVerifier] Stop gate blocked early stop: {reason}"),
+                    });
+                }
+            }
         }
 
         if self.frontier_gate_enabled

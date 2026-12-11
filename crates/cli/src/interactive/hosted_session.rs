@@ -13,7 +13,7 @@ use qioqio_daemon::local_session::{
     LocalApproval, LocalBlackboardEntry, LocalSessionAction, LocalSessionInput, LocalSessionOutput,
     LocalSessionStart, LocalSessionStatus, LocalWorkMode,
 };
-use qioqio_plugins::m04_state_blackboard::is_entry_stale;
+use qioqio_plugins::m14_frontier_ledger::is_entry_stale;
 use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};

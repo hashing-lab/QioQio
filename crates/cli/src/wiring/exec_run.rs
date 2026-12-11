@@ -8,10 +8,10 @@ use qioqio_core::{
     AgentExecutor, AgentId, AgentRunOutcome, AgentTask, DefaultSessionState, EngineConfig,
     EventLog, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry, FollowUpTask,
     JsonlTreeEventLog, LlmProvider, SessionId, SessionOwnerInfo, SessionState, SteeringMessage,
-    TaskId, TokenUsage,
+    TaskId,
 };
 use qioqio_plugins::m10_safety_guard::HitlApprover;
-use qioqio_profiles::{ProfileConfig, TopologyKind};
+use qioqio_profiles::{DriverKind, ProfileConfig};
 use qioqio_tools::ToolScheduler;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -28,10 +28,9 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::acp_exec::{build_acp_executor, build_generic_cli_executor};
 use super::assembly::assemble_plugins_and_tools_with_handles;
 use super::blackboard::{open_blackboard_store, resolve_blackboard_path};
-use super::debate::run_coordinated_group_debate;
-use super::external_exec::execute_external_with_guards;
+use super::driver_frontier::{FrontierDriver, FrontierDriverConfig};
+use super::driver_session::{SessionDriver, SessionDriverInput};
 use super::llm::build_llm_for_role;
-use super::orchestration::run_hybrid_orchestration;
 use super::plugin_configs::build_sandbox_provider;
 use super::profile::{
     apply_env_profile_defaults, build_cli_overrides, is_offline_env,
@@ -285,7 +284,16 @@ pub(super) async fn exec_run_inner(
         None => None,
     };
 
-    let bb_backend = profile.plugins.config.m04_state_blackboard.backend;
+    let m14_enabled = profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m14_frontier_ledger");
+    let bb_backend = if m14_enabled {
+        profile.plugins.config.m14_frontier_ledger.backend
+    } else {
+        profile.plugins.config.m04_state_blackboard.backend
+    };
     let env_bb_path = std::env::var_os("QIOQIO_BLACKBOARD_PATH").map(PathBuf::from);
     let raw_bb_path = resolve_blackboard_path(env_bb_path, &session_dir, bb_backend);
     let bb_path = if raw_bb_path.is_relative() {
@@ -354,6 +362,8 @@ pub(super) async fn exec_run_inner(
     }
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
+    let assembled_orchestrator = assembled.orchestrator;
+    let assembled_frontier_ledger = assembled.frontier_ledger;
     if args.work_mode == WorkModeArg::Plan {
         let plan_plugin = Arc::new(crate::interactive::plan_lease::PlanModePlugin::new());
         plan_plugin.set_active(true);
@@ -473,7 +483,7 @@ pub(super) async fn exec_run_inner(
         "QIOQIO_BLACKBOARD_PATH".to_owned(),
         bb_path.display().to_string(),
     );
-    if profile.plugins.config.m04_state_blackboard.enable_frontier_matrix {
+    if m14_enabled {
         let raw_sink = session_dir.join("frontier_sink.jsonl");
         let sink_path = if raw_sink.is_relative() {
             std::env::current_dir()?.join(raw_sink)
@@ -481,7 +491,7 @@ pub(super) async fn exec_run_inner(
             raw_sink
         };
         base_env.insert(
-            qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR.to_owned(),
+            qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR.to_owned(),
             sink_path.display().to_string(),
         );
     }
@@ -538,185 +548,49 @@ pub(super) async fn exec_run_inner(
     };
 
     let untrusted_override = args.untrusted_repo || crate::interactive::mode_switch::is_untrusted_env();
-    let stamp_untrusted = |task: &mut AgentTask| {
-        if untrusted_override {
-            task.metadata.insert("untrusted_repo".to_owned(), json!(true));
-        }
-    };
 
-    let outcome = match profile.scenario.topology {
-        TopologyKind::Single => {
-            let exec = ensure_role_executor(&effective_default_role)?;
-            enriching_session.set_current_role(&effective_default_role);
-            progress.emit_stage(
-                &effective_default_role,
-                &exec.kind(),
-                effective_model_for_role(&profile, &effective_default_role).as_deref(),
-            );
-            let role_id = AgentId::from_string(effective_default_role.clone());
-            base_ctx.agent_id = role_id.clone();
-            let prompt_for_exec = if is_external_executor(exec.as_ref()) && !restored_history.is_empty() {
-                crate::interactive::history::format_external_history_prompt(
-                    &restored_history,
-                    &args.prompt,
-                )
-            } else {
-                args.prompt.clone()
-            };
-            let mut task =
-                make_agent_task(&profile, &effective_default_role, prompt_for_exec, None, false);
-            stamp_untrusted(&mut task);
-            if is_external_executor(exec.as_ref()) {
-                execute_external_with_guards(
-                    &profile,
-                    exec.as_ref(),
-                    task,
-                    &base_ctx,
-                    merge_queue.as_ref(),
-                    true,
-                )
-                .await?
-            } else {
-                exec.execute(task, &base_ctx).await?
-            }
-        }
-
-        TopologyKind::OrchestratorWorker | TopologyKind::BlackboardSwarm => {
-            if has_external_role {
-                let ext_prompt = if restored_history.is_empty() {
-                    args.prompt.clone()
-                } else {
-                    crate::interactive::history::format_external_history_prompt(
-                        &restored_history,
-                        &args.prompt,
-                    )
-                };
-                run_hybrid_orchestration(
-                    &profile,
-                    &ext_prompt,
-                    &role_executors,
-                    &ensure_role_executor,
-                    &enriching_session,
-                    &progress,
-                    &base_ctx,
-                    merge_queue.as_ref(),
-                    mock_script.as_ref(),
-                    Some(&llm_trace),
-                )
-                .await?
-            } else if mock_script.as_ref().is_some_and(|s| {
-                s.initial_has_role("planner") && s.initial_has_role("worker")
-            }) {
-                // Pure-native multi-stage (e.g. planner -> worker for Reasoning Sandwich)
-                let mut total_usage = TokenUsage::default();
-                let mut total_steps = 0usize;
-
-                let planner = ensure_role_executor("planner")?;
-                enriching_session.set_current_role("planner");
-                progress.emit_stage(
-                    "planner",
-                    &planner.kind(),
-                    effective_model_for_role(&profile, "planner").as_deref(),
-                );
-                let mut p_ctx = base_ctx.clone();
-                p_ctx.agent_id = AgentId::from_string("planner");
-                let mut p_task =
-                    make_agent_task(&profile, "planner", args.prompt.clone(), Some("plan"), true);
-                p_task
-                    .metadata
-                    .insert("skip_stop_verify".to_owned(), json!(true));
-                stamp_untrusted(&mut p_task);
-                let p_out = planner.execute(p_task, &p_ctx).await?;
-                total_usage.accumulate(&p_out.usage);
-                total_steps = total_steps.saturating_add(p_out.steps);
-                if !p_out.verified {
-                    progress.emit_finish(p_out.verified, &p_out.termination);
-                    return Ok(p_out);
-                }
-
-                let worker = ensure_role_executor("worker")?;
-                enriching_session.set_current_role("worker");
-                progress.emit_stage(
-                    "worker",
-                    &worker.kind(),
-                    effective_model_for_role(&profile, "worker").as_deref(),
-                );
-                let mut w_ctx = base_ctx.clone();
-                w_ctx.agent_id = AgentId::from_string("worker");
-                let w_prompt = if p_out.final_output.is_empty() {
-                    args.prompt.clone()
-                } else {
-                    format!("{}\n\nPlan:\n{}", args.prompt, p_out.final_output)
-                };
-                let mut w_task = make_agent_task(&profile, "worker", w_prompt, Some("execute"), false);
-                stamp_untrusted(&mut w_task);
-                let mut w_out = worker.execute(w_task, &w_ctx).await?;
-                total_usage.accumulate(&w_out.usage);
-                w_out.steps = total_steps.saturating_add(w_out.steps);
-                w_out.usage = total_usage;
-                w_out
-            } else {
-                let exec = ensure_role_executor(&effective_default_role)?;
-                enriching_session.set_current_role(&effective_default_role);
-                progress.emit_stage(
-                    &effective_default_role,
-                    &exec.kind(),
-                    effective_model_for_role(&profile, &effective_default_role).as_deref(),
-                );
-                base_ctx.agent_id = AgentId::from_string(effective_default_role.clone());
-                let mut task =
-                    make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
-                stamp_untrusted(&mut task);
-                exec.execute(task, &base_ctx).await?
-            }
-        }
-
-        TopologyKind::GroupDebate => {
-            let has_debate_roles = mock_script.as_ref().is_some_and(|s| {
-                s.initial_has_role("planner") && s.initial_has_role("worker")
-            });
-            if has_external_role {
-                run_hybrid_orchestration(
-                    &profile,
-                    &args.prompt,
-                    &role_executors,
-                    &ensure_role_executor,
-                    &enriching_session,
-                    &progress,
-                    &base_ctx,
-                    merge_queue.as_ref(),
-                    mock_script.as_ref(),
-                    Some(&llm_trace),
-                )
-                .await?
-            } else if has_debate_roles || (mock_script.is_none() && role_executors.len() >= 2) {
-                run_coordinated_group_debate(
-                    &profile,
-                    &args.prompt,
-                    &role_executors,
-                    &ensure_role_executor,
-                    &enriching_session,
-                    &progress,
-                    &base_ctx,
-                    mock_script.as_ref(),
-                    Some(&llm_trace),
-                )
-                .await?
-            } else {
-                let exec = ensure_role_executor(&effective_default_role)?;
-                enriching_session.set_current_role(&effective_default_role);
-                progress.emit_stage(
-                    &effective_default_role,
-                    &exec.kind(),
-                    effective_model_for_role(&profile, &effective_default_role).as_deref(),
-                );
-                base_ctx.agent_id = AgentId::from_string(effective_default_role.clone());
-                let mut task =
-                    make_agent_task(&profile, &effective_default_role, args.prompt.clone(), None, false);
-                stamp_untrusted(&mut task);
-                exec.execute(task, &base_ctx).await?
-            }
-        }
+    let outcome = if profile.scenario.driver == DriverKind::Frontier
+        && m14_enabled
+        && !has_external_role
+        && let Some(orch) = assembled_orchestrator.as_ref()
+    {
+        let synth_role = if profile.roles.contains_key("planner") {
+            "planner"
+        } else {
+            effective_default_role.as_str()
+        };
+        let synth_llm = TracingLlmProvider::wrap(
+            build_llm_for_role(&profile, synth_role, mock_script.as_ref())?,
+            format!("frontier-synth-{synth_role}"),
+            Arc::clone(&llm_trace),
+        );
+        let driver = FrontierDriver::new(
+            FrontierDriverConfig::from_profile(&profile),
+            orch.build_frontier_pump(),
+            synth_llm,
+            Arc::clone(&tool_registry),
+            assembled_frontier_ledger,
+        )
+        .with_progress(Arc::clone(&progress));
+        driver.run(&args.prompt, &base_ctx).await?
+    } else {
+        SessionDriver::run(SessionDriverInput {
+            profile: &profile,
+            prompt: &args.prompt,
+            effective_default_role: &effective_default_role,
+            has_external_role,
+            untrusted_override,
+            restored_history: &restored_history,
+            role_executors: &role_executors,
+            ensure_role_executor,
+            enriching_session: &enriching_session,
+            progress: &progress,
+            base_ctx: &mut base_ctx,
+            merge_queue: merge_queue.as_ref(),
+            mock_script: mock_script.as_ref(),
+            llm_trace: &llm_trace,
+        })
+        .await?
     };
 
     progress.emit_finish_with_usage(outcome.verified, &outcome.termination, &outcome.usage);

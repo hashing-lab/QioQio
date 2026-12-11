@@ -16,8 +16,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::m04_state_blackboard::frontier::FrontierTrust;
-use crate::m04_state_blackboard::frontier_sink::{FrontierSinkRecord, ingest_frontier_records};
+use crate::m14_frontier_ledger::sink::M14FrontierSinkHandle;
+use crate::state_bridge::{BridgeSinkRecord, FrontierSinkHandle};
 
 pub const DEFAULT_SEED_MAX_FILES: usize = 256;
 
@@ -291,28 +291,31 @@ pub fn scan_code_surfaces(root: &Path, max_files: usize) -> (usize, Vec<CodeSurf
     (scanned_files, out)
 }
 
-/// Scans `root` and batch-registers all discovered code/route entry points into `FrontierMatrix`
-/// as initial `Uncovered` rows.
-pub async fn seed_code_surfaces(
+/// Scans `root` and batch-registers discovered code/route entry points via [`FrontierSinkHandle`].
+pub async fn seed_code_surfaces_via_sink(
     store: &dyn BlackboardStore,
+    sink: &dyn FrontierSinkHandle,
     root: &Path,
     max_files: usize,
+    evidence_event_id: Option<&str>,
     author: &AgentId,
 ) -> CoreResult<SeedCodeSurfacesReport> {
     let (scanned_files, candidates) = scan_code_surfaces(root, max_files);
-    let records: Vec<FrontierSinkRecord> = candidates
+    let records: Vec<BridgeSinkRecord> = candidates
         .iter()
-        .map(|cand| FrontierSinkRecord {
+        .map(|cand| BridgeSinkRecord {
             uri: cand.surface_key.clone(),
             dims: cand.dimensions.clone(),
-            trust: FrontierTrust::Confirmed,
+            trust: "confirmed".to_owned(),
             meta: Some(json!({
                 "file": cand.file_path,
                 "line": cand.line,
             })),
         })
         .collect();
-    let report = ingest_frontier_records(store, &records, &[], None, author).await?;
+    let report = sink
+        .ingest_records(store, &records, &[], evidence_event_id, author)
+        .await?;
     let cells_created = report.cells_created;
     let cells_existing = report.cells_updated;
 
@@ -329,6 +332,16 @@ pub async fn seed_code_surfaces(
         cells_existing,
         sample_surfaces,
     })
+}
+
+/// Convenience helper delegating directly to `M14FrontierSinkHandle`.
+pub async fn seed_code_surfaces(
+    store: &dyn BlackboardStore,
+    root: &Path,
+    max_files: usize,
+    author: &AgentId,
+) -> CoreResult<SeedCodeSurfacesReport> {
+    seed_code_surfaces_via_sink(store, &M14FrontierSinkHandle, root, max_files, None, author).await
 }
 
 /// Lightweight read-oriented tool exposed by `M01` to deterministically populate
@@ -357,7 +370,7 @@ impl Tool for SeedCodeSurfacesTool {
         );
         ToolSpec::new(
             "seed_code_surfaces",
-            "Deterministically scans source files for public entry points and HTTP routes, registering them as initial Uncovered cells in M04 FrontierMatrix.",
+            "Deterministically scans source files for public entry points and HTTP routes, registering them as initial Uncovered cells in M14 FrontierMatrix via FrontierSinkHandle.",
             schema,
         )
         .with_read_only(true)

@@ -23,6 +23,7 @@ pub const HEAVY_COORDINATION_PLUGINS: &[&str] = &[
     "m08_clean_critic",
     "m11_multi_agent_orchestrator",
     "m12_temporary_scaffolds",
+    "m14_frontier_ledger",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +168,7 @@ pub fn plan_adaptive_plugins(prompt: &str, plugins: &PluginsConfig) -> AdaptiveP
                         "m04_state_blackboard"
                             | "m08_clean_critic"
                             | "m11_multi_agent_orchestrator"
+                            | "m14_frontier_ledger"
                     )
                 }
                 AdaptiveComplexityTier::Lightweight => {

@@ -7,19 +7,17 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore, BudgetLimits,
-    ChatMessage, CoreResult, DefaultSessionState, EventLog, ExecutorRegistry, FinishReason,
-    HarnessPlugin, HookDecision, InMemoryBlackboardStore, InMemoryEventLog, LlmProvider,
-    LlmRequest, LlmResponse, ModelHookContext, PluginManager, ReasoningEffort, SessionId,
-    SessionState, StopContext, TokenUsage, ToolCallId, ToolCallNext, ToolCallSpec, ToolOutput,
-    ToolRegistry,
+    AgentId, BlackboardStore, BudgetLimits, ChatMessage, CoreResult, DefaultSessionState, EventLog,
+    ExecutorRegistry, FinishReason, HarnessPlugin, HookDecision, InMemoryBlackboardStore,
+    InMemoryEventLog, LlmProvider, LlmRequest, LlmResponse, ModelHookContext, PluginManager,
+    ReasoningEffort, SessionId, SessionState, StopContext, TokenUsage, ToolCallId, ToolCallNext,
+    ToolCallSpec, ToolOutput, ToolRegistry,
 };
 use qioqio_llm::{PrefixStabilityGuard, PrefixValidator};
-use qioqio_plugins::m04_state_blackboard::{
-    BlackboardLedgerOptions, BlackboardPluginConfig, FrontierCellState, FrontierCellUpdate,
-    FrontierMatrix, FrontierUpdateKind, FrontierWavePhase, MIN_DECAYED_PRIORITY,
-    StateBlackboardPlugin, attach_pending_hypothesis, build_continuation_handoff,
-    load_prefix_damping_map, render_continuation_handoff_prompt, strip_subjective_directives,
+use qioqio_plugins::m14_frontier_ledger::{
+    EvidenceKind, EvidenceWriteInput, FrontierCellState, FrontierCellUpdate, FrontierLedgerConfig,
+    FrontierLedgerPlugin, FrontierMatrix, FrontierUpdateKind, FrontierWavePhase,
+    MIN_DECAYED_PRIORITY, load_prefix_damping_map, record_evidence, register_protocol_invariant,
 };
 use qioqio_plugins::m05_context_hygiene::digest::build_compaction_digest;
 use qioqio_plugins::m07_deterministic_verifier::{
@@ -311,12 +309,12 @@ async fn backoff_defers_fruitless_probes_behind_uncovered_orthogonal_surface() {
     );
 }
 
-/// Test 2 (续打去锚定测试):
-/// Prior round leaves a decayed `POST /login` (`0.0625`) with unverified follow-up
-/// hypothesis `"try larger wordlist"` while `POST /api/export` remains `Uncovered (1.0)`.
-/// Verifies continuation handoff, `M04::before_model` projection, and `FrontierPump`
-/// all prioritize `POST /api/export`, demote `"try larger wordlist"` to the `0.0625`
-/// tail candidate, and keep `PrefixStabilityGuard` at 0 alerts.
+/// Test 2 (零自由文本续打去锚定测试):
+/// Prior round leaves a decayed `POST /login` (`0.0625`), an objective `EvidenceRecord` with
+/// `.spills/` pointer, and a `ProtocolInvariant`, while `POST /api/export` remains `Uncovered (1.0)`.
+/// Verifies `M14` exposes zero free-text tools/fields, prioritizes `POST /api/export` ahead of
+/// decayed `POST /login` in `before_model` and `FrontierPump`, and keeps `PrefixStabilityGuard`
+/// at 0 alerts.
 #[tokio::test]
 async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability() {
     let ws = TempDir::new().unwrap();
@@ -331,19 +329,32 @@ async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability(
     ));
     let author = AgentId::from_string("main");
 
-    // Seed verified fact with spill pointer.
+    // Seed verified evidence with spill pointer and a cross-probe protocol invariant.
     let ev_fact = append_tool_result_event(&log, "bash_pty", "200 OK", false).await;
-    bb.write(BlackboardEntry::new(
-        "fact/app_routes",
-        BlackboardLayer::Core,
-        BlackboardEntryKind::Fact,
-        json!({
-            "evidence_event_id": ev_fact,
-            "summary": "Discovered /api/export route",
-            "spill": ".qioqio/spills/routes.raw.log"
-        }),
-        author.clone(),
-    ))
+    record_evidence(
+        bb.as_ref(),
+        Some(log.as_ref()),
+        true,
+        EvidenceWriteInput {
+            kind: EvidenceKind::VerifiedFact,
+            key: "fact/app_routes".to_owned(),
+            target_surface: Some("POST /api/export".to_owned()),
+            value: json!({ "summary": "Discovered /api/export route" }),
+            evidence_event_id: ev_fact.clone(),
+            spill_path: Some(".qioqio/spills/routes.raw.log".to_owned()),
+            supersedes: Vec::new(),
+            author: author.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    register_protocol_invariant(
+        bb.as_ref(),
+        "api_version_header",
+        "All API requests require header X-Api-Version: 2",
+        Some(ev_fact.as_str()),
+        &author,
+    )
     .await
     .unwrap();
 
@@ -370,71 +381,37 @@ async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability(
                 ev,
                 author.clone(),
             )
-            .with_scope(sc)
-            .with_notes("Next-Step: continue trying larger wordlist on POST /login"),
+            .with_scope(sc),
             3,
         )
         .await
         .unwrap();
     }
 
-    // Demote prior-round subjective hypothesis onto POST /login without boosting its priority.
-    let (obj_text, extracted_hyps) = strip_subjective_directives(
-        "Observed 401 on POST /login with common.txt\nNext-Step: try larger wordlist",
-    );
-    assert!(obj_text.contains("Observed 401"));
-    assert!(!obj_text.contains("try larger wordlist"));
-    assert_eq!(extracted_hyps.len(), 1);
-
-    let login_cell = attach_pending_hypothesis(
-        bb.as_ref(),
-        "POST /login",
-        "auth:bruteforce",
-        "try larger wordlist",
-        Some("dict:rockyou_top10k,principal:admin"),
-        Some(1),
-        &author,
-    )
-    .await
-    .unwrap();
     let pmap = load_prefix_damping_map(bb.as_ref()).await.unwrap();
+    let login_cell = FrontierMatrix::get_cell(bb.as_ref(), "POST /login", "auth:bruteforce")
+        .await
+        .unwrap()
+        .unwrap();
     assert!((login_cell.effective_priority(&pmap) - 0.0625).abs() < 1e-6);
 
-    // 1. Objective continuation handoff snapshot places POST /api/export first & POST /login at tail.
-    let snap = build_continuation_handoff(bb.as_ref()).await.unwrap();
-    assert_eq!(snap.phase, FrontierWavePhase::BreadthFirst);
-    assert_eq!(snap.priority_targets.len(), 1);
-    assert_eq!(snap.priority_targets[0].surface_key, "POST /api/export");
-    assert!((snap.priority_targets[0].effective_priority - 1.0).abs() < 1e-6);
-    assert_eq!(snap.deferred_scoped_cells.len(), 1);
-    assert_eq!(snap.deferred_scoped_cells[0].surface_key, "POST /login");
-    assert!((snap.deferred_scoped_cells[0].effective_priority - 0.0625).abs() < 1e-6);
-    assert_eq!(
-        snap.deferred_scoped_cells[0].pending_hypotheses[0].hypothesis,
-        "try larger wordlist"
-    );
-
-    let handoff_text = render_continuation_handoff_prompt(&snap);
-    assert!(handoff_text.contains(".qioqio/spills/routes.raw.log"));
-    let pos_export_handoff = handoff_text.find("POST /api/export").unwrap();
-    let pos_hyp_handoff = handoff_text.find("try larger wordlist").unwrap();
-    assert!(
-        pos_export_handoff < pos_hyp_handoff,
-        "uncovered POST /api/export must precede deferred hypothesis:\n{handoff_text}"
-    );
-
-    // 2. M04::before_model projection prioritizes POST /api/export and keeps PrefixValidator happy.
-    let m04 = Arc::new(StateBlackboardPlugin::new(
-        BlackboardPluginConfig {
-            enable_frontier_matrix: true,
-            ..BlackboardPluginConfig::default()
-        },
+    // 1. M14::before_model projects objective frontier, evidence+spill, and invariants with zero free-text tools.
+    let m14 = Arc::new(FrontierLedgerPlugin::new(
+        FrontierLedgerConfig::default(),
         Arc::clone(&bb) as Arc<dyn BlackboardStore>,
     ));
     let mut reg = ToolRegistry::new();
     let pm = PluginManager::new(2);
-    pm.mount(Arc::clone(&m04) as Arc<dyn HarnessPlugin>, &mut reg)
+    pm.mount(Arc::clone(&m14) as Arc<dyn HarnessPlugin>, &mut reg)
         .unwrap();
+    let tool_names: Vec<String> = reg.all_specs().into_iter().map(|t| t.name).collect();
+    for forbidden in ["bb_write", "bb_read", "note", "scratchpad", "todo", "update_plan"] {
+        assert!(
+            !tool_names.iter().any(|n| n == forbidden),
+            "M14 must NEVER expose free-text tool {forbidden}, got {tool_names:?}"
+        );
+    }
+
     let pctx = make_plugin_ctx(
         ws.path(),
         sid.clone(),
@@ -459,27 +436,26 @@ async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability(
             visible_tool_mask: &mut mask,
             pinned_constraints: &[],
         };
-        m04.before_model(&pctx, &mut mctx).await.unwrap();
+        m14.before_model(&pctx, &mut mctx).await.unwrap();
     }
     let proj = &turn1_msgs.last().unwrap().content;
     assert!(
-        proj.contains("[Frontier Status] 1 high-priority") && proj.contains("Priority next: POST /api/export"),
-        "M04 status banner must prioritize uncovered POST /api/export:\n{proj}"
+        proj.contains("[Frontier Scheduler | phase=phase1_breadth_first")
+            && proj.contains("1. (POST /api/export, auth:unauth) prio=1.0000"),
+        "M14 status banner must prioritize uncovered POST /api/export:\n{proj}"
     );
-    let working_slice = proj.split("[Working]").nth(1).unwrap_or(proj);
-    let pos_export = working_slice.find("POST /api/export").unwrap();
-    let pos_login = working_slice.find("POST /login").unwrap();
+    assert!(proj.contains(".qioqio/spills/routes.raw.log"), "missing spill pointer:\n{proj}");
+    assert!(proj.contains("X-Api-Version: 2"), "missing protocol invariant:\n{proj}");
+    let matrix_slice = proj.split("[Frontier Matrix]").nth(1).unwrap_or(proj);
+    let pos_export = matrix_slice.find("POST /api/export").unwrap();
+    let pos_login = matrix_slice.find("POST /login").unwrap();
     assert!(
         pos_export < pos_login,
-        "POST /api/export (1.0) must be ordered ahead of decayed POST /login (0.0625):\n{working_slice}"
+        "POST /api/export (1.0) must be ordered ahead of decayed POST /login (0.0625):\n{matrix_slice}"
     );
     assert!(
-        working_slice.contains("prio=0.0625") && working_slice.contains("deferred_hypotheses=[try larger wordlist]"),
-        "POST /login must show decayed 0.0625 priority and demoted tail hypothesis:\n{working_slice}"
-    );
-    assert!(
-        !working_slice.contains("Next-Step:"),
-        "subjective Next-Step directive must be stripped from decayed cell projection:\n{working_slice}"
+        matrix_slice.contains("prio=0.0625"),
+        "POST /login must show decayed 0.0625 priority:\n{matrix_slice}"
     );
 
     // Validate KV-cache stability across turns with PrefixValidator + PrefixStabilityGuard.
@@ -511,7 +487,7 @@ async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability(
             visible_tool_mask: &mut mask,
             pinned_constraints: &[],
         };
-        m04.before_model(&pctx, &mut mctx).await.unwrap();
+        m14.before_model(&pctx, &mut mctx).await.unwrap();
     }
     validator
         .validate(&LlmRequest {
@@ -528,7 +504,7 @@ async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability(
         })
         .unwrap();
 
-    // 3. FrontierPump first wave on continuation dispatches POST /api/export with 0 prefix alerts.
+    // 2. FrontierPump first wave on continuation dispatches POST /api/export with invariant + 0 prefix alerts.
     let probe_llm = Arc::new(ScriptedProbeLlm::new(vec![json!({
         "outcome": "hard_closed",
         "summary": "POST /api/export properly enforces auth"
@@ -555,6 +531,11 @@ async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability(
         .unwrap();
     assert_eq!(wave.dispatched, 1);
     assert_eq!(wave.probe_reports[0].surface_key, "POST /api/export");
+    let slice_prompt = &probe_llm.seen_requests.lock().unwrap()[0].messages[0].content;
+    assert!(
+        slice_prompt.contains("X-Api-Version: 2"),
+        "cold probe slice must inherit ProtocolInvariant:\n{slice_prompt}"
+    );
     assert_eq!(guarded_llm.epoch(), 0, "PrefixStabilityGuard must report 0 alerts");
 }
 
@@ -616,17 +597,6 @@ async fn phase2_recalls_expandable_scoped_cell_and_blocks_duplicate_scope_replay
         )
         .with_scope("dict:common.txt:500..1000,principal:admin"),
         3,
-    )
-    .await
-    .unwrap();
-    attach_pending_hypothesis(
-        bb.as_ref(),
-        "POST /login",
-        "auth:bruteforce",
-        "try extended wordlist",
-        Some("dict:extended_top5k,principal:admin"),
-        Some(1),
-        &author,
     )
     .await
     .unwrap();
@@ -746,13 +716,12 @@ async fn phase2_recalls_expandable_scoped_cell_and_blocks_duplicate_scope_replay
         "duplicate advisory must include prior evidence_event_id: {:?}",
         wave_dup.probe_reports[0].duplicate_scope_advisory
     );
-    // Verify the probe slice prompt received Phase 2 context + already_tried_scopes + pending_hypotheses.
+    // Verify the probe slice prompt received Phase 2 context + already_tried_scopes.
     let first_prompt = probe_llm.seen_requests.lock().unwrap()[0].messages[0]
         .content
         .clone();
     assert!(first_prompt.contains("wave_phase: deepening_recall"));
     assert!(first_prompt.contains("dict:common.txt:0..500,principal:admin"));
-    assert!(first_prompt.contains("try extended wordlist"));
 
     // Next Phase 2 wave recalls POST /login again (was restored to ScopedTried, NOT stuck InProgress).
     let wave_ok = pump
@@ -866,17 +835,11 @@ async fn new_verified_fact_immediately_reopens_decayed_cell_to_head_of_queue() {
         .unwrap();
     assert!((decayed.effective_priority(&pmap) - 0.0625).abs() < 1e-6);
 
-    // Write related Verified Fact through M04's `bb_record_fact` hook.
-    let m04 = Arc::new(
-        StateBlackboardPlugin::new(
-            BlackboardPluginConfig {
-                enable_frontier_matrix: true,
-                ..BlackboardPluginConfig::default()
-            },
-            Arc::clone(&bb) as Arc<dyn BlackboardStore>,
-        )
-        .with_ledger_options(BlackboardLedgerOptions::default().with_expose_ledger_tools(true)),
-    );
+    // Write related Verified Fact through M14's `frontier_record_evidence` hook.
+    let m14 = Arc::new(FrontierLedgerPlugin::new(
+        FrontierLedgerConfig::default(),
+        Arc::clone(&bb) as Arc<dyn BlackboardStore>,
+    ));
     let pctx = make_plugin_ctx(
         ws.path(),
         sid.clone(),
@@ -887,16 +850,17 @@ async fn new_verified_fact_immediately_reopens_decayed_cell_to_head_of_queue() {
     );
     let tctx = make_tool_ctx(ws.path(), sid.clone());
     let fact_ev = append_tool_result_event(&log, "bash_pty", "leaked password policy: corp2026!", false).await;
-    let fact_out = m04
+    let fact_out = m14
         .wrap_tool_call(
             &pctx,
             &tctx,
             ToolCallSpec::new(
                 ToolCallId::from_string("c-fact-reopen"),
-                "bb_record_fact",
+                "frontier_record_evidence",
                 json!({
+                    "kind": "verified_fact",
                     "key": "auth/leaked_password_hint",
-                    "target": "POST /login",
+                    "target_surface": "POST /login",
                     "value": { "hint": "corp2026!" },
                     "evidence_event_id": fact_ev
                 }),
@@ -905,7 +869,7 @@ async fn new_verified_fact_immediately_reopens_decayed_cell_to_head_of_queue() {
         )
         .await
         .unwrap();
-    assert!(!fact_out.is_error, "bb_record_fact failed: {}", fact_out.content);
+    assert!(!fact_out.is_error, "frontier_record_evidence failed: {}", fact_out.content);
 
     // POST /login MUST immediately flip to ReopenCandidate with zero_gain_streak=0 and priority > 1.0!
     let reopened = FrontierMatrix::get_cell(bb.as_ref(), "POST /login", "auth:bruteforce")

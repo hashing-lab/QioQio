@@ -107,6 +107,17 @@ impl Default for FailoverConfig {
     }
 }
 
+/// Top-level execution driver topology for a scenario profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverKind {
+    /// Persistent conversational loop (`SessionDriver`) with `M05` sliding compaction.
+    #[default]
+    Session,
+    /// Pure Rust IoC state machine (`FrontierDriver`) driving stateless cold workers over `M14`.
+    Frontier,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScenarioMetaConfig {
@@ -114,6 +125,8 @@ pub struct ScenarioMetaConfig {
     pub topology: TopologyKind,
     pub default_role: String,
     pub verification_required: bool,
+    #[serde(default)]
+    pub driver: DriverKind,
 }
 
 impl Default for ScenarioMetaConfig {
@@ -123,6 +136,7 @@ impl Default for ScenarioMetaConfig {
             topology: TopologyKind::Single,
             default_role: "worker".to_owned(),
             verification_required: true,
+            driver: DriverKind::Session,
         }
     }
 }

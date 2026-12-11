@@ -67,6 +67,23 @@ impl ProfileConfig {
             }
         }
 
+        let m04_enabled = self
+            .plugins
+            .enabled
+            .iter()
+            .any(|id| id == "m04_state_blackboard");
+        let m14_enabled = self
+            .plugins
+            .enabled
+            .iter()
+            .any(|id| id == "m14_frontier_ledger");
+        if m04_enabled && m14_enabled {
+            return Err(ProfileError::validation(
+                "plugins.enabled",
+                "m04_state_blackboard and m14_frontier_ledger are physically isolated and cannot both be enabled on the same profile layer",
+            ));
+        }
+
         let verifier_enabled = self
             .plugins
             .enabled

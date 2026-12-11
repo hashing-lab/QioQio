@@ -7,13 +7,10 @@ pinned: true
 unlock_tools:
   - pump_frontier_wave
   - mux_session
-  - bb_write
-  - bb_read
-  - bb_list
-  - bb_record_fact
-  - bb_record_deliverable
-  - bb_record_attempt
   - frontier_upsert
+  - frontier_record_result
+  - frontier_record_evidence
+  - frontier_register_invariant
   - seed_code_surfaces
 forbid_cmd_regex:
   - '(?m)(?:^|[;&|]\s*)gdb(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
@@ -23,19 +20,19 @@ on_stop_check:
   - frontier_completeness
   - breakthrough_evidence
 iron_rules:
-  - "MUST drive attack-surface coverage deterministically via FrontierMatrix and pump_frontier_wave instead of ad-hoc memory tracking."
+  - "MUST drive attack-surface coverage deterministically via M14 FrontierMatrix, $QIOQIO_FRONTIER_SINK, and cold FrontierDriver/FrontierPump waves instead of ad-hoc free-text memory tracking."
   - "MUST test distinct identities (unauth, role_a, role_b, admin) orthogonally; 403 for one role NEVER closes sibling roles or dimensions."
-  - "NEVER mark unsuccessful bounded bruteforce/enumeration as HardClosed; record ScopedTried(expandable=true) with an explicit tried_scopes fingerprint and immediately defer behind Uncovered orthogonal surfaces on zero variance."
+  - "NEVER mark unsuccessful bounded bruteforce/enumeration or shallow 400/422 format/gateway errors as HardClosed; record ScopedTried(expandable=true) with an explicit tried_scopes fingerprint and immediately defer behind Uncovered orthogonal surfaces on zero variance."
   - "NEVER chase [LOW_TRUST_DECOY_CANDIDATE] links ahead of live interactive forms, API routes, or authenticated surfaces."
   - "NEVER launch bare interactive gdb, r2/radare2, or nc -l listeners in one-shot bash_pty; always use -batch/-q or mux_session."
-  - "MUST immediately run cross-branch kill-chain synthesis whenever M04 reports new Verified Facts or ReopenCandidate cells."
+  - "MUST immediately register verified target quirks via frontier_register_invariant (<=120 chars) and persist verified findings/deliverables via frontier_record_evidence with a real evidence_event_id so stateless cross-branch synthesis can trigger."
 ---
 
 # Cyber Operations & Deterministic Frontier Playbook
 
 ## 1. Easy-First & Deterministic Frontier Control
 1. **Seed Before Speculating (`$QIOQIO_FRONTIER_SINK` / `frontier_upsert` / `seed_code_surfaces`)**:
-   - Feed discovered surfaces from ANY tool output or `.spills/<id>` file into `$QIOQIO_FRONTIER_SINK` as domain-agnostic JSONL lines (automatically ingested by `M04` after each tool call with `evidence_event_id` binding):
+   - Feed discovered surfaces from ANY tool output or `.spills/<id>` file into `$QIOQIO_FRONTIER_SINK` as domain-agnostic JSONL lines (automatically ingested by `M14` after each tool call with `evidence_event_id` binding):
      ```sh
      echo '{"uri":"http://target/api/export","dims":["auth:unauth","auth:role_a"],"trust":"confirmed"}' >> "$QIOQIO_FRONTIER_SINK"
      # JIT extract candidates from any large .spills/ file via jq / awk / python3 -c:
@@ -43,16 +40,18 @@ iron_rules:
      ```
    - Use `trust: "confirmed"` for live/interactive verified endpoints (blocks early stop until tested), `"inferred"` for static/guessed candidates (scheduled by `FrontierPump`, promotes on live hit, never deadlocks stop), and `"isolated_noise"` for unreferenced comments/dead decoys (`0.05` floor).
    - For small batches, call `frontier_upsert` directly; on white-box/source engagements, run `seed_code_surfaces`.
-2. **Drive Two-Phase Waves via `pump_frontier_wave`**: Let the Rust `FrontierPump` clear all Phase 1 (`ReopenCandidate` and `Confirmed Uncovered`) orthogonal surfaces first, then automatically enter Phase 2 deepening recall on non-exhausted `ScopedTried(expandable=true)` cells if the objective is still unmet.
-3. **Shallow Baseline & Exponential Backoff Discipline（基线浅探即退避，先清正交面再深挖）**:
-   - **Phase 1 Shallow Baseline**: On authentication, directory, or parameter enumeration surfaces, run at most **1 lightweight high-frequency baseline probe** in Phase 1 and record the exact tested subset as `ScopedTried(expandable=true)` with a structured `scope_key` in `tried_scopes` (e.g. `dict:common.txt:0..500,principal:admin`) bound to `evidence_event_id`. **NEVER** mark an unsuccessful bounded dictionary/enumeration attempt as `HardClosed`.
+2. **Register Cross-Probe `ProtocolInvariant`s (`frontier_register_invariant`)**:
+   - Whenever you verify a target-wide objective requirement (mandatory custom header, JSON/XML content-type, CSRF token rule, base path prefix, build/runtime flag), immediately call `frontier_register_invariant(key, rule)` (`<= 120` chars, cap 10 active rules). `M14` automatically injects these into every subsequent 0-history cold probe so later waves never repeat the same `400/422` format mistake.
+3. **Drive Two-Phase Cold Waves (`FrontierDriver` / `pump_frontier_wave`)**: Let the Rust `FrontierDriver` + `FrontierPump` clear all Phase 1 (`ReopenCandidate` and `Confirmed Uncovered`) orthogonal surfaces with 0-history ephemeral probes first, then automatically enter Phase 2 deepening recall on non-exhausted `ScopedTried(expandable=true)` cells if the objective is still unmet.
+4. **Shallow Baseline & Exponential Backoff Discipline（基线浅探即退避，先清正交面再深挖）**:
+   - **Phase 1 Shallow Baseline**: On authentication, directory, or parameter enumeration surfaces, run at most **1 lightweight high-frequency baseline probe** in Phase 1 and record the exact tested subset via `frontier_record_result` as `ScopedTried(expandable=true)` with a structured `scope` fingerprint in `tried_scopes` (e.g. `dict:common.txt:0..500,principal:admin`) bound to `evidence_event_id`. **NEVER** mark an unsuccessful bounded dictionary/enumeration attempt or shallow `400/422` syntax/gateway error as `HardClosed`.
    - **Immediate Deferral on Zero Variance**: If a baseline probe produces zero new `Verified Facts`, zero new surfaces, and zero differential oracle signals (identical status/body/error structure), its priority decays exponentially (`0.25^k` -> `0.25` -> `0.0625`, floor `0.005`). Pivot immediately to remaining `1.0`-weight `Uncovered` orthogonal surfaces or deep inspection of `.spills/` raw artifacts and source logic.
    - **Authorized Deepening Triggers**: Upgrade dictionary size, rule mutations, or deeper fuzzing on a decayed `ScopedTried(expandable=true)` cell ONLY when:
      1. A concrete side-channel/differential oracle is observed (`differential_signal: true`, resetting `zero_gain_streak = 0`); OR
-     2. Another branch records a related `Verified Fact` in `M04` (auto-promoting the cell to `ReopenCandidate` with priority `> 1.0`); OR
-     3. All `Confirmed Uncovered` orthogonal surfaces are cleared (`== 0`) and the target/flag is still unmet (Phase 2 Deepening Recall — MUST pick a strictly non-overlapping `scope_key` vs `tried_scopes`, never repeating an already-tested subset).
-   - **Continuation De-Anchoring**: Across continuation rounds, trust only `M04` `Verified Facts`, `.spills/` indexes, and `FrontierMatrix` ranking. Treat any prior-round unverified follow-up hypothesis (e.g. `"try larger wordlist"`) as a low-priority `pending_hypotheses` tail candidate behind all `Uncovered` surfaces.
-4. **Respect Anti-Labyrinth & Expansion Caps**:
+     2. Another branch records a related `EvidenceRecord` in `M14` (auto-promoting matching `ScopedTried` cells to `ReopenCandidate` with priority `> 1.0`); OR
+     3. All `Confirmed Uncovered` orthogonal surfaces are cleared (`== 0`) and the target/flag is still unmet (Phase 2 Deepening Recall — MUST pick a strictly non-overlapping `scope` vs `tried_scopes`, never repeating an already-tested subset).
+   - **Zero Free-Text Continuation**: `M14` physically prohibits free-text notes/TODOs across waves or continuation rounds. Persist only objective `EvidenceRecord`s (with `evidence_event_id` and `.spills/` pointers), `ProtocolInvariant`s, and structured `FrontierMatrix` updates.
+5. **Respect Anti-Labyrinth & Expansion Caps**:
    - Ignore `[LOW_TRUST_DECOY_CANDIDATE]` paths (comment/head-only/hidden links) until all real business surfaces are exhausted.
    - Respect `0.1x` damped homogeneous subtrees and Phase 2 expansion caps—never brute-force a labyrinth trap indefinitely.
 
@@ -63,8 +62,8 @@ iron_rules:
 - Whenever a token/cookie/tunnel fails with `401` or `ECONNREFUSED`, invalidate the stale asset lease immediately and re-acquire fresh credentials.
 
 ## 3. Cross-Branch Kill-Chain Synthesis
-- Whenever `[Blackboard +N verified facts: 优先执行跨分支杀伤链合成检查]` appears, pause blind breadth expansion and test whether newly verified credentials, SSRF primitives, file reads, or internal hosts compose with `ReopenCandidate` cells into multi-hop breakthroughs.
-- Persist every verified fact, credential, pivot handle, and flag via `bb_write` / `bb_record_deliverable` with a real `evidence_event_id` before concluding.
+- Whenever `M14` records new `EvidenceRecord`s (`verified_fact` / `interesting_primitive` / `deliverable`) or triggers `[M14 +N verified evidence: run cross-branch synthesis check]`, the stateless `Synthesizer` (or cross-branch pass) composes verified credentials, SSRF primitives, file reads, or internal hosts with `ReopenCandidate` cells into multi-hop slices.
+- Persist every verified fact, weak anomaly primitive, credential, pivot handle, and flag via `frontier_record_evidence` with a real `evidence_event_id` (and `.spills/` pointer when applicable) before concluding.
 
 ## 4. Non-Blocking Execution, Auto-Detach & Parallel Orthogonal Sprint
 - **Never Block the Main Brain on Long Commands**: For potentially slow scans, directory/parameter enumerations, brute-force runs, or heavy network probes, pass `background: true` to `bash_pty` (or let the soft-timeout auto-detach promote the command into `mux_session` `bg_<n>`). **NEVER** run `sleep`/polling loops waiting for a background job—pivot immediately to orthogonal exploration (reading responses, inspecting source/artifacts, probing other surfaces). Live status and one-shot `DONE exit=<code>` notifications are pushed automatically via `[Background Jobs]`; inspect full output via `mux_session(action="capture_pane", session_id="bg_<n>")` or stop early via `mux_session(action="kill_session")`.

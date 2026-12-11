@@ -27,8 +27,11 @@ pub struct PluginsConfig {
 impl Default for PluginsConfig {
     fn default() -> Self {
         Self {
+            // Default profile uses M04 (build/collaborative); M14 is mutually exclusive and
+            // enabled explicitly on exploration scenarios (`cyber`, `code-audit`).
             enabled: KNOWN_PLUGIN_IDS
                 .iter()
+                .filter(|&&id| id != "m14_frontier_ledger")
                 .map(|id| (*id).to_owned())
                 .collect(),
             disable_scaffolds: false,
@@ -75,6 +78,8 @@ pub struct PluginConfigs {
     pub m12_temporary_scaffolds: M12TemporaryScaffoldsConfig,
     #[serde(default)]
     pub m13_output_compressor: M13OutputCompressorConfig,
+    #[serde(default)]
+    pub m14_frontier_ledger: M14FrontierLedgerConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,13 +217,7 @@ pub struct M04StateBlackboardConfig {
     #[serde(default)]
     pub auto_project_layers: Vec<String>,
     #[serde(default)]
-    pub enable_frontier_matrix: bool,
-    #[serde(default = "default_circuit_breaker_strikes")]
-    pub circuit_breaker_strikes: u32,
-    #[serde(default)]
-    pub enable_lease_invalidation: bool,
-    #[serde(default = "default_isomorphic_damping_threshold")]
-    pub isomorphic_damping_threshold: usize,
+    pub block_on_open_conflicts: bool,
     #[serde(default = "default_max_projection_chars")]
     pub max_projection_chars: usize,
 }
@@ -230,10 +229,7 @@ impl Default for M04StateBlackboardConfig {
             top_k: 32,
             default_lease_secs: 120,
             auto_project_layers: vec!["core".to_owned(), "working".to_owned()],
-            enable_frontier_matrix: false,
-            circuit_breaker_strikes: default_circuit_breaker_strikes(),
-            enable_lease_invalidation: false,
-            isomorphic_damping_threshold: default_isomorphic_damping_threshold(),
+            block_on_open_conflicts: false,
             max_projection_chars: default_max_projection_chars(),
         }
     }
@@ -500,6 +496,72 @@ impl Default for M13OutputCompressorConfig {
             valve_head_lines: default_valve_head_lines(),
             valve_tail_lines: default_valve_tail_lines(),
             spill_dir: ".qioqio/spills".to_owned(),
+        }
+    }
+}
+
+fn default_m14_backend() -> BlackboardBackend {
+    BlackboardBackend::SqliteWal
+}
+
+fn default_m14_projection_chars() -> usize {
+    6_000
+}
+
+fn default_m14_sink_dims() -> Vec<String> {
+    vec!["access".to_owned(), "input".to_owned()]
+}
+
+fn default_anneal_budget_remaining_pct() -> u8 {
+    20
+}
+
+fn default_synthesizer_plateau_waves() -> u32 {
+    3
+}
+
+fn default_synthesizer_primitive_threshold() -> usize {
+    2
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M14FrontierLedgerConfig {
+    #[serde(default = "default_m14_backend")]
+    pub backend: BlackboardBackend,
+    #[serde(default = "default_circuit_breaker_strikes")]
+    pub circuit_breaker_strikes: u32,
+    #[serde(default = "default_true")]
+    pub enable_lease_invalidation: bool,
+    #[serde(default = "default_isomorphic_damping_threshold")]
+    pub isomorphic_damping_threshold: usize,
+    #[serde(default = "default_true")]
+    pub enforce_evidence_events: bool,
+    #[serde(default = "default_m14_projection_chars")]
+    pub max_projection_chars: usize,
+    #[serde(default = "default_m14_sink_dims")]
+    pub default_sink_dimensions: Vec<String>,
+    #[serde(default = "default_anneal_budget_remaining_pct")]
+    pub anneal_budget_remaining_pct: u8,
+    #[serde(default = "default_synthesizer_plateau_waves")]
+    pub synthesizer_plateau_waves: u32,
+    #[serde(default = "default_synthesizer_primitive_threshold")]
+    pub synthesizer_primitive_threshold: usize,
+}
+
+impl Default for M14FrontierLedgerConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_m14_backend(),
+            circuit_breaker_strikes: default_circuit_breaker_strikes(),
+            enable_lease_invalidation: true,
+            isomorphic_damping_threshold: default_isomorphic_damping_threshold(),
+            enforce_evidence_events: true,
+            max_projection_chars: default_m14_projection_chars(),
+            default_sink_dimensions: default_m14_sink_dims(),
+            anneal_budget_remaining_pct: default_anneal_budget_remaining_pct(),
+            synthesizer_plateau_waves: default_synthesizer_plateau_waves(),
+            synthesizer_primitive_threshold: default_synthesizer_primitive_threshold(),
         }
     }
 }

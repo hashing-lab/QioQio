@@ -7,6 +7,7 @@ id = "code-audit"
 topology = "blackboard_swarm"
 default_role = "reviewer"
 verification_required = true
+driver = "frontier"
 
 [sandbox]
 kind = "local"
@@ -15,12 +16,14 @@ forbid_docker_sock = true
 read_only_rootfs = true
 writable_paths = []
 denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK"]
 
 [safety]
 fail_closed = true
 network_mode = "offline"
 allowed_paths = ["."]
 denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK"]
 hitl_required_actions = ["file_write", "shell_exec"]
 pinned_constraints = [
   "AUDIT MODE: Do not mutate repository source files without explicit approval.",
@@ -39,7 +42,6 @@ enabled = [
   "m01_exact_search",
   "m02_progressive_skills",
   "m03_deferred_tools",
-  "m04_state_blackboard",
   "m05_context_hygiene",
   "m07_deterministic_verifier",
   "m08_clean_critic",
@@ -48,6 +50,7 @@ enabled = [
   "m11_multi_agent_orchestrator",
   "m12_temporary_scaffolds",
   "m13_output_compressor",
+  "m14_frontier_ledger",
 ]
 
 [plugins.config.m01_exact_search]
@@ -57,11 +60,25 @@ max_results = 300
 ast_grep_binary = "sg"
 enable_ast_grep = true
 
-[plugins.config.m04_state_blackboard]
+[plugins.config.m14_frontier_ledger]
 backend = "sqlite_wal"
-top_k = 40
-default_lease_secs = 120
-auto_project_layers = ["core", "working"]
+circuit_breaker_strikes = 3
+enable_lease_invalidation = true
+isomorphic_damping_threshold = 5
+enforce_evidence_events = true
+max_projection_chars = 6000
+default_sink_dimensions = ["access_control", "input_validation"]
+anneal_budget_remaining_pct = 20
+synthesizer_plateau_waves = 3
+synthesizer_primitive_threshold = 2
+
+[plugins.config.m07_deterministic_verifier]
+post_tool_commands = []
+stop_verify_commands = []
+max_stop_retries = 2
+fail_on_missing_verifier = false
+enforce_frontier_completeness = true
+target_flags = 0
 
 [plugins.config.m08_clean_critic]
 anonymize_author = true
@@ -86,3 +103,6 @@ adaptive_escalation = true
 max_debate_rounds = 2
 max_concurrent_workers = 4
 allow_mixed_acp_native = true
+enable_frontier_pump = true
+frontier_pump_concurrency = 3
+frontier_pump_max_steps = 6

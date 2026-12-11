@@ -19,8 +19,9 @@ use qioqio_llm::{PrefixStabilityGuard, PrefixValidator};
 use qioqio_plugins::m02_progressive_skills::{
     M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin,
 };
-use qioqio_plugins::m04_state_blackboard::{
-    AssetStatus, DeliverableRecord, DeliverableStatus, FrontierMatrix, register_asset_lease,
+use qioqio_plugins::m04_state_blackboard::{DeliverableRecord, DeliverableStatus};
+use qioqio_plugins::m14_frontier_ledger::{
+    AssetStatus, FrontierMatrix, M14FrontierSinkHandle, register_asset_lease,
 };
 use qioqio_plugins::m07_deterministic_verifier::{
     DeterministicVerifierConfig, DeterministicVerifierOptions, DeterministicVerifierPlugin,
@@ -738,7 +739,8 @@ async fn m07_passing_stop_checklist_still_enforces_frontier_and_live_mux_livenes
         enable_surface_seed: true,
         allow_outside_workdir: false,
         ..ExactSearchConfig::default()
-    });
+    })
+    .with_frontier_sink(Arc::new(M14FrontierSinkHandle));
     let pctx = make_plugin_ctx(
         ws.path(),
         sid.clone(),
@@ -822,13 +824,13 @@ async fn m07_passing_stop_checklist_still_enforces_frontier_and_live_mux_livenes
     );
 
     // 3. Cover frontier cell and test live MuxSessionManager liveness rejection when session exited.
-    qioqio_plugins::m04_state_blackboard::FrontierMatrix::record_cell_result(
+    qioqio_plugins::m14_frontier_ledger::FrontierMatrix::record_cell_result(
         bb.as_ref(),
         None,
-        qioqio_plugins::m04_state_blackboard::FrontierCellUpdate::new(
+        qioqio_plugins::m14_frontier_ledger::FrontierCellUpdate::new(
             "POST /api/export",
             "idor",
-            qioqio_plugins::m04_state_blackboard::FrontierUpdateKind::HardClosed,
+            qioqio_plugins::m14_frontier_ledger::FrontierUpdateKind::HardClosed,
             "ev-ok",
             author.clone(),
         ),

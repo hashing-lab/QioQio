@@ -14,6 +14,8 @@ pub mod m10_safety_guard;
 pub mod m11_multi_agent_orchestrator;
 pub mod m12_temporary_scaffolds;
 pub mod m13_output_compressor;
+pub mod m14_frontier_ledger;
+pub mod state_bridge;
 pub mod storage_quota;
 
 pub use qioqio_core::{Durability, HarnessPlugin, PluginMetadata};
@@ -31,9 +33,10 @@ pub use m03_deferred_tools::{
 pub use m04_state_blackboard::{
     ATTEMPT_KEY_PREFIX, AttemptGateDecision, AttemptRecord, AttemptStatus, AttemptWriteOutcome,
     AttemptWriteRequest, Blackboard, BlackboardDagEdge, BlackboardDagNode, BlackboardLedgerOptions,
-    BlackboardPluginConfig, DELIVERABLE_KEY_PREFIX, DeliverableRecord, DeliverableStatus,
-    DeliverableWriteRequest, EvidenceGrade, FactWriteOutcome, InputScope, JsonlGitConfig,
-    JsonlGitStore, LEDGER_QUERY_TOP_K, SqliteWalStore, StateBlackboardPlugin,
+    BlackboardPluginConfig, BlackboardSlotKind, DELIVERABLE_KEY_PREFIX, DeliverableRecord,
+    DeliverableStatus, DeliverableWriteRequest, EvidenceGrade, FactWriteOutcome, InputScope,
+    JsonlGitConfig, JsonlGitStore, LEDGER_QUERY_TOP_K, SLOT_KEY_PREFIX, SlotEntryRecord,
+    SlotStatus, SlotWriteOutcome, SlotWriteRequest, SqliteWalStore, StateBlackboardPlugin,
     VerifiedEvidenceSnapshot, build_blackboard_snapshot, check_attempt_gate, export_dag_html,
     load_attempts, load_deliverables, verify_evidence_event,
 };
@@ -81,6 +84,18 @@ pub use m13_output_compressor::{
     CommandKind, FingerprintTracker, HostRtkBridge, OutputCompressorConfig,
     OutputCompressorPlugin, RtkBridge, RtkRewriteRequest, SlotClockConfig,
     dehydrate_command_output, detect_command_kind,
+};
+pub use m14_frontier_ledger::{
+    EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, EvidenceWriteInput, EvidenceWriteOutcome,
+    FRONTIER_CELL_PREFIX, FRONTIER_SINK_ENV_VAR, FrontierCell, FrontierCellState,
+    FrontierCellUpdate, FrontierLedgerConfig, FrontierLedgerPlugin, FrontierMatrix,
+    FrontierSinkRecord, FrontierSinkReport, FrontierSummary, FrontierTrust, FrontierUpdateKind,
+    FrontierUpdateResult, FrontierWavePhase, INVARIANT_KEY_PREFIX, M14FrontierSinkHandle,
+    ProtocolInvariant, TriedScopeRecord,
+};
+pub use state_bridge::{
+    BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,
+    MAX_DIGEST_ANCHOR_CHARS, StopDecision, StopGateProvider,
 };
 pub use storage_quota::{
     DEFAULT_EVICTION_DENOMINATOR, DEFAULT_EVICTION_NUMERATOR, DEFAULT_SESSION_SPILLS_QUOTA_BYTES,

@@ -1,38 +1,36 @@
-//! Deterministic 2-D orthogonal attack/audit coverage matrix (`FrontierMatrix`)
-//! persisted on `BlackboardStore`.
-//!
-//! Each cell represents `(surface_key, dimension)`:
-//! - Web: `("POST /api/export", "auth:role_a" | "auth:role_b" | "auth:unauth" | "injection")`
-//! - Code audit: `("Vault.sol::withdraw", "access_control" | "reentrancy")`
+//! Zero free-text 2-D orthogonal coverage matrix (`FrontierMatrix`) for `M14`.
 //!
 //! Guarantees:
-//! - Anti-summary distortion: `ScopedTried(scope)` updates only that cell/scope while
-//!   sibling dimensions remain `Uncovered`; transport timeouts/drops force `EnvError`.
-//! - Auto-Reopen: new credential/pivot `Verified Fact`s flip affected `ScopedTried`
-//!   cells to `ReopenCandidate`.
-//! - 3-Strike Circuit Breaker: `N` consecutive `ScopedTried` failures on the same cell
-//!   with zero new linked facts physically lock the branch from further dispatch.
+//! - Strictly structured cell state (`(surface_key, dimension)`) with zero free-text notes.
+//! - Confidence gating: only `Confirmed` cells block `M07` stop gates; `Inferred` and
+//!   `IsolatedNoise` (`0.05` floor) never deadlock termination.
+//! - Fine-grained `ScopedTried` + `0.25^zero_gain_streak` backoff (floor `0.005`) + exact
+//!   duplicate-scope rejection.
+//! - False-negative guardrail: refuses `HardClosed` when `evidence_event_id` reflects only a
+//!   bounded subset miss OR a shallow gateway/syntax/format error (e.g. `400/422`, CLI usage).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
-    BlackboardStore, CoreError, CoreResult, EventLog, EventPayload, fnv1a_hex,
+    BlackboardStore, CoreError, CoreResult, EventLog, fnv1a_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use super::frontier_policy::{derive_path_prefix, is_credential_or_pivot_fact};
-use super::frontier_policy::{
-    FrontierWavePhase, PendingHypothesis, ScopeDuplicateCheck, TriedScopeRecord,
-    check_duplicate_scope, compute_effective_priority, default_expandable_true,
-    is_bounded_subset_scope, is_expandable_scoped_cell, push_pending_hypothesis,
-    rank_frontier_queue,
-};
+use crate::m04_state_blackboard::ledger::slugify;
+use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
+
 use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
-use super::ledger::{slugify, verify_evidence_event};
-use super::types::LEDGER_QUERY_TOP_K;
+pub use super::policy::{
+    derive_path_prefix, is_cross_surface_reopen_evidence, is_shallow_syntax_or_gateway_error,
+};
+use super::policy::{
+    FrontierWavePhase, ScopeDuplicateCheck, TriedScopeRecord, check_duplicate_scope,
+    compute_effective_priority, default_expandable_true, is_bounded_subset_scope,
+    is_expandable_scoped_cell, is_transport_failure_event, rank_frontier_queue_with_options,
+};
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
 pub const DEFAULT_PRIORITY: f64 = 1.0;
@@ -41,14 +39,7 @@ pub const DECOY_FLOOR: f64 = 0.05;
 pub const DEFAULT_CIRCUIT_BREAKER_STRIKES: u32 = 3;
 pub const DEFAULT_MAX_ENV_ERROR_RETRIES: u32 = 3;
 
-/// Domain-agnostic confidence / trust level for a `FrontierMatrix` cell.
-///
-/// - `Confirmed`: actively observed or authoritatively indexed surface; the ONLY trust level
-///   that blocks `M07::on_stop` while uncovered/reopenable.
-/// - `Inferred`: statically inferred candidate (e.g. string literal, bundle scan); still
-///   scheduled by `FrontierPump` (auto-promoted to `Confirmed` when verified) without blocking stop.
-/// - `IsolatedNoise`: unreferenced comment/dead-branch/decoy candidate pinned to `DECOY_FLOOR`
-///   (`0.05`) and excluded from stop gating.
+/// Domain-agnostic confidence level for a `FrontierMatrix` cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrontierTrust {
@@ -126,6 +117,7 @@ impl FrontierCellState {
     }
 }
 
+/// Strictly structured, zero-free-text frontier cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrontierCell {
     pub cell_key: String,
@@ -152,12 +144,8 @@ pub struct FrontierCell {
     pub evidence_event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried_scopes: Vec<TriedScopeRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_hypotheses: Vec<PendingHypothesis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen_reason: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -172,25 +160,18 @@ impl FrontierCell {
         }
     }
 
-    /// Computes effective scheduling priority combining `FrontierTrust`, `ReopenCandidate`
-    /// boost, exponential zero-gain decay (`0.25^zero_gain_streak`), and sibling prefix damping.
     pub fn effective_priority(&self, prefix_map: &BTreeMap<String, PrefixDampingRecord>) -> f64 {
         compute_effective_priority(self, prefix_map)
     }
 
-    /// Returns `true` when this cell is an eligible non-exhausted `ScopedTried(expandable=true)`
-    /// candidate for Phase 2 deepening recall.
     pub fn is_expandable_scoped(&self) -> bool {
         is_expandable_scoped_cell(self)
     }
 
-    /// Checks whether `scope_key` has already been tested on this cell.
     pub fn check_scope_duplicate(&self, scope_key: &str) -> ScopeDuplicateCheck {
         check_duplicate_scope(self, scope_key)
     }
 
-    /// High-priority remaining means `Confirmed` trust, non-decoy, non-circuit-broken, and still
-    /// uncovered/reopenable (excluding `Inferred`, `IsolatedNoise`, and retry-exhausted `EnvError`).
     pub fn is_high_priority_remaining(&self) -> bool {
         if self.effective_trust() != FrontierTrust::Confirmed
             || self.circuit_broken
@@ -241,6 +222,7 @@ pub enum FrontierUpdateKind {
     EnvError,
 }
 
+/// Strictly structured verdict update — zero free-text notes or next-step directives.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontierCellUpdate {
     pub surface_key: String,
@@ -257,10 +239,6 @@ pub struct FrontierCellUpdate {
     pub discovered_new_surfaces: bool,
     #[serde(default)]
     pub expandable: Option<bool>,
-    #[serde(default)]
-    pub pending_hypotheses: Vec<String>,
-    #[serde(default)]
-    pub notes: Option<String>,
     pub author: AgentId,
 }
 
@@ -270,13 +248,14 @@ pub struct FrontierUpdateResult {
     pub rejected_circuit_broken: bool,
     #[serde(default)]
     pub rejected_duplicate_scope: bool,
+    #[serde(default)]
+    pub rejected_shallow_hard_close: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_scope_advisory: Option<String>,
     pub downgraded_to_env_error: bool,
     pub tripped_circuit_breaker: bool,
 }
 
-/// Derives the stable blackboard key for `(surface_key, dimension)`.
 pub fn frontier_cell_key(surface_key: &str, dimension: &str) -> String {
     let norm_surface = surface_key.trim();
     let norm_dim = dimension.trim();
@@ -289,53 +268,6 @@ pub fn frontier_cell_key(surface_key: &str, dimension: &str) -> String {
     )
 }
 
-async fn is_transport_failure_event(event_log: &dyn EventLog, evidence_event_id: &str) -> bool {
-    let trimmed = evidence_event_id.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if let Ok(snap) = verify_evidence_event(event_log, trimmed).await
-        && snap.timed_out
-    {
-        return true;
-    }
-    let Ok(Some(ev)) = event_log
-        .get(&qioqio_core::EventId::from_string(trimmed))
-        .await
-    else {
-        return false;
-    };
-    if let EventPayload::ToolResult { output, .. } = &ev.payload {
-        if output
-            .metadata
-            .get("timed_out")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        let lower = output.content.to_ascii_lowercase();
-        let transport_signals = [
-            "timed out",
-            "timeout",
-            "connection reset",
-            "econnreset",
-            "econnrefused",
-            "connection refused",
-            "broken pipe",
-            "unexpected eof",
-            "502 bad gateway",
-            "503 service unavailable",
-            "504 gateway timeout",
-        ];
-        if transport_signals.iter().any(|sig| lower.contains(sig)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Deterministic 2-D frontier controller operating directly over any `BlackboardStore`.
 pub struct FrontierMatrix;
 
 impl FrontierMatrix {
@@ -366,19 +298,9 @@ impl FrontierMatrix {
         let Some(entry) = store.read(&key).await? else {
             return Ok(None);
         };
-        let cell = serde_json::from_value::<FrontierCell>(entry.value)?;
-        Ok(Some(cell))
+        Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?))
     }
 
-    pub(crate) async fn save_cell(
-        store: &dyn BlackboardStore,
-        cell: &FrontierCell,
-        author: &AgentId,
-    ) -> CoreResult<()> {
-        Self::write_cell(store, cell, author).await
-    }
-
-    /// Pre-probe hook checking whether `scope_key` was already tested on `(surface_key, dimension)`.
     pub async fn check_scope_duplicate(
         store: &dyn BlackboardStore,
         surface_key: &str,
@@ -407,8 +329,6 @@ impl FrontierMatrix {
         Ok(())
     }
 
-    /// Upserts an initial `Uncovered` cell (or promotes a previously lower-trust cell when
-    /// a higher-trust reference is later observed). Never overwrites existing progress.
     pub async fn upsert_cell(
         store: &dyn BlackboardStore,
         surface_key: &str,
@@ -435,8 +355,6 @@ impl FrontierMatrix {
         .await
     }
 
-    /// Domain-agnostic upsert with explicit `FrontierTrust`, provenance `evidence_event_id`,
-    /// and optional opaque metadata (`meta`).
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_cell_with_trust(
         store: &dyn BlackboardStore,
@@ -463,7 +381,6 @@ impl FrontierMatrix {
             FrontierTrust::Inferred => base_priority.clamp(0.05, INFERRED_PRIORITY),
             FrontierTrust::Confirmed => base_priority.max(0.05),
         };
-
         let trust_rank = |t: FrontierTrust| -> u8 {
             match t {
                 FrontierTrust::IsolatedNoise => 0,
@@ -474,8 +391,7 @@ impl FrontierMatrix {
 
         if let Some(mut existing) = Self::get_cell(store, surface_key, dimension).await? {
             let mut changed = false;
-            let old_trust = existing.effective_trust();
-            if trust_rank(trust) > trust_rank(old_trust) {
+            if trust_rank(trust) > trust_rank(existing.effective_trust()) {
                 existing.trust = trust;
                 existing.is_decoy_candidate = is_decoy_candidate;
                 existing.base_priority = effective_base.max(existing.base_priority);
@@ -520,9 +436,7 @@ impl FrontierMatrix {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             meta,
-            notes: None,
             tried_scopes: Vec::new(),
-            pending_hypotheses: Vec::new(),
             reopen_reason: None,
             updated_at: Utc::now(),
         };
@@ -530,7 +444,6 @@ impl FrontierMatrix {
         Ok((cell, true))
     }
 
-    /// Registers one `surface_key` across multiple orthogonal dimensions.
     pub async fn register_surface(
         store: &dyn BlackboardStore,
         surface_key: &str,
@@ -555,12 +468,6 @@ impl FrontierMatrix {
         Ok(out)
     }
 
-    /// Records the structured verdict of probing `(surface_key, dimension)`.
-    ///
-    /// - Transport timeouts / connection drops force `EnvError` (never closing or striking).
-    /// - `ScopedTried` adds only the tested scope to this cell; sibling dimensions stay untouched.
-    /// - Reaching `max_strikes` consecutive `ScopedTried` attempts with 0 new linked facts
-    ///   physically trips the circuit breaker and locks the branch.
     pub async fn record_cell_result(
         store: &dyn BlackboardStore,
         event_log: Option<&dyn EventLog>,
@@ -583,6 +490,7 @@ impl FrontierMatrix {
                 cell,
                 rejected_circuit_broken: true,
                 rejected_duplicate_scope: false,
+                rejected_shallow_hard_close: false,
                 duplicate_scope_advisory: None,
                 downgraded_to_env_error: false,
                 tripped_circuit_breaker: false,
@@ -603,15 +511,22 @@ impl FrontierMatrix {
             (update.outcome, false)
         };
 
-        // Guard against turning bounded/sampled subset misses into permanent `HardClosed` tombstones.
-        if effective_outcome == FrontierUpdateKind::HardClosed
-            && (update.expandable == Some(true)
+        let mut rejected_shallow_hard_close = false;
+        if effective_outcome == FrontierUpdateKind::HardClosed {
+            let is_bounded = update.expandable == Some(true)
                 || update
                     .scope
                     .as_deref()
-                    .is_some_and(is_bounded_subset_scope))
-        {
-            effective_outcome = FrontierUpdateKind::ScopedTried;
+                    .is_some_and(is_bounded_subset_scope);
+            let is_shallow = if let Some(log) = event_log {
+                is_shallow_syntax_or_gateway_error(log, &update.evidence_event_id).await
+            } else {
+                false
+            };
+            if is_bounded || is_shallow {
+                effective_outcome = FrontierUpdateKind::ScopedTried;
+                rejected_shallow_hard_close = is_shallow;
+            }
         }
 
         let mut tripped_circuit_breaker = false;
@@ -630,7 +545,6 @@ impl FrontierMatrix {
                 cell.consecutive_scoped_strikes = 0;
                 cell.zero_gain_streak = 0;
                 cell.reopen_reason = None;
-                cell.pending_hypotheses.clear();
             }
             FrontierUpdateKind::HardClosed => {
                 cell.state = FrontierCellState::HardClosed {
@@ -639,7 +553,6 @@ impl FrontierMatrix {
                 cell.consecutive_scoped_strikes = 0;
                 cell.zero_gain_streak = 0;
                 cell.reopen_reason = None;
-                cell.pending_hypotheses.clear();
             }
             FrontierUpdateKind::EnvError => {
                 let prev_retries = match &cell.state {
@@ -659,7 +572,6 @@ impl FrontierMatrix {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                // Reject exact duplicate scope_key so identical subsets are never re-run blindly.
                 if let Some(scope_key) = scope_opt {
                     let dup = check_duplicate_scope(&cell, scope_key);
                     if dup.is_duplicate {
@@ -676,12 +588,11 @@ impl FrontierMatrix {
                                 .map(|r| r.evidence_event_id.clone())
                                 .or_else(|| dup.prior_evidence_event_id.clone())
                                 .unwrap_or_else(|| update.evidence_event_id.clone());
-                            let attempts = (cell.tried_scopes.len() as u32).max(1);
                             cell.state = FrontierCellState::ScopedTried {
                                 scopes,
                                 tried_scopes: cell.tried_scopes.clone(),
                                 expandable: true,
-                                attempts,
+                                attempts: (cell.tried_scopes.len() as u32).max(1),
                                 last_event_id: last_ev,
                             };
                             cell.updated_at = now;
@@ -691,6 +602,7 @@ impl FrontierMatrix {
                             cell,
                             rejected_circuit_broken: false,
                             rejected_duplicate_scope: true,
+                            rejected_shallow_hard_close,
                             duplicate_scope_advisory: dup.advisory,
                             downgraded_to_env_error: false,
                             tripped_circuit_breaker: false,
@@ -725,7 +637,11 @@ impl FrontierMatrix {
                         differential_signal: update.differential_signal,
                     });
                 }
-                let expandable = update.expandable.unwrap_or(true);
+                let expandable = if rejected_shallow_hard_close {
+                    true
+                } else {
+                    update.expandable.unwrap_or(true)
+                };
                 cell.state = FrontierCellState::ScopedTried {
                     scopes,
                     tried_scopes: cell.tried_scopes.clone(),
@@ -744,7 +660,7 @@ impl FrontierMatrix {
                     if cell.consecutive_scoped_strikes >= max_strikes {
                         cell.circuit_broken = true;
                         cell.circuit_break_reason = Some(format!(
-                            "expansion cap reached after {} consecutive zero-gain ScopedTried attempts on ({}, {}); awaits new Verified Fact to reopen",
+                            "expansion cap reached after {} consecutive zero-gain ScopedTried attempts on ({}, {}); awaits new verified evidence to reopen",
                             cell.consecutive_scoped_strikes, cell.surface_key, cell.dimension
                         ));
                         tripped_circuit_breaker = true;
@@ -753,12 +669,6 @@ impl FrontierMatrix {
             }
         }
 
-        for hyp in &update.pending_hypotheses {
-            push_pending_hypothesis(&mut cell, hyp, None, None);
-        }
-        if let Some(notes) = update.notes {
-            cell.notes = Some(notes);
-        }
         cell.updated_at = now;
         Self::write_cell(store, &cell, &update.author).await?;
 
@@ -766,20 +676,18 @@ impl FrontierMatrix {
             cell,
             rejected_circuit_broken: false,
             rejected_duplicate_scope: false,
+            rejected_shallow_hard_close,
             duplicate_scope_advisory: None,
             downgraded_to_env_error,
             tripped_circuit_breaker,
         })
     }
 
-    /// Auto-Reopen: flips matching `ScopedTried` cells to high-priority `ReopenCandidate`
-    /// (resetting `zero_gain_streak = 0` and clearing expansion-cap lock) when a new
-    /// `Verified Fact` arrives.
     pub async fn reopen_on_verified_fact(
         store: &dyn BlackboardStore,
         fact_key: &str,
         target_hint: Option<&str>,
-        is_credential_or_pivot: bool,
+        is_cross_surface: bool,
         author: &AgentId,
     ) -> CoreResult<Vec<String>> {
         let cells = Self::load_all(store).await?;
@@ -809,14 +717,14 @@ impl FrontierMatrix {
                     || (p_low != "/" && (p_low.contains(t) || t.contains(&p_low)))
                     || d_low == t
             });
-            if !is_credential_or_pivot && !matches_target {
+            if !is_cross_surface && !matches_target {
                 continue;
             }
             let mut prior_scopes = scopes.clone();
             for rec in &cell.tried_scopes {
                 prior_scopes.insert(rec.scope_key.clone());
             }
-            let reason = format!("new verified fact '{fact_key}'");
+            let reason = format!("evidence:{fact_key}");
             cell.state = FrontierCellState::ReopenCandidate {
                 reason: reason.clone(),
                 prior_scopes,
@@ -834,29 +742,35 @@ impl FrontierMatrix {
         Ok(reopened)
     }
 
-    /// Inspects the current two-phase scheduling queue without mutating blackboard state.
     pub async fn peek_ranked_queue(
         store: &dyn BlackboardStore,
     ) -> CoreResult<(FrontierWavePhase, Vec<(f64, FrontierCell)>)> {
-        let cells = Self::load_all(store).await?;
-        let prefix_map = load_prefix_damping_map(store).await?;
-        Ok(rank_frontier_queue(cells, &prefix_map))
+        Self::peek_ranked_queue_with_options(store, false).await
     }
 
-    /// Two-phase Top-`k` pop:
-    /// - Phase 1 (`BreadthFirst`): pops highest-priority `ReopenCandidate`, `Uncovered`,
-    ///   retryable `EnvError`, or active-differential-signal cells first.
-    /// - Phase 2 (`DeepeningRecall`): once Phase 1 is clear, recalls non-exhausted
-    ///   `ScopedTried(expandable=true)` cells ordered by decayed `effective_priority`.
-    pub async fn pop_top_k_with_phase(
+    pub async fn peek_ranked_queue_with_options(
+        store: &dyn BlackboardStore,
+        freeze_inferred: bool,
+    ) -> CoreResult<(FrontierWavePhase, Vec<(f64, FrontierCell)>)> {
+        let cells = Self::load_all(store).await?;
+        let prefix_map = load_prefix_damping_map(store).await?;
+        Ok(rank_frontier_queue_with_options(
+            cells,
+            &prefix_map,
+            freeze_inferred,
+        ))
+    }
+
+    pub async fn pop_top_k_with_options(
         store: &dyn BlackboardStore,
         k: usize,
         owner: &AgentId,
+        freeze_inferred: bool,
     ) -> CoreResult<(FrontierWavePhase, Vec<FrontierCell>)> {
         if k == 0 {
             return Ok((FrontierWavePhase::Exhausted, Vec::new()));
         }
-        let (phase, ranked) = Self::peek_ranked_queue(store).await?;
+        let (phase, ranked) = Self::peek_ranked_queue_with_options(store, freeze_inferred).await?;
         if ranked.is_empty() {
             return Ok((FrontierWavePhase::Exhausted, Vec::new()));
         }
@@ -878,7 +792,14 @@ impl FrontierMatrix {
         Ok((phase, popped))
     }
 
-    /// Pops Top-`k` eligible cells using two-phase scheduling and transitions them to `InProgress`.
+    pub async fn pop_top_k_with_phase(
+        store: &dyn BlackboardStore,
+        k: usize,
+        owner: &AgentId,
+    ) -> CoreResult<(FrontierWavePhase, Vec<FrontierCell>)> {
+        Self::pop_top_k_with_options(store, k, owner, false).await
+    }
+
     pub async fn pop_top_k(
         store: &dyn BlackboardStore,
         k: usize,
@@ -888,8 +809,6 @@ impl FrontierMatrix {
         Ok(popped)
     }
 
-    /// Lists remaining Phase 1 high-priority cells (Confirmed, non-decoy, non-circuit-broken,
-    /// uncovered/reopenable) sorted by effective priority descending.
     pub async fn high_priority_remaining(
         store: &dyn BlackboardStore,
     ) -> CoreResult<Vec<FrontierCell>> {
@@ -908,8 +827,6 @@ impl FrontierMatrix {
         Ok(remaining.into_iter().map(|(_, c)| c).collect())
     }
 
-    /// Lists remaining Phase 2 expandable `ScopedTried` cells (`Confirmed`, non-decoy,
-    /// non-circuit-broken) sorted by decayed effective priority descending.
     pub async fn expandable_scoped_remaining(
         store: &dyn BlackboardStore,
     ) -> CoreResult<Vec<FrontierCell>> {
@@ -917,7 +834,9 @@ impl FrontierMatrix {
         let prefix_map = load_prefix_damping_map(store).await?;
         let mut expandable: Vec<(f64, FrontierCell)> = cells
             .into_iter()
-            .filter(|c| c.effective_trust() == FrontierTrust::Confirmed && is_expandable_scoped_cell(c))
+            .filter(|c| {
+                c.effective_trust() == FrontierTrust::Confirmed && is_expandable_scoped_cell(c)
+            })
             .map(|c| (c.effective_priority(&prefix_map), c))
             .collect();
         expandable.sort_by(|(sa, ca), (sb, cb)| {
@@ -928,7 +847,6 @@ impl FrontierMatrix {
         Ok(expandable.into_iter().map(|(_, c)| c).collect())
     }
 
-    /// Computes live coverage telemetry summary for HUD, `M07` stop gate, and `M11` pump waves.
     pub async fn summary(store: &dyn BlackboardStore) -> CoreResult<FrontierSummary> {
         let cells = Self::load_all(store).await?;
         let mut out = FrontierSummary {
@@ -981,7 +899,6 @@ impl FrontierMatrix {
     }
 }
 
-/// Convenience helper for telemetry collectors (`crates/cli`) to query frontier progress.
 pub async fn load_frontier_summary(store: &dyn BlackboardStore) -> CoreResult<FrontierSummary> {
     FrontierMatrix::summary(store).await
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::m04_state_blackboard::frontier::{
+use crate::m14_frontier_ledger::matrix::{
     DEFAULT_MAX_ENV_ERROR_RETRIES, FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind,
 };
 use crate::m07_deterministic_verifier::{

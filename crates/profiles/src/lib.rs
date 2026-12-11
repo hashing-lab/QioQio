@@ -23,15 +23,15 @@ pub use recommender::{
 };
 pub use schema::{
     AcpMcpInjectionMode, AcpPermissionPolicyConfig, AcpTemplate, BlackboardBackend,
-    BudgetProfileConfig, CURRENT_SCHEMA_VERSION, FailoverConfig, KNOWN_PLUGIN_IDS,
+    BudgetProfileConfig, CURRENT_SCHEMA_VERSION, DriverKind, FailoverConfig, KNOWN_PLUGIN_IDS,
     M01ExactSearchConfig, M02ProgressiveSkillsConfig, M03DeferredToolsConfig,
     M04StateBlackboardConfig, M05ContextHygieneConfig, M06SandboxIsolationConfig,
     M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
-    M13OutputCompressorConfig, ModelDefaultsConfig, NetworkPolicy, PluginConfigs, PluginsConfig,
-    ProfileConfig,
-    ReasoningSandwichConfig, RoleBinding, SCAFFOLD_PLUGIN_IDS, SafetyConfig, SandboxConfig,
-    ScenarioMetaConfig, TopologyKind, UserAuxConfig,
+    M13OutputCompressorConfig, M14FrontierLedgerConfig, ModelDefaultsConfig, NetworkPolicy,
+    PluginConfigs, PluginsConfig, ProfileConfig, ReasoningSandwichConfig, RoleBinding,
+    SCAFFOLD_PLUGIN_IDS, SafetyConfig, SandboxConfig, ScenarioMetaConfig, TopologyKind,
+    UserAuxConfig,
 };
 
 pub use qioqio_core::{

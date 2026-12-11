@@ -139,7 +139,7 @@ pub(crate) fn effective_engine_config_for_profile(
 /// Context occupancy percentage above which `<harness_hud>` appends a warning.
 pub const HUD_HIGH_WATERMARK_PCT: f64 = 75.0;
 
-/// Canonical list of all M01-M13 harness plugin IDs in order.
+/// Canonical list of all M01-M14 harness plugin IDs in order.
 pub const KNOWN_MODULE_IDS: &[&str] = &[
     "m01_exact_search",
     "m02_progressive_skills",
@@ -154,6 +154,7 @@ pub const KNOWN_MODULE_IDS: &[&str] = &[
     "m11_multi_agent_orchestrator",
     "m12_temporary_scaffolds",
     "m13_output_compressor",
+    "m14_frontier_ledger",
 ];
 
 /// Shared active-tool-mask map written by `RuntimePolicyPlugin` and read by telemetry.

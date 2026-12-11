@@ -18,7 +18,7 @@ use qioqio_core::{AgentId, BlackboardStore, CoreResult, fnv1a_hex};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::m04_state_blackboard::frontier::{
+use crate::m14_frontier_ledger::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, derive_path_prefix,
 };
 

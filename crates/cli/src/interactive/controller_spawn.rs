@@ -487,7 +487,12 @@ async fn spawn_controller_with_role_llms(
         "QIOQIO_BLACKBOARD_PATH".to_owned(),
         bb_path.display().to_string(),
     );
-    if profile.plugins.config.m04_state_blackboard.enable_frontier_matrix {
+    if profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m14_frontier_ledger")
+    {
         let raw_sink = session_dir.join("frontier_sink.jsonl");
         let sink_path = if raw_sink.is_relative() {
             std::env::current_dir()?.join(raw_sink)
@@ -495,7 +500,7 @@ async fn spawn_controller_with_role_llms(
             raw_sink
         };
         base_env.insert(
-            qioqio_plugins::m04_state_blackboard::FRONTIER_SINK_ENV_VAR.to_owned(),
+            qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR.to_owned(),
             sink_path.display().to_string(),
         );
     }

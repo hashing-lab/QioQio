@@ -688,12 +688,24 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
     assert_eq!(cyber.safety.network_mode, NetworkPolicy::ScopedWhitelist);
     assert!(!cyber.safety.allowed_cidrs.is_empty());
     assert!(!cyber.safety.allowed_domains.is_empty());
+    assert_eq!(cyber.scenario.driver, qioqio_profiles::DriverKind::Frontier);
+    assert!(
+        cyber
+            .plugins
+            .effective_enabled()
+            .contains(&"m14_frontier_ledger".to_owned())
+    );
+    assert!(
+        !cyber
+            .plugins
+            .effective_enabled()
+            .contains(&"m04_state_blackboard".to_owned())
+    );
     assert_eq!(
-        cyber.plugins.config.m04_state_blackboard.backend,
+        cyber.plugins.config.m14_frontier_ledger.backend,
         BlackboardBackend::SqliteWal
     );
-    assert!(cyber.plugins.config.m04_state_blackboard.enable_frontier_matrix);
-    assert!(cyber.plugins.config.m04_state_blackboard.enable_lease_invalidation);
+    assert!(cyber.plugins.config.m14_frontier_ledger.enable_lease_invalidation);
     assert!(cyber.plugins.config.m02_progressive_skills.quarantine_workspace_skills);
     assert_eq!(
         cyber.plugins.config.m02_progressive_skills.force_enable,

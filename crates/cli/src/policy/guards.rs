@@ -13,6 +13,7 @@ pub const MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS: &[&str] = &[
     "audited_rg",
     "harness_status",
     "switch_scenario",
+    "frontier_sweep",
     "schedule",
     "todo",
     "update_plan",
@@ -81,6 +82,18 @@ pub fn effective_role_visible_tools(
                         "todo",
                         "update_plan",
                         "schedule",
+                    ] {
+                        set.insert(tool.to_owned());
+                    }
+                }
+                "m14_frontier_ledger" => {
+                    for tool in [
+                        "frontier_upsert",
+                        "frontier_record_result",
+                        "frontier_record_evidence",
+                        "frontier_register_invariant",
+                        "seed_code_surfaces",
+                        "pump_frontier_wave",
                     ] {
                         set.insert(tool.to_owned());
                     }

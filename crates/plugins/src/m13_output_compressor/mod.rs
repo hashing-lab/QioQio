@@ -18,7 +18,7 @@ use qioqio_core::{
 use qioqio_tools::MuxSessionManager;
 use serde_json::{Value, json};
 
-use crate::m04_state_blackboard::governance::{
+use crate::m14_frontier_ledger::governance::{
     AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_THRESHOLD, asset_lease_storage_key,
     observe_prefix_response, register_asset_lease,
 };

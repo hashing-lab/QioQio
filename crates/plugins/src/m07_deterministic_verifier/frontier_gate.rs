@@ -22,8 +22,9 @@ use qioqio_tools::MuxSessionManager;
 use serde_json::Value;
 
 use crate::m04_state_blackboard::deliverables::load_deliverables;
-use crate::m04_state_blackboard::frontier::FrontierMatrix;
 use crate::m04_state_blackboard::types::DeliverableStatus;
+use crate::m14_frontier_ledger::ledger::count_verified_deliverables;
+use crate::m14_frontier_ledger::matrix::FrontierMatrix;
 
 use super::types::DeterministicVerifierOptions;
 
@@ -78,6 +79,33 @@ pub(crate) async fn is_session_budget_exhausted_with_options(
     )
 }
 
+pub(crate) async fn is_target_flags_satisfied(
+    ctx: &PluginContext,
+    options: &DeterministicVerifierOptions,
+) -> CoreResult<bool> {
+    let target_flags = options.target_flags.max(
+        ctx.metadata
+            .get("target_flags")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+    );
+    if target_flags == 0 {
+        return Ok(false);
+    }
+    let deliverables = load_deliverables(ctx.blackboard.as_ref()).await?;
+    let m04_count = deliverables
+        .iter()
+        .filter(|d| {
+            d.status == DeliverableStatus::Verified
+                && (d.kind.eq_ignore_ascii_case("flag")
+                    || d.name.to_ascii_lowercase().contains("flag"))
+        })
+        .count();
+    let m14_count = count_verified_deliverables(ctx.blackboard.as_ref()).await?;
+    Ok(m04_count.max(m14_count) >= target_flags)
+}
+
 /// Evaluates $\forall$-coverage frontier completeness and multi-stage flag goals.
 /// Returns `Ok(Some(feedback))` when stop MUST be blocked, `Ok(None)` when stop may proceed.
 pub async fn evaluate_frontier_completeness(
@@ -111,7 +139,8 @@ pub async fn evaluate_frontier_completeness(
                     && (d.kind.eq_ignore_ascii_case("flag")
                         || d.name.to_ascii_lowercase().contains("flag"))
             })
-            .count();
+            .count()
+            .max(count_verified_deliverables(ctx.blackboard.as_ref()).await?);
         // Once all required flags are verified on the blackboard, short-circuit stop
         // instead of forcing exhaustive sweeps of remaining FrontierMatrix cells.
         if count >= target_flags {
@@ -290,7 +319,12 @@ pub async fn audit_breakthrough_claims_with_mux(
             } => {
                 if matches!(
                     tool_name.as_str(),
-                    "bb_write" | "bb_record_fact" | "bb_record_deliverable"
+                    "bb_write"
+                        | "bb_record_fact"
+                        | "bb_record_deliverable"
+                        | "frontier_record_evidence"
+                        | "frontier_record_result"
+                        | "frontier_upsert"
                 ) && !output.is_error
                 {
                     saw_bb_write = true;

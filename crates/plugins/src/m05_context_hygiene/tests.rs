@@ -445,7 +445,7 @@ async fn m05_second_compaction_retains_primary_task_and_tool_context_with_m13_sp
 #[tokio::test]
 async fn m05_pure_tool_stream_30_turns_anti_amnesia_and_atomic_tail_boundary() {
     use qioqio_core::{BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore};
-    use crate::m04_state_blackboard::frontier::{
+    use crate::m14_frontier_ledger::matrix::{
         FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind,
     };
 
@@ -494,8 +494,7 @@ async fn m05_pure_tool_stream_30_turns_anti_amnesia_and_atomic_tail_boundary() {
             FrontierUpdateKind::HardClosed,
             ev_id.as_str(),
             author.clone(),
-        )
-        .with_notes("404 confirmed"),
+        ),
         3,
     )
     .await

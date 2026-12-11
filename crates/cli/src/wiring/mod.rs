@@ -13,9 +13,12 @@ pub mod curate_cmd;
 pub mod daemon_attach;
 pub mod daemon_bridge;
 pub mod debate;
+pub mod driver_frontier;
+pub mod driver_session;
 pub mod eval_cmd;
 pub mod exec_run;
 pub mod external_exec;
+pub mod frontier_sweep;
 pub mod llm;
 pub mod llm_chain;
 pub mod orchestration;
@@ -33,6 +36,8 @@ mod tests_acp;
 mod tests_acp_hardening;
 #[cfg(test)]
 mod tests_acp_it6;
+#[cfg(test)]
+mod tests_frontier_driver;
 #[cfg(test)]
 mod tests_replay;
 

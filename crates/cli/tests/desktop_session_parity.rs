@@ -181,17 +181,17 @@ async fn minimal_to_infinity_keeps_prefix_and_shares_blackboard_with_delegation(
     .unwrap();
     std::fs::create_dir_all(ws.session()).unwrap();
     let cell_key = "frontier/cell/docs/review";
-    let cell = qioqio_plugins::m04_state_blackboard::FrontierCell {
+    let cell = qioqio_plugins::m14_frontier_ledger::FrontierCell {
         cell_key: cell_key.to_owned(),
         surface_key: "README.md".to_owned(),
         dimension: "documentation review".to_owned(),
         path_prefix: "docs".to_owned(),
-        state: qioqio_plugins::m04_state_blackboard::FrontierCellState::Verified {
+        state: qioqio_plugins::m14_frontier_ledger::FrontierCellState::Verified {
             evidence_event_id: "previous-review".to_owned(),
         },
         base_priority: 1.0,
         is_decoy_candidate: false,
-        trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
+        trust: qioqio_plugins::m14_frontier_ledger::FrontierTrust::Confirmed,
         consecutive_scoped_strikes: 0,
         zero_gain_streak: 0,
         circuit_broken: false,
@@ -199,9 +199,7 @@ async fn minimal_to_infinity_keeps_prefix_and_shares_blackboard_with_delegation(
         last_fact_version: None,
         evidence_event_id: None,
         meta: None,
-        notes: None,
         tried_scopes: Vec::new(),
-        pending_hypotheses: Vec::new(),
         reopen_reason: None,
         updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
     };

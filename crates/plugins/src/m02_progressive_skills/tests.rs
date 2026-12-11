@@ -154,7 +154,7 @@ fn make_ctx(dir: &Path) -> (Arc<InMemoryEventLog>, ExecutionContext) {
 
 #[tokio::test]
 async fn m02_coverage_contract_respects_session_stop_budget() {
-    use crate::m04_state_blackboard::frontier::FrontierMatrix;
+    use crate::m14_frontier_ledger::matrix::FrontierMatrix;
     use crate::m07_deterministic_verifier::{
         DeterministicVerifierOptions, DeterministicVerifierPlugin,
     };

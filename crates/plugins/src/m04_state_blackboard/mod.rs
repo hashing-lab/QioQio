@@ -1,11 +1,17 @@
-pub mod continuation;
+//! `M04` (`m04_state_blackboard`): keyed semantic collaborative blackboard for build/planning modes.
+//!
+//! Physically separated from `M14` (`m14_frontier_ledger`):
+//! - Provides 5 keyed semantic slots (`Constraints`, `InterfaceContracts`, `AcceptedDecisions`,
+//!   `OpenConflicts`, `Artifacts`) with explicit `supersede_key` archival so active projections
+//!   stay compact without stale draft accumulation.
+//! - Retains core blackboard CRUD, intent locks, causal DAG export, and collaborative deliverables.
+//! - Implements `state_bridge::StopGateProvider` (blocks only on critical `OpenConflicts` when
+//!   configured) and `state_bridge::DigestAnchorProvider` (`<= 300`-token active contracts snapshot).
+
 pub mod dag_html;
 pub mod deliverables;
-pub mod frontier;
-pub mod frontier_policy;
-pub mod frontier_sink;
-pub mod governance;
 pub mod ledger;
+pub mod slots;
 pub mod store_jsonl;
 pub mod store_sqlite;
 pub mod tools;
@@ -21,8 +27,7 @@ mod tests;
 mod tests_plugin;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -38,49 +43,26 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::m07_deterministic_verifier::VerifierCommand;
+use crate::state_bridge::{DigestAnchorProvider, StopDecision, StopGateProvider};
 
-pub use continuation::{
-    ContinuationHandoffSnapshot, FrontierQueueItem, ObjectiveFactRef, attach_pending_hypothesis,
-    build_continuation_handoff, render_continuation_handoff_prompt, strip_subjective_directives,
-};
 pub use dag_html::export_dag_html;
 pub use deliverables::{build_blackboard_snapshot, load_deliverables};
-pub use frontier::{
-    DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
-    FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
-    FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, INFERRED_PRIORITY,
-    derive_path_prefix, frontier_cell_key, is_credential_or_pivot_fact, load_frontier_summary,
+pub use ledger::{
+    VerifiedEvidenceSnapshot, check_attempt_gate, load_attempts, verify_evidence_event,
 };
-pub use frontier_policy::{
-    EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MAX_PENDING_HYPOTHESES_PER_CELL,
-    MIN_DECAYED_PRIORITY, PendingHypothesis, REOPEN_PRIORITY_BONUS, ScopeDuplicateCheck,
-    TriedScopeRecord, cell_tried_scope_keys, check_duplicate_scope, compute_effective_priority,
-    exponential_backoff_multiplier, has_active_differential_signal, is_bounded_subset_scope,
-    is_expandable_scoped_cell, push_pending_hypothesis, rank_frontier_queue,
+pub use slots::{
+    BlackboardSlotKind, SLOT_KEY_PREFIX, SlotEntryRecord, SlotStatus, SlotWriteOutcome,
+    SlotWriteRequest, archive_superseded_entry, is_entry_inactive, list_active_slots,
+    list_critical_open_conflicts, render_m04_digest_anchor, slot_storage_key, write_slot_entry,
 };
-pub use frontier_sink::{
-    DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
-    FrontierUpsertTool, MAX_SINK_RECORDS_PER_CALL, ingest_frontier_records,
-    ingest_frontier_sink_delta,
-};
-pub use governance::{
-    ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,
-    ISOMORPHIC_DAMPING_THRESHOLD, PREFIX_DAMPING_KEY_PREFIX, PrefixDampingRecord,
-    asset_lease_storage_key, format_synthesis_footer, invalidate_assets_from_tool_output,
-    is_entry_stale, load_active_assets, load_prefix_damping_map, mark_asset_stale,
-    observe_prefix_response, prefix_damping_storage_key, register_asset_lease, supersede_entries,
-};
+pub use store_jsonl::{JsonlGitConfig, JsonlGitStore};
+pub use store_sqlite::SqliteWalStore;
 pub use tools_plan::{TASK_PLAN_BLACKBOARD_KEY, UpdatePlanTool};
 pub use tools_schedule::ScheduleTool;
 pub use tools_todo::{
     SessionTodoItem, SessionTodoList, SessionTodoStatus, TODOS_FILE_NAME, TodoTool,
     read_session_todos_file, save_session_todos_file, sync_plan_steps_to_session_todos,
 };
-pub use ledger::{
-    VerifiedEvidenceSnapshot, check_attempt_gate, load_attempts, verify_evidence_event,
-};
-pub use store_jsonl::{JsonlGitConfig, JsonlGitStore};
-pub use store_sqlite::SqliteWalStore;
 pub use types::{
     ATTEMPT_KEY_PREFIX, AttemptGateDecision, AttemptRecord, AttemptStatus, AttemptWriteOutcome,
     AttemptWriteRequest, Blackboard, BlackboardDagEdge, BlackboardDagNode, BlackboardLedgerOptions,
@@ -89,9 +71,6 @@ pub use types::{
     MAX_INTENT_LEASE_SECS, PLUGIN_ID, clamp_intent_lease_secs,
 };
 
-use continuation::{
-    format_frontier_cell_line, format_frontier_status_banner, sort_working_entries_for_projection,
-};
 use deliverables::{
     CancelListeners, CommandVerifyTarget, record_deliverable_inner,
     try_auto_verify_deliverable_from_event_log, verify_deliverable_with_command_inner,
@@ -112,7 +91,6 @@ use tools_ledger::{
 pub struct StateBlackboardPlugin {
     meta: PluginMetadata,
     config: BlackboardPluginConfig,
-    lease_invalidation_enabled: AtomicBool,
     evidence_review_footer: bool,
     fallback_store: Arc<dyn BlackboardStore>,
     ledger_options: BlackboardLedgerOptions,
@@ -120,22 +98,19 @@ pub struct StateBlackboardPlugin {
     cancel_listeners: Arc<StdMutex<CancelListeners>>,
     wave_verified_facts: Arc<StdMutex<HashMap<SessionId, usize>>>,
     pending_synthesis_footer: Arc<StdMutex<HashMap<SessionId, usize>>>,
-    sink_cursors: Arc<StdMutex<HashMap<PathBuf, u64>>>,
 }
 
 impl StateBlackboardPlugin {
     pub fn new(config: BlackboardPluginConfig, fallback_store: Arc<dyn BlackboardStore>) -> Self {
-        let lease_invalidation_enabled = AtomicBool::new(config.enable_lease_invalidation);
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
                 name: "state_blackboard".to_owned(),
-                version: "0.3.0".to_owned(),
+                version: "0.4.0".to_owned(),
                 durability: Durability::Substrate,
-                description: "Tiered Core/Working/Archive blackboard projection, 2-D FrontierMatrix, 3-strike circuit breaker, lease invalidation, causal DAG & Record-Before-Report.".to_owned(),
+                description: "Keyed semantic collaborative blackboard (Constraints, InterfaceContracts, AcceptedDecisions, OpenConflicts, Artifacts) with supersede archival & intent locks.".to_owned(),
             },
             config,
-            lease_invalidation_enabled,
             evidence_review_footer: false,
             fallback_store,
             ledger_options: BlackboardLedgerOptions::default(),
@@ -143,13 +118,7 @@ impl StateBlackboardPlugin {
             cancel_listeners: Arc::new(StdMutex::new(CancelListeners::default())),
             wave_verified_facts: Arc::new(StdMutex::new(HashMap::new())),
             pending_synthesis_footer: Arc::new(StdMutex::new(HashMap::new())),
-            sink_cursors: Arc::new(StdMutex::new(HashMap::new())),
         }
-    }
-
-    pub fn set_lease_invalidation_enabled(&self, enabled: bool) {
-        self.lease_invalidation_enabled
-            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn with_evidence_review_footer(mut self) -> Self {
@@ -161,7 +130,7 @@ impl StateBlackboardPlugin {
         if self.evidence_review_footer {
             format!("[Blackboard +{facts} verified facts: review how the new evidence affects earlier findings.]")
         } else {
-            format_synthesis_footer(facts)
+            format!("[Blackboard +{facts} updated facts: reconcile active contracts and decisions.]")
         }
     }
 
@@ -182,18 +151,12 @@ impl StateBlackboardPlugin {
             .unwrap_or(0)
     }
 
-    pub async fn record_frontier_result(
+    pub async fn write_slot(
         &self,
         store: &dyn BlackboardStore,
-        event_log: Option<&dyn EventLog>,
-        update: FrontierCellUpdate,
-    ) -> CoreResult<FrontierUpdateResult> {
-        let strikes = self.config.circuit_breaker_strikes.max(1);
-        FrontierMatrix::record_cell_result(store, event_log, update, strikes).await
-    }
-
-    pub async fn frontier_summary(&self, store: &dyn BlackboardStore) -> CoreResult<FrontierSummary> {
-        FrontierMatrix::summary(store).await
+        req: SlotWriteRequest,
+    ) -> CoreResult<SlotWriteOutcome> {
+        write_slot_entry(store, req).await
     }
 
     pub fn with_ledger_options(mut self, options: BlackboardLedgerOptions) -> Self {
@@ -345,6 +308,43 @@ impl Default for StateBlackboardPlugin {
     }
 }
 
+#[async_trait]
+impl StopGateProvider for StateBlackboardPlugin {
+    fn provider_id(&self) -> &str {
+        PLUGIN_ID
+    }
+
+    async fn check_stop_gate(&self, ctx: &PluginContext) -> CoreResult<StopDecision> {
+        if !self.config.block_on_open_conflicts {
+            return Ok(StopDecision::Allow);
+        }
+        let critical = list_critical_open_conflicts(ctx.blackboard.as_ref()).await?;
+        if critical.is_empty() {
+            return Ok(StopDecision::Allow);
+        }
+        let keys: Vec<String> = critical.iter().take(5).map(|c| c.key.clone()).collect();
+        Ok(StopDecision::Block {
+            reason: format!(
+                "M04 blackboard has {} unresolved critical open_conflicts slot(s): {}",
+                critical.len(),
+                keys.join(", ")
+            ),
+            remaining_high_priority: critical.len(),
+        })
+    }
+}
+
+#[async_trait]
+impl DigestAnchorProvider for StateBlackboardPlugin {
+    fn provider_id(&self) -> &str {
+        PLUGIN_ID
+    }
+
+    async fn render_digest_anchor(&self, ctx: &PluginContext) -> CoreResult<Option<String>> {
+        render_m04_digest_anchor(ctx.blackboard.as_ref()).await
+    }
+}
+
 fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
@@ -355,39 +355,7 @@ fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn is_undamped_prefix_stats(entry: &BlackboardEntry) -> bool {
-    if !entry.key.starts_with(PREFIX_DAMPING_KEY_PREFIX) {
-        return false;
-    }
-    serde_json::from_value::<PrefixDampingRecord>(entry.value.clone())
-        .is_ok_and(|rec| !rec.damped)
-}
-
-fn format_entry_line_with_prefix(
-    entry: &BlackboardEntry,
-    prefix_map: &std::collections::BTreeMap<String, PrefixDampingRecord>,
-) -> String {
-    if entry.key.starts_with(FRONTIER_CELL_PREFIX)
-        && let Ok(cell) = serde_json::from_value::<FrontierCell>(entry.value.clone())
-    {
-        return format_frontier_cell_line(&cell, prefix_map);
-    }
-    if entry.key.starts_with(ASSET_LEASE_KEY_PREFIX)
-        && let Ok(asset) = serde_json::from_value::<AssetLeaseRecord>(entry.value.clone())
-    {
-        return format!(
-            "- asset[{}]: {} = {} ({:?})",
-            asset.kind, asset.id, asset.handle, asset.status
-        );
-    }
-    if entry.key.starts_with(PREFIX_DAMPING_KEY_PREFIX)
-        && let Ok(rec) = serde_json::from_value::<PrefixDampingRecord>(entry.value.clone())
-    {
-        return format!(
-            "- prefix_damped: {} (repeats={}, weight={:.2}x)",
-            rec.path_prefix, rec.consecutive_identical_count, rec.weight_multiplier
-        );
-    }
+fn format_entry_line(entry: &BlackboardEntry) -> String {
     let val_str = serde_json::to_string(&entry.value).unwrap_or_else(|_| "null".to_owned());
     let summary = truncate_chars_safe(&val_str, 240);
     format!(
@@ -466,12 +434,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 store: Arc::clone(&s),
                 ledger_mutex: Arc::clone(&self.ledger_mutex),
             }));
-            list.push(Arc::new(BbExportDagHtmlTool {
-                store: Arc::clone(&s),
-            }));
-        }
-        if self.config.enable_frontier_matrix {
-            list.push(Arc::new(FrontierUpsertTool { store: s }));
+            list.push(Arc::new(BbExportDagHtmlTool { store: s }));
         }
         list
     }
@@ -498,6 +461,8 @@ impl HarnessPlugin for StateBlackboardPlugin {
             .auto_project_layers
             .contains(&BlackboardLayer::Archive);
 
+        let active_slots = list_active_slots(ctx.blackboard.as_ref()).await?;
+
         let mut core = if project_core && self.config.core_top_k > 0 {
             ctx.blackboard
                 .list(BlackboardQuery {
@@ -510,7 +475,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
         } else {
             Vec::new()
         };
-        core.retain(|e| !is_entry_stale(e));
+        core.retain(|e| !is_entry_inactive(e) && !e.key.starts_with(SLOT_KEY_PREFIX));
 
         let mut working = if project_working && self.config.working_top_k > 0 {
             ctx.blackboard
@@ -524,7 +489,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
         } else {
             Vec::new()
         };
-        working.retain(|e| !is_entry_stale(e) && !is_undamped_prefix_stats(e));
+        working.retain(|e| !is_entry_inactive(e) && !e.key.starts_with(SLOT_KEY_PREFIX));
 
         let archive = if project_archive && self.config.archive_top_k > 0 {
             ctx.blackboard
@@ -555,7 +520,9 @@ impl HarnessPlugin for StateBlackboardPlugin {
             .unwrap_or(0);
         let pending_facts = if self.evidence_review_footer {
             pending_facts.saturating_add(
-                self.wave_verified_facts.lock().ok()
+                self.wave_verified_facts
+                    .lock()
+                    .ok()
                     .and_then(|current| current.get(&ctx.session_id).copied())
                     .unwrap_or(0),
             )
@@ -563,7 +530,12 @@ impl HarnessPlugin for StateBlackboardPlugin {
             pending_facts
         };
 
-        if core.is_empty() && working.is_empty() && archive.is_empty() && intents.is_empty() {
+        if active_slots.is_empty()
+            && core.is_empty()
+            && working.is_empty()
+            && archive.is_empty()
+            && intents.is_empty()
+        {
             if pending_facts > 0 {
                 let footer = self.synthesis_footer(pending_facts);
                 attach_dynamic_tail(model_ctx.messages, &footer);
@@ -571,52 +543,37 @@ impl HarnessPlugin for StateBlackboardPlugin {
             return Ok(HookDecision::Continue);
         }
 
-        let prefix_map = if self.config.enable_frontier_matrix {
-            load_prefix_damping_map(ctx.blackboard.as_ref())
-                .await
-                .unwrap_or_default()
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        if self.config.enable_frontier_matrix {
-            sort_working_entries_for_projection(&mut working, &prefix_map);
-        }
-
         let mut blocks = vec!["[Shared Blackboard Projection]".to_owned()];
-        if self.config.enable_frontier_matrix {
-            let frontier_cells: Vec<FrontierCell> = working
-                .iter()
-                .filter(|e| e.key.starts_with(FRONTIER_CELL_PREFIX))
-                .filter_map(|e| serde_json::from_value::<FrontierCell>(e.value.clone()).ok())
-                .collect();
-            if let Some(banner) = format_frontier_status_banner(&frontier_cells, &prefix_map) {
-                blocks.push(banner);
+        if !active_slots.is_empty() {
+            let mut lines = vec!["[Active Semantic Slots]".to_owned()];
+            for rec in &active_slots {
+                let crit = if rec.critical { " [CRITICAL]" } else { "" };
+                let val_str =
+                    serde_json::to_string(&rec.value).unwrap_or_else(|_| "null".to_owned());
+                lines.push(format!(
+                    "- [{}]{} {} (by {}): {}",
+                    rec.slot.as_str(),
+                    crit,
+                    rec.key,
+                    rec.author.as_str(),
+                    truncate_chars_safe(&val_str, 220)
+                ));
             }
+            blocks.push(lines.join("\n"));
         }
         if !core.is_empty() {
             let mut lines = vec!["[Core]".to_owned()];
-            lines.extend(
-                core.iter()
-                    .map(|e| format_entry_line_with_prefix(e, &prefix_map)),
-            );
+            lines.extend(core.iter().map(format_entry_line));
             blocks.push(lines.join("\n"));
         }
         if !working.is_empty() {
             let mut lines = vec!["[Working]".to_owned()];
-            lines.extend(
-                working
-                    .iter()
-                    .map(|e| format_entry_line_with_prefix(e, &prefix_map)),
-            );
+            lines.extend(working.iter().map(format_entry_line));
             blocks.push(lines.join("\n"));
         }
         if !archive.is_empty() {
             let mut lines = vec!["[Archive]".to_owned()];
-            lines.extend(
-                archive
-                    .iter()
-                    .map(|e| format_entry_line_with_prefix(e, &prefix_map)),
-            );
+            lines.extend(archive.iter().map(format_entry_line));
             blocks.push(lines.join("\n"));
         }
         if !intents.is_empty() {
@@ -643,8 +600,6 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 rendered.push_str(&footer);
             }
         }
-        // Append dynamic blackboard projection at the tail (never insert at index 0)
-        // so blackboard / FrontierMatrix mutations do not invalidate earlier KV-cache prefixes.
         model_ctx.messages.push(ChatMessage::user(rendered));
         Ok(HookDecision::Continue)
     }
@@ -772,11 +727,6 @@ impl HarnessPlugin for StateBlackboardPlugin {
                             .collect()
                     })
                     .unwrap_or_default();
-                let evidence_ev_id = call
-                    .arguments
-                    .get("evidence_event_id")
-                    .and_then(Value::as_str);
-                let cred_or_pivot = is_credential_or_pivot_fact(key, &value);
                 let res = self
                     .record_fact(
                         ctx.blackboard.as_ref(),
@@ -787,22 +737,12 @@ impl HarnessPlugin for StateBlackboardPlugin {
                         ctx.agent_id.clone(),
                     )
                     .await?;
-                if !supersedes.is_empty() {
-                    let _ = supersede_entries(
+                for old_key in &supersedes {
+                    let _ = archive_superseded_entry(
                         ctx.blackboard.as_ref(),
-                        &supersedes,
+                        old_key,
+                        None,
                         key,
-                        evidence_ev_id,
-                        &ctx.agent_id,
-                    )
-                    .await?;
-                }
-                if self.ledger_options.reopen_scoped_on_new_fact {
-                    let _ = FrontierMatrix::reopen_on_verified_fact(
-                        ctx.blackboard.as_ref(),
-                        key,
-                        target,
-                        cred_or_pivot,
                         &ctx.agent_id,
                     )
                     .await?;
@@ -852,66 +792,7 @@ impl HarnessPlugin for StateBlackboardPlugin {
                 let board = build_blackboard_snapshot(ctx.blackboard.as_ref()).await?;
                 Ok(ToolOutput::ok(export_dag_html(&board)))
             }
-            "frontier_upsert" => {
-                let records = frontier_sink::parse_frontier_upsert_args(&call.arguments)?;
-                let report = ingest_frontier_records(
-                    ctx.blackboard.as_ref(),
-                    &records,
-                    DEFAULT_SINK_DIMENSIONS,
-                    Some(call.call_id.as_str()),
-                    &ctx.agent_id,
-                )
-                .await?;
-                Ok(ToolOutput::ok(serde_json::to_string_pretty(&report)?))
-            }
-            _ => {
-                let call_id = call.call_id.clone();
-                let cmd_hint = call
-                    .arguments
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let mut out = next.call(call).await?;
-                if self.lease_invalidation_enabled.load(Ordering::Relaxed) {
-                    let stale = invalidate_assets_from_tool_output(
-                        ctx.blackboard.as_ref(),
-                        &cmd_hint,
-                        &out.content,
-                        None,
-                        &ctx.agent_id,
-                    )
-                    .await?;
-                    if !stale.is_empty() {
-                        out.metadata
-                            .insert("m04_invalidated_assets".to_owned(), json!(stale));
-                    }
-                }
-                if self.config.enable_frontier_matrix
-                    && let Some(sink_path) = _tool_ctx.env.get(FRONTIER_SINK_ENV_VAR)
-                {
-                    let report = ingest_frontier_sink_delta(
-                        ctx.blackboard.as_ref(),
-                        Path::new(sink_path),
-                        &self.sink_cursors,
-                        DEFAULT_SINK_DIMENSIONS,
-                        Some(call_id.as_str()),
-                        &ctx.agent_id,
-                    )
-                    .await?;
-                    if report.cells_created > 0 || report.cells_updated > 0 {
-                        out.metadata.insert(
-                            "m04_frontier_sink_created".to_owned(),
-                            json!(report.cells_created),
-                        );
-                        out.metadata.insert(
-                            "m04_frontier_sink_updated".to_owned(),
-                            json!(report.cells_updated),
-                        );
-                    }
-                }
-                Ok(out)
-            }
+            _ => next.call(call).await,
         }
     }
 

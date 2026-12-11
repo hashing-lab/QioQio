@@ -9,7 +9,11 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::surface_seed::{DEFAULT_SEED_MAX_FILES, SeedCodeSurfacesTool, seed_code_surfaces};
+use crate::state_bridge::FrontierSinkHandle;
+
+use super::surface_seed::{
+    DEFAULT_SEED_MAX_FILES, SeedCodeSurfacesTool, seed_code_surfaces_via_sink,
+};
 use super::tools::{AstGrepTool, AuditedRgTool};
 
 pub const PLUGIN_ID: &str = "m01_exact_search";
@@ -48,6 +52,7 @@ impl Default for ExactSearchConfig {
 pub struct ExactSearchPlugin {
     meta: PluginMetadata,
     config: ExactSearchConfig,
+    frontier_sink: Option<Arc<dyn FrontierSinkHandle>>,
 }
 
 impl ExactSearchPlugin {
@@ -61,7 +66,15 @@ impl ExactSearchPlugin {
                 description: "Audited ripgrep (files_with_matches default, exit 1 vs 2) and zero-index ast-grep wrapper.".to_owned(),
             },
             config,
+            frontier_sink: None,
         }
+    }
+
+    /// Injects the `M14` [`FrontierSinkHandle`] so `M01` static symbol indexing feeds
+    /// `FrontierMatrix` strictly when `M14` is mounted on the active session.
+    pub fn with_frontier_sink(mut self, sink: Arc<dyn FrontierSinkHandle>) -> Self {
+        self.frontier_sink = Some(sink);
+        self
     }
 
     pub fn config(&self) -> &ExactSearchConfig {
@@ -90,7 +103,7 @@ impl HarnessPlugin for ExactSearchPlugin {
                 config: self.config.clone(),
             }));
         }
-        if self.config.enable_surface_seed {
+        if self.config.enable_surface_seed && self.frontier_sink.is_some() {
             tools.push(Arc::new(SeedCodeSurfacesTool));
         }
         tools
@@ -139,8 +152,20 @@ impl HarnessPlugin for ExactSearchPlugin {
             .and_then(Value::as_u64)
             .map(|n| usize::try_from(n).unwrap_or(DEFAULT_SEED_MAX_FILES))
             .unwrap_or(DEFAULT_SEED_MAX_FILES);
-        let report =
-            seed_code_surfaces(ctx.blackboard.as_ref(), &root, max_files, &ctx.agent_id).await?;
+        let Some(sink) = &self.frontier_sink else {
+            return Ok(ToolOutput::err(
+                "seed_code_surfaces requires M14 FrontierSinkHandle to be mounted on this session",
+            ));
+        };
+        let report = seed_code_surfaces_via_sink(
+            ctx.blackboard.as_ref(),
+            sink.as_ref(),
+            &root,
+            max_files,
+            Some(call.call_id.as_str()),
+            &ctx.agent_id,
+        )
+        .await?;
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&report)?))
     }
 }

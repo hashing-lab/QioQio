@@ -1,5 +1,5 @@
 //! Stateless `<frontier_probe_slice>` prompt rendering, verdict parsing, and
-//! evidence resolution helpers for `M11::FrontierPump`.
+//! evidence resolution helpers for `M11::FrontierPump` backed by `M14`.
 
 use std::sync::Arc;
 
@@ -7,22 +7,31 @@ use qioqio_core::{EventLog, EventPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::m04_state_blackboard::frontier::{FrontierCell, FrontierCellState, FrontierUpdateKind};
-use crate::m04_state_blackboard::frontier_policy::{
-    FrontierWavePhase, cell_tried_scope_keys, check_duplicate_scope,
-};
-use crate::m04_state_blackboard::governance::AssetLeaseRecord;
+use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
+use crate::m14_frontier_ledger::ledger::{EvidenceKind, ProtocolInvariant};
+use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState, FrontierUpdateKind};
+use crate::m14_frontier_ledger::policy::{FrontierWavePhase, cell_tried_scope_keys};
 
 pub const MAX_PROBE_SLICE_CHARS: usize = 3_600;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeFactInput {
     pub key: String,
+    #[serde(default)]
+    pub kind: EvidenceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_path: Option<String>,
     #[serde(default)]
     pub is_credential_or_pivot: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeInvariantInput {
+    pub key: String,
+    pub rule: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,19 +44,19 @@ pub struct ProbeVerdict {
     #[serde(default)]
     pub new_facts: Vec<ProbeFactInput>,
     #[serde(default)]
+    pub new_invariants: Vec<ProbeInvariantInput>,
+    #[serde(default)]
     pub differential_signal: bool,
     #[serde(default)]
     pub discovered_new_surfaces: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expandable: Option<bool>,
     #[serde(default)]
-    pub pending_hypotheses: Vec<String>,
-    #[serde(default)]
     pub summary: String,
 }
 
 /// Renders the stateless ~1k-token `<frontier_probe_slice>` dynamic work order for a single
-/// `(surface_key, dimension)` probe without leaking global blackboard history or parent turns.
+/// `(surface_key, dimension)` probe without leaking global history or parent turns.
 pub fn render_probe_slice_prompt(
     cell: &FrontierCell,
     active_assets: &[AssetLeaseRecord],
@@ -57,8 +66,6 @@ pub fn render_probe_slice_prompt(
     render_probe_slice_prompt_with_facts(cell, active_assets, &[], iron_rules, max_steps)
 }
 
-/// Same as [`render_probe_slice_prompt`], additionally injecting compact verified `Core` facts
-/// so stateless probes can compose with previously verified findings without parent chat history.
 pub fn render_probe_slice_prompt_with_facts(
     cell: &FrontierCell,
     active_assets: &[AssetLeaseRecord],
@@ -105,6 +112,31 @@ pub fn render_probe_slice_prompt_for_phase(
     max_steps: usize,
     max_slice_chars: usize,
 ) -> String {
+    render_probe_slice_prompt_with_invariants(
+        cell,
+        phase,
+        &[],
+        active_assets,
+        core_facts,
+        iron_rules,
+        max_steps,
+        max_slice_chars,
+    )
+}
+
+/// Renders the zero-free-text `<frontier_probe_slice>` injecting verified global
+/// [`ProtocolInvariant`] rules, `already_tried_scopes`, active assets, and objective evidence.
+#[allow(clippy::too_many_arguments)]
+pub fn render_probe_slice_prompt_with_invariants(
+    cell: &FrontierCell,
+    phase: FrontierWavePhase,
+    invariants: &[ProtocolInvariant],
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+    max_slice_chars: usize,
+) -> String {
     let mut lines = Vec::new();
     lines.push("<frontier_probe_slice>".to_owned());
     lines.push(format!("surface_key: {}", cell.surface_key));
@@ -118,6 +150,13 @@ pub fn render_probe_slice_prompt_for_phase(
     };
     if let Some(reason) = reopen_reason {
         lines.push(format!("reopen_reason: {reason}"));
+    }
+
+    if !invariants.is_empty() {
+        lines.push("protocol_invariants (verified target constraints):".to_owned());
+        for inv in invariants.iter().take(10) {
+            lines.push(format!("  - {}: {}", inv.key, inv.rule));
+        }
     }
 
     if !cell.tried_scopes.is_empty() {
@@ -138,31 +177,6 @@ pub fn render_probe_slice_prompt_for_phase(
         }
     }
 
-    if (phase == FrontierWavePhase::DeepeningRecall || reopen_reason.is_some())
-        && !cell.pending_hypotheses.is_empty()
-    {
-        let fresh_hyps: Vec<String> = cell
-            .pending_hypotheses
-            .iter()
-            .filter(|h| {
-                h.proposed_scope
-                    .as_deref()
-                    .is_none_or(|s| !check_duplicate_scope(cell, s).is_duplicate)
-            })
-            .take(4)
-            .map(|h| match &h.proposed_scope {
-                Some(sc) => format!("{} (proposed_scope={sc})", h.hypothesis),
-                None => h.hypothesis.clone(),
-            })
-            .collect();
-        if !fresh_hyps.is_empty() {
-            lines.push("pending_hypotheses:".to_owned());
-            for hyp in fresh_hyps {
-                lines.push(format!("  - {hyp}"));
-            }
-        }
-    }
-
     if !active_assets.is_empty() {
         lines.push("active_assets:".to_owned());
         for asset in active_assets.iter().take(8) {
@@ -175,7 +189,7 @@ pub fn render_probe_slice_prompt_for_phase(
         lines.push("active_assets: none".to_owned());
     }
     if !core_facts.is_empty() {
-        lines.push("verified_facts:".to_owned());
+        lines.push("verified_evidence:".to_owned());
         for fact in core_facts.iter().take(6) {
             lines.push(format!("  - {fact}"));
         }
@@ -193,7 +207,7 @@ pub fn render_probe_slice_prompt_for_phase(
         ""
     };
     lines.push(format!(
-        "instructions: {scope_rule}Combine any relative surface_key with the target_origin in active_assets. Test ONLY this single (surface_key, dimension) hypothesis within max_steps. NEVER return hard_closed when only a bounded subset was sampled; return scoped_tried with a concrete scope key (and differential_signal=true if response variance was observed). Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"value\":...}}],\"pending_hypotheses\":[],\"summary\":\"<concise>\"}}."
+        "instructions: {scope_rule}Apply every protocol_invariant. Test ONLY this single (surface_key, dimension) slice within max_steps. Append newly discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL if available. NEVER return hard_closed when only a bounded subset was sampled or when a shallow format/gateway error occurred; return scoped_tried with a concrete scope_key. Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_probe_slice>".to_owned());
 
@@ -255,10 +269,10 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         scope: None,
         evidence_event_id: None,
         new_facts: Vec::new(),
+        new_invariants: Vec::new(),
         differential_signal: false,
         discovered_new_surfaces: false,
         expandable: None,
-        pending_hypotheses: Vec::new(),
         summary: raw.trim().chars().take(240).collect(),
     }
 }

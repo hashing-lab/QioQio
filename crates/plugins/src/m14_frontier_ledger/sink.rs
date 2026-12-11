@@ -1,12 +1,12 @@
-//! Domain-agnostic `$QIOQIO_FRONTIER_SINK` JSONL sidecar ingestion and `frontier_upsert` tool
-//! for `M04::FrontierMatrix`.
+//! Domain-agnostic `$QIOQIO_FRONTIER_SINK` JSONL sidecar ingestion, `frontier_upsert` tool,
+//! and `state_bridge::FrontierSinkHandle` implementation for `M14`.
 //!
 //! Any subprocess, JIT pipeline (`jq`/`awk`/`python3 -c`), or internal indexer (`M01`) can
 //! append schema-agnostic JSONL records to `$QIOQIO_FRONTIER_SINK`:
 //! ```json
 //! {"uri": "http://target/api/export", "dims": ["auth:unauth", "auth:role_a"], "trust": "confirmed", "meta": {"src": "probe"}}
 //! ```
-//! After each tool call completes, `M04` incrementally ingests newly appended bytes using a
+//! After each tool call completes, `M14` incrementally ingests newly appended bytes using a
 //! per-path byte cursor, binds the tool call's `evidence_event_id`, caps ingestion at
 //! [`MAX_SINK_RECORDS_PER_CALL`] (`500`), and silently skips malformed lines so tool execution
 //! can never break.
@@ -23,7 +23,9 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::frontier::{
+use crate::state_bridge::{BridgeSinkRecord, BridgeSinkReport, FrontierSinkHandle};
+
+use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, INFERRED_PRIORITY,
 };
 
@@ -64,6 +66,14 @@ fn default_priority_for_trust(trust: FrontierTrust) -> f64 {
         FrontierTrust::Confirmed => DEFAULT_PRIORITY,
         FrontierTrust::Inferred => INFERRED_PRIORITY,
         FrontierTrust::IsolatedNoise => DECOY_FLOOR,
+    }
+}
+
+fn parse_bridge_trust(raw: &str) -> FrontierTrust {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "confirmed" | "high" | "verified" => FrontierTrust::Confirmed,
+        "isolated_noise" | "decoy" | "low_confidence" | "noise" => FrontierTrust::IsolatedNoise,
+        _ => FrontierTrust::Inferred,
     }
 }
 
@@ -146,7 +156,7 @@ pub async fn ingest_frontier_sink_delta(
     };
     let file_len = meta.len();
     let start_offset = {
-        let g = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        let g = cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = g.get(sink_path).copied().unwrap_or(0);
         if file_len < prev { 0 } else { prev }
     };
@@ -161,13 +171,11 @@ pub async fn ingest_frontier_sink_delta(
     if file.seek(SeekFrom::Start(start_offset)).is_err() {
         return Ok(FrontierSinkReport::default());
     }
-    // Cap raw delta read at 4 MiB per call to keep ingestion bounded even if a noisy script
-    // dumps huge payloads into the sink; advance cursor to EOF so stale bytes aren't re-read.
     const MAX_DELTA_READ_BYTES: u64 = 4 * 1024 * 1024;
     let mut raw_buf = Vec::new();
     let _ = file.take(MAX_DELTA_READ_BYTES).read_to_end(&mut raw_buf);
     {
-        let mut g = cursors.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         g.insert(sink_path.to_path_buf(), file_len);
     }
 
@@ -206,8 +214,6 @@ pub async fn ingest_frontier_sink_delta(
 }
 
 /// Parses `frontier_upsert` tool arguments into one or more [`FrontierSinkRecord`] entries.
-/// Leniently accepts `records` as either a JSON array or a JSON-encoded stringified array/object
-/// (a common LLM tool-calling serialization quirk).
 pub(crate) fn parse_frontier_upsert_args(args: &Value) -> CoreResult<Vec<FrontierSinkRecord>> {
     if let Some(raw_records) = args.get("records") {
         let parsed_val: Value = match raw_records {
@@ -253,8 +259,46 @@ pub(crate) fn parse_frontier_upsert_args(args: &Value) -> CoreResult<Vec<Frontie
     Ok(vec![rec])
 }
 
-/// Atomic tool exposed by `M04` when `enable_frontier_matrix` is enabled for registering
-/// individual or small batches of domain-agnostic frontier nodes directly.
+/// Zero-size bridge handle injected into `M01` exclusively when `M14` is mounted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct M14FrontierSinkHandle;
+
+#[async_trait]
+impl FrontierSinkHandle for M14FrontierSinkHandle {
+    async fn ingest_records(
+        &self,
+        store: &dyn BlackboardStore,
+        records: &[BridgeSinkRecord],
+        default_dims: &[&str],
+        evidence_event_id: Option<&str>,
+        author: &AgentId,
+    ) -> CoreResult<BridgeSinkReport> {
+        let converted: Vec<FrontierSinkRecord> = records
+            .iter()
+            .map(|r| FrontierSinkRecord {
+                uri: r.uri.clone(),
+                dims: r.dims.clone(),
+                trust: parse_bridge_trust(&r.trust),
+                meta: r.meta.clone(),
+            })
+            .collect();
+        let report = ingest_frontier_records(
+            store,
+            &converted,
+            default_dims,
+            evidence_event_id,
+            author,
+        )
+        .await?;
+        Ok(BridgeSinkReport {
+            records_ingested: report.records_ingested,
+            cells_created: report.cells_created,
+            cells_updated: report.cells_updated,
+        })
+    }
+}
+
+/// Atomic structured tool exposed by `M14` for registering frontier surface nodes.
 pub struct FrontierUpsertTool {
     pub(crate) store: Arc<dyn BlackboardStore>,
 }
@@ -303,7 +347,7 @@ impl Tool for FrontierUpsertTool {
         );
         ToolSpec::new(
             "frontier_upsert",
-            "Register one or more domain-agnostic surfaces into M04 FrontierMatrix with explicit trust ('confirmed' | 'inferred' | 'isolated_noise').",
+            "Register one or more domain-agnostic surfaces into M14 FrontierMatrix with explicit trust ('confirmed' | 'inferred' | 'isolated_noise').",
             params,
         )
     }

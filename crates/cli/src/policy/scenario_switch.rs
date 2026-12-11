@@ -19,10 +19,10 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use qioqio_core::{CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
-use qioqio_plugins::m04_state_blackboard::StateBlackboardPlugin;
 use qioqio_plugins::m07_deterministic_verifier::DeterministicVerifierPlugin;
 use qioqio_plugins::m10_safety_guard::{ApprovalRequest, HitlApprover};
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
+use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
 use qioqio_profiles::{CANONICAL_SCENARIOS, ProfileConfig, normalize_scenario_name};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -95,10 +95,10 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
             "Software development mode active (M01/M04/M07/M11 enabled, full dev tools unlocked): inspect before editing, make minimal verified diffs, and run deterministic build/test verification before completing."
         }
         "code-audit" => {
-            "Read-only code & security audit mode active (file writes/mutating commands blocked, M04 blackboard findings enabled): cite exact file:line evidence, trace concrete exploit paths, and avoid unverified speculation."
+            "Read-only code & security audit mode active (file writes/mutating commands blocked, M14 FrontierMatrix & EvidenceRecord ledger enabled): cite exact file:line evidence, trace concrete exploit paths, use frontier_sweep for isolated deep sweeps, and avoid unverified speculation."
         }
         "cyber" => {
-            "Authorized cyber security / pentest / CTF mode active (strict sandbox & scoped target network whitelist, M04 FrontierMatrix & M11 FrontierPump enabled): stay strictly within authorized target scope, drive systematic coverage via pump_frontier_wave, record verified facts/PoCs with evidence_event_id, and never exfiltrate unrelated secrets."
+            "Authorized cyber security / pentest / CTF mode active (strict sandbox & scoped target network whitelist, M14 FrontierMatrix & M11 FrontierPump enabled): stay strictly within authorized target scope, drive systematic coverage via pump_frontier_wave or isolated frontier_sweep, record verified evidence/invariants with evidence_event_id, and never exfiltrate unrelated secrets."
         }
         "general-collab-proposal" => {
             "Collaborative proposal & architecture design mode active (Plan read-only mode linked, multi-round critique enabled): explore distinct alternatives, surface concrete trade-offs, preserve minority dissent, and synthesize an actionable proposal."
@@ -112,7 +112,7 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
 struct LiveScenarioPlugins {
     progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
     output_compressor: Option<Arc<OutputCompressorPlugin>>,
-    blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     deterministic_verifier: Option<Arc<DeterministicVerifierPlugin>>,
 }
 
@@ -173,18 +173,18 @@ impl ScenarioSwitchController {
         &self,
         progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
         output_compressor: Option<Arc<OutputCompressorPlugin>>,
-        blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+        frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
         deterministic_verifier: Option<Arc<DeterministicVerifierPlugin>>,
     ) {
         if let Ok(mut g) = self.live_plugins.write() {
             g.progressive_skills = progressive_skills;
             g.output_compressor = output_compressor;
-            g.blackboard_plugin = blackboard_plugin;
+            g.frontier_ledger = frontier_ledger;
             g.deterministic_verifier = deterministic_verifier;
         }
     }
 
-    /// Synchronizes live scenario-scoped plugin options (M02/M04/M07/M13) from `profile`
+    /// Synchronizes live scenario-scoped plugin options (M02/M07/M13/M14) from `profile`
     /// without mutating `ToolRegistry` or `static_system_prefix`.
     pub fn sync_live_plugins(&self, profile: &ProfileConfig) {
         let Ok(g) = self.live_plugins.read() else {
@@ -201,12 +201,12 @@ impl ScenarioSwitchController {
         if let Some(m13) = &g.output_compressor {
             m13.set_http_dom_strip(profile.plugins.config.m13_output_compressor.enable_http_dom_strip);
         }
-        if let Some(m04) = &g.blackboard_plugin {
-            m04.set_lease_invalidation_enabled(
+        if let Some(m14) = &g.frontier_ledger {
+            m14.set_lease_invalidation_enabled(
                 profile
                     .plugins
                     .config
-                    .m04_state_blackboard
+                    .m14_frontier_ledger
                     .enable_lease_invalidation,
             );
         }

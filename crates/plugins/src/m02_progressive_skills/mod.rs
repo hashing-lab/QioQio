@@ -645,7 +645,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
                 .await
         {
             let remaining =
-                crate::m04_state_blackboard::frontier::FrontierMatrix::high_priority_remaining(
+                crate::m14_frontier_ledger::matrix::FrontierMatrix::high_priority_remaining(
                     ctx.blackboard.as_ref(),
                 )
                 .await?;

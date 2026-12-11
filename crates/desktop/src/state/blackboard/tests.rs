@@ -2,10 +2,12 @@ use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore, IntentClaim,
 };
 use qioqio_plugins::m04_state_blackboard::{
-    AssetLeaseRecord, AssetStatus, AttemptRecord, AttemptStatus, DeliverableRecord,
-    DeliverableStatus, EvidenceGrade, FrontierCell, FrontierCellState, InputScope, JsonlGitConfig,
-    JsonlGitStore, PrefixDampingRecord, SqliteWalStore, asset_lease_storage_key,
-    frontier_cell_key, prefix_damping_storage_key,
+    AttemptRecord, AttemptStatus, DeliverableRecord, DeliverableStatus, EvidenceGrade, InputScope,
+    JsonlGitConfig, JsonlGitStore, SqliteWalStore,
+};
+use qioqio_plugins::m14_frontier_ledger::{
+    AssetLeaseRecord, AssetStatus, FrontierCell, FrontierCellState, FrontierTrust,
+    PrefixDampingRecord, asset_lease_storage_key, frontier_cell_key, prefix_damping_storage_key,
 };
 use serde_json::json;
 
@@ -185,7 +187,7 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             },
             base_priority: 1.0,
             is_decoy_candidate: false,
-            trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
+            trust: FrontierTrust::Confirmed,
             consecutive_scoped_strikes: 0,
             zero_gain_streak: 0,
             circuit_broken: false,
@@ -193,9 +195,7 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             last_fact_version: Some(1),
             evidence_event_id: None,
             meta: None,
-            notes: Some("Confirmed IDOR".to_owned()),
             tried_scopes: Vec::new(),
-            pending_hypotheses: Vec::new(),
             reopen_reason: None,
             updated_at: now,
         };

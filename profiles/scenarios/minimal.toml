@@ -7,6 +7,7 @@ id = "minimal"
 topology = "single"
 default_role = "worker"
 verification_required = false
+driver = "session"
 
 [sandbox]
 kind = "local"
@@ -63,6 +64,7 @@ visible_tools = [
   "audited_rg",
   "harness_status",
   "switch_scenario",
+  "frontier_sweep",
   "schedule",
   "todo",
   "update_plan",

@@ -17,6 +17,7 @@ pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
         "m11_multi_agent_orchestrator" => LucideIcon::GitFork,
         "m12_temporary_scaffolds" => LucideIcon::Clock,
         "m13_output_compressor" => LucideIcon::Minimize2,
+        "m14_frontier_ledger" => LucideIcon::Compass,
         _ => LucideIcon::Blocks,
     }
 }

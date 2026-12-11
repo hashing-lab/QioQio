@@ -1,42 +1,40 @@
-//! Scheduling, exponential backoff, fine-grained scope deduplication, and
-//! two-phase wave selection policies for `M04::FrontierMatrix`.
-//!
-//! Design invariants (domain-agnostic):
-//! - Bounded/sampled `ScopedTried` misses are NEVER converted into permanent
-//!   `HardClosed` tombstones; they remain `expandable: true` with structured
-//!   `tried_scopes` (`scope_key` + `evidence_event_id`).
-//! - Consecutive zero-gain attempts decay effective priority exponentially
-//!   (`base_priority * 0.25^zero_gain_streak`, floored at `MIN_DECAYED_PRIORITY`)
-//!   so fruitless probes yield to `1.0`-weight `Uncovered` orthogonal surfaces
-//!   without being evicted from the queue.
-//! - Differential signals (`differential_signal: true`) or newly discovered
-//!   verified facts immediately reset `zero_gain_streak = 0` and boost priority.
-//! - Two-phase wave scheduling: Phase 1 (`BreadthFirst`) clears all non-decoy
-//!   `ReopenCandidate` and `Uncovered` cells; Phase 2 (`DeepeningRecall`)
-//!   automatically recalls non-exhausted `ScopedTried(expandable=true)` cells
-//!   once breadth is cleared.
+//! Domain-agnostic priority decay, fine-grained scope deduplication, zero-entropy prefix
+//! damping lookup, and two-phase wave scheduling for `M14` (`FrontierMatrix`).
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use qioqio_core::AgentId;
+use qioqio_core::{EventId, EventLog, EventPayload};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::frontier::{
+use crate::m04_state_blackboard::ledger::verify_evidence_event;
+
+use super::governance::PrefixDampingRecord;
+use super::matrix::{
     DECOY_FLOOR, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierTrust,
     FrontierUpdateKind, INFERRED_PRIORITY,
 };
-use super::governance::PrefixDampingRecord;
-use qioqio_core::AgentId;
-use serde_json::Value;
 
-/// Fixed dictionary action/control leaf names exempt from sibling zero-entropy prefix damping
-/// so dynamic ID labyrinths (e.g. `/items/1001..1099`) never damp real sibling control endpoints.
+/// Exponential priority decay factor per consecutive zero-gain `ScopedTried` attempt.
+pub const EXPONENTIAL_DECAY_BASE: f64 = 0.25;
+/// Positive priority floor so decayed expandable cells defer behind uncovered cells without eviction.
+pub const MIN_DECAYED_PRIORITY: f64 = 0.005;
+/// Priority boost applied to `ReopenCandidate` cells so newly evidence-backed targets jump to head.
+pub const REOPEN_PRIORITY_BONUS: f64 = 0.15;
+
+/// Fixed dictionary action/control leaf names exempt from dynamic sibling prefix damping.
 const FIXED_ACTION_LEAVES: &[&str] = &[
-    "admin", "auth", "backup", "config", "console", "debug", "delete", "download", "edit",
-    "exec", "export", "graphql", "health", "import", "index", "info", "login", "logout",
-    "metrics", "portal", "register", "reset", "robots", "search", "settings", "status",
-    "token", "upload", "users", "version",
+    "admin", "auth", "backup", "config", "console", "debug", "delete", "download", "edit", "exec",
+    "export", "graphql", "health", "import", "index", "info", "login", "logout", "metrics",
+    "portal", "register", "reset", "robots", "search", "settings", "status", "token", "upload",
+    "users", "version",
 ];
+
+pub(crate) fn default_expandable_true() -> bool {
+    true
+}
 
 pub(crate) fn is_fixed_action_leaf(surface_key: &str) -> bool {
     let cand = surface_key
@@ -54,7 +52,7 @@ pub(crate) fn is_fixed_action_leaf(surface_key: &str) -> bool {
     FIXED_ACTION_LEAVES.contains(&low.as_str())
 }
 
-/// Extracts a normalized path/module prefix for isomorphic subtree damping.
+/// Extracts a normalized URI/module namespace prefix for isomorphic subtree damping.
 pub fn derive_path_prefix(surface_key: &str) -> String {
     let trimmed = surface_key.trim();
     let candidate = trimmed
@@ -68,10 +66,7 @@ pub fn derive_path_prefix(surface_key: &str) -> String {
     }
 
     if path_only.starts_with('/') {
-        let segs: Vec<&str> = path_only
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let segs: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
         return match segs.len() {
             0 => "/".to_owned(),
             1 => format!("/{}", segs[0]),
@@ -112,9 +107,9 @@ pub(crate) fn matching_prefix_multiplier(
     best_mult
 }
 
-/// Heuristic detector for credential / pivot / session / role facts that warrant
-/// cross-surface Auto-Reopen of `ScopedTried` cells.
-pub fn is_credential_or_pivot_fact(key: &str, value: &Value) -> bool {
+/// Domain-agnostic detector for high-leverage access/auth/routing evidence that warrants
+/// auto-reopening previously decayed `ScopedTried` cells across sibling surfaces.
+pub fn is_cross_surface_reopen_evidence(key: &str, value: &Value) -> bool {
     let key_l = key.to_ascii_lowercase();
     let val_l = value.to_string().to_ascii_lowercase();
     const KEYWORDS: &[&str] = &[
@@ -137,6 +132,10 @@ pub fn is_credential_or_pivot_fact(key: &str, value: &Value) -> bool {
         "ssh",
         "socks",
         "bearer",
+        "rule",
+        "schema",
+        "account",
+        "principal",
     ];
     KEYWORDS
         .iter()
@@ -161,8 +160,6 @@ impl FrontierCellUpdate {
             differential_signal: false,
             discovered_new_surfaces: false,
             expandable: None,
-            pending_hypotheses: Vec::new(),
-            notes: None,
             author,
         }
     }
@@ -186,29 +183,6 @@ impl FrontierCellUpdate {
         self.expandable = Some(expandable);
         self
     }
-
-    pub fn with_pending_hypotheses(mut self, hypotheses: Vec<String>) -> Self {
-        self.pending_hypotheses = hypotheses;
-        self
-    }
-
-    pub fn with_notes(mut self, notes: impl Into<String>) -> Self {
-        self.notes = Some(notes.into());
-        self
-    }
-}
-
-/// Exponential priority decay factor per consecutive zero-gain `ScopedTried` attempt.
-pub const EXPONENTIAL_DECAY_BASE: f64 = 0.25;
-/// Positive priority floor so decayed expandable cells are deferred, never zeroed or dropped.
-pub const MIN_DECAYED_PRIORITY: f64 = 0.005;
-/// Priority boost applied to `ReopenCandidate` cells so newly evidence-backed targets jump to head.
-pub const REOPEN_PRIORITY_BONUS: f64 = 0.15;
-/// Maximum deferred follow-up hypotheses retained per `(surface_key, dimension)` cell.
-pub const MAX_PENDING_HYPOTHESES_PER_CELL: usize = 8;
-
-pub(crate) fn default_expandable_true() -> bool {
-    true
 }
 
 /// Fine-grained record of one already-tested input/parameter subset on a frontier cell.
@@ -221,31 +195,13 @@ pub struct TriedScopeRecord {
     pub differential_signal: bool,
 }
 
-/// Unverified follow-up hypothesis attached to a specific `(surface_key, dimension)` cell.
-///
-/// Strictly inherits its owning cell's decayed `effective_priority` so prior-round
-/// hypotheses never hijack Phase 1 scheduling ahead of `Uncovered` surfaces.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingHypothesis {
-    pub hypothesis: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proposed_scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_round: Option<u32>,
-    pub recorded_at: DateTime<Utc>,
-}
-
-/// Current scheduling phase of `FrontierMatrix` / `FrontierPump`.
+/// Current scheduling phase of `M14` `FrontierMatrix` / `FrontierDriver`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrontierWavePhase {
-    /// Phase 1: `ReopenCandidate`, `Uncovered`, or retryable cells remain.
     #[default]
     BreadthFirst,
-    /// Phase 2: All confirmed/inferred breadth cells are cleared; recalling
-    /// `ScopedTried(expandable=true)` cells for non-overlapping deepened probes.
     DeepeningRecall,
-    /// No dispatchable or expandable cells remain.
     Exhausted,
 }
 
@@ -279,7 +235,7 @@ impl ScopeDuplicateCheck {
     }
 }
 
-/// Computes `0.25^zero_gain_streak` (clamped exponent to avoid subnormal underflow).
+/// Computes `0.25^zero_gain_streak` (clamped exponent to prevent subnormal underflow).
 pub fn exponential_backoff_multiplier(zero_gain_streak: u32) -> f64 {
     if zero_gain_streak == 0 {
         1.0
@@ -288,11 +244,9 @@ pub fn exponential_backoff_multiplier(zero_gain_streak: u32) -> f64 {
     }
 }
 
-/// Computes effective scheduling priority combining:
-/// 1. `FrontierTrust` baseline (`Confirmed`, `Inferred`, `IsolatedNoise`),
-/// 2. `ReopenCandidate` top-of-queue boost (`> 1.0` for non-decoy cells),
-/// 3. Zero-gain exponential decay (`0.25^zero_gain_streak`, floored at `MIN_DECAYED_PRIORITY`),
-/// 4. Sibling zero-entropy prefix damping (`0.1x`, exempting fixed dictionary leaves).
+/// Computes effective scheduling priority combining `FrontierTrust`, `ReopenCandidate` boost,
+/// zero-gain exponential backoff (`0.25^zero_gain_streak`, floored at `0.005`), and sibling
+/// zero-entropy prefix damping (`0.1x`, exempting fixed action leaves).
 pub fn compute_effective_priority(
     cell: &FrontierCell,
     prefix_map: &BTreeMap<String, PrefixDampingRecord>,
@@ -324,8 +278,7 @@ pub fn compute_effective_priority(
     }
 }
 
-/// Returns `true` when `scope` clearly denotes a bounded/sampled subset rather than
-/// an exhaustive structural proof, so bounded misses are never sealed as `HardClosed`.
+/// Returns `true` when `scope` denotes a bounded/sampled subset rather than an exhaustive proof.
 pub fn is_bounded_subset_scope(scope: &str) -> bool {
     let low = scope.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -337,8 +290,7 @@ pub fn is_bounded_subset_scope(scope: &str) -> bool {
     SUBSET_MARKERS.iter().any(|m| low.contains(m))
 }
 
-/// Checks whether `scope_key` has already been tested on `cell`, returning the prior
-/// `evidence_event_id` and actionable switching guidance when duplicated.
+/// Checks whether `scope_key` has already been tested on `cell`.
 pub fn check_duplicate_scope(cell: &FrontierCell, scope_key: &str) -> ScopeDuplicateCheck {
     let norm = scope_key.trim();
     if norm.is_empty() {
@@ -355,7 +307,7 @@ pub fn check_duplicate_scope(cell: &FrontierCell, scope_key: &str) -> ScopeDupli
             is_duplicate: true,
             prior_evidence_event_id: Some(rec.evidence_event_id.clone()),
             advisory: Some(format!(
-                "Scope '{}' was already tested on ({}, {}) (prior evidence_event_id={}). Switch to an uncovered orthogonal surface or choose a strictly distinct non-overlapping scope in Phase 2 deepening.",
+                "Scope '{}' was already tested on ({}, {}) (prior evidence_event_id={}). Select an uncovered orthogonal surface or a distinct non-overlapping scope.",
                 norm, cell.surface_key, cell.dimension, rec.evidence_event_id
             )),
         };
@@ -387,7 +339,7 @@ pub fn check_duplicate_scope(cell: &FrontierCell, scope_key: &str) -> ScopeDupli
             is_duplicate: true,
             prior_evidence_event_id: Some(ev_id.clone()),
             advisory: Some(format!(
-                "Scope '{}' was already tested on ({}, {}) (prior evidence_event_id={}). Switch to an uncovered orthogonal surface or choose a strictly distinct non-overlapping scope in Phase 2 deepening.",
+                "Scope '{}' was already tested on ({}, {}) (prior evidence_event_id={}). Select an uncovered orthogonal surface or a distinct non-overlapping scope.",
                 norm, cell.surface_key, cell.dimension, ev_id
             )),
         };
@@ -396,8 +348,6 @@ pub fn check_duplicate_scope(cell: &FrontierCell, scope_key: &str) -> ScopeDupli
     ScopeDuplicateCheck::fresh()
 }
 
-/// Returns `true` if a `ScopedTried` cell observed a fresh differential oracle signal
-/// (`zero_gain_streak == 0` and latest recorded scope flagged `differential_signal`).
 pub fn has_active_differential_signal(cell: &FrontierCell) -> bool {
     if cell.circuit_broken
         || cell.effective_trust() == FrontierTrust::IsolatedNoise
@@ -417,8 +367,6 @@ pub fn has_active_differential_signal(cell: &FrontierCell) -> bool {
         .is_some_and(|rec| rec.differential_signal)
 }
 
-/// Returns `true` if `cell` is an eligible non-exhausted `ScopedTried(expandable=true)`
-/// candidate for Phase 2 deepening recall.
 pub fn is_expandable_scoped_cell(cell: &FrontierCell) -> bool {
     !cell.circuit_broken
         && cell.effective_trust() != FrontierTrust::IsolatedNoise
@@ -431,7 +379,25 @@ pub fn is_expandable_scoped_cell(cell: &FrontierCell) -> bool {
         )
 }
 
-/// Collects all distinct tried `scope_key` strings persisted on `cell` (preserving order).
+/// Returns `true` when the cell is tagged as carrying state-mutating side effects and must
+/// therefore be dispatched serially (`K = 1`) rather than concurrently.
+pub fn is_mutating_frontier_cell(cell: &FrontierCell) -> bool {
+    if cell
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("mutating").or_else(|| m.get("side_effect")))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let dim_l = cell.dimension.to_ascii_lowercase();
+    dim_l.contains("write")
+        || dim_l.contains("mutat")
+        || dim_l.contains("delete")
+        || dim_l.contains("state_change")
+}
+
 pub fn cell_tried_scope_keys(cell: &FrontierCell) -> Vec<String> {
     let mut keys = Vec::new();
     for rec in &cell.tried_scopes {
@@ -462,42 +428,6 @@ pub fn cell_tried_scope_keys(cell: &FrontierCell) -> Vec<String> {
     keys
 }
 
-/// Appends a deduplicated `PendingHypothesis` to `cell` without altering its priority
-/// or `zero_gain_streak`.
-pub fn push_pending_hypothesis(
-    cell: &mut FrontierCell,
-    hypothesis: &str,
-    proposed_scope: Option<&str>,
-    source_round: Option<u32>,
-) -> bool {
-    let norm = hypothesis.trim();
-    if norm.is_empty() {
-        return false;
-    }
-    let scope_norm = proposed_scope
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if cell
-        .pending_hypotheses
-        .iter()
-        .any(|h| h.hypothesis.eq_ignore_ascii_case(norm) && h.proposed_scope == scope_norm)
-    {
-        return false;
-    }
-    cell.pending_hypotheses.push(PendingHypothesis {
-        hypothesis: norm.to_owned(),
-        proposed_scope: scope_norm,
-        source_round,
-        recorded_at: Utc::now(),
-    });
-    if cell.pending_hypotheses.len() > MAX_PENDING_HYPOTHESES_PER_CELL {
-        let overflow = cell.pending_hypotheses.len() - MAX_PENDING_HYPOTHESES_PER_CELL;
-        cell.pending_hypotheses.drain(0..overflow);
-    }
-    true
-}
-
 fn sort_ranked_cells(items: &mut [(f64, FrontierCell)]) {
     items.sort_by(|(sa, ca), (sb, cb)| {
         sb.total_cmp(sa)
@@ -506,16 +436,11 @@ fn sort_ranked_cells(items: &mut [(f64, FrontierCell)]) {
     });
 }
 
-/// Two-phase deterministic queue ranking:
-/// - **Phase 1 (`BreadthFirst`)**: Non-decoy `ReopenCandidate`, `Uncovered`, retryable
-///   `EnvError`, and active-differential-signal cells. Decayed `ScopedTried` cells stay
-///   deferred at the tail until Phase 1 clears.
-/// - **Phase 2 (`DeepeningRecall`)**: When Phase 1 has zero non-decoy cells, recalls
-///   non-exhausted `ScopedTried(expandable=true)` cells ordered by `effective_priority`.
-/// - Falls back to remaining `IsolatedNoise` dispatchable cells only after both phases clear.
-pub fn rank_frontier_queue(
+/// Two-phase deterministic queue ranking with optional budget annealing (`freeze_inferred`).
+pub fn rank_frontier_queue_with_options(
     cells: Vec<FrontierCell>,
     prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+    freeze_inferred: bool,
 ) -> (FrontierWavePhase, Vec<(f64, FrontierCell)>) {
     let mut phase1_non_decoy = Vec::new();
     let mut phase2_expandable = Vec::new();
@@ -527,10 +452,13 @@ pub fn rank_frontier_queue(
         }
         let trust = cell.effective_trust();
         if trust == FrontierTrust::IsolatedNoise {
-            if cell.state.is_dispatchable() {
+            if !freeze_inferred && cell.state.is_dispatchable() {
                 let score = compute_effective_priority(&cell, prefix_map);
                 decoy_dispatchable.push((score, cell));
             }
+            continue;
+        }
+        if freeze_inferred && trust == FrontierTrust::Inferred {
             continue;
         }
         if cell.state.is_dispatchable() || has_active_differential_signal(&cell) {
@@ -555,4 +483,107 @@ pub fn rank_frontier_queue(
         return (FrontierWavePhase::BreadthFirst, decoy_dispatchable);
     }
     (FrontierWavePhase::Exhausted, Vec::new())
+}
+
+pub fn rank_frontier_queue(
+    cells: Vec<FrontierCell>,
+    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+) -> (FrontierWavePhase, Vec<(f64, FrontierCell)>) {
+    rank_frontier_queue_with_options(cells, prefix_map, false)
+}
+
+pub(super) async fn is_transport_failure_event(
+    event_log: &dyn EventLog,
+    evidence_event_id: &str,
+) -> bool {
+    let trimmed = evidence_event_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(snap) = verify_evidence_event(event_log, trimmed).await
+        && snap.timed_out
+    {
+        return true;
+    }
+    let Ok(Some(ev)) = event_log.get(&EventId::from_string(trimmed)).await else {
+        return false;
+    };
+    if let EventPayload::ToolResult { output, .. } = &ev.payload {
+        if output
+            .metadata
+            .get("timed_out")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let lower = output.content.to_ascii_lowercase();
+        const TRANSPORT_SIGNALS: &[&str] = &[
+            "timed out",
+            "timeout",
+            "connection reset",
+            "econnreset",
+            "econnrefused",
+            "connection refused",
+            "broken pipe",
+            "unexpected eof",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+        ];
+        if TRANSPORT_SIGNALS.iter().any(|sig| lower.contains(sig)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// False-negative guardrail: detects shallow gateway/format/CLI syntax failures (e.g. `400/422`,
+/// missing required header, invalid JSON/CLI usage) that MUST NOT seal a cell as `HardClosed`.
+pub async fn is_shallow_syntax_or_gateway_error(
+    event_log: &dyn EventLog,
+    evidence_event_id: &str,
+) -> bool {
+    let trimmed = evidence_event_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(Some(ev)) = event_log.get(&EventId::from_string(trimmed)).await else {
+        return false;
+    };
+    if let EventPayload::ToolResult { output, .. } = &ev.payload {
+        let exit_code = output
+            .metadata
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        if matches!(exit_code, Some(2 | 126 | 127)) {
+            return true;
+        }
+        let lower = output.content.to_ascii_lowercase();
+        const SHALLOW_ERROR_SIGNALS: &[&str] = &[
+            "400 bad request",
+            "http/1.1 400",
+            "http/2 400",
+            "status: 400",
+            "422 unprocessable",
+            "http/1.1 422",
+            "http/2 422",
+            "status: 422",
+            "415 unsupported media",
+            "invalid json",
+            "json decode error",
+            "malformed json",
+            "syntax error",
+            "missing required header",
+            "unrecognized option",
+            "invalid option",
+            "command not found",
+            "usage:",
+        ];
+        if SHALLOW_ERROR_SIGNALS.iter().any(|sig| lower.contains(sig)) {
+            return true;
+        }
+    }
+    false
 }

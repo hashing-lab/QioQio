@@ -36,9 +36,10 @@ pub use comm::{
 pub use delegate::OrchestratorSubagentDelegate;
 pub use frontier_pump::{
     DEFAULT_FRONTIER_PROBE_MAX_STEPS, DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
-    DEFAULT_FRONTIER_PUMP_CONCURRENCY, FrontierPump, FrontierPumpConfig, FrontierWaveResult,
-    ProbeFactInput, ProbeSliceOutcome, ProbeVerdict, PumpFrontierWaveTool, parse_probe_verdict,
-    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
+    DEFAULT_FRONTIER_PUMP_CONCURRENCY, FrontierPump, FrontierPumpConfig, FrontierWaveOptions,
+    FrontierWaveResult, ProbeFactInput, ProbeInvariantInput, ProbeSliceOutcome, ProbeVerdict,
+    PumpFrontierWaveTool, parse_probe_verdict, render_probe_slice_prompt,
+    render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_invariants,
 };
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,

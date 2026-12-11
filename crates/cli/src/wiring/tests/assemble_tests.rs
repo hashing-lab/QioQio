@@ -250,23 +250,6 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "code_mode",
         "hashline_edit",
         "update_plan",
-        "switch_scenario",
-        "tool_search",
-        "ast_grep_wrapper",
-        "apply_patch",
-        "orchestrate_team",
-        "harness_status",
-        "list_available_executors",
-    ] {
-        assert!(!guard.contains(pruned), "expected {pruned} to be pruned");
-    }
-    for kept in [
-        "bash_pty",
-        "mux_session",
-        "read",
-        "write",
-        "audited_rg",
-        "skill_load",
         "todo",
         "bb_write",
         "bb_read",
@@ -278,7 +261,27 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "bb_record_fact",
         "bb_record_deliverable",
         "bb_record_attempt",
+        "switch_scenario",
+        "tool_search",
+        "ast_grep_wrapper",
+        "apply_patch",
+        "orchestrate_team",
+        "harness_status",
+        "list_available_executors",
+    ] {
+        assert!(!guard.contains(pruned), "expected {pruned} to be pruned or excluded by M14");
+    }
+    for kept in [
+        "bash_pty",
+        "mux_session",
+        "read",
+        "write",
+        "audited_rg",
+        "skill_load",
         "frontier_upsert",
+        "frontier_record_result",
+        "frontier_record_evidence",
+        "frontier_register_invariant",
         "pump_frontier_wave",
         "seed_code_surfaces",
         "spawn_subagent",
@@ -286,7 +289,11 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
     ] {
         assert!(guard.contains(kept), "expected {kept} to stay registered");
     }
-    assert_eq!(guard.all_specs().len(), 22, "lean cyber-tsecbench toolset keeping all bb_* tools");
+    assert_eq!(
+        guard.all_specs().len(),
+        14,
+        "lean cyber-tsecbench M14 toolset (zero M04/free-text tools)"
+    );
 }
 
 #[test]

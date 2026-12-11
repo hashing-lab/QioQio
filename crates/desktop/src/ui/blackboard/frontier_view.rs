@@ -13,7 +13,7 @@ use gpui_kit::{
     AnyElement, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement as _,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use qioqio_plugins::m04_state_blackboard::{
+use qioqio_plugins::m14_frontier_ledger::{
     AssetLeaseRecord, AssetStatus, FrontierCell, FrontierCellState, PrefixDampingRecord,
 };
 
@@ -647,7 +647,7 @@ fn render_cell_inspector(
         .when_some(
             cell.circuit_break_reason
                 .as_deref()
-                .or(cell.notes.as_deref())
+                .or(cell.reopen_reason.as_deref())
                 .filter(|s| !s.trim().is_empty()),
             |card, detail| {
                 card.child(
