@@ -25,7 +25,7 @@ denied_paths = [
   "/etc/shadow",
   "/var/run/docker.sock",
 ]
-env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK"]
 
 [safety]
 fail_closed = false
@@ -44,7 +44,7 @@ denied_paths = [
   "/var/run/docker.sock",
 ]
 denied_commands = ["rm -rf /", "mkfs", "dd if="]
-env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK"]
 hitl_required_actions = []
 pinned_constraints = [
   "AUTHORIZED CONTAINER SCOPE: Only engage targets explicitly provided in the task instructions.",

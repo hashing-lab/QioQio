@@ -13,6 +13,7 @@ unlock_tools:
   - bb_record_fact
   - bb_record_deliverable
   - bb_record_attempt
+  - frontier_upsert
   - seed_code_surfaces
 forbid_cmd_regex:
   - '(?m)(?:^|[;&|]\s*)gdb(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
@@ -32,9 +33,15 @@ iron_rules:
 # Cyber Operations & Deterministic Frontier Playbook
 
 ## 1. Easy-First & Deterministic Frontier Control
-1. **Seed Before Speculating**:
-   - On web targets, prefer `python3 "${QIOQIO_SKILLS_DIR:-skills}/cyber/scripts/http_probe.py" "<URL>" --seed-frontier` (stdlib-only, resolves real relative links, preserves HTML comments/`<input type="hidden">`/Set-Cookie, scans same-origin JS for hidden API routes, tags `[LOW_TRUST_DECOY_CANDIDATE]`, and seeds `FrontierMatrix` cleanly).
-   - On white-box/source engagements, run `seed_code_surfaces` to register public entry points and routes.
+1. **Seed Before Speculating (`$QIOQIO_FRONTIER_SINK` / `frontier_upsert` / `seed_code_surfaces`)**:
+   - Feed discovered surfaces from ANY tool output or `.spills/<id>` file into `$QIOQIO_FRONTIER_SINK` as domain-agnostic JSONL lines (automatically ingested by `M04` after each tool call with `evidence_event_id` binding):
+     ```sh
+     echo '{"uri":"http://target/api/export","dims":["auth:unauth","auth:role_a"],"trust":"confirmed"}' >> "$QIOQIO_FRONTIER_SINK"
+     # JIT extract candidates from any large .spills/ file via jq / awk / python3 -c:
+     python3 -c 'import json,re,sys; [print(json.dumps({"uri":m,"trust":"inferred"})) for m in sorted(set(re.findall(r"/api/[a-zA-Z0-9_/-]+", open(sys.argv[1]).read())))]' .qioqio/spills/call.raw.log >> "$QIOQIO_FRONTIER_SINK"
+     ```
+   - Use `trust: "confirmed"` for live/interactive verified endpoints (blocks early stop until tested), `"inferred"` for static/guessed candidates (scheduled by `FrontierPump`, promotes on live hit, never deadlocks stop), and `"isolated_noise"` for unreferenced comments/dead decoys (`0.05` floor).
+   - For small batches, call `frontier_upsert` directly; on white-box/source engagements, run `seed_code_surfaces`.
 2. **Drive Waves via `pump_frontier_wave`**: Let the Rust `FrontierPump` select the highest-priority non-decoy, non-circuit-broken `(surface_key, dimension)` slices and execute stateless bounded probes.
 3. **Respect Anti-Labyrinth & Circuit Breakers**:
    - Ignore `[LOW_TRUST_DECOY_CANDIDATE]` paths (comment/head-only/hidden links) until all real business surfaces are exhausted.

@@ -27,7 +27,7 @@ denied_paths = [
   "/etc/shadow",
   "/var/run/docker.sock",
 ]
-env_allowlist = ["PATH", "HOME", "TERM", "LANG"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK"]
 
 [safety]
 fail_closed = true
@@ -46,7 +46,7 @@ denied_paths = [
   "/var/run/docker.sock",
 ]
 denied_commands = ["rm -rf /", "mkfs", "dd if="]
-env_allowlist = ["PATH", "HOME", "TERM", "LANG"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "QIOQIO_FRONTIER_SINK"]
 hitl_required_actions = ["network_scan", "exploit_exec", "credential_use"]
 pinned_constraints = [
   "FAIL-CLOSED: Only target explicitly whitelisted CIDR/domain scope; abort on out-of-scope targets.",
