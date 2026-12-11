@@ -1,11 +1,13 @@
 use super::super::*;
+use super::modules_inspector::render_module_inspector;
 use super::modules_pickers::{
     build_modules_preset_picker, build_modules_project_picker, build_modules_session_picker,
 };
 use super::modules_row::render_module_row;
 use crate::domain::{
     HOT_PLUG_MODULES, ModuleDurability, ModuleFilter, ModuleScope, ResolvedModuleState,
-    count_scope_override_deltas,
+    count_module_option_overrides_for_module, count_scope_option_overrides,
+    count_scope_override_deltas, module_options_for,
 };
 use crate::state::ModulesPopover;
 
@@ -17,12 +19,26 @@ fn format_scope_label(base: &str, overrides_count: usize) -> gpui_kit::SharedStr
     }
 }
 
-fn format_delta_paren(added: usize, removed: usize, locale: Locale) -> String {
-    match (added, removed) {
-        (0, 0) => tr(locale, "inherit", "继承").to_owned(),
-        (a, 0) => format!("+{a}"),
-        (0, r) => format!("-{r}"),
-        (a, r) => format!("+{a}/-{r}"),
+fn format_delta_paren(added: usize, removed: usize, opt_count: usize, locale: Locale) -> String {
+    let mod_part = match (added, removed) {
+        (0, 0) => None,
+        (a, 0) => Some(format!("+{a}")),
+        (0, r) => Some(format!("-{r}")),
+        (a, r) => Some(format!("+{a}/-{r}")),
+    };
+    let opt_part = if opt_count > 0 {
+        Some(match locale {
+            Locale::ZhCn => format!("{opt_count} 项参数"),
+            Locale::EnUs => format!("{opt_count} opt"),
+        })
+    } else {
+        None
+    };
+    match (mod_part, opt_part) {
+        (None, None) => tr(locale, "inherit", "继承").to_owned(),
+        (Some(m), None) => m,
+        (None, Some(o)) => o,
+        (Some(m), Some(o)) => format!("{m} · {o}"),
     }
 }
 
@@ -61,8 +77,6 @@ pub(super) fn render_settings_modules_tab(
         target_thread_id.as_deref(),
     );
     let enabled_total = resolved.iter().filter(|m| m.effective).count();
-    let overridden_in_scope = resolved.iter().filter(|m| m.is_overridden_in_scope).count();
-
     let (g_add, g_rem) = count_scope_override_deltas(&store.config.module_overrides);
     let (p_add, p_rem) = selected_project
         .as_ref()
@@ -73,20 +87,54 @@ pub(super) fn render_settings_modules_tab(
         .map(|t| count_scope_override_deltas(&t.module_overrides))
         .unwrap_or((0, 0));
 
-    let g_cnt = g_add + g_rem;
-    let p_cnt = p_add + p_rem;
-    let s_cnt = s_add + s_rem;
+    let g_opt_cnt = count_scope_option_overrides(&store.config.module_option_overrides);
+    let p_opt_cnt = selected_project
+        .as_ref()
+        .map(|p| count_scope_option_overrides(&p.module_option_overrides))
+        .unwrap_or(0);
+    let s_opt_cnt = selected_thread
+        .as_ref()
+        .map(|t| count_scope_option_overrides(&t.module_option_overrides))
+        .unwrap_or(0);
+
+    let g_cnt = g_add + g_rem + g_opt_cnt;
+    let p_cnt = p_add + p_rem + p_opt_cnt;
+    let s_cnt = s_add + s_rem + s_opt_cnt;
+
+    let current_scope_opt_map = match scope {
+        ModuleScope::Global => Some(&store.config.module_option_overrides),
+        ModuleScope::Project => selected_project.as_ref().map(|p| &p.module_option_overrides),
+        ModuleScope::Session => selected_thread.as_ref().map(|t| &t.module_option_overrides),
+    };
+    let option_ov_for = |mod_id: &str| -> usize {
+        current_scope_opt_map
+            .map(|m| count_module_option_overrides_for_module(mod_id, m))
+            .unwrap_or(0)
+    };
+    let overridden_in_scope = resolved
+        .iter()
+        .filter(|m| m.is_overridden_in_scope || option_ov_for(m.spec.id) > 0)
+        .count();
+    let scope_option_overrides = match scope {
+        ModuleScope::Global => g_opt_cnt,
+        ModuleScope::Project => p_opt_cnt,
+        ModuleScope::Session => s_opt_cnt,
+    };
 
     let filter = store.modules_filter;
     let only_overridden = store.modules_only_overridden;
     let query_lower = store.modules_search_query.trim().to_ascii_lowercase();
     let expanded_id = store.modules_expanded_id.clone();
+    let selected_inspector = expanded_id
+        .as_deref()
+        .and_then(|id| resolved.iter().copied().find(|m| m.spec.id == id));
+    let session_missing = scope == ModuleScope::Session && selected_thread.is_none();
+    let has_inspector = !session_missing && selected_inspector.is_some();
     let active_popover = store.modules_active_popover;
     let adaptive_routing = store.config.adaptive_plugin_routing;
     let project_has_disk_dir = selected_project
         .as_ref()
         .is_some_and(|p| store.project_has_local_dir(&p.id));
-    let session_missing = scope == ModuleScope::Session && selected_thread.is_none();
     let session_is_external_acp = scope == ModuleScope::Session
         && selected_thread
             .as_ref()
@@ -96,7 +144,7 @@ pub(super) fn render_settings_modules_tab(
         .iter()
         .copied()
         .filter(|m| filter.matches(m.spec.durability))
-        .filter(|m| !only_overridden || m.is_overridden_in_scope)
+        .filter(|m| !only_overridden || m.is_overridden_in_scope || option_ov_for(m.spec.id) > 0)
         .filter(|m| m.spec.matches_query(&query_lower))
         .collect();
 
@@ -165,8 +213,14 @@ pub(super) fn render_settings_modules_tab(
         .map(|p| p.name.as_str())
         .unwrap_or("—");
     let sess_chain_label = match locale {
-        Locale::ZhCn => format!("会话 ({})", format_delta_paren(s_add, s_rem, locale)),
-        Locale::EnUs => format!("Session ({})", format_delta_paren(s_add, s_rem, locale)),
+        Locale::ZhCn => format!(
+            "会话 ({})",
+            format_delta_paren(s_add, s_rem, s_opt_cnt, locale)
+        ),
+        Locale::EnUs => format!(
+            "Session ({})",
+            format_delta_paren(s_add, s_rem, s_opt_cnt, locale)
+        ),
     };
 
     let status_dot_color = if session_is_external_acp {
@@ -192,7 +246,7 @@ pub(super) fn render_settings_modules_tab(
         tr(locale, "Applies on next turn", "下轮对话自动生效")
     };
 
-    v_flex()
+    let left_pane_content = v_flex()
         .gap_5()
         // 1. Header row
         .child(
@@ -208,8 +262,8 @@ pub(super) fn render_settings_modules_tab(
                         tr(locale, "Hot-Plug Modules", "热插拔模块"),
                         Some(tr(
                             locale,
-                            "Enable or disable M01–M13 Harness plugins with layered Global → Project → Session inheritance.",
-                            "按全局 → 项目 → 会话三层继承热插拔 M01–M13 模块；项目层自动同步至 .qioqio/profile.toml。",
+                            "Configure M01–M13 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
+                            "按全局 → 项目 → 会话三层继承管理 M01–M13 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
                         )),
                         palette,
                     )),
@@ -238,7 +292,10 @@ pub(super) fn render_settings_modules_tab(
                                 palette,
                             )
                             .icon(Icon::new(LucideIcon::RotateCcw))
-                            .disabled(overridden_in_scope == 0 || session_missing)
+                            .disabled(
+                                (overridden_in_scope == 0 && scope_option_overrides == 0)
+                                    || session_missing,
+                            )
                             .on_click(move |_, _, cx| {
                                 let p_ref = reset_pid.clone();
                                 let t_ref = reset_tid.clone();
@@ -382,11 +439,11 @@ pub(super) fn render_settings_modules_tab(
                                     match locale {
                                         Locale::ZhCn => format!(
                                             "全局 ({})",
-                                            format_delta_paren(g_add, g_rem, locale)
+                                            format_delta_paren(g_add, g_rem, g_opt_cnt, locale)
                                         ),
                                         Locale::EnUs => format!(
                                             "Global ({})",
-                                            format_delta_paren(g_add, g_rem, locale)
+                                            format_delta_paren(g_add, g_rem, g_opt_cnt, locale)
                                         ),
                                     },
                                     scope == ModuleScope::Global,
@@ -402,11 +459,11 @@ pub(super) fn render_settings_modules_tab(
                                     match locale {
                                         Locale::ZhCn => format!(
                                             "项目: {proj_chain_name} ({})",
-                                            format_delta_paren(p_add, p_rem, locale)
+                                            format_delta_paren(p_add, p_rem, p_opt_cnt, locale)
                                         ),
                                         Locale::EnUs => format!(
                                             "Project: {proj_chain_name} ({})",
-                                            format_delta_paren(p_add, p_rem, locale)
+                                            format_delta_paren(p_add, p_rem, p_opt_cnt, locale)
                                         ),
                                     },
                                     scope == ModuleScope::Project,
@@ -685,10 +742,13 @@ pub(super) fn render_settings_modules_tab(
                             tier_items.into_iter().enumerate().map(|(idx, st)| {
                                 let is_last = idx + 1 == tier_len;
                                 let is_exp = exp_ref.as_deref() == Some(st.spec.id);
+                                let total_opts = module_options_for(st.spec.id).count();
+                                let ov_opts = option_ov_for(st.spec.id);
                                 render_module_row(
                                     app_state,
                                     "set-mod",
                                     st,
+                                    (total_opts, ov_opts),
                                     scope,
                                     tier_pid.clone(),
                                     tier_tid.clone(),
@@ -747,10 +807,64 @@ pub(super) fn render_settings_modules_tab(
                         .text_color(pal.text_muted)
                         .child(tr(
                             locale,
-                            "Tip: Right-click any session or project in the left sidebar to open a floating Modules configurator without leaving your chat.",
-                            "提示：在左侧栏右键点击任意会话或项目，即可原地弹出快捷模块配置浮窗，无需离开当前对话。",
+                            "Tip: Click any module row to configure its internal options in the right inspector, or right-click a session/project in the sidebar for quick toggles.",
+                            "提示：点击任意模块行即可在右侧面板微调该模块的细分能力参数；在左侧栏右键会话或项目亦可弹出快捷配置浮窗。",
                         )),
                 ),
+        );
+
+    let inspector_el = if has_inspector {
+        selected_inspector.map(|st| {
+            let options = store.resolve_module_options_for_context(
+                st.spec.id,
+                scope,
+                target_project_id.as_deref(),
+                target_thread_id.as_deref(),
+            );
+            render_module_inspector(
+                app_state,
+                st,
+                options,
+                scope,
+                target_project_id.clone(),
+                target_thread_id.clone(),
+                locale,
+                palette,
+            )
+        })
+    } else {
+        None
+    };
+
+    h_flex()
+        .id("set-modules-master-detail")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .items_stretch()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .when(has_inspector, gpui_kit::Styled::px_7)
+                .when(!has_inspector, gpui_kit::Styled::px_10)
+                .py_8()
+                .overflow_y_scrollbar()
+                .id("settings-main-scroll")
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(px(940.0))
+                        .mx_auto()
+                        .pb_16()
+                        .child(left_pane_content),
+                ),
         )
+        .when_some(inspector_el, gpui_kit::ParentElement::child)
         .into_any_element()
 }

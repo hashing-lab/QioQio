@@ -61,7 +61,22 @@ impl AcpAgentAdapter {
 
         let abs_cwd = Self::resolve_abs_cwd(&ctx.work_dir)?;
         let mut merged_env = self.build_env(ctx);
-        let mcp_specs = self.build_mcp_server_specs(ctx);
+        let disable_mcp = task
+            .metadata
+            .get("disable_mcp_injection")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || super::executor::env_flag_truthy(
+                ctx.env.get(super::executor::ENV_DISABLE_MCP_INJECTION),
+            )
+            || super::executor::env_flag_truthy(
+                self.config.env.get(super::executor::ENV_DISABLE_MCP_INJECTION),
+            );
+        let mcp_specs = if disable_mcp {
+            Vec::new()
+        } else {
+            self.build_mcp_server_specs(ctx)
+        };
         let mcp_servers: Vec<McpServer> = match self.config.mcp_injection_mode {
             AcpMcpInjectionMode::AcpNative | AcpMcpInjectionMode::Both => {
                 mcp_specs.iter().map(spec_to_acp_mcp).collect()

@@ -20,6 +20,9 @@ use qioqio_profiles::{
 use super::acp_guard::AcpPolicyGuard;
 use super::profile::expand_env_template;
 
+type ScopedPersistentAdapters =
+    Arc<std::sync::Mutex<HashMap<(SessionId, PathBuf), Arc<AcpAgentAdapter>>>>;
+
 struct ScopingAcpExecutor {
     role_name: String,
     resolved_binding: RoleBinding,
@@ -33,6 +36,7 @@ struct ScopingAcpExecutor {
     adapter_name: String,
     base_adapter: Arc<AcpAgentAdapter>,
     active: Arc<std::sync::Mutex<HashMap<TaskId, Arc<AcpAgentAdapter>>>>,
+    scoped_persistent: ScopedPersistentAdapters,
 }
 
 impl ScopingAcpExecutor {
@@ -162,18 +166,42 @@ impl AgentExecutor for ScopingAcpExecutor {
         if ctx.work_dir == ctx.workspace_root && ctx.sandbox_handle.is_none() {
             return self.base_adapter.execute(task, ctx).await;
         }
-        let guard = Arc::new(
-            AcpPolicyGuard::for_execution(
-                &self.profile,
-                &ctx.workspace_root,
-                &ctx.work_dir,
-                ctx.sandbox_handle.as_ref(),
-            )
-            .map_err(|err| {
-                CoreError::InvalidState(format!("failed to scope ACP policy guard: {err}"))
-            })?,
-        );
-        let scoped = Arc::new(self.build_adapter_with_guard(guard));
+        let persistent_requested = self.resolved_binding.effective_persistent_session()
+            || task
+                .metadata
+                .get("persistent_session")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            || matches!(
+                ctx.env.get("QIOQIO_ACP_PERSISTENT_SESSION").map(String::as_str),
+                Some("1" | "true" | "TRUE")
+            );
+        let scoped_key = (ctx.session_id.clone(), ctx.work_dir.clone());
+        let scoped = if persistent_requested
+            && let Ok(map) = self.scoped_persistent.lock()
+            && let Some(existing) = map.get(&scoped_key)
+        {
+            Arc::clone(existing)
+        } else {
+            let guard = Arc::new(
+                AcpPolicyGuard::for_execution(
+                    &self.profile,
+                    &ctx.workspace_root,
+                    &ctx.work_dir,
+                    ctx.sandbox_handle.as_ref(),
+                )
+                .map_err(|err| {
+                    CoreError::InvalidState(format!("failed to scope ACP policy guard: {err}"))
+                })?,
+            );
+            let built = Arc::new(self.build_adapter_with_guard(guard));
+            if persistent_requested
+                && let Ok(mut map) = self.scoped_persistent.lock()
+            {
+                map.insert(scoped_key, Arc::clone(&built));
+            }
+            built
+        };
         let task_id = task.task_id.clone();
         if let Ok(mut map) = self.active.lock() {
             map.insert(task_id.clone(), Arc::clone(&scoped));
@@ -247,6 +275,7 @@ pub(crate) fn build_acp_executor(
         adapter_name,
         base_adapter: placeholder_adapter,
         active,
+        scoped_persistent: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     scoping.base_adapter = Arc::new(scoping.build_adapter_with_guard(base_guard));
     Ok(Arc::new(scoping))

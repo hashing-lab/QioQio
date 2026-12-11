@@ -683,6 +683,7 @@ mod tests {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         }
     }

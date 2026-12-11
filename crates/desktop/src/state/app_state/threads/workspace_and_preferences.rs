@@ -284,6 +284,7 @@ impl DesktopStore {
                 git_remote: format!("ssh://{host}"),
                 collapsed: false,
                 module_overrides: Default::default(),
+                module_option_overrides: Default::default(),
                 remote_host_id: Some(host.to_owned()),
             };
             let _ = self.db.upsert_project(&proj);
@@ -379,6 +380,7 @@ impl DesktopStore {
                 git_remote,
                 collapsed: false,
                 module_overrides: read_project_profile_module_overrides(&target_dir),
+                module_option_overrides: crate::domain::read_project_profile_module_option_overrides(&target_dir),
                 remote_host_id: None,
             };
             let _ = self.db.upsert_project(&proj);

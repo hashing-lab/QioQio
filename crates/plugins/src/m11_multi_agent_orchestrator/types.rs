@@ -97,6 +97,10 @@ pub struct OrchestrationResult {
     pub total_usage: TokenUsage,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultiAgentOrchestratorConfig {
     pub default_model: String,
@@ -105,6 +109,10 @@ pub struct MultiAgentOrchestratorConfig {
     pub multi_agent_projection: bool,
     pub projection_top_k: usize,
     pub default_lease_secs: u64,
+    #[serde(default = "default_true")]
+    pub subagent_to_leader_messaging: bool,
+    #[serde(default = "default_true")]
+    pub leader_to_subagent_steering: bool,
 }
 
 impl Default for MultiAgentOrchestratorConfig {
@@ -116,6 +124,8 @@ impl Default for MultiAgentOrchestratorConfig {
             multi_agent_projection: false,
             projection_top_k: 10,
             default_lease_secs: 120,
+            subagent_to_leader_messaging: true,
+            leader_to_subagent_steering: true,
         }
     }
 }

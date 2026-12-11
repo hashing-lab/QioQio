@@ -2326,6 +2326,34 @@ fn capture_headless_showcase_screenshots() {
         h_mods_cream.capture_png(&out_dir.join("sidebar_modules_popup_cream.png"));
     }
 
+    if should_run(&filter, "modules_configurator") {
+        // Master-Detail Module Configurator with M11 Inspector (Subagent <-> Leader & ACP Hard Steering)
+        for (theme, suffix) in [
+            (ThemePreference::QioQioCream, "cream"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+        ] {
+            let mut h_cfg = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h_cfg.update_store(|s| {
+                use qioqio_desktop::domain::{ModuleFilter, ModuleScope};
+                s.set_language(LanguagePreference::ZhCn);
+                s.runtime_consistency = None;
+                s.primary_mode = PrimaryMode::Settings;
+                s.settings_tab = SettingsTab::Modules;
+                s.modules_scope = ModuleScope::Global;
+                s.modules_filter = ModuleFilter::Capability;
+                s.config
+                    .module_overrides
+                    .insert("m11_multi_agent_orchestrator".to_owned(), true);
+                s.modules_expanded_id = Some("m11_multi_agent_orchestrator".to_owned());
+            });
+            h_cfg.cx.advance_clock(Duration::from_millis(320));
+            h_cfg.update_store(|s| {
+                s.runtime_consistency = None;
+            });
+            h_cfg.capture_png(&out_dir.join(format!("settings_modules_m11_inspector_{suffix}.png")));
+        }
+    }
+
     if should_run(&filter, "logo_trace_copy") {
         use gpui_kit::{Modifiers, MouseButton, MouseDownEvent};
         use qioqio_desktop::domain::{EVENTS_LOG_FILE_NAME, LLM_TRACE_FILE_NAME};

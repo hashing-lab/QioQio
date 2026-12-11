@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::domain::{
-    HOT_PLUG_MODULES, ModulePreset, ModuleScope, ProjectId, ResolvedModuleState, ThreadId,
-    is_known_module_id, read_project_profile_module_overrides, render_desktop_modules_overlay_toml,
-    resolve_all_modules, sanitize_module_overrides, sync_project_profile_toml,
+    HOT_PLUG_MODULES, ModulePreset, ModuleScope, ProjectId, ResolvedModuleOptionState,
+    ResolvedModuleState, ThreadId, is_known_module_id, is_known_module_option_key,
+    module_options_for, read_project_profile_module_option_overrides,
+    read_project_profile_module_overrides, render_desktop_modules_overlay_toml_with_options,
+    resolve_all_modules, resolve_module_options_for, sanitize_module_overrides,
+    sync_project_profile_toml_with_options,
 };
 
 use super::{DesktopStore, PrimaryMode, SettingsTab};
@@ -91,6 +94,74 @@ impl DesktopStore {
             .map(|t| &t.module_overrides)
     }
 
+    #[must_use]
+    pub fn project_module_option_overrides(
+        &self,
+        project_id: &str,
+    ) -> Option<&BTreeMap<String, bool>> {
+        self.projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| &p.module_option_overrides)
+    }
+
+    #[must_use]
+    pub fn thread_module_option_overrides(
+        &self,
+        thread_id: &str,
+    ) -> Option<&BTreeMap<String, bool>> {
+        self.threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| &t.module_option_overrides)
+    }
+
+    /// Resolves all configurable per-module options for `module_id` at `(scope, project_id, thread_id)`.
+    #[must_use]
+    pub fn resolve_module_options_for_context(
+        &self,
+        module_id: &str,
+        scope: ModuleScope,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> Vec<ResolvedModuleOptionState> {
+        let resolved_project_id: Option<String> = match scope {
+            ModuleScope::Global => None,
+            ModuleScope::Project => project_id
+                .map(str::to_owned)
+                .or_else(|| self.effective_modules_target_project_id()),
+            ModuleScope::Session => {
+                let tid = thread_id
+                    .map(str::to_owned)
+                    .or_else(|| self.effective_modules_target_thread_id());
+                tid.as_deref()
+                    .and_then(|id| self.threads.iter().find(|t| t.id == id))
+                    .map(|t| t.project_id.clone())
+                    .or_else(|| project_id.map(str::to_owned))
+            }
+        };
+        let resolved_thread_id: Option<String> = match scope {
+            ModuleScope::Session => thread_id
+                .map(str::to_owned)
+                .or_else(|| self.effective_modules_target_thread_id()),
+            ModuleScope::Global | ModuleScope::Project => None,
+        };
+        let proj_ov = resolved_project_id
+            .as_deref()
+            .and_then(|pid| self.project_module_option_overrides(pid));
+        let sess_ov = resolved_thread_id
+            .as_deref()
+            .and_then(|tid| self.thread_module_option_overrides(tid));
+
+        resolve_module_options_for(
+            module_id,
+            scope,
+            &self.config.module_option_overrides,
+            proj_ov,
+            sess_ov,
+        )
+    }
+
     /// Resolves all 13 hot-pluggable modules for a concrete `(scope, project_id, thread_id)` context.
     #[must_use]
     pub fn resolve_modules_for_context(
@@ -161,12 +232,22 @@ impl DesktopStore {
             } else {
                 self.project_default_scenarios.remove(&proj.id);
             }
-            if !proj.module_overrides.is_empty() {
-                continue;
+            let mut dirty = false;
+            if proj.module_overrides.is_empty() {
+                let loaded = read_project_profile_module_overrides(&root);
+                if !loaded.is_empty() {
+                    proj.module_overrides = loaded;
+                    dirty = true;
+                }
             }
-            let loaded = read_project_profile_module_overrides(&root);
-            if !loaded.is_empty() {
-                proj.module_overrides = loaded;
+            if proj.module_option_overrides.is_empty() {
+                let loaded_opts = read_project_profile_module_option_overrides(&root);
+                if !loaded_opts.is_empty() {
+                    proj.module_option_overrides = loaded_opts;
+                    dirty = true;
+                }
+            }
+            if dirty {
                 dirty_ids.push(proj.id.clone());
             }
         }
@@ -185,7 +266,11 @@ impl DesktopStore {
         };
         let _ = self.db.upsert_project(&proj);
         let root = expand_project_root_path(&proj.root_path);
-        match sync_project_profile_toml(&root, &proj.module_overrides) {
+        match sync_project_profile_toml_with_options(
+            &root,
+            &proj.module_overrides,
+            &proj.module_option_overrides,
+        ) {
             Ok(Some(path)) => {
                 self.modules_last_profile_sync = Some(Ok(path));
             }
@@ -312,7 +397,169 @@ impl DesktopStore {
         self.set_module_override_value(scope, project_id, thread_id, module_id, None);
     }
 
-    /// Clears all overrides in `scope` (`Reset scope`).
+    /// Toggles a per-module option (`"<module_id>.<toml_key>"`) in `scope`, persisting immediately
+    /// with anti-ghost-override cleanup when returning to the inherited value.
+    pub fn toggle_module_option_override(
+        &mut self,
+        scope: ModuleScope,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+        option_key: &str,
+    ) {
+        let Some(spec) = crate::domain::find_module_option_spec(option_key) else {
+            return;
+        };
+        let states =
+            self.resolve_module_options_for_context(spec.module_id, scope, project_id, thread_id);
+        let Some(cur) = states.into_iter().find(|s| s.spec.key == option_key) else {
+            return;
+        };
+        let next_val = !cur.effective;
+        self.set_module_option_override_value(
+            scope,
+            project_id,
+            thread_id,
+            option_key,
+            if next_val == cur.inherited_value {
+                None
+            } else {
+                Some(next_val)
+            },
+        );
+    }
+
+    /// Explicitly sets (`Some(bool)`) or clears (`None`) a single per-module option override in `scope`.
+    pub fn set_module_option_override_value(
+        &mut self,
+        scope: ModuleScope,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+        option_key: &str,
+        value: Option<bool>,
+    ) {
+        if !is_known_module_option_key(option_key) {
+            return;
+        }
+        match scope {
+            ModuleScope::Global => {
+                match value {
+                    Some(v) => {
+                        self.config
+                            .module_option_overrides
+                            .insert(option_key.to_owned(), v);
+                    }
+                    None => {
+                        self.config.module_option_overrides.remove(option_key);
+                    }
+                }
+                let _ = self.config.save(&self.config_path);
+            }
+            ModuleScope::Project => {
+                let Some(pid) = project_id
+                    .map(str::to_owned)
+                    .or_else(|| self.effective_modules_target_project_id())
+                else {
+                    return;
+                };
+                if let Some(proj) = self.projects.iter_mut().find(|p| p.id == pid) {
+                    match value {
+                        Some(v) => {
+                            proj.module_option_overrides
+                                .insert(option_key.to_owned(), v);
+                        }
+                        None => {
+                            proj.module_option_overrides.remove(option_key);
+                        }
+                    }
+                }
+                self.persist_project_modules(&pid);
+            }
+            ModuleScope::Session => {
+                let Some(tid) = thread_id
+                    .map(str::to_owned)
+                    .or_else(|| self.effective_modules_target_thread_id())
+                else {
+                    return;
+                };
+                if let Some(thread) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    match value {
+                        Some(v) => {
+                            thread
+                                .module_option_overrides
+                                .insert(option_key.to_owned(), v);
+                        }
+                        None => {
+                            thread.module_option_overrides.remove(option_key);
+                        }
+                    }
+                    let _ = self.db.upsert_thread(thread);
+                }
+            }
+        }
+    }
+
+    /// Clears a single per-module option override in `scope`, restoring inheritance.
+    pub fn clear_module_option_override(
+        &mut self,
+        scope: ModuleScope,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+        option_key: &str,
+    ) {
+        self.set_module_option_override_value(scope, project_id, thread_id, option_key, None);
+    }
+
+    /// Clears all per-module option overrides belonging to `module_id` in `scope`.
+    pub fn clear_module_all_option_overrides(
+        &mut self,
+        scope: ModuleScope,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+        module_id: &str,
+    ) {
+        let keys: Vec<&'static str> = module_options_for(module_id).map(|o| o.key).collect();
+        if keys.is_empty() {
+            return;
+        }
+        match scope {
+            ModuleScope::Global => {
+                for key in keys {
+                    self.config.module_option_overrides.remove(key);
+                }
+                let _ = self.config.save(&self.config_path);
+            }
+            ModuleScope::Project => {
+                let Some(pid) = project_id
+                    .map(str::to_owned)
+                    .or_else(|| self.effective_modules_target_project_id())
+                else {
+                    return;
+                };
+                if let Some(proj) = self.projects.iter_mut().find(|p| p.id == pid) {
+                    for key in keys {
+                        proj.module_option_overrides.remove(key);
+                    }
+                }
+                self.persist_project_modules(&pid);
+            }
+            ModuleScope::Session => {
+                let Some(tid) = thread_id
+                    .map(str::to_owned)
+                    .or_else(|| self.effective_modules_target_thread_id())
+                else {
+                    return;
+                };
+                if let Some(thread) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    for key in keys {
+                        thread.module_option_overrides.remove(key);
+                    }
+                    let _ = self.db.upsert_thread(thread);
+                }
+            }
+        }
+    }
+
+    /// Clears all module & option overrides in `scope` (`Reset scope`).
     pub fn clear_scope_module_overrides(
         &mut self,
         scope: ModuleScope,
@@ -322,6 +569,7 @@ impl DesktopStore {
         match scope {
             ModuleScope::Global => {
                 self.config.module_overrides.clear();
+                self.config.module_option_overrides.clear();
                 let _ = self.config.save(&self.config_path);
             }
             ModuleScope::Project => {
@@ -333,6 +581,7 @@ impl DesktopStore {
                 };
                 if let Some(proj) = self.projects.iter_mut().find(|p| p.id == pid) {
                     proj.module_overrides.clear();
+                    proj.module_option_overrides.clear();
                 }
                 self.persist_project_modules(&pid);
             }
@@ -345,6 +594,7 @@ impl DesktopStore {
                 };
                 if let Some(thread) = self.threads.iter_mut().find(|t| t.id == tid) {
                     thread.module_overrides.clear();
+                    thread.module_option_overrides.clear();
                     let _ = self.db.upsert_thread(thread);
                 }
             }
@@ -410,12 +660,20 @@ impl DesktopStore {
         let proj_ov = thread
             .and_then(|t| self.project_module_overrides(&t.project_id));
         let sess_ov = thread.map(|t| &t.module_overrides);
+        let proj_opt_ov = thread
+            .and_then(|t| self.project_module_option_overrides(&t.project_id));
+        let sess_opt_ov = thread.map(|t| &t.module_option_overrides);
         let session_dir = self.thread_session_dir(thread_id);
         let overlay_path = session_dir.join("desktop-modules-overlay.toml");
 
-        let Some(toml_body) =
-            render_desktop_modules_overlay_toml(&self.config.module_overrides, proj_ov, sess_ov)
-        else {
+        let Some(toml_body) = render_desktop_modules_overlay_toml_with_options(
+            &self.config.module_overrides,
+            proj_ov,
+            sess_ov,
+            &self.config.module_option_overrides,
+            proj_opt_ov,
+            sess_opt_ov,
+        ) else {
             if overlay_path.is_file() {
                 let _ = std::fs::remove_file(&overlay_path);
             }

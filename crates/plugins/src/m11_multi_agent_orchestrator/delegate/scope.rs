@@ -64,6 +64,15 @@ impl SubagentScopePlugin {
             allowed,
         }
     }
+
+    pub(crate) fn with_message_leader(mut self, allow: bool) -> Self {
+        if allow {
+            self.allowed.insert("message_leader".to_owned());
+        } else {
+            self.allowed.remove("message_leader");
+        }
+        self
+    }
 }
 
 #[async_trait]
@@ -92,7 +101,10 @@ impl HarnessPlugin for SubagentScopePlugin {
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
-        if call.name == "spawn_subagent" || call.name == "orchestrate_team" {
+        if matches!(
+            call.name.as_str(),
+            "spawn_subagent" | "orchestrate_team" | "steer_subagent" | "wait_subagent"
+        ) {
             return Err(CoreError::SafetyViolation(format!(
                 "subagent recursion blocked: tool '{}' is forbidden inside subagent",
                 call.name

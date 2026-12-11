@@ -343,6 +343,7 @@ impl DesktopStore {
                 git_remote: format!("origin/{detected_branch}"),
                 collapsed: false,
                 module_overrides: read_project_profile_module_overrides(&canonical),
+                module_option_overrides: crate::domain::read_project_profile_module_option_overrides(&canonical),
                 remote_host_id: None,
             };
             let _ = self.db.upsert_project(&proj);
@@ -539,6 +540,7 @@ impl DesktopStore {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         };
         let _ = self.db.upsert_thread(&thread);
@@ -786,6 +788,7 @@ impl DesktopStore {
             git_remote: "origin/main".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             remote_host_id: None,
         });
         let _ = self.db.seed_snapshot(&self.current_snapshot());

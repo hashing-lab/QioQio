@@ -1,0 +1,762 @@
+//! Bidirectional subagent communication hub (`SubagentCommHub`) for `M11`.
+//!
+//! Supports two independently configurable capabilities (both enabled by default):
+//! 1. **Subagent -> Leader proactive messaging** (`subagent_to_leader_messaging`):
+//!    - Native subagents call `message_leader`;
+//!    - ACP subagents emit `[[TO_LEADER]]` / `[[TO_LEADER:<kind>]]` lines in streaming output
+//!      (parsed by [`AcpSubagentSessionBridge`] with zero MCP dependency).
+//! 2. **Leader -> Subagent mid-flight steering** (`leader_to_subagent_steering`):
+//!    - Native subagents receive live `SteeringMessage`s directly in their `SessionState`;
+//!    - ACP subagents use hard steering (`CancelNotification` + follow-up `session/prompt` on
+//!      the same persistent ACP session, zero MCP).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use qioqio_core::{
+    AgentId, CoreError, CoreResult, EventEnvelope, EventPayload, ExecutorKind, SessionState,
+    SteeringMessage,
+};
+use qioqio_tools::SubagentOutcome;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc, watch};
+
+pub use super::comm_acp::{
+    ACP_TO_LEADER_MARKER, AcpSubagentSessionBridge, parse_acp_to_leader_line,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentMessageKind {
+    #[default]
+    Progress,
+    Question,
+    Finding,
+    Alert,
+}
+
+impl SubagentMessageKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "question" | "ask" => Self::Question,
+            "finding" | "result" => Self::Finding,
+            "alert" | "warning" | "error" | "blocker" => Self::Alert,
+            _ => Self::Progress,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Progress => "progress",
+            Self::Question => "question",
+            Self::Finding => "finding",
+            Self::Alert => "alert",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentMessage {
+    pub id: String,
+    pub from_subagent_id: String,
+    pub role: String,
+    pub kind: SubagentMessageKind,
+    pub content: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSnapshot {
+    pub subagent_id: String,
+    pub role: String,
+    pub executor: String,
+    pub status: SubagentStatus,
+    pub task_preview: String,
+    pub steering_count: usize,
+    pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<SubagentOutcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerDeliveryResult {
+    pub subagent_id: String,
+    pub role: String,
+    pub mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitSubagentResult {
+    pub completed: bool,
+    pub timed_out: bool,
+    pub subagents: Vec<SubagentSnapshot>,
+    pub messages: Vec<SubagentMessage>,
+}
+
+pub enum LiveSubagentTransport {
+    /// Pre-registered background entry before the spawned task attaches its concrete transport.
+    Pending {
+        pending_steers: Vec<(String, String)>,
+        cancel_requested: bool,
+    },
+    Native {
+        sub_session: Arc<dyn SessionState>,
+        cancel_tx: watch::Sender<bool>,
+    },
+    AcpHardSteer {
+        steer_tx: mpsc::UnboundedSender<String>,
+        cancel_tx: watch::Sender<bool>,
+    },
+    Closed,
+}
+
+struct SubagentEntry {
+    subagent_id: String,
+    role: String,
+    executor: String,
+    task_preview: String,
+    status: SubagentStatus,
+    steering_count: usize,
+    message_count: usize,
+    transport: LiveSubagentTransport,
+    outcome: Option<SubagentOutcome>,
+    finished_notify: Arc<Notify>,
+    created_seq: u64,
+}
+
+impl SubagentEntry {
+    fn snapshot(&self) -> SubagentSnapshot {
+        SubagentSnapshot {
+            subagent_id: self.subagent_id.clone(),
+            role: self.role.clone(),
+            executor: self.executor.clone(),
+            status: self.status,
+            task_preview: self.task_preview.clone(),
+            steering_count: self.steering_count,
+            message_count: self.message_count,
+            outcome: self.outcome.clone(),
+        }
+    }
+}
+
+struct LeaderInboxItem {
+    message: SubagentMessage,
+    pushed_to_parent_session: bool,
+    delivered_to_wait: bool,
+}
+
+/// Shared communication hub owned by `MultiAgentOrchestratorPlugin`.
+pub struct SubagentCommHub {
+    subagent_to_leader_enabled: AtomicBool,
+    leader_to_subagent_enabled: AtomicBool,
+    seq: AtomicU64,
+    msg_seq: AtomicU64,
+    parent_session: StdRwLock<Option<Arc<dyn SessionState>>>,
+    entries: StdMutex<BTreeMap<String, SubagentEntry>>,
+    inbox: StdMutex<VecDeque<LeaderInboxItem>>,
+    any_change_notify: Arc<Notify>,
+    inbox_notify: Arc<Notify>,
+}
+
+impl SubagentCommHub {
+    pub fn new(
+        subagent_to_leader_enabled: bool,
+        leader_to_subagent_enabled: bool,
+        parent_session: Option<Arc<dyn SessionState>>,
+    ) -> Self {
+        Self {
+            subagent_to_leader_enabled: AtomicBool::new(subagent_to_leader_enabled),
+            leader_to_subagent_enabled: AtomicBool::new(leader_to_subagent_enabled),
+            seq: AtomicU64::new(0),
+            msg_seq: AtomicU64::new(0),
+            parent_session: StdRwLock::new(parent_session),
+            entries: StdMutex::new(BTreeMap::new()),
+            inbox: StdMutex::new(VecDeque::new()),
+            any_change_notify: Arc::new(Notify::new()),
+            inbox_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn set_parent_session(&self, session: Option<Arc<dyn SessionState>>) {
+        if let Ok(mut guard) = self.parent_session.write() {
+            *guard = session;
+        }
+    }
+
+    pub fn is_subagent_to_leader_enabled(&self) -> bool {
+        self.subagent_to_leader_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_subagent_to_leader_enabled(&self, enabled: bool) {
+        self.subagent_to_leader_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_leader_to_subagent_enabled(&self) -> bool {
+        self.leader_to_subagent_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_leader_to_subagent_enabled(&self, enabled: bool) {
+        self.leader_to_subagent_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn allocate_id(&self, role: &str) -> String {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let sanitized: String = role
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let clean = sanitized.trim_matches('-');
+        let slug = if clean.is_empty() { "worker" } else { clean };
+        format!("sub-{slug}-{seq}")
+    }
+
+    pub fn pre_register_pending(
+        &self,
+        subagent_id: String,
+        role: String,
+        executor: String,
+        task_preview: String,
+    ) {
+        let created_seq = self.seq.load(Ordering::Relaxed);
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(
+                subagent_id.clone(),
+                SubagentEntry {
+                    subagent_id,
+                    role,
+                    executor,
+                    task_preview,
+                    status: SubagentStatus::Running,
+                    steering_count: 0,
+                    message_count: 0,
+                    transport: LiveSubagentTransport::Pending {
+                        pending_steers: Vec::new(),
+                        cancel_requested: false,
+                    },
+                    outcome: None,
+                    finished_notify: Arc::new(Notify::new()),
+                    created_seq,
+                },
+            );
+        }
+    }
+
+    /// Registers or attaches a live transport for `subagent_id`, flushing any queued early steers
+    /// or cancellations that arrived while the background task was starting up.
+    pub async fn attach_transport(
+        &self,
+        subagent_id: String,
+        role: String,
+        executor: String,
+        task_preview: String,
+        transport: LiveSubagentTransport,
+    ) {
+        type PendingNativeSteers = (Arc<dyn SessionState>, Vec<(String, String)>);
+        let mut flush_native: Option<PendingNativeSteers> = None;
+        let created_seq = self.seq.load(Ordering::Relaxed);
+
+        if let Ok(mut map) = self.entries.lock() {
+            let (queued_steers, cancel_requested, existing_notify) =
+                if let Some(prev) = map.get_mut(&subagent_id) {
+                    let prev_transport =
+                        std::mem::replace(&mut prev.transport, LiveSubagentTransport::Closed);
+                    let notify = Arc::clone(&prev.finished_notify);
+                    match prev_transport {
+                        LiveSubagentTransport::Pending {
+                            pending_steers,
+                            cancel_requested,
+                        } => (pending_steers, cancel_requested, notify),
+                        _ => (Vec::new(), false, notify),
+                    }
+                } else {
+                    (Vec::new(), false, Arc::new(Notify::new()))
+                };
+
+            match &transport {
+                LiveSubagentTransport::Native {
+                    sub_session,
+                    cancel_tx,
+                } => {
+                    if cancel_requested {
+                        let _ = cancel_tx.send(true);
+                    }
+                    if !queued_steers.is_empty() {
+                        flush_native = Some((Arc::clone(sub_session), queued_steers));
+                    }
+                }
+                LiveSubagentTransport::AcpHardSteer {
+                    steer_tx,
+                    cancel_tx,
+                } => {
+                    if cancel_requested {
+                        let _ = cancel_tx.send(true);
+                    }
+                    for (msg, _src) in queued_steers {
+                        let _ = steer_tx.send(msg);
+                    }
+                }
+                LiveSubagentTransport::Pending { .. } | LiveSubagentTransport::Closed => {}
+            }
+
+            let steering_count = map
+                .get(&subagent_id)
+                .map_or(0, |existing| existing.steering_count);
+            let message_count = map
+                .get(&subagent_id)
+                .map_or(0, |existing| existing.message_count);
+
+            map.insert(
+                subagent_id.clone(),
+                SubagentEntry {
+                    subagent_id,
+                    role,
+                    executor,
+                    task_preview,
+                    status: SubagentStatus::Running,
+                    steering_count,
+                    message_count,
+                    transport,
+                    outcome: None,
+                    finished_notify: existing_notify,
+                    created_seq,
+                },
+            );
+        }
+
+        if let Some((sub_session, steers)) = flush_native {
+            for (msg, src) in steers {
+                let _ = sub_session
+                    .push_steering(SteeringMessage::new(msg, src))
+                    .await;
+            }
+        }
+    }
+
+    pub fn finish(
+        &self,
+        subagent_id: &str,
+        status: SubagentStatus,
+        outcome: Option<SubagentOutcome>,
+    ) {
+        let notify = if let Ok(mut map) = self.entries.lock() {
+            if let Some(entry) = map.get_mut(subagent_id) {
+                entry.status = status;
+                entry.transport = LiveSubagentTransport::Closed;
+                entry.outcome = outcome;
+                Some(Arc::clone(&entry.finished_notify))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        self.any_change_notify.notify_waiters();
+    }
+
+    pub async fn send_to_leader(
+        &self,
+        from_subagent_id: &str,
+        role: &str,
+        kind: SubagentMessageKind,
+        content: &str,
+    ) -> CoreResult<SubagentMessage> {
+        if !self.is_subagent_to_leader_enabled() {
+            return Err(CoreError::SafetyViolation(
+                "subagent_to_leader_messaging is disabled in M11 module configuration".to_owned(),
+            ));
+        }
+        let body = content.trim();
+        if body.is_empty() {
+            return Err(CoreError::tool(
+                "message_leader",
+                "message content must not be empty",
+            ));
+        }
+
+        let seq = self.msg_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let msg = SubagentMessage {
+            id: format!("submsg-{seq}"),
+            from_subagent_id: from_subagent_id.to_owned(),
+            role: role.to_owned(),
+            kind,
+            content: body.to_owned(),
+            timestamp: Utc::now(),
+        };
+
+        let parent = self
+            .parent_session
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let mut pushed_to_parent = false;
+        if let Some(parent_session) = parent {
+            let formatted = format!(
+                "[Subagent {} ({}, {})]: {}",
+                msg.from_subagent_id,
+                msg.role,
+                msg.kind.as_str(),
+                msg.content
+            );
+            let source = format!("subagent:{}->leader", msg.from_subagent_id);
+            if parent_session
+                .push_steering(SteeringMessage::new(formatted, source))
+                .await
+                .is_ok()
+            {
+                pushed_to_parent = true;
+            }
+            let payload_json = serde_json::to_string(&msg).unwrap_or_else(|_| msg.content.clone());
+            let _ = parent_session
+                .append_event(EventEnvelope::new(
+                    None,
+                    AgentId::from_string(msg.from_subagent_id.clone()),
+                    ExecutorKind::Native,
+                    EventPayload::ExternalAgentOutput {
+                        executor_id: msg.from_subagent_id.clone(),
+                        stream: "subagent_message".to_owned(),
+                        content: payload_json,
+                        is_final: false,
+                    },
+                ))
+                .await;
+        }
+
+        if let Ok(mut map) = self.entries.lock()
+            && let Some(entry) = map.get_mut(from_subagent_id)
+        {
+            entry.message_count = entry.message_count.saturating_add(1);
+        }
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.push_back(LeaderInboxItem {
+                message: msg.clone(),
+                pushed_to_parent_session: pushed_to_parent,
+                delivered_to_wait: false,
+            });
+        }
+        self.inbox_notify.notify_waiters();
+        self.any_change_notify.notify_waiters();
+        Ok(msg)
+    }
+
+    fn resolve_target_key_locked(
+        map: &BTreeMap<String, SubagentEntry>,
+        target: &str,
+        running_only: bool,
+    ) -> Option<String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(entry) = map.get(trimmed)
+            && (!running_only || entry.status == SubagentStatus::Running)
+        {
+            return Some(entry.subagent_id.clone());
+        }
+        let norm = trimmed.to_ascii_lowercase();
+        let stripped = norm.strip_prefix("subagent-").unwrap_or(&norm);
+        map.values()
+            .filter(|e| !running_only || e.status == SubagentStatus::Running)
+            .filter(|e| {
+                let role_norm = e.role.to_ascii_lowercase();
+                role_norm == norm
+                    || role_norm == stripped
+                    || e.subagent_id.eq_ignore_ascii_case(trimmed)
+            })
+            .max_by_key(|e| e.created_seq)
+            .map(|e| e.subagent_id.clone())
+    }
+
+    pub async fn steer_subagent(
+        &self,
+        target: &str,
+        message: &str,
+        source: &str,
+    ) -> CoreResult<SteerDeliveryResult> {
+        if !self.is_leader_to_subagent_enabled() {
+            return Err(CoreError::SafetyViolation(
+                "leader_to_subagent_steering is disabled in M11 module configuration".to_owned(),
+            ));
+        }
+        let body = message.trim();
+        if body.is_empty() {
+            return Err(CoreError::tool(
+                "steer_subagent",
+                "steering message must not be empty",
+            ));
+        }
+
+        enum Action {
+            Pending {
+                subagent_id: String,
+                role: String,
+            },
+            Native {
+                subagent_id: String,
+                role: String,
+                sub_session: Arc<dyn SessionState>,
+            },
+            Acp {
+                subagent_id: String,
+                role: String,
+                steer_tx: mpsc::UnboundedSender<String>,
+            },
+        }
+
+        let action = {
+            let mut map = self
+                .entries
+                .lock()
+                .map_err(|_| CoreError::InvalidState("subagent comm hub lock poisoned".to_owned()))?;
+            let Some(key) = Self::resolve_target_key_locked(&map, target, true) else {
+                return Err(CoreError::NotFound(format!(
+                    "no running subagent matching '{target}'"
+                )));
+            };
+            let entry = map
+                .get_mut(&key)
+                .ok_or_else(|| CoreError::NotFound(format!("subagent '{target}' not found")))?;
+            entry.steering_count = entry.steering_count.saturating_add(1);
+            let subagent_id = entry.subagent_id.clone();
+            let role = entry.role.clone();
+            match &mut entry.transport {
+                LiveSubagentTransport::Pending { pending_steers, .. } => {
+                    pending_steers.push((body.to_owned(), source.to_owned()));
+                    Action::Pending { subagent_id, role }
+                }
+                LiveSubagentTransport::Native { sub_session, .. } => Action::Native {
+                    subagent_id,
+                    role,
+                    sub_session: Arc::clone(sub_session),
+                },
+                LiveSubagentTransport::AcpHardSteer { steer_tx, .. } => Action::Acp {
+                    subagent_id,
+                    role,
+                    steer_tx: steer_tx.clone(),
+                },
+                LiveSubagentTransport::Closed => {
+                    return Err(CoreError::NotFound(format!(
+                        "subagent '{subagent_id}' is no longer running"
+                    )));
+                }
+            }
+        };
+
+        let result = match action {
+            Action::Pending { subagent_id, role } => SteerDeliveryResult {
+                subagent_id,
+                role,
+                mode: "queued_pending_start".to_owned(),
+            },
+            Action::Native {
+                subagent_id,
+                role,
+                sub_session,
+            } => {
+                sub_session
+                    .push_steering(SteeringMessage::new(
+                        body.to_owned(),
+                        format!("{source}->{subagent_id}"),
+                    ))
+                    .await?;
+                SteerDeliveryResult {
+                    subagent_id,
+                    role,
+                    mode: "native_live_steering".to_owned(),
+                }
+            }
+            Action::Acp {
+                subagent_id,
+                role,
+                steer_tx,
+            } => {
+                steer_tx.send(body.to_owned()).map_err(|_| {
+                    CoreError::InvalidState(format!(
+                        "ACP hard-steering channel closed for subagent '{subagent_id}'"
+                    ))
+                })?;
+                SteerDeliveryResult {
+                    subagent_id,
+                    role,
+                    mode: "acp_hard_steering".to_owned(),
+                }
+            }
+        };
+
+        if let Some(parent_session) = self.parent_session.read().ok().and_then(|g| g.clone()) {
+            let _ = parent_session
+                .append_event(EventEnvelope::new(
+                    None,
+                    AgentId::from_string(result.subagent_id.clone()),
+                    ExecutorKind::Native,
+                    EventPayload::SteeringInject {
+                        content: format!("@{} {}", result.subagent_id, body),
+                        source: format!("{source}->{} ({})", result.subagent_id, result.mode),
+                    },
+                ))
+                .await;
+        }
+
+        Ok(result)
+    }
+
+    pub fn cancel_subagent(&self, target: &str) -> Option<String> {
+        let mut map = self.entries.lock().ok()?;
+        let key = Self::resolve_target_key_locked(&map, target, true)?;
+        let entry = map.get_mut(&key)?;
+        match &mut entry.transport {
+            LiveSubagentTransport::Pending {
+                cancel_requested, ..
+            } => {
+                *cancel_requested = true;
+            }
+            LiveSubagentTransport::Native { cancel_tx, .. }
+            | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. } => {
+                let _ = cancel_tx.send(true);
+            }
+            LiveSubagentTransport::Closed => return None,
+        }
+        Some(entry.subagent_id.clone())
+    }
+
+    /// Drains proactive subagent messages that were not pushed to a `parent_session` (used by
+    /// `MultiAgentOrchestratorPlugin::before_model` as a fallback delivery guarantee).
+    pub fn drain_unpushed_leader_messages(&self) -> Vec<SubagentMessage> {
+        let Ok(mut inbox) = self.inbox.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in inbox.iter_mut() {
+            if !item.pushed_to_parent_session {
+                item.pushed_to_parent_session = true;
+                out.push(item.message.clone());
+            }
+        }
+        out
+    }
+
+    fn take_undelivered_messages(&self, filter_id: Option<&str>) -> Vec<SubagentMessage> {
+        let Ok(mut inbox) = self.inbox.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in inbox.iter_mut() {
+            if item.delivered_to_wait {
+                continue;
+            }
+            if let Some(id) = filter_id
+                && item.message.from_subagent_id != id
+                && !item.message.role.eq_ignore_ascii_case(id)
+            {
+                continue;
+            }
+            item.delivered_to_wait = true;
+            out.push(item.message.clone());
+        }
+        out
+    }
+
+    pub fn snapshot(&self, target: Option<&str>) -> Vec<SubagentSnapshot> {
+        let Ok(map) = self.entries.lock() else {
+            return Vec::new();
+        };
+        if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(key) = Self::resolve_target_key_locked(&map, t, false)
+                && let Some(entry) = map.get(&key)
+            {
+                return vec![entry.snapshot()];
+            }
+            return Vec::new();
+        }
+        map.values().map(SubagentEntry::snapshot).collect()
+    }
+
+    pub async fn wait_for(
+        &self,
+        target: Option<&str>,
+        timeout: Duration,
+        wake_on_message: bool,
+    ) -> CoreResult<WaitSubagentResult> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let filter = target.map(str::trim).filter(|s| !s.is_empty());
+        let mut accumulated_messages = Vec::new();
+
+        loop {
+            accumulated_messages.extend(self.take_undelivered_messages(filter));
+            let subagents = self.snapshot(filter);
+            let has_running = subagents
+                .iter()
+                .any(|s| s.status == SubagentStatus::Running);
+
+            if !has_running {
+                return Ok(WaitSubagentResult {
+                    completed: !subagents.is_empty(),
+                    timed_out: false,
+                    subagents,
+                    messages: accumulated_messages,
+                });
+            }
+            if wake_on_message && !accumulated_messages.is_empty() {
+                return Ok(WaitSubagentResult {
+                    completed: false,
+                    timed_out: false,
+                    subagents,
+                    messages: accumulated_messages,
+                });
+            }
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(WaitSubagentResult {
+                    completed: false,
+                    timed_out: true,
+                    subagents,
+                    messages: accumulated_messages,
+                });
+            }
+
+            let change_fut = self.any_change_notify.notified();
+            let inbox_fut = self.inbox_notify.notified();
+            tokio::select! {
+                _ = change_fut => {}
+                _ = inbox_fut, if wake_on_message => {}
+                _ = tokio::time::sleep(remaining) => {
+                    accumulated_messages.extend(self.take_undelivered_messages(filter));
+                    let final_subs = self.snapshot(filter);
+                    let still_running = final_subs
+                        .iter()
+                        .any(|s| s.status == SubagentStatus::Running);
+                    return Ok(WaitSubagentResult {
+                        completed: !still_running && !final_subs.is_empty(),
+                        timed_out: still_running,
+                        subagents: final_subs,
+                        messages: accumulated_messages,
+                    });
+                }
+            }
+        }
+    }
+}

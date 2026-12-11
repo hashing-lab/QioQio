@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,20 +14,86 @@ use qioqio_tools::{
     MAX_SUBAGENT_TOKEN_BUDGET_PCT, SubagentDelegate, SubagentOutcome, SubagentRequest,
     SubagentStrategy,
 };
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::m08_clean_critic::CitationVerifier;
 
+use super::super::comm::{LiveSubagentTransport, SubagentCommHub, SubagentStatus};
+use super::super::comm_tools::MessageLeaderTool;
 use super::super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 use super::gate::ConcurrencyGate;
 use super::scope::SubagentScopePlugin;
 
+pub(super) struct CancelBridgeGuard(Option<JoinHandle<()>>);
+
+impl Drop for CancelBridgeGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+pub(super) fn spawn_cancel_bridge(
+    parent: Option<watch::Receiver<bool>>,
+    child_tx: watch::Sender<bool>,
+) -> CancelBridgeGuard {
+    let handle = parent.map(|mut rx| {
+        tokio::spawn(async move {
+            if *rx.borrow() {
+                let _ = child_tx.send(true);
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    let _ = child_tx.send(true);
+                    break;
+                }
+            }
+        })
+    });
+    CancelBridgeGuard(handle)
+}
+
+struct SubagentFinishGuard {
+    comm_hub: Arc<SubagentCommHub>,
+    subagent_id: String,
+    settled: bool,
+}
+
+impl SubagentFinishGuard {
+    fn new(comm_hub: Arc<SubagentCommHub>, subagent_id: String) -> Self {
+        Self {
+            comm_hub,
+            subagent_id,
+            settled: false,
+        }
+    }
+
+    fn settle(&mut self, status: SubagentStatus, outcome: Option<SubagentOutcome>) {
+        self.settled = true;
+        self.comm_hub.finish(&self.subagent_id, status, outcome);
+    }
+}
+
+impl Drop for SubagentFinishGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.comm_hub
+                .finish(&self.subagent_id, SubagentStatus::Aborted, None);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OrchestratorSubagentDelegate {
-    config: MultiAgentOrchestratorConfig,
-    executor_registry: Arc<ExecutorRegistry>,
-    fallback_blackboard: Arc<dyn qioqio_core::BlackboardStore>,
-    options: OrchestratorRuntimeOptions,
-    gate: ConcurrencyGate,
+    pub(super) config: MultiAgentOrchestratorConfig,
+    pub(super) executor_registry: Arc<ExecutorRegistry>,
+    pub(super) fallback_blackboard: Arc<dyn qioqio_core::BlackboardStore>,
+    pub(super) options: OrchestratorRuntimeOptions,
+    pub(super) gate: ConcurrencyGate,
+    pub(super) comm_hub: Arc<SubagentCommHub>,
 }
 
 impl OrchestratorSubagentDelegate {
@@ -42,13 +108,28 @@ impl OrchestratorSubagentDelegate {
             options.rate_limit_serialize_threshold,
             options.max_concurrent_workers,
         );
+        let comm_hub = Arc::new(SubagentCommHub::new(
+            config.subagent_to_leader_messaging,
+            config.leader_to_subagent_steering,
+            options.parent_session.clone(),
+        ));
         Self {
             config,
             executor_registry,
             fallback_blackboard,
             options,
             gate,
+            comm_hub,
         }
+    }
+
+    pub fn with_comm_hub(mut self, comm_hub: Arc<SubagentCommHub>) -> Self {
+        self.comm_hub = comm_hub;
+        self
+    }
+
+    pub fn comm_hub(&self) -> Arc<SubagentCommHub> {
+        Arc::clone(&self.comm_hub)
     }
 
     pub(crate) fn gate(&self) -> &ConcurrencyGate {
@@ -98,7 +179,11 @@ impl OrchestratorSubagentDelegate {
         }
     }
 
-    fn build_scoped_prompt(req: &SubagentRequest) -> String {
+    pub(super) fn build_scoped_prompt(
+        req: &SubagentRequest,
+        is_acp: bool,
+        allow_message_leader: bool,
+    ) -> String {
         let mut parts = vec![req.task.clone()];
         if !req.target_files.is_empty() {
             parts.push(format!("Target files: {}", req.target_files.join(", ")));
@@ -110,6 +195,19 @@ impl OrchestratorSubagentDelegate {
             "Strategy constraint: {:?} (cite file:line references for all claims).",
             req.strategy
         ));
+        if allow_message_leader {
+            if is_acp {
+                parts.push(
+                    "Proactive leader messaging is enabled (no MCP): to notify the leader mid-run, output a single line starting with '[[TO_LEADER]] <message>' or '[[TO_LEADER:question|finding|alert]] <message>'."
+                        .to_owned(),
+                );
+            } else {
+                parts.push(
+                    "Proactive leader messaging is enabled: you may call 'message_leader' to send progress updates, findings, alerts, or questions to the leader while running."
+                        .to_owned(),
+                );
+            }
+        }
         parts.join("\n\n")
     }
 
@@ -149,6 +247,7 @@ impl OrchestratorSubagentDelegate {
 
     async fn run_native_engine(
         &self,
+        subagent_id: &str,
         ctx: &ToolContext,
         req: &SubagentRequest,
         sub_budget: BudgetLimits,
@@ -160,6 +259,11 @@ impl OrchestratorSubagentDelegate {
             ));
         };
 
+        let allow_message_leader = self.comm_hub.is_subagent_to_leader_enabled();
+        let role = req
+            .roster_role
+            .clone()
+            .unwrap_or_else(|| "worker".to_owned());
         let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
         let session_id = SessionId::new();
         let sub_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
@@ -168,6 +272,44 @@ impl OrchestratorSubagentDelegate {
             sub_budget,
             Vec::new(),
         ));
+
+        let (sub_cancel_tx, mut sub_cancel_rx) = watch::channel(ctx.is_cancelled());
+        let _cancel_bridge = spawn_cancel_bridge(ctx.cancel.clone(), sub_cancel_tx.clone());
+        let task_preview: String = req.task.chars().take(120).collect();
+        self.comm_hub
+            .attach_transport(
+                subagent_id.to_owned(),
+                role.clone(),
+                "native".to_owned(),
+                task_preview,
+                LiveSubagentTransport::Native {
+                    sub_session: Arc::clone(&sub_session),
+                    cancel_tx: sub_cancel_tx,
+                },
+            )
+            .await;
+
+        let sub_tool_registry = {
+            let cloned = rt
+                .tool_registry
+                .read()
+                .map_err(|_| CoreError::InvalidState("tool registry lock poisoned".to_owned()))?
+                .clone();
+            let mut reg = cloned;
+            if allow_message_leader {
+                reg.unregister("message_leader");
+                reg.register_for_plugin(
+                    PLUGIN_ID,
+                    Arc::new(MessageLeaderTool {
+                        comm_hub: Arc::clone(&self.comm_hub),
+                        subagent_id: subagent_id.to_owned(),
+                        role: role.clone(),
+                    }),
+                )?;
+            }
+            Arc::new(RwLock::new(reg))
+        };
+
         let pm = Arc::new(PluginManager::new(1));
         for base in &rt.base_plugins {
             if base.metadata().id != PLUGIN_ID {
@@ -178,17 +320,17 @@ impl OrchestratorSubagentDelegate {
         {
             let mut scope_reg = qioqio_core::ToolRegistry::new();
             pm.mount(
-                Arc::new(SubagentScopePlugin::new(req.strategy)),
+                Arc::new(
+                    SubagentScopePlugin::new(req.strategy)
+                        .with_message_leader(allow_message_leader),
+                ),
                 &mut scope_reg,
             )?;
         }
 
         let exec_ctx = ExecutionContext {
             session_id,
-            agent_id: AgentId::from_string(format!(
-                "subagent-{}",
-                req.roster_role.as_deref().unwrap_or("worker")
-            )),
+            agent_id: AgentId::from_string(format!("subagent-{role}")),
             workspace_root: ctx.workspace_root.clone(),
             work_dir: ctx.work_dir.clone(),
             session: sub_session,
@@ -197,15 +339,15 @@ impl OrchestratorSubagentDelegate {
             sandbox: ctx.sandbox.clone(),
             sandbox_handle: ctx.sandbox_handle.clone(),
             plugin_manager: Some(Arc::clone(&pm)),
-            tool_registry: Some(Arc::clone(&rt.tool_registry)),
+            tool_registry: Some(Arc::clone(&sub_tool_registry)),
             blackboard_path: None,
             env: ctx.env.clone(),
-            cancel_rx: ctx.cancel.clone(),
+            cancel_rx: Some(sub_cancel_rx.clone()),
         };
 
         let task = AgentTask {
             task_id: TaskId::new(),
-            prompt: Self::build_scoped_prompt(req),
+            prompt: Self::build_scoped_prompt(req, false, allow_message_leader),
             role: req
                 .roster_role
                 .clone()
@@ -225,24 +367,19 @@ impl OrchestratorSubagentDelegate {
         let engine = HarnessEngine::with_default_dispatcher(
             Arc::clone(&rt.llm),
             pm,
-            Arc::clone(&rt.tool_registry),
+            sub_tool_registry,
         )
         .with_config(rt.engine_config.clone());
 
         let timeout = Duration::from_secs(sub_budget.max_wall_secs.max(1));
-        let mut cancel_rx = ctx.cancel.clone();
 
         let run_res = tokio::select! {
             biased;
             _ = async {
-                if let Some(ref mut rx) = cancel_rx {
-                    if *rx.borrow() {
-                        return;
-                    }
-                    let _ = rx.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
+                if *sub_cancel_rx.borrow() {
+                    return;
                 }
+                let _ = sub_cancel_rx.changed().await;
             } => {
                 return Ok(SubagentOutcome {
                     summary: "Subagent cancelled by parent/global cancellation signal.".to_owned(),
@@ -308,116 +445,102 @@ impl OrchestratorSubagentDelegate {
         }
     }
 
-    async fn run_registered_executor(
+    async fn run_spawn_with_id(
         &self,
-        executor: Arc<dyn AgentExecutor>,
+        subagent_id: String,
         ctx: &ToolContext,
-        req: &SubagentRequest,
-        sub_budget: BudgetLimits,
+        req: SubagentRequest,
     ) -> CoreResult<SubagentOutcome> {
-        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
-        let session_id = SessionId::new();
-        let sub_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
-            session_id.clone(),
-            Arc::clone(&log),
-            sub_budget,
-            Vec::new(),
-        ));
-        let exec_ctx = ExecutionContext {
-            session_id,
-            agent_id: AgentId::from_string(format!(
-                "subagent-{}",
-                req.roster_role.as_deref().unwrap_or(executor.id())
-            )),
-            workspace_root: ctx.workspace_root.clone(),
-            work_dir: ctx.work_dir.clone(),
-            session: sub_session,
-            event_log: Arc::clone(&log),
-            blackboard: Arc::clone(&self.fallback_blackboard),
-            sandbox: ctx.sandbox.clone(),
-            sandbox_handle: ctx.sandbox_handle.clone(),
-            plugin_manager: None,
-            tool_registry: None,
-            blackboard_path: None,
-            env: ctx.env.clone(),
-            cancel_rx: ctx.cancel.clone(),
-        };
-        let task = AgentTask {
-            task_id: TaskId::new(),
-            prompt: Self::build_scoped_prompt(req),
-            role: req
-                .roster_role
-                .clone()
-                .unwrap_or_else(|| "subagent".to_owned()),
-            static_system_prefix: self.config.default_static_prefix.clone(),
-            model: self.config.default_model.clone(),
-            budget: sub_budget,
-            metadata: BTreeMap::new(),
-        };
+        let mut finish_guard = SubagentFinishGuard::new(Arc::clone(&self.comm_hub), subagent_id.clone());
 
-        let timeout = Duration::from_secs(sub_budget.max_wall_secs.max(1));
-        let mut cancel_rx = ctx.cancel.clone();
-        let out = tokio::select! {
-            biased;
-            _ = async {
-                if let Some(ref mut rx) = cancel_rx {
-                    if *rx.borrow() {
-                        return;
-                    }
-                    let _ = rx.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                return Ok(SubagentOutcome {
-                    summary: "Subagent cancelled.".to_owned(),
-                    evidence_event_ids: Vec::new(),
-                    file_line_refs: Vec::new(),
-                    used_steps: 0,
-                    used_tokens: 0,
-                    serialized_due_to_429: false,
-                    aborted: true,
-                });
-            }
-            _ = tokio::time::sleep(timeout) => {
-                return Ok(SubagentOutcome {
-                    summary: format!("Subagent executor '{}' timed out after {}s.", executor.id(), sub_budget.max_wall_secs),
-                    evidence_event_ids: Vec::new(),
-                    file_line_refs: Vec::new(),
-                    used_steps: 0,
-                    used_tokens: 0,
-                    serialized_due_to_429: false,
-                    aborted: true,
-                });
-            }
-            res = executor.execute(task, &exec_ctx) => res?,
-        };
-
-        let mut evidence_event_ids = collect_evidence_ids(&log).await;
-        if let Some(head) = &out.head_event_id {
-            evidence_event_ids.push(head.to_string());
+        if ctx.is_cancelled() {
+            let outcome = SubagentOutcome {
+                summary: "Subagent cancelled before start.".to_owned(),
+                evidence_event_ids: Vec::new(),
+                file_line_refs: Vec::new(),
+                used_steps: 0,
+                used_tokens: 0,
+                serialized_due_to_429: false,
+                aborted: true,
+            };
+            finish_guard.settle(SubagentStatus::Aborted, Some(outcome.clone()));
+            return Ok(outcome);
         }
-        let file_line_refs = CitationVerifier::extract_citations(&out.final_output)
-            .into_iter()
-            .map(|c| c.raw)
-            .collect();
-        let aborted = matches!(
-            out.termination,
-            RunTermination::Cancelled | RunTermination::BudgetExceeded { .. }
-        );
-        Ok(SubagentOutcome {
-            summary: out.final_output,
-            evidence_event_ids,
-            file_line_refs,
-            used_steps: u32::try_from(out.steps).unwrap_or(u32::MAX),
-            used_tokens: out.usage.total_tokens(),
-            serialized_due_to_429: false,
-            aborted,
-        })
+        if ctx.read_only && req.strategy == SubagentStrategy::CompileExec {
+            finish_guard.settle(SubagentStatus::Failed, None);
+            return Err(CoreError::SafetyViolation(
+                "read-only context forbids compile_exec subagent".to_owned(),
+            ));
+        }
+
+        let sub_budget = self.compute_subagent_budget(&req).await;
+        let executor_key = req.executor.trim().to_owned();
+
+        let gated_res = self
+            .gate
+            .run_gated(|| async {
+                if let Some(adapter_name) = executor_key.strip_prefix("acp:") {
+                    if let Some(acp) = &self.options.acp_delegate {
+                        return acp.spawn_acp(adapter_name, ctx, req.clone()).await;
+                    }
+                    if let Some(exec) = self.find_executor_for_target(&executor_key) {
+                        return self
+                            .run_registered_executor(&subagent_id, exec, ctx, &req, sub_budget)
+                            .await;
+                    }
+                    return Err(CoreError::NotFound(format!(
+                        "ACP subagent adapter '{adapter_name}' not found"
+                    )));
+                }
+
+                if executor_key == "native" {
+                    if self.options.native_runtime.is_some() {
+                        return self
+                            .run_native_engine(&subagent_id, ctx, &req, sub_budget)
+                            .await;
+                    }
+                    if let Some(exec) = self.find_executor_for_target("native") {
+                        return self
+                            .run_registered_executor(&subagent_id, exec, ctx, &req, sub_budget)
+                            .await;
+                    }
+                    return Err(CoreError::NotFound(
+                        "no native_runtime or native AgentExecutor registered".to_owned(),
+                    ));
+                }
+
+                if let Some(exec) = self.find_executor_for_target(&executor_key) {
+                    return self
+                        .run_registered_executor(&subagent_id, exec, ctx, &req, sub_budget)
+                        .await;
+                }
+
+                Err(CoreError::NotFound(format!(
+                    "subagent executor '{executor_key}' not found"
+                )))
+            })
+            .await;
+
+        match gated_res {
+            Ok((mut outcome, serialized)) => {
+                outcome.serialized_due_to_429 |= serialized;
+                let status = if outcome.aborted {
+                    SubagentStatus::Aborted
+                } else {
+                    SubagentStatus::Completed
+                };
+                finish_guard.settle(status, Some(outcome.clone()));
+                Ok(outcome)
+            }
+            Err(err) => {
+                finish_guard.settle(SubagentStatus::Failed, None);
+                Err(err)
+            }
+        }
     }
 }
 
-async fn collect_evidence_ids(log: &Arc<dyn EventLog>) -> Vec<String> {
+pub(super) async fn collect_evidence_ids(log: &Arc<dyn EventLog>) -> Vec<String> {
     match log.all_events().await {
         Ok(events) => events
             .into_iter()
@@ -436,71 +559,45 @@ async fn collect_evidence_ids(log: &Arc<dyn EventLog>) -> Vec<String> {
 #[async_trait]
 impl SubagentDelegate for OrchestratorSubagentDelegate {
     async fn spawn(&self, ctx: &ToolContext, req: SubagentRequest) -> CoreResult<SubagentOutcome> {
+        let role = req.roster_role.as_deref().unwrap_or("worker");
+        let subagent_id = self.comm_hub.allocate_id(role);
+        self.run_spawn_with_id(subagent_id, ctx, req).await
+    }
+
+    async fn spawn_background(
+        &self,
+        ctx: &ToolContext,
+        req: SubagentRequest,
+    ) -> CoreResult<String> {
         if ctx.is_cancelled() {
-            return Ok(SubagentOutcome {
-                summary: "Subagent cancelled before start.".to_owned(),
-                evidence_event_ids: Vec::new(),
-                file_line_refs: Vec::new(),
-                used_steps: 0,
-                used_tokens: 0,
-                serialized_due_to_429: false,
-                aborted: true,
-            });
+            return Err(CoreError::Cancelled);
         }
         if ctx.read_only && req.strategy == SubagentStrategy::CompileExec {
             return Err(CoreError::SafetyViolation(
                 "read-only context forbids compile_exec subagent".to_owned(),
             ));
         }
+        let role = req
+            .roster_role
+            .clone()
+            .unwrap_or_else(|| "worker".to_owned());
+        let subagent_id = self.comm_hub.allocate_id(&role);
+        let preview: String = req.task.chars().take(120).collect();
+        self.comm_hub.pre_register_pending(
+            subagent_id.clone(),
+            role,
+            req.executor.clone(),
+            preview,
+        );
 
-        let sub_budget = self.compute_subagent_budget(&req).await;
-        let executor_key = req.executor.trim().to_owned();
+        let delegate = self.clone();
+        let bg_ctx = ctx.clone();
+        let bg_id = subagent_id.clone();
+        tokio::spawn(async move {
+            let _ = delegate.run_spawn_with_id(bg_id, &bg_ctx, req).await;
+        });
 
-        let (mut outcome, serialized) = self
-            .gate
-            .run_gated(|| async {
-                if let Some(adapter_name) = executor_key.strip_prefix("acp:") {
-                    if let Some(acp) = &self.options.acp_delegate {
-                        return acp.spawn_acp(adapter_name, ctx, req.clone()).await;
-                    }
-                    if let Some(exec) = self.find_executor_for_target(&executor_key) {
-                        return self
-                            .run_registered_executor(exec, ctx, &req, sub_budget)
-                            .await;
-                    }
-                    return Err(CoreError::NotFound(format!(
-                        "ACP subagent adapter '{adapter_name}' not found"
-                    )));
-                }
-
-                if executor_key == "native" {
-                    if self.options.native_runtime.is_some() {
-                        return self.run_native_engine(ctx, &req, sub_budget).await;
-                    }
-                    if let Some(exec) = self.find_executor_for_target("native") {
-                        return self
-                            .run_registered_executor(exec, ctx, &req, sub_budget)
-                            .await;
-                    }
-                    return Err(CoreError::NotFound(
-                        "no native_runtime or native AgentExecutor registered".to_owned(),
-                    ));
-                }
-
-                if let Some(exec) = self.find_executor_for_target(&executor_key) {
-                    return self
-                        .run_registered_executor(exec, ctx, &req, sub_budget)
-                        .await;
-                }
-
-                Err(CoreError::NotFound(format!(
-                    "subagent executor '{executor_key}' not found"
-                )))
-            })
-            .await?;
-
-        outcome.serialized_due_to_429 |= serialized;
-        Ok(outcome)
+        Ok(subagent_id)
     }
 }
 

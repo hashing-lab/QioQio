@@ -14,6 +14,17 @@ use super::executor_phases::OuterConnectOutcome;
 /// profile TOML.
 pub const ENV_PERSISTENT_SESSION: &str = "QIOQIO_ACP_PERSISTENT_SESSION";
 
+/// Env flag (in task/context env) that suppresses all MCP server injection for ACP runs
+/// (used by M11 ACP subagent hard steering so ACP subagents never rely on MCP).
+pub const ENV_DISABLE_MCP_INJECTION: &str = "QIOQIO_ACP_DISABLE_MCP";
+
+pub(super) fn env_flag_truthy(val: Option<&String>) -> bool {
+    matches!(
+        val.map(String::as_str),
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true")
+    )
+}
+
 #[async_trait]
 impl AgentExecutor for AcpAgentAdapter {
     fn id(&self) -> &str {
@@ -46,14 +57,16 @@ impl AgentExecutor for AcpAgentAdapter {
             None
         };
 
-        // Persistent sessions can also be opted into from profile TOML via the
-        // adapter env map (`[acp_templates.<name>.env]`), which avoids coupling
-        // the adapters crate to the profiles schema.
+        // Persistent sessions can be enabled via adapter config, per-task metadata
+        // (used by M11 ACP hard steering), or the `QIOQIO_ACP_PERSISTENT_SESSION` env flag.
         let persistent = self.config.persistent_session
-            || matches!(
-                self.config.env.get(ENV_PERSISTENT_SESSION),
-                Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true")
-            );
+            || task
+                .metadata
+                .get("persistent_session")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            || env_flag_truthy(self.config.env.get(ENV_PERSISTENT_SESSION))
+            || env_flag_truthy(ctx.env.get(ENV_PERSISTENT_SESSION));
         let outer_outcome = if persistent {
             self.exec_phase_persistent(&task, abs_cwd, mcp_servers, merged_env, &st, wall_deadline)
                 .await

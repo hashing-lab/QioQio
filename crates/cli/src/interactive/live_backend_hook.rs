@@ -163,36 +163,68 @@ impl ControllerBackendHook for LiveEngineBackendHook {
             SteeringMessage::new(format!("@{target} {body}"), format!("user->{target}"));
 
         let mut delivered_live_channel = false;
-        if let Ok(guard) = self.subagents.lock()
-            && let Some(ch) = guard.get(&norm)
+        let mut delivery_mode: Option<String> = None;
+        let mut resolved_target = target.to_owned();
+
+        if let Some(binding) = self.current_binding()
+            && let Some(m11) = binding.orchestrator
         {
-            delivered_live_channel = ch.steering_tx.send(steering_msg.clone()).is_ok();
+            match m11.comm_hub().steer_subagent(target, body, "user").await {
+                Ok(res) => {
+                    delivered_live_channel = true;
+                    delivery_mode = Some(res.mode);
+                    resolved_target = res.subagent_id;
+                }
+                Err(CoreError::SafetyViolation(reason)) => {
+                    return Err(reason);
+                }
+                Err(CoreError::NotFound(_)) => {}
+                Err(err) => return Err(err.to_string()),
+            }
         }
-        ctx.session
-            .push_steering(steering_msg)
-            .await
-            .map_err(|e| e.to_string())?;
+
+        if !delivered_live_channel {
+            if let Ok(guard) = self.subagents.lock()
+                && let Some(ch) = guard.get(&norm)
+            {
+                delivered_live_channel = ch.steering_tx.send(steering_msg.clone()).is_ok();
+                if delivered_live_channel {
+                    delivery_mode = Some("registered_channel".to_owned());
+                }
+            }
+            ctx.session
+                .push_steering(steering_msg)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
 
         write_working_fact(
             ctx.blackboard.as_ref(),
             format!("swarm:steering:{target}"),
             json!({
-                "target": target,
+                "target": resolved_target,
                 "message": body,
                 "session_id": ctx.session_id.as_str(),
                 "live_subagent_channel": delivered_live_channel,
+                "delivery_mode": delivery_mode,
             }),
         )
         .await?;
 
-        let message = match ctx.locale {
-            Locale::EnUs => format!("Queued steering directive for @{target}: {body}"),
-            Locale::ZhCn => format!("已向 @{target} 发送定向纠偏指令: {body}"),
+        let message = match (ctx.locale, delivery_mode.as_deref()) {
+            (Locale::EnUs, Some(mode)) => {
+                format!("Delivered live steering ({mode}) to @{resolved_target}: {body}")
+            }
+            (Locale::ZhCn, Some(mode)) => {
+                format!("已向 @{resolved_target} 实时发送纠偏指令（{mode}）: {body}")
+            }
+            (Locale::EnUs, None) => format!("Queued steering directive for @{target}: {body}"),
+            (Locale::ZhCn, None) => format!("已向 @{target} 发送定向纠偏指令: {body}"),
         };
         Ok(BackendActionResult {
             accepted: true,
             message,
-            target_id: Some(target.to_owned()),
+            target_id: Some(resolved_target),
         })
     }
 
@@ -209,16 +241,20 @@ impl ControllerBackendHook for LiveEngineBackendHook {
             return Err(tr(ctx.locale, TextKey::KillMainRejectedErr).to_owned());
         }
         let norm = lane_base_role(target);
-        let cancelled_live = if let Ok(mut guard) = self.subagents.lock() {
-            if let Some(ch) = guard.remove(&norm) {
-                ch.cancel.cancel();
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let mut cancelled_live = false;
+        if let Some(binding) = self.current_binding()
+            && let Some(m11) = binding.orchestrator
+            && m11.comm_hub().cancel_subagent(target).is_some()
+        {
+            cancelled_live = true;
+        }
+        if !cancelled_live
+            && let Ok(mut guard) = self.subagents.lock()
+            && let Some(ch) = guard.remove(&norm)
+        {
+            ch.cancel.cancel();
+            cancelled_live = true;
+        }
 
         write_working_fact(
             ctx.blackboard.as_ref(),

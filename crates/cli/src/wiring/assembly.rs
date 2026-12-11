@@ -632,6 +632,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 pm.mount(sg, &mut reg)?;
             }
             "m11_multi_agent_orchestrator" => {
+                let m11_cfg = &profile.plugins.config.m11_multi_agent_orchestrator;
                 let cfg = MultiAgentOrchestratorConfig {
                     default_model: profile.model.default_model.clone(),
                     default_static_prefix: profile
@@ -650,6 +651,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                             .is_empty(),
                     projection_top_k: 12,
                     default_lease_secs: profile.plugins.config.m04_state_blackboard.default_lease_secs,
+                    subagent_to_leader_messaging: m11_cfg.subagent_to_leader_messaging,
+                    leader_to_subagent_steering: m11_cfg.leader_to_subagent_steering,
                 };
                 let mut rt_opts = build_m11_runtime_options(
                     profile,

@@ -63,12 +63,15 @@ pub use m10_safety_guard::{
     default_sensitive_file_globs, ensure_policy_block_prefix, is_valid_explicit_secret,
 };
 pub use m11_multi_agent_orchestrator::{
-    AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
-    CtfVerificationOutcome, MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,
+    ACP_TO_LEADER_MARKER, AcpSubagentDelegate, AcpSubagentSessionBridge, CapabilityFilterSnapshot,
+    CtfCandidateDeliverable, CtfDeliverableVerifier, CtfVerificationOutcome,
+    LiveSubagentTransport, MultiAgentOrchestratorConfig, MultiAgentOrchestratorPlugin,
     NativeSubagentRuntime, OrchestrationRequest, OrchestrationResult, OrchestrationTopology,
     OrchestratorRuntimeOptions, OrchestratorSubagentDelegate, RosterExecutionRequest,
-    RosterExecutionResult, SubtaskSpec, TeamRosterPreset, WorkerOutcomeRecord,
-    anonymize_debate_positions, anonymize_text,
+    RosterExecutionResult, SteerDeliveryResult, SubagentCommHub, SubagentMessage,
+    SubagentMessageKind, SubagentSnapshot, SubagentStatus, SubtaskSpec, TeamRosterPreset,
+    WaitSubagentResult, WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
+    parse_acp_to_leader_line,
 };
 pub use m12_temporary_scaffolds::{
     SCAFFOLD_EXPIRES_AT, SCAFFOLD_INTRODUCED_AT, TemporaryScaffoldsConfig,

@@ -1,3 +1,4 @@
+mod acp_runner;
 mod gate;
 mod runner;
 mod scope;

@@ -250,3 +250,43 @@ fn capability_snapshot_strips_auth_launch_details() {
     assert!(method.get("_meta").is_none(), "_meta must be stripped: {method}");
     assert!(!rendered.contains("sk-secret"), "rendered={rendered}");
 }
+
+/// M11 ACP hard-steering invariant: per-task metadata `persistent_session = true` +
+/// `disable_mcp_injection = true` activates persistent session reuse even when the adapter
+/// defaults to one-shot AND strictly suppresses MCP server injection even when configured.
+#[tokio::test]
+async fn acp_per_task_persistent_and_disable_mcp_reuses_session_without_mcp() {
+    let tmp = TempDir::new().unwrap();
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let (_ev_log, _session, mut ctx) = make_ctx(tmp.path(), None, bb, None);
+    ctx.blackboard_path = Some(tmp.path().join("bb.jsonl"));
+    ctx.env
+        .insert(qioqio_adapters::ENV_DISABLE_MCP_INJECTION.to_owned(), "1".to_owned());
+
+    let cfg = mock_acp_config("acp-hard-steer-nomcp", &[])
+        .with_persistent_session(false)
+        .with_auto_inject_blackboard_mcp(true)
+        .with_mcp_server(qioqio_adapters::AcpMcpServerSpec::new(
+            "forbidden-mcp",
+            "/nonexistent/should-never-be-injected",
+        ));
+    let adapter = AcpAgentAdapter::new(cfg);
+
+    let mut t1 = make_task("[mode:session_echo] turn one", BudgetLimits::default());
+    t1.metadata.insert("persistent_session".to_owned(), json!(true));
+    t1.metadata.insert("disable_mcp_injection".to_owned(), json!(true));
+    let out1 = adapter.execute(t1, &ctx).await.expect("turn 1 must pass without MCP");
+    let s1: Value = serde_json::from_str(out1.final_output.trim()).unwrap();
+    assert_eq!(s1["sessionPrompts"], 1, "s1={s1}");
+    assert_eq!(s1["totalSessions"], 1, "s1={s1}");
+    let session_id = s1["sessionId"].as_str().unwrap().to_owned();
+
+    let mut t2 = make_task("[mode:session_echo] steered turn two", BudgetLimits::default());
+    t2.metadata.insert("persistent_session".to_owned(), json!(true));
+    t2.metadata.insert("disable_mcp_injection".to_owned(), json!(true));
+    let out2 = adapter.execute(t2, &ctx).await.expect("turn 2 must reuse persistent session");
+    let s2: Value = serde_json::from_str(out2.final_output.trim()).unwrap();
+    assert_eq!(s2["sessionId"].as_str().unwrap(), session_id, "s2={s2}");
+    assert_eq!(s2["sessionPrompts"], 2, "s2={s2}");
+    assert_eq!(s2["totalSessions"], 1, "s2={s2}");
+}

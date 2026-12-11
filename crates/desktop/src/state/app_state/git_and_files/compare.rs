@@ -111,6 +111,7 @@ impl AppState {
                 archived: false,
                 archived_at_ms: 0,
                 module_overrides: Default::default(),
+                module_option_overrides: Default::default(),
                 scenario_id: self
                     .store
                     .active_thread()

@@ -320,6 +320,8 @@ fn m11_roster_preset_names_and_spawn_subagent_opt_in() {
     let p_opt = MultiAgentOrchestratorPlugin::new(MultiAgentOrchestratorConfig::default(), reg, None)
         .with_spawn_subagent_tool(true);
     let names: Vec<String> = p_opt.tools().into_iter().map(|t| t.spec().name).collect();
-    assert_eq!(names.len(), 3);
+    assert_eq!(names.len(), 5);
     assert!(names.contains(&"spawn_subagent".to_owned()));
+    assert!(names.contains(&"steer_subagent".to_owned()));
+    assert!(names.contains(&"wait_subagent".to_owned()));
 }

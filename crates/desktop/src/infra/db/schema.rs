@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -33,8 +33,10 @@ impl DesktopDb {
             let mut has_active_est_col = false;
             let mut has_pending_compact_req_col = false;
             let mut has_thread_modules_col = false;
+            let mut has_thread_module_opts_col = false;
             let mut has_thread_scenario_col = false;
             let mut has_project_modules_col = false;
+            let mut has_project_module_opts_col = false;
             let mut has_project_remote_host_col = false;
             {
                 let mut stmt = conn.prepare("PRAGMA table_info(projects);")?;
@@ -43,6 +45,8 @@ impl DesktopDb {
                     let name: String = row.get(1)?;
                     if name == "module_overrides_json" {
                         has_project_modules_col = true;
+                    } else if name == "module_option_overrides_json" {
+                        has_project_module_opts_col = true;
                     } else if name == "remote_host_id" {
                         has_project_remote_host_col = true;
                     }
@@ -65,6 +69,7 @@ impl DesktopDb {
                         "active_context_tokens_est" => has_active_est_col = true,
                         "pending_compaction_request_id" => has_pending_compact_req_col = true,
                         "module_overrides_json" => has_thread_modules_col = true,
+                        "module_option_overrides_json" => has_thread_module_opts_col = true,
                         "scenario_id" => has_thread_scenario_col = true,
                         _ => {}
                     }
@@ -75,6 +80,12 @@ impl DesktopDb {
                     "ALTER TABLE projects ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
                 )
                 .context("failed adding module_overrides_json column to projects")?;
+            }
+            if !has_project_module_opts_col {
+                conn.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN module_option_overrides_json TEXT NOT NULL DEFAULT '{}';",
+                )
+                .context("failed adding module_option_overrides_json column to projects")?;
             }
             if !has_project_remote_host_col {
                 conn.execute_batch("ALTER TABLE projects ADD COLUMN remote_host_id TEXT;")
@@ -146,6 +157,12 @@ impl DesktopDb {
                     "ALTER TABLE threads ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';",
                 )
                 .context("failed adding module_overrides_json column to threads")?;
+            }
+            if !has_thread_module_opts_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN module_option_overrides_json TEXT NOT NULL DEFAULT '{}';",
+                )
+                .context("failed adding module_option_overrides_json column to threads")?;
             }
             if !has_thread_scenario_col {
                 conn.execute_batch("ALTER TABLE threads ADD COLUMN scenario_id TEXT;")
@@ -265,7 +282,7 @@ impl DesktopDb {
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated schema to v13 (threads.scenario_id for active Harness scenario)",
+                "Migrated schema to v14 (module_option_overrides_json on projects and threads)",
             );
         }
         Ok(())

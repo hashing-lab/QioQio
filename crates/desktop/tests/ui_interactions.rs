@@ -5089,6 +5089,120 @@ fn sidebar_thread_right_click_opens_modules_popup_and_jumps_to_settings(
 }
 
 #[gpui_kit::test]
+fn settings_modules_master_detail_inspector_configures_m11_communication_options(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::ElementId;
+    use qioqio_desktop::domain::{ModuleScope, ModuleValueOrigin};
+
+    const SUB_TO_LEAD_KEY: &str = "m11_multi_agent_orchestrator.subagent_to_leader_messaging";
+    const LEAD_TO_SUB_KEY: &str = "m11_multi_agent_orchestrator.leader_to_subagent_steering";
+
+    let ui = UiDriver::launch(cx);
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+    });
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.click(cx, ElementId::Name("subnav-设置-模块".into()));
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::Modules);
+
+    // 1. Filter to Capability tier so M11 is above the fold; verify option pill and open right-hand Inspector
+    ui.click(cx, "set-modules-flt-2");
+    ui.assert_visible(cx, "set-mod-row-m11_multi_agent_orchestrator");
+    ui.assert_visible(cx, "set-mod-opts-m11_multi_agent_orchestrator");
+    ui.click(cx, "set-mod-info-m11_multi_agent_orchestrator");
+    ui.assert_visible(cx, "set-mod-detail-m11_multi_agent_orchestrator");
+    ui.assert_visible(cx, ElementId::Name(format!("set-mod-opt-row-{SUB_TO_LEAD_KEY}").into()));
+    ui.assert_visible(cx, ElementId::Name(format!("set-mod-opt-row-{LEAD_TO_SUB_KEY}").into()));
+
+    // Both M11 subagent communication capabilities default to ON
+    let defaults = ui.store_read(cx, |s| {
+        s.resolve_module_options_for_context(
+            "m11_multi_agent_orchestrator",
+            ModuleScope::Global,
+            None,
+            None,
+        )
+    });
+    let sub_def = defaults.iter().find(|o| o.spec.key == SUB_TO_LEAD_KEY).unwrap();
+    let lead_def = defaults.iter().find(|o| o.spec.key == LEAD_TO_SUB_KEY).unwrap();
+    assert!(sub_def.effective && sub_def.origin == ModuleValueOrigin::Default);
+    assert!(lead_def.effective && lead_def.origin == ModuleValueOrigin::Default);
+
+    // 2. Toggle leader_to_subagent_steering OFF in Global -> persisted + reset button visible
+    ui.click(
+        cx,
+        ElementId::Name(format!("set-mod-opt-sw-hit-{LEAD_TO_SUB_KEY}").into()),
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.module_option_overrides.get(LEAD_TO_SUB_KEY).copied()),
+        Some(false)
+    );
+    ui.assert_visible(
+        cx,
+        ElementId::Name(format!("set-mod-opt-reset-{LEAD_TO_SUB_KEY}").into()),
+    );
+
+    // 3. Switch to Project scope -> inherits OFF from Global; override ON in Project; then reset
+    ui.click(cx, "set-modules-scope-project");
+    let proj_inherited = ui.store_read(cx, |s| {
+        s.resolve_module_options_for_context(
+            "m11_multi_agent_orchestrator",
+            ModuleScope::Project,
+            None,
+            None,
+        )
+        .into_iter()
+        .find(|o| o.spec.key == LEAD_TO_SUB_KEY)
+        .unwrap()
+    });
+    assert!(!proj_inherited.effective);
+    assert_eq!(proj_inherited.origin, ModuleValueOrigin::Global);
+
+    ui.click(
+        cx,
+        ElementId::Name(format!("set-mod-opt-sw-hit-{LEAD_TO_SUB_KEY}").into()),
+    );
+    let proj_overridden = ui.store_read(cx, |s| {
+        s.resolve_module_options_for_context(
+            "m11_multi_agent_orchestrator",
+            ModuleScope::Project,
+            None,
+            None,
+        )
+        .into_iter()
+        .find(|o| o.spec.key == LEAD_TO_SUB_KEY)
+        .unwrap()
+    });
+    assert!(proj_overridden.effective);
+    assert_eq!(proj_overridden.origin, ModuleValueOrigin::Project);
+    assert!(proj_overridden.is_overridden_in_scope);
+
+    // Reset Project option override restores inherited Global value (false)
+    ui.click(
+        cx,
+        ElementId::Name(format!("set-mod-opt-reset-{LEAD_TO_SUB_KEY}").into()),
+    );
+    let proj_after_reset = ui.store_read(cx, |s| {
+        s.resolve_module_options_for_context(
+            "m11_multi_agent_orchestrator",
+            ModuleScope::Project,
+            None,
+            None,
+        )
+        .into_iter()
+        .find(|o| o.spec.key == LEAD_TO_SUB_KEY)
+        .unwrap()
+    });
+    assert!(!proj_after_reset.effective);
+    assert_eq!(proj_after_reset.origin, ModuleValueOrigin::Global);
+
+    // 4. Closing Inspector via X button hides the right-hand pane cleanly
+    ui.click(cx, "set-mod-inspector-close");
+    ui.assert_absent(cx, "set-mod-detail-m11_multi_agent_orchestrator");
+}
+
+#[gpui_kit::test]
 fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
     cx: &mut gpui_kit::TestAppContext,
 ) {

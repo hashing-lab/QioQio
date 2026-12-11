@@ -126,6 +126,9 @@ pub struct DesktopConfig {
     /// Global hot-pluggable Harness module overrides (`module_id -> enabled`).
     #[serde(default)]
     pub module_overrides: BTreeMap<String, bool>,
+    /// Global per-module option overrides (`"<module_id>.<toml_key>" -> bool`).
+    #[serde(default)]
+    pub module_option_overrides: BTreeMap<String, bool>,
     pub mock_stream_delay_ms: u64,
     pub mock_network_latency_ms: u64,
     pub default_preset: PresetId,
@@ -184,6 +187,7 @@ impl Default for DesktopConfig {
             auto_next_step_suggestion: true,
             adaptive_plugin_routing: false,
             module_overrides: BTreeMap::new(),
+            module_option_overrides: BTreeMap::new(),
             mock_stream_delay_ms: 45,
             mock_network_latency_ms: 120,
             default_preset: PresetId::IdleWorkspace,

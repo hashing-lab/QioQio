@@ -5,6 +5,7 @@ mod appearance;
 mod environment_and_models;
 mod font_picker;
 pub(crate) mod modules;
+mod modules_inspector;
 mod modules_pickers;
 pub(crate) mod modules_row;
 mod remote_hub_panel;
@@ -41,14 +42,17 @@ pub fn render_settings_view(
         other => other,
     };
 
-    // Delegate full-height Master-Detail `Models` (`Resources`) and `Extensions` (`Integrations`)
-    // directly so their own scroll panes and pinned right-hand inspectors stay full-height.
+    // Delegate full-height Master-Detail `Models` (`Resources`), `Extensions` (`Integrations`),
+    // and `Modules` directly so their own scroll panes and pinned right-hand inspectors stay full-height.
     match active_tab {
         SettingsTab::ModelProviders => {
             return render_resources_view(app_state, inputs, palette, window, cx).into_any_element();
         }
         SettingsTab::Extensions => {
             return render_integrations_view(app_state, palette, cx).into_any_element();
+        }
+        SettingsTab::Modules => {
+            return render_settings_modules_tab(app_state, inputs.modules_search, palette, cx);
         }
         _ => {}
     }
@@ -83,16 +87,12 @@ pub fn render_settings_view(
                             cx,
                         )
                     }
-                    SettingsTab::ModelProviders | SettingsTab::Extensions => unreachable!(),
+                    SettingsTab::ModelProviders
+                    | SettingsTab::Extensions
+                    | SettingsTab::Modules => unreachable!(),
                     SettingsTab::Environment => {
                         render_settings_environment_tab(app_state, palette, cx)
                     }
-                    SettingsTab::Modules => render_settings_modules_tab(
-                        app_state,
-                        inputs.modules_search,
-                        palette,
-                        cx,
-                    ),
                     SettingsTab::Gateway => {
                         render_settings_gateway_tab(app_state, palette, cx)
                     }

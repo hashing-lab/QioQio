@@ -442,6 +442,9 @@ pub struct Project {
     /// Project-level hot-pluggable Harness module overrides (`module_id -> enabled`).
     #[serde(default)]
     pub module_overrides: BTreeMap<String, bool>,
+    /// Project-level per-module option overrides (`"<module_id>.<toml_key>" -> bool`).
+    #[serde(default)]
+    pub module_option_overrides: BTreeMap<String, bool>,
     /// Optional SSH host destination (e.g. `user@gpu-box:2222`) when this project lives on a
     /// remote `qioqio-remote-server` instead of the local filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,6 +469,7 @@ impl Project {
             git_remote: String::new(),
             collapsed: false,
             module_overrides: BTreeMap::new(),
+            module_option_overrides: BTreeMap::new(),
             remote_host_id: None,
         }
     }
@@ -562,6 +566,9 @@ pub struct Thread {
     /// Session-level hot-pluggable Harness module overrides (`module_id -> enabled`).
     #[serde(default)]
     pub module_overrides: BTreeMap<String, bool>,
+    /// Session-level per-module option overrides (`"<module_id>.<toml_key>" -> bool`).
+    #[serde(default)]
+    pub module_option_overrides: BTreeMap<String, bool>,
     /// Active Harness scenario profile id (e.g. `"minimal"`, `"software-dev"`, `"code-audit"`, `"cyber"`).
     /// `None` defers to timeline `switch_scenario` history, project `.qioqio/profile.toml`, or `"minimal"`.
     #[serde(default)]

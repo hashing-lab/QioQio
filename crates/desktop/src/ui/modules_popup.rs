@@ -435,6 +435,7 @@ pub fn render_modules_popup_modal(
                                 app_state,
                                 "mod-pop",
                                 st,
+                                (0, 0),
                                 scope,
                                 target_pid.clone(),
                                 target_tid.clone(),

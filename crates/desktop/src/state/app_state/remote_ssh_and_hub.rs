@@ -41,6 +41,7 @@ impl DesktopStore {
                 git_remote: format!("ssh://{clean_host}"),
                 collapsed: false,
                 module_overrides: Default::default(),
+                module_option_overrides: Default::default(),
                 remote_host_id: Some(clean_host),
             };
             let _ = self.db.upsert_project(&proj);

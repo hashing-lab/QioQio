@@ -88,10 +88,19 @@ pub fn effective_role_visible_tools(
                 "m11_multi_agent_orchestrator" => {
                     for tool in [
                         "spawn_subagent",
+                        "wait_subagent",
                         "orchestrate_team",
                         "list_available_executors",
                     ] {
                         set.insert(tool.to_owned());
+                    }
+                    if profile
+                        .plugins
+                        .config
+                        .m11_multi_agent_orchestrator
+                        .leader_to_subagent_steering
+                    {
+                        set.insert("steer_subagent".to_owned());
                     }
                 }
                 _ => {}

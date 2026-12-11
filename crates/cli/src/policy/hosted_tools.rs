@@ -100,7 +100,19 @@ impl HostedTools {
             }
             if self.plan.is_active()
                 && !spec.read_only
-                && !matches!(spec.name.as_str(), "schedule" | "spawn_subagent")
+                && !matches!(
+                    spec.name.as_str(),
+                    "schedule" | "spawn_subagent" | "steer_subagent"
+                )
+            {
+                return false;
+            }
+            if spec.name == "steer_subagent"
+                && !profile
+                    .plugins
+                    .config
+                    .m11_multi_agent_orchestrator
+                    .leader_to_subagent_steering
             {
                 return false;
             }
@@ -174,7 +186,12 @@ impl HostedTools {
                     call.arguments.get("action").and_then(Value::as_str),
                     Some("list" | "history")
                 ))
-            && (call.name != "spawn_subagent" || is_local_read_only_delegation(&call.arguments))
+            && (call.name != "spawn_subagent"
+                || if self.plan.is_active() {
+                    is_local_read_only_delegation(&call.arguments)
+                } else {
+                    is_allowed_hosted_delegation(profile, &call.arguments)
+                })
     }
 }
 
@@ -186,6 +203,26 @@ fn is_local_read_only_delegation(arguments: &Value) -> bool {
         .get("strategy")
         .is_none_or(|v| v.as_str() == Some("static_search"));
     native && read_only
+}
+
+fn is_allowed_hosted_delegation(profile: &ProfileConfig, arguments: &Value) -> bool {
+    let executor = arguments
+        .get("executor")
+        .and_then(Value::as_str)
+        .unwrap_or("native");
+    if executor == "native" {
+        return arguments
+            .get("strategy")
+            .is_none_or(|v| v.as_str() == Some("static_search"));
+    }
+    if executor.starts_with("acp:") {
+        return profile
+            .plugins
+            .config
+            .m11_multi_agent_orchestrator
+            .allow_mixed_acp_native;
+    }
+    false
 }
 
 /// Runs before tool hooks, including hooks that handle a call without invoking `next`.

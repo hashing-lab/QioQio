@@ -659,6 +659,7 @@ fn v12_remote_ssh_project_host_id_roundtrips_cleanly() {
         git_remote: "ssh://dev@gpu-box:2222".into(),
         collapsed: false,
         module_overrides: Default::default(),
+        module_option_overrides: Default::default(),
         remote_host_id: Some("dev@gpu-box:2222".into()),
     };
     db.upsert_project(&proj).expect("upsert remote project");

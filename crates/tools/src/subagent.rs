@@ -48,10 +48,23 @@ pub struct SubagentOutcome {
 #[async_trait]
 pub trait SubagentDelegate: Send + Sync {
     async fn spawn(&self, ctx: &ToolContext, req: SubagentRequest) -> CoreResult<SubagentOutcome>;
+
+    async fn spawn_background(
+        &self,
+        _ctx: &ToolContext,
+        _req: SubagentRequest,
+    ) -> CoreResult<String> {
+        Err(qioqio_core::CoreError::tool(
+            "spawn_subagent",
+            "background subagent execution is not supported by this delegate",
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct SpawnSubagentArgs {
+    #[serde(default)]
+    background: bool,
     task: String,
     #[serde(default = "default_executor")]
     executor: String,
@@ -153,6 +166,14 @@ impl Tool for SpawnSubagentTool {
     fn spec(&self) -> ToolSpec {
         let schema = build_object_schema(
             vec![
+                (
+                    "background",
+                    json!({
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, launch the subagent asynchronously and return its subagent_id immediately so the leader can keep reasoning, receive messages, steer mid-flight, or wait later."
+                    }),
+                ),
                 (
                     "context_notes",
                     json!({
@@ -325,6 +346,26 @@ impl Tool for SpawnSubagentTool {
                 }
             }),
         };
+
+        if parsed.background {
+            let subagent_id = self.delegate.spawn_background(ctx, req.clone()).await?;
+            let payload = json!({
+                "subagent_id": subagent_id,
+                "status": "running",
+                "background": true,
+                "executor": executor,
+                "strategy": parsed.strategy,
+                "roster_role": req.roster_role,
+            });
+            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
+                .with_metadata("subagent_id", json!(subagent_id))
+                .with_metadata("background", json!(true))
+                .with_metadata("status", json!("running"))
+                .with_metadata("executor", json!(executor))
+                .with_metadata("strategy", json!(parsed.strategy))
+                .with_metadata("max_steps", json!(max_steps))
+                .with_metadata("token_budget_pct", json!(token_budget_pct)));
+        }
 
         let outcome = self.delegate.spawn(ctx, req).await?;
         let rendered = serde_json::to_string_pretty(&outcome)?;

@@ -17,7 +17,7 @@ pub use acp::{
     AcpAgentAdapter, AcpAgentAdapterConfig, AcpAsyncPermissionCallback, AcpMcpInjectionMode,
     AcpMcpServerSpec, AcpPermissionCallback, AcpPermissionDecision, AcpPermissionOption,
     AcpPermissionOptionKind, AcpPermissionPolicy, AcpPermissionRequest, AcpWorkspacePolicyConfig,
-    ENV_PERSISTENT_SESSION, is_safe_permission_request,
+    ENV_DISABLE_MCP_INJECTION, ENV_PERSISTENT_SESSION, is_safe_permission_request,
 };
 pub use blackboard_mcp::BlackboardMcpServer;
 #[doc(hidden)]

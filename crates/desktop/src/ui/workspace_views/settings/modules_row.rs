@@ -21,11 +21,12 @@ pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
     }
 }
 
-fn layer_state_label(val: Option<bool>, locale: Locale) -> &'static str {
-    match val {
-        Some(true) => tr(locale, "ON", "开启"),
-        Some(false) => tr(locale, "OFF", "关闭"),
-        None => tr(locale, "Inherit", "继承"),
+fn format_options_badge(total: usize, overridden: usize, locale: Locale) -> String {
+    match (locale, overridden) {
+        (Locale::ZhCn, 0) => format!("{total} 项配置"),
+        (Locale::ZhCn, n) => format!("{total} 项 · {n} 覆写"),
+        (Locale::EnUs, 0) => format!("{total} opts"),
+        (Locale::EnUs, n) => format!("{total} opts · {n}"),
     }
 }
 
@@ -35,6 +36,7 @@ pub(crate) fn render_module_row(
     app_state: &Entity<AppState>,
     id_prefix: &str,
     state: ResolvedModuleState,
+    option_counts: (usize, usize),
     scope: ModuleScope,
     target_project_id: Option<String>,
     target_thread_id: Option<String>,
@@ -47,7 +49,9 @@ pub(crate) fn render_module_row(
     let pal = *palette;
     let spec = state.spec;
     let mod_id = spec.id;
+    let (total_options, overridden_options) = option_counts;
     let is_safety_off = mod_id == "m10_safety_guard" && !state.effective;
+    let is_selected = allow_expand && expanded;
 
     let (tile_bg, tile_fg, tile_border) = if state.effective {
         match mod_id {
@@ -187,6 +191,71 @@ pub(crate) fn render_module_row(
                         .child(spec.desc_for(locale)),
                 ),
         )
+        .when(allow_expand && total_options > 0, |row| {
+            let has_opt_ov = overridden_options > 0;
+            row.child(
+                h_flex()
+                    .id(ElementId::Name(format!("{id_prefix}-opts-{mod_id}").into()))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_md()
+                    .bg(if has_opt_ov || is_selected {
+                        pal.accent_soft
+                    } else {
+                        pal.bg_canvas
+                    })
+                    .border_1()
+                    .border_color(if has_opt_ov || is_selected {
+                        pal.accent.opacity(0.32)
+                    } else {
+                        pal.border_subtle
+                    })
+                    .child(
+                        Icon::new(LucideIcon::SlidersHorizontal)
+                            .size(pal.icon(11.0))
+                            .text_color(if has_opt_ov || is_selected {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(pal.fonts.micro)
+                            .font_weight(if has_opt_ov || is_selected {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(if has_opt_ov || is_selected {
+                                pal.accent
+                            } else {
+                                pal.text_secondary
+                            })
+                            .child(format_options_badge(
+                                total_options,
+                                overridden_options,
+                                locale,
+                            )),
+                    )
+                    .test_support(),
+            )
+        })
+        .when(allow_expand, |row| {
+            row.child(
+                Icon::new(LucideIcon::ChevronRight)
+                    .size(pal.icon(13.5))
+                    .text_color(if is_selected {
+                        pal.accent
+                    } else {
+                        pal.text_muted.opacity(0.65)
+                    }),
+            )
+        })
         .test_support();
 
     let reset_slot: AnyElement = if is_local_override {
@@ -287,17 +356,6 @@ pub(crate) fn render_module_row(
                 .test_support(),
         );
 
-    let default_str = if spec.default_enabled {
-        tr(locale, "ON", "开启")
-    } else {
-        tr(locale, "OFF", "关闭")
-    };
-    let eff_str = if state.effective {
-        tr(locale, "ON", "开启")
-    } else {
-        tr(locale, "OFF", "关闭")
-    };
-
     v_flex()
         .id(ElementId::Name(format!("{id_prefix}-row-{mod_id}").into()))
         .w_full()
@@ -310,73 +368,26 @@ pub(crate) fn render_module_row(
                 .w_full()
                 .min_w_0()
                 .py_3()
-                .px_1p5()
+                .px_2()
                 .gap_3()
                 .items_center()
                 .justify_between()
                 .rounded_lg()
-                .hover(move |s| s.bg(pal.bg_row_hover.opacity(0.45)))
+                .when(is_selected, |row| {
+                    row.bg(pal.bg_row_active)
+                        .border_1()
+                        .border_color(pal.accent.opacity(0.28))
+                })
+                .hover(move |s| {
+                    if is_selected {
+                        s
+                    } else {
+                        s.bg(pal.bg_row_hover.opacity(0.5))
+                    }
+                })
                 .child(info_body)
                 .child(controls_cluster),
         )
-        .when(allow_expand && expanded, |col| {
-            col.child(
-                v_flex()
-                    .id(ElementId::Name(
-                        format!("{id_prefix}-detail-{mod_id}").into(),
-                    ))
-                    .ml(px(46.0))
-                    .mr_2()
-                    .mb_3()
-                    .px_3()
-                    .py_2p5()
-                    .gap_1p5()
-                    .rounded_lg()
-                    .bg(pal.bg_surface)
-                    .border_1()
-                    .border_color(pal.border_subtle)
-                    .child(
-                        div()
-                            .text_size(pal.fonts.xs)
-                            .text_color(pal.text_secondary)
-                            .child(spec.detail_for(locale)),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x_3()
-                            .gap_y_1()
-                            .child(
-                                div()
-                                    .font_family(pal.mono_font_family)
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_muted)
-                                    .child(spec.id),
-                            )
-                            .child(
-                                div()
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_muted)
-                                    .child(match locale {
-                                        Locale::ZhCn => format!(
-                                            "默认 {default_str} · 全局 {} · 项目 {} · 会话 {} → 生效 {eff_str}",
-                                            layer_state_label(state.global_override, locale),
-                                            layer_state_label(state.project_override, locale),
-                                            layer_state_label(state.session_override, locale),
-                                        ),
-                                        Locale::EnUs => format!(
-                                            "Default {default_str} · Global {} · Project {} · Session {} → Effective {eff_str}",
-                                            layer_state_label(state.global_override, locale),
-                                            layer_state_label(state.project_override, locale),
-                                            layer_state_label(state.session_override, locale),
-                                        ),
-                                    }),
-                            ),
-                    )
-                    .test_support(),
-            )
-        })
         .test_support()
         .into_any_element()
 }

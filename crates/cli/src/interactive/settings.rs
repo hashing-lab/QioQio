@@ -157,6 +157,18 @@ pub fn current_setting_value(
         "m10.enable_ask_user" => profile.plugins.config.m10_safety_guard.enable_ask_user.to_string(),
         "m10.redact_secrets_in_output" => profile.plugins.config.m10_safety_guard.redact_secrets_in_output.to_string(),
         "m11.default_topology" => topology_str(profile.scenario.topology).to_owned(),
+        "m11.subagent_to_leader_messaging" => profile
+            .plugins
+            .config
+            .m11_multi_agent_orchestrator
+            .subagent_to_leader_messaging
+            .to_string(),
+        "m11.leader_to_subagent_steering" => profile
+            .plugins
+            .config
+            .m11_multi_agent_orchestrator
+            .leader_to_subagent_steering
+            .to_string(),
         "m12.loop_detection_enabled" => profile.plugins.config.m12_temporary_scaffolds.loop_detection_enabled.to_string(),
         "m12.reflector_enabled" => profile.plugins.config.m12_temporary_scaffolds.reflector_enabled.to_string(),
         "m13.enable_dehydrator" => profile.plugins.config.m13_output_compressor.enable_dehydrator.to_string(),
@@ -583,6 +595,24 @@ pub fn apply_changes_to_candidate(
                 let topo = parse_topology(val).ok_or_else(|| format!("invalid topology '{val}'"))?;
                 profile.scenario.topology = topo;
                 profile.plugins.config.m11_multi_agent_orchestrator.default_topology = topo;
+                res.rebuild_plugins = true;
+            }
+            "m11.subagent_to_leader_messaging" => {
+                profile
+                    .plugins
+                    .config
+                    .m11_multi_agent_orchestrator
+                    .subagent_to_leader_messaging =
+                    parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
+                res.rebuild_plugins = true;
+            }
+            "m11.leader_to_subagent_steering" => {
+                profile
+                    .plugins
+                    .config
+                    .m11_multi_agent_orchestrator
+                    .leader_to_subagent_steering =
+                    parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
                 res.rebuild_plugins = true;
             }
             "m12.loop_detection_enabled" => {

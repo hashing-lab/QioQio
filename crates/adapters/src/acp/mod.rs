@@ -10,7 +10,7 @@ mod safety;
 mod types;
 
 pub use adapter::AcpAgentAdapter;
-pub use executor::ENV_PERSISTENT_SESSION;
+pub use executor::{ENV_DISABLE_MCP_INJECTION, ENV_PERSISTENT_SESSION};
 pub use safety::is_safe_permission_request;
 
 /// Test-only exposure of the capability snapshot helper for integration

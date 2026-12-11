@@ -267,8 +267,231 @@ impl ModuleSpec {
             || self.title_zh.to_ascii_lowercase().contains(query_lower)
             || self.desc_en.to_ascii_lowercase().contains(query_lower)
             || self.desc_zh.to_ascii_lowercase().contains(query_lower)
+            || module_options_for(self.id).any(|opt| opt.matches_query(query_lower))
     }
 }
+
+/// Static descriptor for a configurable per-module capability switch synced into
+/// `[plugins.config.<module_id>].<toml_key>` across Global -> Project -> Session layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleOptionSpec {
+    /// Canonical dotted key, e.g. `"m11_multi_agent_orchestrator.subagent_to_leader_messaging"`.
+    pub key: &'static str,
+    /// Owning module ID (`HOT_PLUG_MODULES[*].id`).
+    pub module_id: &'static str,
+    /// TOML field name inside `[plugins.config.<module_id>]`.
+    pub toml_key: &'static str,
+    pub title_en: &'static str,
+    pub title_zh: &'static str,
+    pub desc_en: &'static str,
+    pub desc_zh: &'static str,
+    pub badge_en: Option<&'static str>,
+    pub badge_zh: Option<&'static str>,
+    pub default_value: bool,
+}
+
+impl ModuleOptionSpec {
+    #[must_use]
+    pub const fn title_for(self, locale: Locale) -> &'static str {
+        match locale {
+            Locale::EnUs => self.title_en,
+            Locale::ZhCn => self.title_zh,
+        }
+    }
+
+    #[must_use]
+    pub const fn desc_for(self, locale: Locale) -> &'static str {
+        match locale {
+            Locale::EnUs => self.desc_en,
+            Locale::ZhCn => self.desc_zh,
+        }
+    }
+
+    #[must_use]
+    pub const fn badge_for(self, locale: Locale) -> Option<&'static str> {
+        match locale {
+            Locale::EnUs => self.badge_en,
+            Locale::ZhCn => self.badge_zh,
+        }
+    }
+
+    #[must_use]
+    pub fn matches_query(self, query_lower: &str) -> bool {
+        self.key.to_ascii_lowercase().contains(query_lower)
+            || self.toml_key.to_ascii_lowercase().contains(query_lower)
+            || self.title_en.to_ascii_lowercase().contains(query_lower)
+            || self.title_zh.to_ascii_lowercase().contains(query_lower)
+            || self.desc_en.to_ascii_lowercase().contains(query_lower)
+            || self.desc_zh.to_ascii_lowercase().contains(query_lower)
+            || self
+                .badge_en
+                .is_some_and(|b| b.to_ascii_lowercase().contains(query_lower))
+            || self
+                .badge_zh
+                .is_some_and(|b| b.to_ascii_lowercase().contains(query_lower))
+    }
+}
+
+/// Authoritative catalog of configurable per-module boolean capabilities mapped 1:1 to
+/// `qioqio_profiles::schema::plugins::PluginConfigs`.
+pub const MODULE_OPTIONS: &[ModuleOptionSpec] = &[
+    ModuleOptionSpec {
+        key: "m01_exact_search.enable_ast_grep",
+        module_id: "m01_exact_search",
+        toml_key: "enable_ast_grep",
+        title_en: "Structural AST Search (ast-grep)",
+        title_zh: "结构化 AST 代码检索 (ast-grep)",
+        desc_en: "Expose ast_grep_wrapper alongside ripgrep for syntax-aware structural matching.",
+        desc_zh: "与 audited_rg 并行启用 ast_grep_wrapper，支持基于语法树的结构化检索。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m03_deferred_tools.enable_codemode",
+        module_id: "m03_deferred_tools",
+        toml_key: "enable_codemode",
+        title_en: "CodeMode Batch Execution",
+        title_zh: "CodeMode 批量工具执行",
+        desc_en: "Allow batching read/search tool calls inside a single sandboxed CodeMode step.",
+        desc_zh: "允许在单步受限 CodeMode 中编排多个只读/检索工具批量执行。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m05_context_hygiene.pin_safety_rules",
+        module_id: "m05_context_hygiene",
+        toml_key: "pin_safety_rules",
+        title_en: "Pin Safety Rules Across Compaction",
+        title_zh: "压缩时固定安全约束",
+        desc_en: "Keep [PINNED] safety constraints intact whenever L2 context compaction runs.",
+        desc_zh: "执行 L2 上下文压缩时始终保留 [PINNED] 安全规则，避免漂移。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m08_clean_critic.verify_citations",
+        module_id: "m08_clean_critic",
+        toml_key: "verify_citations",
+        title_en: "Verify File:Line Citations",
+        title_zh: "代码引文行号核验",
+        desc_en: "Check cited file paths, line ranges, and symbols before allowing completion.",
+        desc_zh: "在结束前校验回复中引用的文件路径、行号范围与符号是否真实存在。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m08_clean_critic.anonymize_author",
+        module_id: "m08_clean_critic",
+        toml_key: "anonymize_author",
+        title_en: "Blind Review Author Anonymization",
+        title_zh: "盲审作者身份匿名化",
+        desc_en: "Strip model/agent identity tokens prior to independent critic evaluation.",
+        desc_zh: "送交独立盲审前剥离作者模型身份标识，消除确认偏见。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m09_model_router.enable_reasoning_sandwich",
+        module_id: "m09_model_router",
+        toml_key: "enable_reasoning_sandwich",
+        title_en: "Reasoning Sandwich Effort",
+        title_zh: "推理三明治深度策略",
+        desc_en: "Use high/medium/high reasoning effort across planning, execution, and verification.",
+        desc_zh: "在规划、执行与验证阶段自动采用高-中-高推理深度分配。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m10_safety_guard.require_hitl_for_high_risk",
+        module_id: "m10_safety_guard",
+        toml_key: "require_hitl_for_high_risk",
+        title_en: "High-Risk HITL Approval",
+        title_zh: "高危操作人工审批 (HITL)",
+        desc_en: "Pause destructive commands and sensitive access for explicit user confirmation.",
+        desc_zh: "遇到破坏性命令或敏感边界访问时暂停并等待用户明确审批。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m10_safety_guard.redact_secrets_in_output",
+        module_id: "m10_safety_guard",
+        toml_key: "redact_secrets_in_output",
+        title_en: "Automatic Secret Redaction",
+        title_zh: "输出密钥自动脱敏",
+        desc_en: "Scrub API tokens and credentials from tool output, spills, and event logs.",
+        desc_zh: "自动脱敏工具输出、溢写文件与事件日志中的 API Key 与凭证。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m11_multi_agent_orchestrator.subagent_to_leader_messaging",
+        module_id: "m11_multi_agent_orchestrator",
+        toml_key: "subagent_to_leader_messaging",
+        title_en: "Subagent → Leader Messaging",
+        title_zh: "子代理主动向主控发消息",
+        desc_en: "Allow running subagents to proactively report progress, findings, or questions back to the leader (native tool + ACP stream markers, zero MCP).",
+        desc_zh: "允许运行中的子代理反向主动向主控发送进展、发现或提问（原生工具 + ACP 流式标记，无 MCP）。",
+        badge_en: Some("Reverse Msg"),
+        badge_zh: Some("反向通信"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m11_multi_agent_orchestrator.leader_to_subagent_steering",
+        module_id: "m11_multi_agent_orchestrator",
+        toml_key: "leader_to_subagent_steering",
+        title_en: "Leader → Subagent Mid-Flight Steering",
+        title_zh: "主控执行中纠偏子代理",
+        desc_en: "Allow mid-flight steering of running subagents (native live steering queue; ACP persistent-session hard steering via cancel + re-prompt, zero MCP).",
+        desc_zh: "允许主控或用户在子代理执行中实时发消息纠偏（Native 实时队列；ACP 采用硬纠偏：中断当前轮并在同持久化会话重发，无 MCP）。",
+        badge_en: Some("ACP Hard Steer"),
+        badge_zh: Some("ACP 硬纠偏"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m11_multi_agent_orchestrator.allow_mixed_acp_native",
+        module_id: "m11_multi_agent_orchestrator",
+        toml_key: "allow_mixed_acp_native",
+        title_en: "Allow Mixed Native & ACP Subagents",
+        title_zh: "允许 Native 与 ACP 混合委派",
+        desc_en: "Permit delegating subtasks to external ACP agents alongside native subagents.",
+        desc_zh: "允许在原生子代理之外向已接入的外部 ACP 代理委派子任务。",
+        badge_en: Some("ACP"),
+        badge_zh: Some("ACP"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m12_temporary_scaffolds.loop_detection_enabled",
+        module_id: "m12_temporary_scaffolds",
+        toml_key: "loop_detection_enabled",
+        title_en: "Tool Loop Detection",
+        title_zh: "重复失败循环检测",
+        desc_en: "Detect repeated failing tool call loops and inject a recovery warning.",
+        desc_zh: "检测连续重复失败的工具调用循环并注入纠错提示。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m12_temporary_scaffolds.reflector_enabled",
+        module_id: "m12_temporary_scaffolds",
+        toml_key: "reflector_enabled",
+        title_en: "Failure Error Reflector",
+        title_zh: "报错反思注入",
+        desc_en: "Prompt structured reflection after repeated tool or verification failures.",
+        desc_zh: "工具或验证连续失败后注入结构化报错反思提示。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+];
 
 /// Authoritative catalog of all 13 hot-pluggable Harness modules (`M01`–`M13`).
 /// Kept in 1:1 parity with `qioqio_profiles::KNOWN_PLUGIN_IDS` (verified by unit tests).
@@ -408,10 +631,10 @@ pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
         id: "m11_multi_agent_orchestrator",
         title_en: "Multi-Agent Orchestrator",
         title_zh: "多智能体协同编排",
-        desc_en: "Swarm topologies & hybrid Native/ACP subagent delegation",
-        desc_zh: "支持主从/黑板蜂群/辩论拓扑与 Native/ACP 混合委派",
-        detail_en: "Coordinates concurrent worker subagents across native and external ACP runtimes with blackboard synchronization.",
-        detail_zh: "编排多个原生与外部 ACP 子智能体并行协作，并通过状态黑板汇总阶段成果。",
+        desc_en: "Swarm topologies, Native/ACP subagents & bidirectional steering",
+        desc_zh: "主从/蜂群拓扑、Native/ACP 子代理委派与双向通信硬纠偏",
+        detail_en: "Coordinates concurrent native and ACP subagents with configurable reverse messaging (Subagent → Leader) and mid-flight steering (native live queue & zero-MCP ACP hard steering).",
+        detail_zh: "编排原生与外部 ACP 子智能体协作，默认开启子代理反向发消息与主控执行中纠偏（Native 实时队列 / ACP 无 MCP 硬纠偏），可在参数面板独立开关。",
         durability: ModuleDurability::Capability,
         kv_impact: ModuleKvImpact::ResetPrefix,
         default_enabled: false,
@@ -471,4 +694,20 @@ pub fn is_known_module_id(module_id: &str) -> bool {
 #[must_use]
 pub fn find_module_spec(module_id: &str) -> Option<&'static ModuleSpec> {
     HOT_PLUG_MODULES.iter().find(|m| m.id == module_id)
+}
+
+#[must_use]
+pub fn is_known_module_option_key(key: &str) -> bool {
+    MODULE_OPTIONS.iter().any(|opt| opt.key == key)
+}
+
+#[must_use]
+pub fn find_module_option_spec(key: &str) -> Option<&'static ModuleOptionSpec> {
+    MODULE_OPTIONS.iter().find(|opt| opt.key == key)
+}
+
+pub fn module_options_for(module_id: &str) -> impl Iterator<Item = &'static ModuleOptionSpec> {
+    MODULE_OPTIONS
+        .iter()
+        .filter(move |opt| opt.module_id == module_id)
 }

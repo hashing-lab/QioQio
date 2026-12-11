@@ -408,6 +408,7 @@ fn base_projects() -> Vec<Project> {
             git_remote: "origin/main".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             remote_host_id: None,
         },
         Project {
@@ -418,6 +419,7 @@ fn base_projects() -> Vec<Project> {
             git_remote: "origin/main".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             remote_host_id: None,
         },
         Project {
@@ -428,6 +430,7 @@ fn base_projects() -> Vec<Project> {
             git_remote: "origin/develop".into(),
             collapsed: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             remote_host_id: None,
         },
     ]
@@ -467,6 +470,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         },
         Thread {
@@ -499,6 +503,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         },
         Thread {
@@ -528,6 +533,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: true,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         },
         Thread {
@@ -560,6 +566,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: true,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         },
         Thread {
@@ -592,6 +599,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         },
         Thread {
@@ -621,6 +629,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         },
         Thread {
@@ -653,6 +662,7 @@ fn base_threads() -> Vec<Thread> {
             archived_at_ms: 0,
             unread: false,
             module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
             scenario_id: None,
         },
     ]

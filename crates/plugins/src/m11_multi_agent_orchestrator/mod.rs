@@ -1,3 +1,6 @@
+pub mod comm;
+pub mod comm_acp;
+pub mod comm_tools;
 pub mod delegate;
 pub mod frontier_pump;
 pub mod roster_ctf;
@@ -24,6 +27,11 @@ use qioqio_llm::RateLimitTracker;
 use qioqio_tools::{SpawnSubagentTool, SubagentDelegate};
 use tokio::sync::Mutex as AsyncMutex;
 
+pub use comm::{
+    ACP_TO_LEADER_MARKER, AcpSubagentSessionBridge, LiveSubagentTransport, SteerDeliveryResult,
+    SubagentCommHub, SubagentMessage, SubagentMessageKind, SubagentSnapshot, SubagentStatus,
+    WaitSubagentResult, parse_acp_to_leader_line,
+};
 pub use delegate::OrchestratorSubagentDelegate;
 pub use frontier_pump::{
     DEFAULT_FRONTIER_PROBE_MAX_STEPS, DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
@@ -39,6 +47,7 @@ pub use types::{
     WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
 };
 
+use comm_tools::{SteerSubagentTool, WaitSubagentTool};
 use delegate::ConcurrencyGate;
 use rosters::run_roster_preset;
 use runtime::{RuntimeExecutor, select_executor_for, select_topology_for};
@@ -51,6 +60,7 @@ pub struct MultiAgentOrchestratorPlugin {
     fallback_blackboard: Arc<dyn BlackboardStore>,
     event_emit_lock: Arc<AsyncMutex<()>>,
     runtime_options: OrchestratorRuntimeOptions,
+    comm_hub: Arc<SubagentCommHub>,
 }
 
 impl MultiAgentOrchestratorPlugin {
@@ -59,13 +69,18 @@ impl MultiAgentOrchestratorPlugin {
         executor_registry: Arc<qioqio_core::ExecutorRegistry>,
         fallback_blackboard: Option<Arc<dyn BlackboardStore>>,
     ) -> Self {
+        let comm_hub = Arc::new(SubagentCommHub::new(
+            config.subagent_to_leader_messaging,
+            config.leader_to_subagent_steering,
+            None,
+        ));
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
                 name: "multi_agent_orchestrator".to_owned(),
-                version: "0.2.0".to_owned(),
+                version: "0.3.0".to_owned(),
                 durability: Durability::Capability,
-                description: "Adaptive topology orchestrator, context-isolated spawn_subagent runtime, 429 concurrency serialization, and DevSquad/AuditWolfpack/CtfStrike rosters.".to_owned(),
+                description: "Adaptive topology orchestrator, context-isolated spawn_subagent runtime, bidirectional subagent communication (native live + ACP hard steering), 429 serialization, and team rosters.".to_owned(),
             },
             config,
             executor_registry,
@@ -73,10 +88,13 @@ impl MultiAgentOrchestratorPlugin {
                 .unwrap_or_else(|| Arc::new(InMemoryBlackboardStore::new())),
             event_emit_lock: Arc::new(AsyncMutex::new(())),
             runtime_options: OrchestratorRuntimeOptions::default(),
+            comm_hub,
         }
     }
 
     pub fn with_runtime_options(mut self, options: OrchestratorRuntimeOptions) -> Self {
+        self.comm_hub
+            .set_parent_session(options.parent_session.clone());
         self.runtime_options = options;
         self
     }
@@ -110,8 +128,13 @@ impl MultiAgentOrchestratorPlugin {
     }
 
     pub fn with_parent_session(mut self, session: Arc<dyn SessionState>) -> Self {
+        self.comm_hub.set_parent_session(Some(Arc::clone(&session)));
         self.runtime_options.parent_session = Some(session);
         self
+    }
+
+    pub fn comm_hub(&self) -> Arc<SubagentCommHub> {
+        Arc::clone(&self.comm_hub)
     }
 
     pub fn with_frontier_pump(mut self, config: FrontierPumpConfig) -> Self {
@@ -173,6 +196,7 @@ impl MultiAgentOrchestratorPlugin {
             Arc::clone(&self.fallback_blackboard),
             self.runtime_options.clone(),
         )
+        .with_comm_hub(Arc::clone(&self.comm_hub))
     }
 
     fn build_gate(&self) -> ConcurrencyGate {
@@ -250,6 +274,12 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
         ];
         if self.runtime_options.expose_spawn_subagent_tool {
             list.push(Arc::new(SpawnSubagentTool::new(self.subagent_delegate())));
+            list.push(Arc::new(SteerSubagentTool {
+                comm_hub: Arc::clone(&self.comm_hub),
+            }));
+            list.push(Arc::new(WaitSubagentTool {
+                comm_hub: Arc::clone(&self.comm_hub),
+            }));
         }
         if self.runtime_options.enable_frontier_pump {
             list.push(Arc::new(PumpFrontierWaveTool {
@@ -265,6 +295,25 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
         ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
+        if !self.comm_hub.is_leader_to_subagent_enabled()
+            && let Some(mask) = model_ctx.visible_tool_mask.as_mut()
+        {
+            mask.remove("steer_subagent");
+        }
+        let unpushed = self.comm_hub.drain_unpushed_leader_messages();
+        if !unpushed.is_empty() {
+            let mut lines = vec!["[Incoming Subagent Messages]".to_owned()];
+            for m in unpushed {
+                lines.push(format!(
+                    "- [{} ({}, {})]: {}",
+                    m.from_subagent_id,
+                    m.role,
+                    m.kind.as_str(),
+                    m.content
+                ));
+            }
+            model_ctx.messages.push(ChatMessage::user(lines.join("\n")));
+        }
         if !self.config.multi_agent_projection {
             return Ok(HookDecision::Continue);
         }
