@@ -812,6 +812,17 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         &mut reg,
     )?;
 
+    // Prune profile-level disabled tools in non-hosted runs to keep LLM tool schemas lean
+    // and avoid paying prefix tokens for unused tools in focused/headless scenarios.
+    if !is_hosted {
+        for tool_name in &profile.plugins.disabled_tools {
+            let trimmed = tool_name.trim();
+            if !trimmed.is_empty() {
+                reg.unregister(trimmed);
+            }
+        }
+    }
+
     // Synchronize shared_reg so ToolSearchTool & PolicyGuardedCodeModeTool see the exact final ToolRegistry
     {
         let mut shared_guard = shared_reg

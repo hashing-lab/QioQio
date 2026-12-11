@@ -162,3 +162,81 @@ fn build_llm_for_role_with_guard_exposes_resettable_prefix_guard() {
     guard.reset();
     assert_eq!(guard.epoch(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cyber_container_disabled_tools_prunes_unused_schemas() {
+    let dir = TestTempDir::new("cyber_container_prune");
+    let profiles_dir = resolve_profiles_dir(None);
+    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-container"), &[], None)
+        .expect("load cyber-container profile");
+    assert!(!profile.plugins.disabled_tools.is_empty());
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let exec_reg = Arc::new(ExecutorRegistry::new());
+    let hitl = Arc::new(StdinHitlApprover);
+
+    let (_pm, reg) = assemble_plugins_and_tools(
+        &profile,
+        dir.path(),
+        session,
+        bb,
+        None,
+        None,
+        exec_reg,
+        None,
+        None,
+        Vec::new(),
+        hitl,
+        false,
+        false,
+        None,
+    )
+    .expect("assemble cyber-container plugins");
+
+    let guard = reg.read().unwrap();
+    for pruned in [
+        "schedule",
+        "code_mode",
+        "hashline_edit",
+        "update_plan",
+        "switch_scenario",
+        "tool_search",
+        "ast_grep_wrapper",
+        "apply_patch",
+        "orchestrate_team",
+        "harness_status",
+        "bb_export_dag_html",
+    ] {
+        assert!(!guard.contains(pruned), "expected {pruned} to be pruned");
+    }
+    for kept in [
+        "bash_pty",
+        "mux_session",
+        "read",
+        "write",
+        "audited_rg",
+        "skill_load",
+        "todo",
+        "bb_write",
+        "bb_read",
+        "bb_list",
+        "bb_record_fact",
+        "bb_record_deliverable",
+        "bb_record_attempt",
+        "frontier_upsert",
+        "pump_frontier_wave",
+        "seed_code_surfaces",
+        "spawn_subagent",
+        "wait_subagent",
+    ] {
+        assert!(guard.contains(kept), "expected {kept} to stay registered");
+    }
+    assert_eq!(guard.all_specs().len(), 18, "lean cyber-container toolset");
+}

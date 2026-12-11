@@ -15,6 +15,11 @@ pub struct PluginsConfig {
     /// while always preserving safety/sandbox boundaries and cache hygiene.
     #[serde(default)]
     pub adaptive_routing: bool,
+    /// Optional profile-level tool denylist: tools named here are omitted from the assembled
+    /// `ToolRegistry` (never sent in LLM tool schemas), cutting prefix tokens and tool noise
+    /// in focused/headless scenarios.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
     pub max_stop_retries: usize,
     pub config: PluginConfigs,
 }
@@ -28,6 +33,7 @@ impl Default for PluginsConfig {
                 .collect(),
             disable_scaffolds: false,
             adaptive_routing: false,
+            disabled_tools: Vec::new(),
             max_stop_retries: 3,
             config: PluginConfigs::default(),
         }

@@ -59,6 +59,24 @@ max_wall_secs = 900
 
 [plugins]
 max_stop_retries = 3
+disabled_tools = [
+  "schedule",
+  "code_mode",
+  "hashline_edit",
+  "update_plan",
+  "switch_scenario",
+  "tool_search",
+  "ast_grep_wrapper",
+  "steer_subagent",
+  "apply_patch",
+  "orchestrate_team",
+  "harness_status",
+  "bb_claim",
+  "list_available_executors",
+  "bb_release",
+  "bb_export_dag_html",
+  "bb_delete",
+]
 enabled = [
   "m01_exact_search",
   "m02_progressive_skills",
@@ -71,12 +89,18 @@ enabled = [
   "m13_output_compressor",
 ]
 
+[plugins.config.m01_exact_search]
+enable_ast_grep = false
+
 [plugins.config.m02_progressive_skills]
 skills_dirs = ["skills"]
 agents_md_paths = []
 max_inline_skill_bytes = 16384
 force_enable = ["cyber", "cyber-container"]
 quarantine_workspace_skills = true
+
+[plugins.config.m03_deferred_tools]
+enable_codemode = false
 
 [plugins.config.m04_state_blackboard]
 backend = "sqlite_wal"

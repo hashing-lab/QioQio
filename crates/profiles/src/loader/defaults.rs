@@ -166,6 +166,7 @@ max_wall_secs = 600
 
 [plugins]
 disable_scaffolds = false
+disabled_tools = []
 max_stop_retries = 3
 enabled = [
   "m01_exact_search",
