@@ -43,6 +43,11 @@ jobs:
           cargo test --locked \
             -p qioqio-contract -p qioqio-policy -p qioqio-platform \
             -p qioqio-capture -p qioqio-gateway -p qioqio-gateway-cli
+      - name: Test Gateway storage and credential boundaries
+        run: |
+          cargo test --locked -p qioqio-gateway-daemon --lib schedules::tests
+          cargo test --locked -p qioqio-gateway-daemon --lib extension_pairing::tests
+          cargo test --locked -p qioqio-gateway-daemon --lib browser_credential_scope_excludes_management_routes
       - name: Run CLI library and E2E suites
         run: |
           cargo test --locked -p qioqio-cli --lib

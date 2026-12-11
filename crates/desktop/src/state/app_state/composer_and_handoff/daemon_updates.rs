@@ -432,7 +432,7 @@ impl DesktopStore {
                             if tokens_in > 0 {
                                 *t_in = tokens_in;
                             }
-                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Unconfirmed);
                             break;
                         }
                     }

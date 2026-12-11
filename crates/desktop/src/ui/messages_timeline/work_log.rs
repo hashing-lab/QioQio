@@ -71,6 +71,10 @@ pub(crate) fn summarize_tool_group(
         return (label, true, has_error);
     }
 
+    if entries.iter().any(|entry| matches!(entry.status, ToolStatus::Cancelled | ToolStatus::Unconfirmed)) {
+        return (tr(locale, "Work log · incomplete", "执行记录 · 未完成").to_owned(), false, has_error);
+    }
+
     let mut reads = 0usize;
     let mut searches = 0usize;
     let mut edits = 0usize;
@@ -270,7 +274,9 @@ fn strip_leading_action_prefix<'a>(raw: &'a str, prefixes: &[&str]) -> Option<&'
 
 fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
     let is_running = entry.status == ToolStatus::Running;
-    let verb = match (locale, entry.kind, is_running) {
+    let verb = if matches!(entry.status, ToolStatus::Cancelled | ToolStatus::Unconfirmed | ToolStatus::Failed) {
+        entry.status.label_for(locale)
+    } else { match (locale, entry.kind, is_running) {
         (Locale::ZhCn, ToolKind::Read, true) => "正在读取",
         (Locale::ZhCn, ToolKind::Read, false) => "已读取",
         (Locale::ZhCn, ToolKind::Search, true) => "正在搜索",
@@ -303,7 +309,7 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         (Locale::EnUs, ToolKind::Blackboard, false) => "Blackboard",
         (Locale::EnUs, ToolKind::Mcp, true) => "Calling",
         (Locale::EnUs, ToolKind::Mcp, false) => "Called",
-    };
+    }};
 
     let raw_title = entry.title.trim();
     let lower_title = raw_title.to_ascii_lowercase();

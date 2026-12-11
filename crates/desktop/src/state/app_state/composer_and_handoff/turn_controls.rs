@@ -227,9 +227,10 @@ impl DesktopStore {
                     ..
                 } = item
                 {
-                    if *is_streaming
-                        && let Some(mut timing) = self.active_turn_timings.remove(id)
-                    {
+                    if !*is_streaming {
+                        continue;
+                    }
+                    if let Some(mut timing) = self.active_turn_timings.remove(id) {
                         if *duration_ms == 0 {
                             *duration_ms = timing.elapsed_ms();
                         }
@@ -237,13 +238,20 @@ impl DesktopStore {
                         collapse_active_thinking(thinking, segments, Some(think_ms));
                     }
                     *is_streaming = false;
-                    finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                    finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Cancelled);
                 }
             }
         }
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             t.status = SessionStatus::Idle;
-            let _ = self.db.upsert_thread(t);
+            let save = match self.timelines.get(thread_id) {
+                Some(items) => self.db.commit_thread_and_timeline(t, items),
+                None => self.db.upsert_thread(t),
+            };
+            if let Err(err) = save {
+                tracing::error!(%err, thread_id, "failed persisting stopped turn");
+                self.push_toast(ToastLevel::Error, "Stopped, but could not save", Some(err.to_string()));
+            }
         }
         self.invalidate_composer_suggestion(thread_id);
         self.refresh_db_stats();

@@ -808,6 +808,7 @@ mod tests {
             tz_offset_secs: 28800,
             next_run_at_ms: Some(1_800_000_600_000),
             last_run_at_ms: None,
+            active_run_id: None,
             last_status: ScheduleRunStatus::Idle,
             last_error: None,
             run_count: 0,

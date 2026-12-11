@@ -215,7 +215,7 @@ impl DesktopStore {
                                 let think_ms = tm.finish_thinking_ms();
                                 collapse_active_thinking(thinking, segments, Some(think_ms));
                             }
-                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Unconfirmed);
                             if let Some(text) = final_text {
                                 let streamed_tail = match segments.last() {
                                     Some(TurnSegment::Markdown { text, .. }) => text.as_str(),
@@ -277,7 +277,10 @@ impl DesktopStore {
                         .get(&thread_id)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    let _ = self.db.commit_thread_and_timeline(&thread_clone, items_slice);
+                    if let Err(err) = self.db.commit_thread_and_timeline(&thread_clone, items_slice) {
+                        tracing::error!(%err, %thread_id, "turn completed but workspace save failed");
+                        self.push_toast(ToastLevel::Error, "Could not save completed turn", Some(err.to_string()));
+                    }
                 } else if let Some(items) = self.timelines.get(&thread_id) {
                     let _ = self.db.replace_thread_timeline(&thread_id, items);
                 }
@@ -315,7 +318,7 @@ impl DesktopStore {
                                 let think_ms = tm.finish_thinking_ms();
                                 collapse_active_thinking(thinking, segments, Some(think_ms));
                             }
-                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Unconfirmed);
                             break;
                         }
                     }

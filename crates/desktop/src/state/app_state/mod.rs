@@ -507,6 +507,7 @@ pub struct DesktopStore {
     pub config: DesktopConfig,
     pub config_path: PathBuf,
     pub db: DesktopDb,
+    pub workspace_storage_error: Option<String>,
     pub http_client: AgentHttpClient,
     pub logs: TracingRingBuffer,
     pub highlighter: SyntaxHighlighter,
@@ -523,7 +524,7 @@ pub struct DesktopStore {
     pub scheduled_tasks: Vec<ScheduledTask>,
     pub schedule_recent_runs: Vec<ScheduleRunRecord>,
     /// Tracks `turn_id -> schedule_id` for truthful completion reporting when scheduled turns finish.
-    pub active_schedule_turns: HashMap<String, String>,
+    pub active_schedule_turns: HashMap<String, (String, Option<String>)>,
     /// Tracks schedule IDs created/edited offline while `qioqiod` was unreachable so reconnect syncs them up.
     pub offline_dirty_schedule_ids: std::collections::HashSet<String>,
     pub summary_expand: SummaryPanelExpandState,

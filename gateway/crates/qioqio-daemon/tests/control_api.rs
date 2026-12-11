@@ -7609,7 +7609,7 @@ async fn extension_pairing_flow_end_to_end_and_security_guards() {
     assert_eq!(approve_res.status, 200, "{}", approve_res.body);
     assert_eq!(approve_res.json()["ok"], true);
 
-    // Valid poll receives daemon token once
+    // Valid poll receives a scoped extension credential once
     let poll_approved = http_request_with_headers(
         running.port(),
         "POST",
@@ -7622,7 +7622,13 @@ async fn extension_pairing_flow_end_to_end_and_security_guards() {
     assert_eq!(poll_approved.status, 200, "{}", poll_approved.body);
     let approved_json = poll_approved.json();
     assert_eq!(approved_json["status"], "approved");
-    assert_eq!(approved_json["token"], running.token());
+    let scoped = approved_json["token"].as_str().expect("scoped extension credential");
+    assert_ne!(scoped, running.token());
+    let admin_read = http_request_with_headers(
+        running.port(), "GET", "/api/extension/pair/pending", Some(scoped), None,
+        &[("Origin", ext_origin)],
+    ).await;
+    assert_eq!(admin_read.status, 401);
     assert_eq!(approved_json["controlPort"].as_u64(), Some(u64::from(running.port())));
 
     // Replay poll must return 404 (single-use consumption)

@@ -18,6 +18,14 @@ impl DesktopStore {
         raw_text: &str,
         agent_prompt_override: Option<&str>,
     ) -> Option<(String, String, String)> {
+        if let Some(detail) = self.workspace_storage_error.clone() {
+            self.push_toast(
+                ToastLevel::Error,
+                tr(self.active_locale(), "Workspace storage unavailable; message not sent", "工作区存储不可用，消息未发送"),
+                Some(detail),
+            );
+            return None;
+        }
         let text = raw_text.trim();
         if text.is_empty() && self.composer_chips.is_empty() {
             return None;
@@ -133,6 +141,7 @@ impl DesktopStore {
                     created_at: local_hhmm_now(),
                     chips: queued_chips,
                     schedule_id: None,
+                    schedule_run_id: None,
                     work_mode_override: None,
                 });
             let locale = self.active_locale();
@@ -191,9 +200,10 @@ impl DesktopStore {
         let prompt_for_agent = format!("{context_header}{effective_body}");
         let model_id = self.effective_turn_model_id(&thread_id, self.active_agent_backend);
         let backend = self.active_agent_backend;
-        self.set_thread_agent_backend(&thread_id, backend);
         let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+        let retry_chips = chips.clone();
         let timeline = self.timelines.entry(thread_id.clone()).or_default();
+        let previous_len = timeline.len();
         timeline.push(TimelineItem::UserMessage {
             id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
             text: text.to_string(),
@@ -218,18 +228,31 @@ impl DesktopStore {
         });
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
-        let _ = self.db.replace_thread_timeline(&thread_id, timeline);
-
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            let previous_thread = t.clone();
             if Self::is_default_draft_title(&t.title) {
                 t.title = text.chars().take(54).collect();
             }
             t.status = SessionStatus::Streaming;
+            t.agent_backend = backend;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
-            let _ = self.db.upsert_thread(t);
+            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+                *t = previous_thread;
+                timeline.truncate(previous_len);
+                self.active_turn_timings.remove(&turn_id);
+                self.composer_chips = retry_chips;
+                self.push_toast(ToastLevel::Error, "Message not sent: could not save the turn", Some(err.to_string()));
+                return None;
+            }
+        } else {
+            timeline.truncate(previous_len);
+            self.active_turn_timings.remove(&turn_id);
+            self.composer_chips = retry_chips;
+            return None;
         }
 
+        self.thread_backends.insert(thread_id.clone(), backend);
         self.pending_scroll_to_bottom = true;
         self.timeline_scrolled_up = false;
         self.sim_generation += 1;
@@ -243,6 +266,9 @@ impl DesktopStore {
         thread_id: &str,
         prompt_text: &str,
     ) -> Option<(String, String, String)> {
+        if self.workspace_storage_error.is_some() {
+            return None;
+        }
         let text = prompt_text.trim();
         if text.is_empty() || !self.threads.iter().any(|t| t.id == thread_id) {
             return None;
@@ -256,6 +282,7 @@ impl DesktopStore {
         let model_id = self.effective_turn_model_id(thread_id, backend);
         let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
         let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
+        let previous_len = timeline.len();
         timeline.push(TimelineItem::UserMessage {
             id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
             text: text.to_owned(),
@@ -280,16 +307,22 @@ impl DesktopStore {
         });
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
-        let _ = self.db.replace_thread_timeline(thread_id, timeline);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            let previous_thread = t.clone();
             if Self::is_default_draft_title(&t.title) {
                 t.title = text.chars().take(54).collect();
             }
             t.status = SessionStatus::Streaming;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
-            let _ = self.db.upsert_thread(t);
+            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+                *t = previous_thread;
+                timeline.truncate(previous_len);
+                self.active_turn_timings.remove(&turn_id);
+                self.push_toast(ToastLevel::Error, "Scheduled turn not sent: could not save the turn", Some(err.to_string()));
+                return None;
+            }
         }
 
         if self.active_thread_id.as_deref() == Some(thread_id) {

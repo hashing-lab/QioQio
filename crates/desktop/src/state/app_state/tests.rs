@@ -2107,3 +2107,53 @@ fn create_project_from_modal_supports_non_git_local_and_remote_projects() {
     assert_eq!(store.draft_execution_location, ExecutionLocationKind::Local);
     assert!(store.active_project().is_none_or(|p| !p.is_remote()));
 }
+
+
+#[test]
+fn cancelled_desktop_turn_persists_without_fabricating_tool_success() {
+    let mut store = test_store();
+    let (thread_id, turn_id, _) = store.submit_composer_text("Local audit fixture").unwrap();
+    let entries = store.timelines.get_mut(&thread_id).unwrap();
+    let Some(TimelineItem::AssistantTurn { work_log, .. }) = entries.last_mut() else {
+        panic!("expected a pending assistant turn");
+    };
+    work_log.push(WorkLogEntry {
+        id: "read-fixture".into(),
+        kind: ToolKind::Read,
+        title: "Read fixture".into(),
+        target: "fixture.txt".into(),
+        status: ToolStatus::Running,
+        duration_ms: 0,
+        summary: String::new(),
+        detail_output: String::new(),
+        expanded: false,
+        diff_stats: None,
+        delegated_agent: None,
+    });
+    store.stop_thread(&thread_id);
+    let disk_view = store.db.load_workspace().unwrap().unwrap();
+    let Some(TimelineItem::AssistantTurn { id, work_log, is_streaming, .. }) =
+        disk_view.timelines[&thread_id].last() else {
+        panic!("expected a saved assistant turn");
+    };
+    assert_eq!(id, &turn_id);
+    assert!(!is_streaming);
+    assert_eq!(work_log[0].status, ToolStatus::Cancelled);
+    assert_eq!(disk_view.threads.iter().find(|t| t.id == thread_id).unwrap().status, SessionStatus::Idle);
+}
+
+
+#[test]
+fn corrupt_workspace_storage_keeps_original_and_blocks_submit() {
+    let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop.db");
+    let marker = b"This is not SQLite";
+    std::fs::write(&path, marker).unwrap();
+    let mut store = DesktopStore::bootstrap(
+        runtime, dir.path().join("desktop.toml"), path.clone(), false, TracingRingBuffer::new(),
+    );
+    assert!(store.workspace_storage_error.is_some());
+    assert!(store.submit_composer_text("Local fixture").is_none());
+    assert_eq!(std::fs::read(path).unwrap(), marker);
+}

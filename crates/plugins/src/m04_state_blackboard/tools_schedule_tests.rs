@@ -27,6 +27,7 @@ fn schedule_file_fallback_crud_and_validation() {
             tz_offset_secs: 0,
             next_run_at_ms: next,
             last_run_at_ms: None,
+            active_run_id: None,
             last_status: ScheduleRunStatus::Idle,
             last_error: None,
             run_count: 0,

@@ -61,7 +61,7 @@ struct PendingManualRun {
     queued_at_ms: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ScheduleStoreInner {
     schedules: Vec<ScheduledTask>,
     recent_runs: VecDeque<ScheduleRunRecord>,
@@ -75,6 +75,7 @@ struct ScheduleStoreInner {
 #[derive(Debug)]
 pub struct ScheduleStore {
     file_path: Option<PathBuf>,
+    load_error: Option<String>,
     inner: Mutex<ScheduleStoreInner>,
     wake_notify: Arc<Notify>,
     run_semaphore: Arc<Semaphore>,
@@ -85,15 +86,27 @@ impl ScheduleStore {
     #[must_use]
     pub fn load_or_init(file_path: Option<PathBuf>) -> Self {
         let mut inner = ScheduleStoreInner::default();
-        if let Some(ref path) = file_path
-            && let Ok(raw) = std::fs::read_to_string(path)
-            && let Ok(doc) = serde_json::from_str::<PersistedSchedulesDoc>(&raw)
-        {
-            inner.schedules = doc.schedules;
-            inner.recent_runs = doc.recent_runs.into_iter().take(MAX_RECENT_RUNS).collect();
+        let mut load_error = None;
+        if let Some(ref path) = file_path {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => match serde_json::from_str::<PersistedSchedulesDoc>(&raw) {
+                    Ok(doc) => {
+                        inner.schedules = doc.schedules;
+                        inner.recent_runs =
+                            doc.recent_runs.into_iter().take(MAX_RECENT_RUNS).collect();
+                    }
+                    Err(err) => load_error = Some(err.to_string()),
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => load_error = Some(err.to_string()),
+            }
+        }
+        if let Some(ref err) = load_error {
+            eprintln!("Cannot read schedule storage; refusing to overwrite it: {err}");
         }
         let store = Self {
             file_path,
+            load_error,
             inner: Mutex::new(inner),
             wake_notify: Arc::new(Notify::new()),
             run_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SCHEDULE_RUNS)),
@@ -155,8 +168,10 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         let mut adjusted = 0usize;
         for task in &mut guard.schedules {
+            task.active_run_id = None;
             if matches!(
                 task.last_status,
                 ScheduleRunStatus::Running | ScheduleRunStatus::Queued
@@ -193,7 +208,10 @@ impl ScheduleStore {
         }
         adjusted += calibrate_missed_runs_locked(&mut guard, now_ms);
         if adjusted > 0 {
-            self.persist_locked(&guard);
+            if let Err(err) = self.persist_or_revert(&mut guard, before) {
+                eprintln!("{err}");
+                return 0;
+            }
         }
         adjusted
     }
@@ -204,9 +222,13 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         let adjusted = calibrate_missed_runs_locked(&mut guard, now_ms);
         if adjusted > 0 {
-            self.persist_locked(&guard);
+            if let Err(err) = self.persist_or_revert(&mut guard, before) {
+                eprintln!("{err}");
+                return 0;
+            }
         }
         adjusted
     }
@@ -217,20 +239,20 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         let recovered = recover_stale_running_locked(&mut guard, now_ms);
         if recovered > 0 {
-            self.persist_locked(&guard);
+            if let Err(err) = self.persist_or_revert(&mut guard, before) {
+                eprintln!("{err}");
+                return 0;
+            }
         }
         recovered
     }
 
     /// 查询定时任务列表与近期运行历史（可按 `project_id` / `thread_id` 过滤）。
     #[must_use]
-    pub fn snapshot(
-        &self,
-        project_id: Option<&str>,
-        thread_id: Option<&str>,
-    ) -> SchedulesSnapshot {
+    pub fn snapshot(&self, project_id: Option<&str>, thread_id: Option<&str>) -> SchedulesSnapshot {
         let guard = self
             .inner
             .lock()
@@ -318,6 +340,7 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         if guard.schedules.len() >= MAX_SCHEDULED_TASKS {
             return Err(format!(
                 "maximum scheduled tasks limit ({MAX_SCHEDULED_TASKS}) reached"
@@ -356,6 +379,7 @@ impl ScheduleStore {
             tz_offset_secs: req.tz_offset_secs,
             next_run_at_ms,
             last_run_at_ms: None,
+            active_run_id: None,
             last_status: ScheduleRunStatus::Idle,
             last_error: None,
             run_count: 0,
@@ -372,7 +396,7 @@ impl ScheduleStore {
             updated_at_ms: now_ms,
         };
         guard.schedules.push(task.clone());
-        self.persist_locked(&guard);
+        self.persist_or_revert(&mut guard, before)?;
         Ok(task)
     }
 
@@ -399,10 +423,13 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(task) = guard.schedules.iter_mut().find(|t| t.id == id) else {
+        let before = guard.clone();
+        let Some(index) = guard.schedules.iter().position(|t| t.id == id) else {
             return Err(format!("schedule '{id}' not found"));
         };
 
+        let mut candidate = guard.schedules[index].clone();
+        let task = &mut candidate;
         let next_enabled = req.enabled.unwrap_or(task.enabled);
         let trigger_or_enable_changed = req.trigger.is_some() || req.enabled == Some(true);
         if trigger_or_enable_changed {
@@ -491,25 +518,27 @@ impl ScheduleStore {
             }
         }
         task.updated_at_ms = now_ms;
-        let updated = task.clone();
-        self.persist_locked(&guard);
+        let updated = candidate.clone();
+        guard.schedules[index] = candidate;
+        self.persist_or_revert(&mut guard, before)?;
         Ok(updated)
     }
 
     /// 删除指定定时任务。
-    pub fn delete(&self, id: &str) -> bool {
+    pub fn delete(&self, id: &str) -> Result<bool, String> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = guard.schedules.len();
+        let before = guard.clone();
+        let count = guard.schedules.len();
         guard.schedules.retain(|t| t.id != id);
         guard.pending_manual_runs.retain(|p| p.schedule_id != id);
-        let removed = guard.schedules.len() != before;
+        let removed = guard.schedules.len() != count;
         if removed {
-            self.persist_locked(&guard);
+            self.persist_or_revert(&mut guard, before)?;
         }
-        removed
+        Ok(removed)
     }
 
     /// 手动立即触发指定任务（拒绝并发重入，原子递增计数并记录 Running）。
@@ -526,16 +555,19 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         recover_stale_running_locked(&mut guard, now_ms);
         let Some(idx) = guard.schedules.iter().position(|t| t.id == id) else {
+            *guard = before;
             return Err(format!("schedule '{id}' not found"));
         };
-        if guard.schedules[idx].last_status == ScheduleRunStatus::Running {
+        if guard.schedules[idx].active_run_id.is_some() {
+            *guard = before;
             return Err(format!("schedule '{id}' is already running"));
         }
         guard.pending_manual_runs.retain(|p| p.schedule_id != id);
         let (task, record) = claim_task_locked(&mut guard, idx, now_ms, executor, true);
-        self.persist_locked(&guard);
+        self.persist_or_revert(&mut guard, before)?;
         Ok((task, record))
     }
 
@@ -548,11 +580,14 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         recover_stale_running_locked(&mut guard, now_ms);
         let Some(task) = guard.schedules.iter_mut().find(|t| t.id == id) else {
+            *guard = before;
             return Err(format!("schedule '{id}' not found"));
         };
-        if task.last_status == ScheduleRunStatus::Running {
+        if task.active_run_id.is_some() {
+            *guard = before;
             return Err(format!("schedule '{id}' is already running"));
         }
         task.last_status = ScheduleRunStatus::Queued;
@@ -569,7 +604,7 @@ impl ScheduleStore {
                 queued_at_ms: now_ms,
             });
         }
-        self.persist_locked(&guard);
+        self.persist_or_revert(&mut guard, before)?;
         drop(guard);
         self.wake_notify.notify_one();
         Ok(snapshot)
@@ -585,6 +620,7 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         let mut dirty = recover_stale_running_locked(&mut guard, now_ms) > 0;
         dirty |= calibrate_missed_runs_locked(&mut guard, now_ms) > 0;
 
@@ -612,7 +648,7 @@ impl ScheduleStore {
                 .iter()
                 .position(|t| t.id == pending.schedule_id);
             if let Some(idx) = target_idx {
-                let can_claim = guard.schedules[idx].last_status != ScheduleRunStatus::Running
+                let can_claim = guard.schedules[idx].active_run_id.is_none()
                     && lease.covers(&guard.schedules[idx]);
                 if can_claim {
                     let (task, _) = claim_task_locked(&mut guard, idx, now_ms, "desktop", true);
@@ -634,7 +670,7 @@ impl ScheduleStore {
             .filter(|(_, t)| {
                 !claimed_ids.contains(&t.id)
                     && t.enabled
-                    && t.last_status != ScheduleRunStatus::Running
+                    && t.active_run_id.is_none()
                     && t.next_run_at_ms.is_some_and(|next| next <= now_ms)
                     && lease.covers(t)
             })
@@ -647,7 +683,10 @@ impl ScheduleStore {
             dirty = true;
         }
         if dirty {
-            self.persist_locked(&guard);
+            if let Err(err) = self.persist_or_revert(&mut guard, before) {
+                eprintln!("{err}");
+                claimed.clear();
+            }
         }
 
         let mut schedules = guard.schedules.clone();
@@ -672,6 +711,7 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         let mut dirty = recover_stale_running_locked(&mut guard, now_ms) > 0;
         dirty |= calibrate_missed_runs_locked(&mut guard, now_ms) > 0;
 
@@ -694,8 +734,7 @@ impl ScheduleStore {
                     .leases
                     .values()
                     .any(|lease| lease.covers(&guard.schedules[idx]));
-                let can_claim = guard.schedules[idx].last_status != ScheduleRunStatus::Running
-                    && !covered_by_ui;
+                let can_claim = guard.schedules[idx].active_run_id.is_none() && !covered_by_ui;
                 if can_claim {
                     let (task, rec) = claim_task_locked(&mut guard, idx, now_ms, "qioqiod", true);
                     claimed_ids.insert(task.id.clone());
@@ -716,7 +755,7 @@ impl ScheduleStore {
             .filter(|(_, t)| {
                 !claimed_ids.contains(&t.id)
                     && t.enabled
-                    && t.last_status != ScheduleRunStatus::Running
+                    && t.active_run_id.is_none()
                     && t.next_run_at_ms.is_some_and(|next| next <= now_ms)
                     && !guard.leases.values().any(|lease| lease.covers(t))
             })
@@ -728,7 +767,10 @@ impl ScheduleStore {
             dirty = true;
         }
         if dirty {
-            self.persist_locked(&guard);
+            if let Err(err) = self.persist_or_revert(&mut guard, before) {
+                eprintln!("{err}");
+                return Vec::new();
+            }
         }
         claimed
     }
@@ -747,10 +789,33 @@ impl ScheduleStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.clone();
         let Some(task) = guard.schedules.iter_mut().find(|t| t.id == id) else {
             return Err(format!("schedule '{id}' not found"));
         };
+        let run_id = req
+            .run_id
+            .as_deref()
+            .ok_or("schedule receipt requires run_id")?;
+        if task.active_run_id.as_deref() != Some(run_id) {
+            return Err("schedule receipt does not match active run".to_owned());
+        }
+        if !matches!(
+            req.status,
+            ScheduleRunStatus::Running
+                | ScheduleRunStatus::Queued
+                | ScheduleRunStatus::Succeeded
+                | ScheduleRunStatus::Failed
+        ) {
+            return Err("invalid schedule receipt status".to_owned());
+        }
         task.last_status = req.status;
+        if matches!(
+            req.status,
+            ScheduleRunStatus::Succeeded | ScheduleRunStatus::Failed
+        ) {
+            task.active_run_id = None;
+        }
         task.last_error = clean_opt(req.error.clone());
         task.updated_at_ms = now_ms;
 
@@ -790,7 +855,7 @@ impl ScheduleStore {
         if let Some(rec) = guard
             .recent_runs
             .iter_mut()
-            .find(|r| r.schedule_id == id && r.finished_at_ms.is_none())
+            .find(|r| r.schedule_id == id && r.id == run_id && r.finished_at_ms.is_none())
         {
             rec.status = req.status;
             rec.finished_at_ms = finished_ms;
@@ -802,22 +867,11 @@ impl ScheduleStore {
             }
             rec.error = clean_opt(req.error);
         } else {
-            push_recent_run(
-                &mut guard.recent_runs,
-                ScheduleRunRecord {
-                    id: format!("run-{}", &Uuid::new_v4().to_string()[..8]),
-                    schedule_id: id.to_owned(),
-                    started_at_ms: now_ms,
-                    finished_at_ms: finished_ms,
-                    status: req.status,
-                    executor: clean_opt(req.executor).unwrap_or_else(|| "desktop".to_owned()),
-                    summary: clean_opt(req.summary),
-                    error: clean_opt(req.error),
-                },
-            );
+            *guard = before;
+            return Err("schedule receipt has no matching open run".to_owned());
         }
 
-        self.persist_locked(&guard);
+        self.persist_or_revert(&mut guard, before)?;
         Ok(updated)
     }
 
@@ -834,25 +888,41 @@ impl ScheduleStore {
             .any(|lease| lease.expires_at_ms > now_ms && lease.covers(task))
     }
 
-    fn persist_locked(&self, inner: &ScheduleStoreInner) {
+    fn persist_or_revert(
+        &self,
+        inner: &mut ScheduleStoreInner,
+        before: ScheduleStoreInner,
+    ) -> Result<(), String> {
+        if let Err(err) = self.persist_locked(inner) {
+            *inner = before;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn persist_locked(&self, inner: &ScheduleStoreInner) -> Result<(), String> {
+        if let Some(ref err) = self.load_error {
+            return Err(format!("schedule storage cannot be read: {err}"));
+        }
         let Some(ref path) = self.file_path else {
-            return;
+            return Ok(());
         };
         let doc = PersistedSchedulesDoc {
             version: SCHEDULES_DOC_VERSION,
             schedules: inner.schedules.clone(),
             recent_runs: inner.recent_runs.iter().cloned().collect(),
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
-            let _ = write_private_atomic(path, &bytes);
-        }
+        let bytes = serde_json::to_vec_pretty(&doc)
+            .map_err(|err| format!("schedule storage encoding failed: {err}"))?;
+        write_private_atomic(path, &bytes)
+            .map_err(|err| format!("schedule storage write failed: {err}"))
     }
 }
 
 fn recover_stale_running_locked(guard: &mut ScheduleStoreInner, now_ms: i64) -> usize {
     let mut recovered_ids = Vec::new();
     for task in &mut guard.schedules {
-        if task.last_status != ScheduleRunStatus::Running {
+        if task.last_status != ScheduleRunStatus::Running || task.active_run_id.is_none() {
             continue;
         }
         let started = task.last_run_at_ms.unwrap_or(task.updated_at_ms);
@@ -871,15 +941,15 @@ fn recover_stale_running_locked(guard: &mut ScheduleStoreInner, now_ms: i64) -> 
                     task.enabled = false;
                 }
             }
-            recovered_ids.push(task.id.clone());
+            recovered_ids.push((task.id.clone(), task.active_run_id.take()));
         }
     }
-    for sid in &recovered_ids {
-        if let Some(rec) = guard
-            .recent_runs
-            .iter_mut()
-            .find(|r| r.schedule_id == *sid && r.finished_at_ms.is_none())
-        {
+    for (sid, run_id) in &recovered_ids {
+        if let Some(rec) = guard.recent_runs.iter_mut().find(|r| {
+            r.schedule_id == *sid
+                && Some(r.id.as_str()) == run_id.as_deref()
+                && r.finished_at_ms.is_none()
+        }) {
             rec.status = ScheduleRunStatus::Failed;
             rec.finished_at_ms = Some(now_ms);
             rec.error = Some("Run timed out without reporting completion".to_owned());
@@ -892,7 +962,7 @@ fn calibrate_missed_runs_locked(guard: &mut ScheduleStoreInner, now_ms: i64) -> 
     let mut missed_records = Vec::new();
     let mut adjusted = 0usize;
     for task in &mut guard.schedules {
-        if !task.enabled || task.last_status == ScheduleRunStatus::Running {
+        if !task.enabled || task.active_run_id.is_some() {
             continue;
         }
         match task.next_run_at_ms {
@@ -959,9 +1029,11 @@ fn claim_task_locked(
         }
     }
 
+    let run_id = format!("run-{}", Uuid::new_v4());
+    task.active_run_id = Some(run_id.clone());
     let claimed = task.clone();
     let record = ScheduleRunRecord {
-        id: format!("run-{}", &Uuid::new_v4().to_string()[..8]),
+        id: run_id,
         schedule_id: claimed.id.clone(),
         started_at_ms: now_ms,
         finished_at_ms: None,

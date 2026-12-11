@@ -32,6 +32,102 @@ fn sample_create_req(id: Option<&str>, trigger: ScheduleTrigger) -> CreateSchedu
 }
 
 #[test]
+fn schedule_save_failure_rolls_back_claim_and_crud() {
+    let dir = std::env::temp_dir().join(format!("qioqio-storage-{}", Uuid::new_v4()));
+    let path = dir.join("schedules.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ScheduleStore::load_or_init(Some(path.clone()));
+    let task = store
+        .create(
+            sample_create_req(None, ScheduleTrigger::Interval { every_secs: 120 }),
+            1_800_000_000_000,
+        )
+        .unwrap();
+    std::fs::rename(&path, dir.join("saved.json")).unwrap();
+    std::fs::create_dir(&path).unwrap(); // A local fixture: atomic file replacement must fail.
+    assert!(
+        store
+            .create(
+                sample_create_req(None, ScheduleTrigger::Interval { every_secs: 120 }),
+                task.created_at_ms
+            )
+            .is_err()
+    );
+    assert!(store.delete(&task.id).is_err());
+    assert!(
+        store
+            .claim_manual_run(&task.id, task.created_at_ms, "fixture")
+            .is_err()
+    );
+    assert!(
+        store
+            .claim_due_for_daemon(task.created_at_ms + 130_000)
+            .is_empty()
+    );
+    let (unchanged, runs) = store.get(&task.id).unwrap();
+    assert_eq!(unchanged.run_count, 0);
+    assert_eq!(unchanged.last_status, ScheduleRunStatus::Idle);
+    assert!(runs.is_empty());
+    assert_eq!(store.snapshot(None, None).schedules.len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_schedule_receipt_cannot_complete_a_new_run() {
+    let store = ScheduleStore::in_memory();
+    let base = 1_800_000_000_000;
+    let task = store
+        .create(
+            sample_create_req(None, ScheduleTrigger::Interval { every_secs: 120 }),
+            base,
+        )
+        .unwrap();
+    let (_, first) = store
+        .claim_manual_run(&task.id, base + 1, "fixture")
+        .unwrap();
+    let report = |id: &str| ReportScheduleRunRequest {
+        status: ScheduleRunStatus::Succeeded,
+        run_id: Some(id.to_owned()),
+        executor: None,
+        summary: None,
+        error: None,
+        finished_at_ms: None,
+    };
+    store
+        .report_run(&task.id, report(&first.id), base + 2)
+        .unwrap();
+    let (_, next) = store
+        .claim_manual_run(&task.id, base + 3, "fixture")
+        .unwrap();
+    assert!(
+        store
+            .report_run(&task.id, report(&first.id), base + 4)
+            .is_err()
+    );
+    let (active, _) = store.get(&task.id).unwrap();
+    assert_eq!(active.active_run_id.as_deref(), Some(next.id.as_str()));
+    assert_eq!(active.last_status, ScheduleRunStatus::Running);
+    assert!(
+        store
+            .report_run(&task.id, report(&next.id), base + 5)
+            .is_ok()
+    );
+}
+
+#[test]
+fn unreadable_schedule_store_preserves_existing_data() {
+    let dir = std::env::temp_dir().join(format!("qioqio-schedule-corrupt-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("schedules.json");
+    std::fs::write(&path, "not JSON").unwrap();
+    let store = ScheduleStore::load_or_init(Some(path.clone()));
+    let req = sample_create_req(None, ScheduleTrigger::Interval { every_secs: 120 });
+    assert!(store.create(req, 1_800_000_000_000).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "not JSON");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn schedule_store_crud_lease_claim_and_persistence() {
     let dir = std::env::temp_dir().join(format!("qioqio_sched_store_{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -69,6 +165,7 @@ fn schedule_store_crud_lease_claim_and_persistence() {
             &created.id,
             ReportScheduleRunRequest {
                 status: ScheduleRunStatus::Succeeded,
+                run_id: lease_resp.claimed[0].active_run_id.clone(),
                 executor: Some("desktop".into()),
                 summary: Some("All tests passed".into()),
                 error: None,
@@ -86,7 +183,7 @@ fn schedule_store_crud_lease_claim_and_persistence() {
     assert_eq!(daemon_claimed[0].0.run_count, 2);
     assert!(!daemon_claimed[0].0.enabled);
 
-    assert!(reloaded.delete(&created.id));
+    assert!(reloaded.delete(&created.id).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -108,9 +205,15 @@ fn startup_and_runtime_recover_deadlocked_running_tasks() {
         )
         .unwrap();
     // Claim task -> Running, then simulate daemon crash (reload without reporting)
-    let _ = store.claim_manual_run(&created.id, now + 1000, "qioqiod").unwrap();
+    let _ = store
+        .claim_manual_run(&created.id, now + 1000, "qioqiod")
+        .unwrap();
     // Overlapping manual run while Running must be rejected
-    assert!(store.claim_manual_run(&created.id, now + 2000, "qioqiod").is_err());
+    assert!(
+        store
+            .claim_manual_run(&created.id, now + 2000, "qioqiod")
+            .is_err()
+    );
 
     let reloaded = ScheduleStore::load_or_init(Some(path.clone()));
     let (task, runs) = reloaded.get(&created.id).unwrap();
@@ -120,7 +223,9 @@ fn startup_and_runtime_recover_deadlocked_running_tasks() {
 
     // Runtime stale Running recovery (> STALE_RUNNING_TIMEOUT_MS)
     let t_run = now + 10_000;
-    let _ = reloaded.claim_manual_run(&created.id, t_run, "desktop").unwrap();
+    let _ = reloaded
+        .claim_manual_run(&created.id, t_run, "desktop")
+        .unwrap();
     let t_stale = t_run + STALE_RUNNING_TIMEOUT_MS + 10_000;
     assert_eq!(reloaded.recover_stale_running(t_stale), 1);
     let (after_stale, _) = reloaded.get(&created.id).unwrap();
@@ -174,7 +279,12 @@ fn failure_auto_retry_backoff_and_past_once_rejection() {
     let store = ScheduleStore::in_memory();
 
     // Past Once schedule must be rejected when enabled
-    let past_req = sample_create_req(None, ScheduleTrigger::Once { run_at_ms: now - 1000 });
+    let past_req = sample_create_req(
+        None,
+        ScheduleTrigger::Once {
+            run_at_ms: now - 1000,
+        },
+    );
     assert!(store.create(past_req, now).is_err());
 
     // Create Once schedule with max_retries = 2 and 60s base backoff
@@ -197,6 +307,7 @@ fn failure_auto_retry_backoff_and_past_once_rejection() {
             &created.id,
             ReportScheduleRunRequest {
                 status: ScheduleRunStatus::Failed,
+                run_id: Some(claimed1[0].1.id.clone()),
                 executor: Some("qioqiod".into()),
                 summary: None,
                 error: Some("transient error".into()),
@@ -211,12 +322,14 @@ fn failure_auto_retry_backoff_and_past_once_rejection() {
 
     // Claim retry #1 and report failure #2 -> re-enabled with 120s backoff
     let t2 = t1 + 65_000;
-    assert_eq!(store.claim_due_for_daemon(t2).len(), 1);
+    let claimed2 = store.claim_due_for_daemon(t2);
+    assert_eq!(claimed2.len(), 1);
     let after_fail2 = store
         .report_run(
             &created.id,
             ReportScheduleRunRequest {
                 status: ScheduleRunStatus::Failed,
+                run_id: Some(claimed2[0].1.id.clone()),
                 executor: Some("qioqiod".into()),
                 summary: None,
                 error: Some("transient error 2".into()),
@@ -231,12 +344,14 @@ fn failure_auto_retry_backoff_and_past_once_rejection() {
 
     // Claim retry #2 and succeed -> retry_count reset, Once stays disabled
     let t3 = t2 + 125_000;
-    assert_eq!(store.claim_due_for_daemon(t3).len(), 1);
+    let claimed3 = store.claim_due_for_daemon(t3);
+    assert_eq!(claimed3.len(), 1);
     let after_ok = store
         .report_run(
             &created.id,
             ReportScheduleRunRequest {
                 status: ScheduleRunStatus::Succeeded,
+                run_id: Some(claimed3[0].1.id.clone()),
                 executor: Some("qioqiod".into()),
                 summary: Some("Recovered".into()),
                 error: None,
@@ -298,6 +413,7 @@ fn external_manual_run_routes_to_active_desktop_lease_or_falls_back_to_daemon() 
             &created.id,
             ReportScheduleRunRequest {
                 status: ScheduleRunStatus::Succeeded,
+                run_id: hb.claimed[0].active_run_id.clone(),
                 executor: Some("desktop".into()),
                 summary: Some("ok".into()),
                 error: None,

@@ -30,7 +30,7 @@ echo "== step 1/5: quick gates (contract + desktop) =="
 (cd "$WORKSPACE_ROOT" && cargo test -p qioqio-contract -p qioqio-desktop -q)
 
 echo "== step 2/5: build unified daemon & CLI (pure Rust) =="
-(cd "$WORKSPACE_ROOT" && cargo build --release -p qioqiod -p qioqio-cli)
+(cd "$WORKSPACE_ROOT" && cargo build --release --locked -p qioqiod -p qioqio-cli)
 cp -p "$TARGET_ROOT/release/qioqiod" "$STAGE_DIR/qioqiod"
 cp -p "$TARGET_ROOT/release/qioqio-harness" "$STAGE_DIR/qioqio-harness"
 

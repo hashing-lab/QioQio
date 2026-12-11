@@ -4,18 +4,31 @@
 //! - Pairing state exists strictly in RAM (`180s` TTL, bounded to `16` active sessions).
 //! - Neither `poll_secret` nor daemon `token` is ever included in public session views,
 //!   deep-link URIs (`qioqio://extension/login?pairId=...`), SSE events, or logs.
-//! - Approved sessions yield the daemon token **at most once** to the exact same
+//! - Approved sessions yield an origin-bound extension credential **at most once** to the exact same
 //!   extension `Origin` presenting a constant-time-verified `poll_secret`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::token::{constant_time_eq, generate_token};
 
 pub const PAIRING_TTL_MS: u64 = 180_000;
 pub const MAX_ACTIVE_SESSIONS: usize = 16;
+const EXTENSION_CREDENTIAL_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const MAX_ACTIVE_CREDENTIALS: usize = 64;
+
+#[derive(Debug)]
+struct ScopedCredential {
+    digest: String,
+    expires_at: u64,
+}
+
+fn credential_digest(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,12 +104,38 @@ impl StoredPairSession {
 #[derive(Debug, Default)]
 pub struct ExtensionPairingStore {
     sessions: Mutex<HashMap<String, StoredPairSession>>,
+    credentials: Mutex<HashMap<String, ScopedCredential>>,
 }
 
 impl ExtensionPairingStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Called only after consuming an approved pairing. Re-pairing revokes the previous credential.
+    pub(crate) fn issue_scoped_credential(&self, origin: &str, now_ms: u64) -> String {
+        let token = generate_token();
+        let mut credentials = self.credentials.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        credentials.retain(|_, item| item.expires_at > now_ms);
+        if !credentials.contains_key(origin) && credentials.len() >= MAX_ACTIVE_CREDENTIALS {
+            let oldest = credentials.iter().min_by_key(|(_, item)| item.expires_at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                credentials.remove(&oldest);
+            }
+        }
+        credentials.insert(origin.to_owned(), ScopedCredential {
+            digest: credential_digest(&token),
+            expires_at: now_ms.saturating_add(EXTENSION_CREDENTIAL_TTL_MS),
+        });
+        token
+    }
+
+    pub(crate) fn is_scoped_credential_valid(&self, origin: &str, token: &str, now_ms: u64) -> bool {
+        let credentials = self.credentials.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        credentials.get(origin).is_some_and(|item| item.expires_at > now_ms
+            && constant_time_eq(&credential_digest(token), &item.digest))
     }
 
     fn prune_locked(map: &mut HashMap<String, StoredPairSession>, now_ms: u64) {
@@ -258,6 +297,18 @@ impl ExtensionPairingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_credential_is_bound_rotated_and_expires() {
+        let store = ExtensionPairingStore::new();
+        let first = store.issue_scoped_credential("a", 1_000);
+        assert!(store.is_scoped_credential_valid("a", &first, 1_001));
+        assert!(!store.is_scoped_credential_valid("b", &first, 1_001));
+        assert!(!store.is_scoped_credential_valid("a", &first, 1_000 + EXTENSION_CREDENTIAL_TTL_MS));
+        let second = store.issue_scoped_credential("a", 2_000);
+        assert!(!store.is_scoped_credential_valid("a", &first, 2_000));
+        assert!(store.is_scoped_credential_valid("a", &second, 2_000));
+    }
 
     #[test]
     fn start_approve_poll_is_single_use_and_origin_bound() {

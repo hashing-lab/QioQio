@@ -740,6 +740,8 @@ pub enum ToolStatus {
     Running,
     Success,
     Failed,
+    Cancelled,
+    Unconfirmed,
 }
 
 impl ToolStatus {
@@ -752,6 +754,8 @@ impl ToolStatus {
             Self::Running => tr(locale, "Running", "运行中"),
             Self::Success => tr(locale, "Done", "已完成"),
             Self::Failed => tr(locale, "Failed", "失败"),
+            Self::Cancelled => tr(locale, "Cancelled", "已取消"),
+            Self::Unconfirmed => tr(locale, "Unconfirmed", "未确认"),
         }
     }
 }
@@ -1101,6 +1105,8 @@ pub struct QueuedMessage {
     pub chips: Vec<ContextChip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_mode_override: Option<WorkMode>,
 }

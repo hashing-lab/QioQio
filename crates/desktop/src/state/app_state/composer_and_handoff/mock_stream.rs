@@ -140,7 +140,7 @@ impl DesktopStore {
                             && *id == turn_id
                         {
                             *is_streaming = false;
-                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments);
+                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Success);
                             self.active_turn_timings.remove(&turn_id);
                             break;
                         }

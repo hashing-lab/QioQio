@@ -207,6 +207,7 @@ pub(crate) fn finalize_turn_segments(
     work_log: &mut [WorkLogEntry],
     work_log_collapsed: &mut bool,
     segments: &mut Vec<TurnSegment>,
+    unfinished_status: ToolStatus,
 ) {
     if let Some(tb) = thinking.as_mut() {
         let cleaned = sanitize_thinking_text(&tb.text).to_owned();
@@ -222,7 +223,7 @@ pub(crate) fn finalize_turn_segments(
     }
     for entry in work_log.iter_mut() {
         if entry.status == ToolStatus::Running {
-            entry.status = ToolStatus::Success;
+            entry.status = unfinished_status;
         }
     }
     if !work_log.is_empty() {

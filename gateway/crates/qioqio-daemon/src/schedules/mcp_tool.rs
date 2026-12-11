@@ -147,7 +147,10 @@ impl ToolHandler for ScheduleManageToolHandler {
                     };
                     let req = UpdateScheduleRequest {
                         title: args.get("title").and_then(Value::as_str).map(str::to_owned),
-                        prompt: args.get("prompt").and_then(Value::as_str).map(str::to_owned),
+                        prompt: args
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         trigger,
                         work_mode: args
                             .get("workMode")
@@ -199,7 +202,7 @@ impl ToolHandler for ScheduleManageToolHandler {
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| "missing required 'id'".to_owned())?;
-                    let deleted = self.schedules.delete(id);
+                    let deleted = self.schedules.delete(id)?;
                     Ok(json!({ "deleted": deleted, "id": id }))
                 }
                 other => Err(format!(

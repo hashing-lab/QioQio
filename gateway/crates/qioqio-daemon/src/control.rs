@@ -122,6 +122,32 @@ pub async fn run_control_server(rt: Arc<DaemonRuntime>) -> crate::error::Result<
     }
 }
 
+/// Only routes used by the paired browser UI; browser credentials never grant management scope.
+fn is_scoped_extension_route(method: &Method, path: &str) -> bool {
+    match (method, path) {
+        (&Method::GET, "/api/capabilities/snapshot" | "/api/capabilities/approvals" | "/api/capabilities/tools/executions") => true,
+        (&Method::POST, "/api/applications"
+            | "/api/capabilities/workspace/pick"
+            | "/api/capabilities/skills/load"
+            | "/api/capabilities/tools/execute"
+            | "/api/capabilities/sessions/cancel"
+            | "/api/capabilities/sessions/workspace") => true,
+        (&Method::POST, _) => path.strip_prefix("/api/capabilities/approvals/")
+            .and_then(|suffix| suffix.strip_suffix("/decide"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn browser_credential_scope_excludes_management_routes() {
+    assert!(is_scoped_extension_route(&Method::GET, "/api/capabilities/snapshot"));
+    assert!(!is_scoped_extension_route(&Method::POST, "/api/capabilities/snapshot"));
+    assert!(!is_scoped_extension_route(&Method::POST, "/api/schedules"));
+    assert!(!is_scoped_extension_route(&Method::GET, "/api/providers"));
+}
+
 /// 请求处理主入口。
 async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Response<BoxBody> {
     let method = req.method().clone();
@@ -187,7 +213,12 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
                         .filter(|s| !s.is_empty())
                 })?
             });
-        let ok = provided.is_some_and(|token| constant_time_eq(token, &rt.token));
+        let extension_origin = origin.as_deref().filter(|value| is_extension_origin(value));
+        let ok = provided.is_some_and(|token| match extension_origin {
+            Some(origin) => is_scoped_extension_route(&method, &path)
+                && rt.extension_pairing.is_scoped_credential_valid(origin, token, crate::events::now_unix_ms()),
+            None => constant_time_eq(token, &rt.token),
+        });
         if !ok {
             rt.logger.warn(
                 "auth_rejected",
@@ -9898,7 +9929,7 @@ fn poll_extension_pair_handler(
             StatusCode::OK,
             json!({
                 "status": "approved",
-                "token": rt.token,
+                "token": rt.extension_pairing.issue_scoped_credential(origin, now_ms),
                 "controlPort": rt.control_port.load(Ordering::SeqCst),
             }),
             cors,
@@ -10048,6 +10079,7 @@ fn create_schedule_handler(
                 cors,
             )
         }
+        Err(err) if err.starts_with("schedule storage") => schedule_storage_unavailable(&err, cors),
         Err(err) => bad_request(&err, cors),
     }
 }
@@ -10076,8 +10108,20 @@ fn update_schedule_handler(
             &ApiError::not_found(err),
             cors,
         ),
+        Err(err) if err.starts_with("schedule storage") => schedule_storage_unavailable(&err, cors),
         Err(err) => bad_request(&err, cors),
     }
+}
+
+fn schedule_storage_unavailable(
+    detail: &str,
+    cors: Option<Vec<(&'static str, String)>>,
+) -> Response<BoxBody> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &ApiError::new("schedule_storage_unavailable").with_detail(detail),
+        cors,
+    )
 }
 
 fn delete_schedule_handler(
@@ -10086,17 +10130,15 @@ fn delete_schedule_handler(
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let existed = rt.schedules.get(id).map(|(t, _)| t);
-    if rt.schedules.delete(id) {
-        if let Some(removed) = existed {
-            crate::schedules::publish_schedule_event(&rt.bus, "schedule.deleted", &removed);
+    match rt.schedules.delete(id) {
+        Ok(true) => {
+            if let Some(removed) = existed {
+                crate::schedules::publish_schedule_event(&rt.bus, "schedule.deleted", &removed);
+            }
+            json_response(StatusCode::OK, json!({ "deleted": true, "id": id }), cors)
         }
-        json_response(StatusCode::OK, json!({ "deleted": true, "id": id }), cors)
-    } else {
-        error_response(
-            StatusCode::NOT_FOUND,
-            &ApiError::not_found("schedule not found"),
-            cors,
-        )
+        Ok(false) => error_response(StatusCode::NOT_FOUND, &ApiError::not_found("schedule not found"), cors),
+        Err(err) => schedule_storage_unavailable(&err, cors),
     }
 }
 
@@ -10140,6 +10182,7 @@ fn run_schedule_now_handler(
                 &ApiError::new("schedule_already_running").with_detail(err),
                 cors,
             ),
+            Err(err) if err.starts_with("schedule storage") => schedule_storage_unavailable(&err, cors),
             Err(err) => bad_request(&err, cors),
         };
     }
@@ -10173,6 +10216,7 @@ fn run_schedule_now_handler(
             &ApiError::new("schedule_already_running").with_detail(err),
             cors,
         ),
+        Err(err) if err.starts_with("schedule storage") => schedule_storage_unavailable(&err, cors),
         Err(err) => bad_request(&err, cors),
     }
 }
@@ -10219,6 +10263,7 @@ fn report_schedule_run_handler(
             &ApiError::not_found(err),
             cors,
         ),
+        Err(err) if err.starts_with("schedule storage") => schedule_storage_unavailable(&err, cors),
         Err(err) => bad_request(&err, cors),
     }
 }

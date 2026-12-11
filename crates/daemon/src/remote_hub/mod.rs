@@ -1,6 +1,6 @@
 //! Unified Multi-Session HTTP + Browser WebSocket Remote Hub for Mobile & Browser clients.
 //!
-//! Serves on a single TCP port (default loopback `127.0.0.1`, opt-in LAN / Tailscale):
+//! Serves on a single TCP port (loopback only; use an authenticated encrypted tunnel or reverse proxy for remote clients):
 //! - Embedded responsive Web / PWA companion UI (`GET /`, `/app.js`, `/manifest.webmanifest`, `/sw.js`)
 //! - QR/code device pairing (`POST /api/remote/pair/claim`, `GET /api/remote/pair/poll`)
 //! - Browser-safe short-lived WS ticket exchange (`POST /api/remote/ws-ticket`)
@@ -224,8 +224,32 @@ pub struct RemoteHubServer {
     state: Arc<RemoteHubState>,
 }
 
+fn require_loopback_bind(addr: SocketAddr) -> DaemonResult<()> {
+    if !addr.ip().is_loopback() {
+        return Err(DaemonError::InsecureConfig(
+            "Remote Hub itself is plaintext and accepts loopback bindings only; use an authenticated TLS proxy or encrypted tunnel for remote access".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn plaintext_hub_requires_loopback_before_binding() {
+    for addr in ["127.0.0.1:0", "[::1]:0"] {
+        assert!(require_loopback_bind(addr.parse().unwrap()).is_ok());
+    }
+    for addr in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+        assert!(matches!(
+            require_loopback_bind(addr.parse().unwrap()),
+            Err(DaemonError::InsecureConfig(_))
+        ));
+    }
+}
+
 impl RemoteHubServer {
     pub async fn bind(state: Arc<RemoteHubState>) -> DaemonResult<Self> {
+        require_loopback_bind(state.config.bind_addr)?;
         let listener = TcpListener::bind(state.config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
         Ok(Self {

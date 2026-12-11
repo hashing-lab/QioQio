@@ -2,6 +2,16 @@ use super::*;
 
 impl AppState {
     pub fn submit_prompt_and_stream(&mut self, raw_text: String, cx: &mut Context<Self>) {
+        if let Some(detail) = self.store.workspace_storage_error.clone() {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Error,
+                crate::i18n::tr(locale, "Workspace storage unavailable; message not sent", "工作区存储不可用，消息未发送"),
+                Some(detail),
+            );
+            cx.notify();
+            return;
+        }
         self.store.close_workspace_shelf_popovers();
         if let Some(tid) = self.store.active_thread_id.clone() {
             self.store.invalidate_composer_suggestion(&tid);

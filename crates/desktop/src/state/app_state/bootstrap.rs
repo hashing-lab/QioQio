@@ -110,19 +110,39 @@ impl DesktopStore {
         let initial_approvals_open = std::env::var("QIOQIO_DESKTOP_APPROVALS")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
             .unwrap_or(false);
-        let db = if in_memory_db || config.use_in_memory_db {
+        let mut workspace_storage_error = None;
+        let wanted_memory = in_memory_db || config.use_in_memory_db;
+        let mut db = if wanted_memory {
             DesktopDb::open_in_memory().expect("in-memory sqlite db")
         } else {
-            DesktopDb::open_file(&db_path)
-                .or_else(|_| DesktopDb::open_in_memory())
-                .expect("sqlite db")
+            match DesktopDb::open_file(&db_path) {
+                Ok(db) => db,
+                Err(err) => {
+                    workspace_storage_error = Some(err.to_string());
+                    DesktopDb::open_in_memory().expect("in-memory recovery sqlite db")
+                }
+            }
         };
 
         let explicit_preset_env = std::env::var("QIOQIO_DESKTOP_PRESET")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let snapshot = match db.load_workspace() {
-            Ok(Some(loaded)) => loaded,
+        let loaded_workspace = match db.load_workspace() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                if !wanted_memory {
+                    // Never write a newly initialized workspace over unreadable history.
+                    workspace_storage_error = Some(err.to_string());
+                    db = DesktopDb::open_in_memory().expect("in-memory recovery sqlite db");
+                }
+                None
+            }
+        };
+        if let Some(err) = &workspace_storage_error {
+            tracing::error!(%err, path = %db_path.display(), "workspace unavailable; recovery mode");
+        }
+        let snapshot = match loaded_workspace {
+            Some(loaded) => loaded,
             _ => {
                 if in_memory_db || config.use_in_memory_db || explicit_preset_env.is_some() {
                     let snap = build_preset_snapshot(config.default_preset);
@@ -225,6 +245,7 @@ impl DesktopStore {
             config,
             config_path,
             db,
+            workspace_storage_error,
             http_client,
             logs,
             highlighter: crate::infra::syntax::global_highlighter().clone(),
@@ -456,7 +477,7 @@ impl DesktopStore {
         };
         store.deduplicate_empty_draft_threads();
         store.hydrate_projects_from_profile_toml();
-        if !in_memory_db && !store.config.use_in_memory_db {
+        if !in_memory_db && !store.config.use_in_memory_db && store.workspace_storage_error.is_none() {
             store.reconcile_phantom_legacy_worktrees();
             store.refresh_persisted_thread_context_limits();
             store.reconcile_all_persisted_threads_from_runtime();

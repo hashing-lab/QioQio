@@ -732,6 +732,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                 tz_offset_secs,
                 next_run_at_ms,
                 last_run_at_ms: None,
+                active_run_id: None,
                 last_status: ScheduleRunStatus::Idle,
                 last_error: None,
                 run_count: 0,

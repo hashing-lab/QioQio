@@ -12,10 +12,11 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_ARTIFACT_LABEL: ${{ inputs.tag_label || github.ref_name }}
 
 jobs:
   verify-version:
@@ -46,8 +47,12 @@ jobs:
         run: ./gateway/packaging/build-release.sh
       - name: Package macOS DMG and zip
         run: |
-          LABEL="${{ inputs.tag_label || github.ref_name }}"
+          LABEL="$RELEASE_ARTIFACT_LABEL"
           LABEL="${LABEL#refs/tags/}"
+          if [[ ! "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ ]]; then
+            echo "Invalid artifact version label" >&2
+            exit 1
+          fi
           APP_PATH="$(find target/pack -maxdepth 3 -name 'QioQio.app' | sort | tail -1)"
           mkdir -p dist/dmg-stage
           cp -R "$APP_PATH" dist/dmg-stage/QioQio.app
@@ -80,11 +85,15 @@ jobs:
           toolchain: "1.100.0"
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --release -p qioqio-desktop -p qioqiod -p qioqio-cli
+        run: cargo build --release --locked -p qioqio-desktop -p qioqiod -p qioqio-cli
       - name: Archive Linux release tarball
         run: |
-          LABEL="${{ inputs.tag_label || github.ref_name }}"
+          LABEL="$RELEASE_ARTIFACT_LABEL"
           LABEL="${LABEL#refs/tags/}"
+          if [[ ! "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ ]]; then
+            echo "Invalid artifact version label" >&2
+            exit 1
+          fi
           STAGE="dist/qioqio-${LABEL}-linux-x86_64"
           mkdir -p "$STAGE"
           cp -p target/release/qioqio-desktop target/release/qioqiod target/release/qioqio-harness "$STAGE/"
@@ -161,8 +170,12 @@ jobs:
         if: matrix.archive_ext == 'tar.gz'
         shell: bash
         run: |
-          LABEL="${{ inputs.tag_label || github.ref_name }}"
+          LABEL="$RELEASE_ARTIFACT_LABEL"
           LABEL="${LABEL#refs/tags/}"
+          if [[ ! "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$ ]]; then
+            echo "Invalid artifact version label" >&2
+            exit 1
+          fi
           VER="${LABEL#v}"
           ARCHIVE="qioqio-remote-server-v${VER}-${{ matrix.target }}.tar.gz"
           mkdir -p dist/stage
@@ -182,8 +195,11 @@ jobs:
         if: matrix.archive_ext == 'zip'
         shell: pwsh
         run: |
-          $rawLabel = "${{ inputs.tag_label || github.ref_name }}"
+          $rawLabel = $env:RELEASE_ARTIFACT_LABEL
           $label = $rawLabel -replace '^refs/tags/', ''
+          if ($label -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$') {
+            throw "Invalid artifact version label"
+          }
           $ver = $label -replace '^v', ''
           $archive = "qioqio-remote-server-v${ver}-${{ matrix.target }}.zip"
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
@@ -203,6 +219,8 @@ jobs:
             dist/remote-asset-*.json
 
   publish-release:
+    permissions:
+      contents: write
     name: Attach Artifacts to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [verify-version, build-macos-arm64, build-linux-x86_64, build-remote-server]

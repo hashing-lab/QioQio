@@ -1125,6 +1125,7 @@ impl AppState {
             tz_offset_secs: req.tz_offset_secs,
             next_run_at_ms,
             last_run_at_ms: None,
+            active_run_id: None,
             last_status: ScheduleRunStatus::Idle,
             last_error: None,
             run_count: 0,
@@ -1372,6 +1373,7 @@ impl AppState {
         let Some(tid) = target_tid else {
             self.report_schedule_status_live(
                 &task.id,
+                task.active_run_id.as_deref(),
                 ScheduleRunStatus::Failed,
                 None,
                 Some("No target thread available".to_owned()),
@@ -1398,6 +1400,7 @@ impl AppState {
                 created_at: local_hhmm_now(),
                 chips: Vec::new(),
                 schedule_id: Some(task.id.clone()),
+                schedule_run_id: task.active_run_id.clone(),
                 work_mode_override: Some(task_mode),
             });
             self.store.push_toast(
@@ -1407,6 +1410,7 @@ impl AppState {
             );
             self.report_schedule_status_live(
                 &task.id,
+                task.active_run_id.as_deref(),
                 ScheduleRunStatus::Queued,
                 Some("Queued behind active turn".to_owned()),
                 None,
@@ -1424,11 +1428,12 @@ impl AppState {
         if let Some(job) = self.store.prepare_scheduled_turn_for_thread(&tid, &prompt_text) {
             self.store
                 .active_schedule_turns
-                .insert(job.1.clone(), task.id.clone());
+                .insert(job.1.clone(), (task.id.clone(), task.active_run_id.clone()));
             self.dispatch_turn_job_with_mode(job, Some(task_mode), cx);
         } else {
             self.report_schedule_status_live(
                 &task.id,
+                task.active_run_id.as_deref(),
                 ScheduleRunStatus::Failed,
                 None,
                 Some("Failed preparing scheduled turn".to_owned()),
@@ -1454,9 +1459,10 @@ impl AppState {
         {
             self.store
                 .active_schedule_turns
-                .insert(job.1.clone(), sched_id.clone());
+                .insert(job.1.clone(), (sched_id.clone(), item.schedule_run_id.clone()));
             self.report_schedule_status_live(
                 &sched_id,
+                item.schedule_run_id.as_deref(),
                 ScheduleRunStatus::Running,
                 Some("Dequeued and running".to_owned()),
                 None,
@@ -1466,6 +1472,7 @@ impl AppState {
         } else {
             self.report_schedule_status_live(
                 &sched_id,
+                item.schedule_run_id.as_deref(),
                 ScheduleRunStatus::Failed,
                 None,
                 Some("Failed starting queued scheduled turn".to_owned()),
@@ -1483,7 +1490,7 @@ impl AppState {
         outcome: Result<(), String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(schedule_id) = self.store.active_schedule_turns.remove(turn_id) else {
+        let Some((schedule_id, run_id)) = self.store.active_schedule_turns.remove(turn_id) else {
             return;
         };
         match outcome {
@@ -1508,6 +1515,7 @@ impl AppState {
                     .unwrap_or_else(|| "Completed in desktop thread".to_owned());
                 self.report_schedule_status_live(
                     &schedule_id,
+                    run_id.as_deref(),
                     ScheduleRunStatus::Succeeded,
                     Some(snippet),
                     None,
@@ -1517,6 +1525,7 @@ impl AppState {
             Err(err_msg) => {
                 self.report_schedule_status_live(
                     &schedule_id,
+                    run_id.as_deref(),
                     ScheduleRunStatus::Failed,
                     None,
                     Some(err_msg),
@@ -1529,6 +1538,7 @@ impl AppState {
     fn report_schedule_status_live(
         &mut self,
         id: &str,
+        run_id: Option<&str>,
         status: ScheduleRunStatus,
         summary: Option<String>,
         error: Option<String>,
@@ -1569,6 +1579,7 @@ impl AppState {
             .then_some(now_ms);
             let req = ReportScheduleRunRequest {
                 status,
+                run_id: run_id.map(str::to_owned),
                 executor: Some("desktop".to_owned()),
                 summary,
                 error,

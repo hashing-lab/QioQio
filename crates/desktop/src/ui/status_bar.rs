@@ -41,6 +41,7 @@ pub fn render_status_bar(
         .map(|id| format!("[{}]", crate::domain::scenario_short_badge(id, locale)));
     let gw_live = store.http_client.gateway_config().is_some();
     let silent_upgrading = store.runtime_consistency_silent_upgrading;
+    let workspace_storage_error = store.workspace_storage_error.clone();
     let dev_open = store.right_dock_open && store.right_dock_tab == RightDockTab::DevPanel;
     let show_dev_entry = store.is_dev_mode() || dev_open;
     let theme_mode = store.config.theme_mode;
@@ -180,6 +181,23 @@ pub fn render_status_bar(
                         )
                         .test_support(),
                 )
+                .when_some(workspace_storage_error, |row, detail| {
+                    row.child(
+                        h_flex()
+                            .id("workspace-storage-error")
+                            .h(px(22.0))
+                            .px_1p5()
+                            .items_center()
+                            .text_color(palette.danger)
+                            .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                            .child(inline_label(
+                                tr(locale, "Workspace storage unavailable", "工作区存储不可用"),
+                                palette.fonts.micro,
+                                palette,
+                            ))
+                            .test_support(),
+                    )
+                })
                 .when(silent_upgrading, |row| {
                     row.child(
                         h_flex()

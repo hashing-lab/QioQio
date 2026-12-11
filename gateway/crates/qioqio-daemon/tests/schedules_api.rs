@@ -68,8 +68,14 @@ async fn control_api_schedules_crud_client_lease_and_mcp_tool() {
     assert_eq!(patch_resp.status, 200);
     assert_eq!(patch_resp.json()["schedule"]["enabled"], json!(false));
 
+    // Claim in memory without dispatching any scheduled process.
+    let (_, run) = rt.schedules.claim_manual_run(
+        &sched_id, qioqio_gateway_daemon::schedules::now_unix_i64(), "desktop",
+    ).expect("claim fixture run");
+
     // 4. Report run result
     let report_body = json!({
+        "runId": run.id,
         "status": "succeeded",
         "executor": "desktop",
         "summary": "Verified 3 files"

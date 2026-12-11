@@ -869,6 +869,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                     created_at: "09:32".into(),
                     chips: Vec::new(),
                     schedule_id: None,
+                    schedule_run_id: None,
                     work_mode_override: None,
                 }],
             );

@@ -856,6 +856,7 @@ impl AppState {
                         this.store.runtime_consistency_last_error = None;
                     }
                     let should_auto_upgrade = allow_silent_auto_upgrade
+                        && this.store.config.auto_start_daemon
                         && !this.store.config.use_in_memory_db
                         && !this.store.runtime_consistency_repairing
                         && report.can_silent_auto_upgrade()

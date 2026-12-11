@@ -5,7 +5,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use qioqio_contract::{ReportScheduleRunRequest, ScheduleRunStatus, ScheduleWorkMode, ScheduledTask};
+use qioqio_contract::{
+    ReportScheduleRunRequest, ScheduleRunStatus, ScheduleWorkMode, ScheduledTask,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -75,6 +77,7 @@ pub fn spawn_headless_schedule_execution(rt: Arc<DaemonRuntime>, task: Scheduled
         };
         let report = ReportScheduleRunRequest {
             status,
+            run_id: task.active_run_id.clone(),
             executor: Some("qioqiod".to_owned()),
             summary: summary.clone(),
             error: error.clone(),
@@ -218,27 +221,20 @@ async fn run_schedule_via_harness(
     {
         cmd.arg("--executor").arg(executor.trim());
     }
-    if let Some(p) = mock_override
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            std::env::var("QIOQIO_SCHEDULE_MOCK_SCRIPT")
-                .ok()
-                .map(|s| PathBuf::from(s.trim()))
-                .filter(|p| p.is_file())
-        })
-    {
+    if let Some(p) = mock_override.filter(|p| p.is_file()).or_else(|| {
+        std::env::var("QIOQIO_SCHEDULE_MOCK_SCRIPT")
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| p.is_file())
+    }) {
         cmd.arg("--mock-script").arg(p);
     }
 
-    let session_dir = task
-        .session_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| {
-            task.thread_id
-                .as_deref()
-                .map(|tid| rt.paths.home().join("desktop").join("sessions").join(tid))
-        });
+    let session_dir = task.session_dir.as_deref().map(PathBuf::from).or_else(|| {
+        task.thread_id
+            .as_deref()
+            .map(|tid| rt.paths.home().join("desktop").join("sessions").join(tid))
+    });
     if let Some(ref sdir) = session_dir {
         let _ = std::fs::create_dir_all(sdir);
         cmd.arg("--session-dir").arg(sdir);

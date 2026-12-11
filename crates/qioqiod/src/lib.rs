@@ -73,7 +73,7 @@ pub struct UnifiedDaemonOptions {
     /// Optional path to atomically publish [`HostedSessionsSnapshot`] for local clients
     /// (GPUI Desktop / CLI `attach`). When `None`, no discovery file is written.
     pub session_registry_path: Option<PathBuf>,
-    /// Optional opt-in HTTP+WebSocket Remote Hub bind address for Mobile / Browser companion clients.
+    /// Optional loopback HTTP+WebSocket Remote Hub bind; remote clients must use an encrypted proxy or tunnel.
     /// Defaults to `None` (remote access OFF by default).
     pub remote_hub_bind: Option<SocketAddr>,
 }

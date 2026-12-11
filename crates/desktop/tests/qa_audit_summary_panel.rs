@@ -446,6 +446,7 @@ fn ui_schedule_modal_slash_commands_and_busy_queue_safety(cx: &mut TestAppContex
             tz_offset_secs: 0,
             next_run_at_ms: Some(now_ms - 1_000),
             last_run_at_ms: None,
+            active_run_id: None,
             last_status: ScheduleRunStatus::Idle,
             last_error: None,
             run_count: 0,
@@ -669,7 +670,7 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
         "scheduled task must NOT prematurely report Succeeded before turn completes"
     );
     assert!(
-        ui.store_read(cx, |s| s.active_schedule_turns.values().any(|id| id == "sched-bg-1")),
+        ui.store_read(cx, |s| s.active_schedule_turns.values().any(|(id, _)| id == "sched-bg-1")),
         "turn_id -> schedule_id must be tracked for truthful completion reporting"
     );
 

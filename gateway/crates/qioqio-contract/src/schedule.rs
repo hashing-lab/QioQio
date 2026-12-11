@@ -181,6 +181,8 @@ pub struct ScheduledTask {
     pub next_run_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
     #[serde(default)]
     pub last_status: ScheduleRunStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,6 +321,8 @@ pub struct UpdateScheduleRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ReportScheduleRunRequest {
     pub status: ScheduleRunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
