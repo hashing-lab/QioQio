@@ -44,15 +44,27 @@ fn is_frontier_gated_scenario(scenario: Option<&str>) -> bool {
     )
 }
 
+/// Wall-budget threshold aligned with `M13` `[SALVAGE_MODE]` (`remaining < 20%`,
+/// i.e. `elapsed >= 80%`) so `M07::on_stop` never fights `M13` during final harvest.
+const SALVAGE_WALL_BUDGET_PCT: u64 = 80;
+
+pub(crate) fn budget_reached_salvage_or_limit(
+    limits: &qioqio_core::BudgetLimits,
+    usage: &qioqio_core::BudgetUsage,
+) -> bool {
+    let steps_hit = limits.max_steps > 0 && usage.steps >= limits.max_steps;
+    let tokens_hit = limits.max_tokens > 0
+        && usage.total_tokens.saturating_mul(100) >= limits.max_tokens.saturating_mul(95);
+    let wall_hit = limits.max_wall_secs > 0
+        && usage.elapsed_secs.saturating_mul(100)
+            >= limits.max_wall_secs.saturating_mul(SALVAGE_WALL_BUDGET_PCT);
+    steps_hit || tokens_hit || wall_hit
+}
+
 pub(crate) async fn is_session_budget_exhausted(ctx: &PluginContext) -> bool {
     let limits = ctx.session.budget_limits().await;
     let usage = ctx.session.budget_usage().await;
-    let steps_hit = limits.max_steps > 0 && usage.steps >= limits.max_steps;
-    let tokens_hit =
-        limits.max_tokens > 0 && usage.total_tokens.saturating_mul(100) >= limits.max_tokens.saturating_mul(95);
-    let wall_hit = limits.max_wall_secs > 0
-        && usage.elapsed_secs.saturating_mul(100) >= limits.max_wall_secs.saturating_mul(95);
-    steps_hit || tokens_hit || wall_hit
+    budget_reached_salvage_or_limit(&limits, &usage)
 }
 
 /// Evaluates $\forall$-coverage frontier completeness and multi-stage flag goals.
@@ -444,5 +456,27 @@ mod tests {
             allowed.is_none(),
             "expected early-stop pass once 2/2 flags verified, got {allowed:?}"
         );
+    }
+
+    #[test]
+    fn wall_budget_yields_during_salvage_window_at_80_percent() {
+        let limits = qioqio_core::BudgetLimits {
+            max_steps: 128,
+            max_tokens: 5_000_000,
+            max_wall_secs: 1200,
+        };
+        let active = qioqio_core::BudgetUsage {
+            steps: 12,
+            total_tokens: 500_000,
+            elapsed_secs: 959, // 79.9% -> still actively exploring
+        };
+        assert!(!budget_reached_salvage_or_limit(&limits, &active));
+
+        let salvage = qioqio_core::BudgetUsage {
+            steps: 13,
+            total_tokens: 600_000,
+            elapsed_secs: 960, // 80.0% -> matches M13 [SALVAGE_MODE]
+        };
+        assert!(budget_reached_salvage_or_limit(&limits, &salvage));
     }
 }
