@@ -207,6 +207,12 @@ pub struct FrontierHudProgress {
     pub total: usize,
     pub uncovered_high_priority: usize,
     pub reopen_candidates: usize,
+    #[serde(default)]
+    pub expandable_scoped_tried: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_priority_target: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,7 +394,17 @@ pub fn format_harness_hud_tag(snap: &HarnessTelemetrySnapshot) -> String {
         .frontier_progress
         .as_ref()
         .filter(|fp| fp.total > 0)
-        .map(|fp| format!(" frontier=\"{}/{}\"", fp.covered, fp.total))
+        .map(|fp| {
+            let mut s = format!(" frontier=\"{}/{}\"", fp.covered, fp.total);
+            if let Some(phase) = fp.wave_phase.as_deref() {
+                s.push_str(&format!(" frontier_phase=\"{phase}\""));
+            }
+            if let Some(next) = fp.next_priority_target.as_deref() {
+                let clean = next.replace('"', "'");
+                s.push_str(&format!(" frontier_next=\"{clean}\""));
+            }
+            s
+        })
         .unwrap_or_default();
     let mut out = format!(
         "<harness_hud scenario=\"{scenario_str}\"{avail_attr} mode=\"{mode_str}\" ctx=\"{used_str}/{win_str}({pct_round}%)\" autocompact_at=\"{}%\" out_ceiling=\"{out_str}\" sandbox=\"{}\" active_modules=\"{active_mods}\"{frontier_attr} tools=\"{}\" mcp_servers=\"{}\" skills=\"{}_loaded/{}_available\" />",

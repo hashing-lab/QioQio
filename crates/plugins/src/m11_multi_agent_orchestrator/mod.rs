@@ -3,6 +3,7 @@ pub mod comm_acp;
 pub mod comm_tools;
 pub mod delegate;
 pub mod frontier_pump;
+pub mod frontier_pump_slice;
 pub mod roster_ctf;
 pub mod rosters;
 pub mod runtime;
@@ -37,7 +38,7 @@ pub use frontier_pump::{
     DEFAULT_FRONTIER_PROBE_MAX_STEPS, DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS,
     DEFAULT_FRONTIER_PUMP_CONCURRENCY, FrontierPump, FrontierPumpConfig, FrontierWaveResult,
     ProbeFactInput, ProbeSliceOutcome, ProbeVerdict, PumpFrontierWaveTool, parse_probe_verdict,
-    render_probe_slice_prompt,
+    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
 };
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,

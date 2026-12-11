@@ -78,16 +78,13 @@ async fn m02_m07_env_error_retry_exhaustion_allows_stop_without_budget_exhaustio
         let upd = FrontierMatrix::record_cell_result(
             ctx.blackboard.as_ref(),
             None,
-            FrontierCellUpdate {
-                surface_key: "GET /api/flaky".to_owned(),
-                dimension: "auth:unauth".to_owned(),
-                outcome: FrontierUpdateKind::EnvError,
-                scope: None,
-                evidence_event_id: format!("ev-timeout-{attempt}"),
-                linked_new_facts: Vec::new(),
-                notes: None,
-                author: ctx.agent_id.clone(),
-            },
+            FrontierCellUpdate::new(
+                "GET /api/flaky",
+                "auth:unauth",
+                FrontierUpdateKind::EnvError,
+                format!("ev-timeout-{attempt}"),
+                ctx.agent_id.clone(),
+            ),
             3,
         )
         .await

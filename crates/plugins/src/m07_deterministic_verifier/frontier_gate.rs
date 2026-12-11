@@ -136,6 +136,46 @@ pub async fn evaluate_frontier_completeness(
         )));
     }
 
+    let summary = FrontierMatrix::summary(ctx.blackboard.as_ref()).await?;
+    let expandable = FrontierMatrix::expandable_scoped_remaining(ctx.blackboard.as_ref()).await?;
+    let goal_reached = if target_flags > 0 {
+        verified_flags >= target_flags
+    } else {
+        summary.verified > 0
+    };
+
+    if !goal_reached && !expandable.is_empty() {
+        let preview: Vec<String> = expandable
+            .iter()
+            .take(5)
+            .map(|c| {
+                format!(
+                    "({}, {}) [streak={}]",
+                    c.surface_key, c.dimension, c.zero_gain_streak
+                )
+            })
+            .collect();
+        if target_flags > 0 {
+            return Ok(Some(format!(
+                "Multi-stage flag goal incomplete: {verified_flags}/{target_flags} verified flags recorded on blackboard. Phase 1 breadth is cleared and {} expandable ScopedTried cell(s) remain for Phase 2 deepening ({}). Continue `pump_frontier_wave` with non-overlapping scopes before stopping.",
+                expandable.len(),
+                preview.join("; ")
+            )));
+        }
+        return Ok(Some(format!(
+            "Phase 1 breadth is cleared without a verified breakthrough, and {} expandable ScopedTried cell(s) remain for Phase 2 deepening ({}). Continue `pump_frontier_wave` with non-overlapping scopes before stopping.",
+            expandable.len(),
+            preview.join("; ")
+        )));
+    }
+
+    // Phase 2 convergence: once all expandable ScopedTried cells exhaust their expansion cap
+    // with zero new clues and no uncovered/reopenable cells remain, allow clean stop instead
+    // of spinning indefinitely.
+    if summary.scoped_tried > 0 && summary.circuit_broken > 0 && expandable.is_empty() {
+        return Ok(None);
+    }
+
     if target_flags > 0 && verified_flags < target_flags {
         return Ok(Some(format!(
             "Multi-stage flag goal incomplete: {verified_flags}/{target_flags} verified flags recorded on blackboard. Continue `pump_frontier_wave` and verify remaining flags before stopping."

@@ -55,16 +55,15 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
     let upd = FrontierMatrix::record_cell_result(
         bb.as_ref(),
         Some(log.as_ref()),
-        FrontierCellUpdate {
-            surface_key: "POST /api/export".to_owned(),
-            dimension: "auth:role_a".to_owned(),
-            outcome: FrontierUpdateKind::ScopedTried,
-            scope: Some("role:user_a".to_owned()),
-            evidence_event_id: ev_403,
-            linked_new_facts: Vec::new(),
-            notes: Some("403 as user_a".to_owned()),
-            author: author.clone(),
-        },
+        FrontierCellUpdate::new(
+            "POST /api/export",
+            "auth:role_a",
+            FrontierUpdateKind::ScopedTried,
+            ev_403,
+            author.clone(),
+        )
+        .with_scope("role:user_a")
+        .with_notes("403 as user_a"),
         3,
     )
     .await
@@ -97,16 +96,13 @@ async fn m04_frontier_orthogonal_coverage_auto_reopen_env_error_and_lease_invali
     let timeout_upd = FrontierMatrix::record_cell_result(
         bb.as_ref(),
         Some(log.as_ref()),
-        FrontierCellUpdate {
-            surface_key: "POST /api/export".to_owned(),
-            dimension: "auth:role_b".to_owned(),
-            outcome: FrontierUpdateKind::HardClosed,
-            scope: None,
-            evidence_event_id: ev_timeout,
-            linked_new_facts: Vec::new(),
-            notes: None,
-            author: author.clone(),
-        },
+        FrontierCellUpdate::new(
+            "POST /api/export",
+            "auth:role_b",
+            FrontierUpdateKind::HardClosed,
+            ev_timeout,
+            author.clone(),
+        ),
         3,
     )
     .await
@@ -311,16 +307,14 @@ async fn m04_three_strike_circuit_breaker_isomorphic_damping_and_m13_anti_labyri
         let res = FrontierMatrix::record_cell_result(
             bb.as_ref(),
             Some(log.as_ref()),
-            FrontierCellUpdate {
-                surface_key: "GET /api/search".to_owned(),
-                dimension: "sqli".to_owned(),
-                outcome: FrontierUpdateKind::ScopedTried,
-                scope: Some(format!("payload_v{attempt}")),
-                evidence_event_id: ev,
-                linked_new_facts: Vec::new(),
-                notes: None,
-                author: author.clone(),
-            },
+            FrontierCellUpdate::new(
+                "GET /api/search",
+                "sqli",
+                FrontierUpdateKind::ScopedTried,
+                ev,
+                author.clone(),
+            )
+            .with_scope(format!("payload_v{attempt}")),
             3,
         )
         .await
@@ -497,12 +491,16 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         is_decoy_candidate: false,
         trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
         consecutive_scoped_strikes: 0,
+        zero_gain_streak: 0,
         circuit_broken: false,
         circuit_break_reason: None,
         last_fact_version: None,
         evidence_event_id: None,
         meta: None,
         notes: None,
+        tried_scopes: Vec::new(),
+        pending_hypotheses: Vec::new(),
+        reopen_reason: None,
         updated_at: Utc::now(),
     };
     let assets = vec![AssetLeaseRecord {
@@ -777,16 +775,14 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
     FrontierMatrix::record_cell_result(
         bb.as_ref(),
         Some(log.as_ref()),
-        FrontierCellUpdate {
-            surface_key: "GET /api/orders".to_owned(),
-            dimension: "auth:unauth".to_owned(),
-            outcome: FrontierUpdateKind::HardClosed,
-            scope: None,
-            evidence_event_id: ev_close.as_str().to_owned(),
-            linked_new_facts: Vec::new(),
-            notes: Some("closed".to_owned()),
-            author: author.clone(),
-        },
+        FrontierCellUpdate::new(
+            "GET /api/orders",
+            "auth:unauth",
+            FrontierUpdateKind::HardClosed,
+            ev_close.as_str(),
+            author.clone(),
+        )
+        .with_notes("closed"),
         3,
     )
     .await

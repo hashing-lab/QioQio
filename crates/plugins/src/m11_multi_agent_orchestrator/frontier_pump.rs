@@ -18,10 +18,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use qioqio_core::{
     AgentId, AgentTask, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore,
-    BudgetLimits, CoreError, CoreResult, DefaultSessionState, EventLog, EventPayload,
-    ExecutionContext, ExecutorKindTag, ExecutorRegistry, HarnessEngine, InMemoryEventLog,
-    PluginManager, ReasoningEffort, SessionId, SessionState, TaskId, Tool, ToolContext, ToolOutput,
-    ToolSpec,
+    BudgetLimits, CoreError, CoreResult, DefaultSessionState, EventLog, ExecutionContext,
+    ExecutorKindTag, ExecutorRegistry, HarnessEngine, InMemoryEventLog, PluginManager,
+    ReasoningEffort, SessionId, SessionState, TaskId, Tool, ToolContext, ToolOutput, ToolSpec,
 };
 use qioqio_tools::SubagentStrategy;
 use serde::{Deserialize, Serialize};
@@ -34,18 +33,24 @@ use crate::m04_state_blackboard::frontier::{
     DEFAULT_CIRCUIT_BREAKER_STRIKES, FrontierCell, FrontierCellState, FrontierCellUpdate,
     FrontierMatrix, FrontierUpdateKind, is_credential_or_pivot_fact,
 };
+use crate::m04_state_blackboard::frontier_policy::FrontierWavePhase;
 use crate::m04_state_blackboard::governance::{
-    ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, load_active_assets,
+    ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, load_active_assets, load_prefix_damping_map,
 };
 use crate::m04_state_blackboard::{PLUGIN_ID as M04_PLUGIN_ID, StateBlackboardPlugin};
 
 use super::delegate::SubagentScopePlugin;
+pub use super::frontier_pump_slice::{
+    MAX_PROBE_SLICE_CHARS, ProbeFactInput, ProbeVerdict, parse_probe_verdict,
+    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
+    render_probe_slice_prompt_with_budget, render_probe_slice_prompt_with_facts,
+};
+use super::frontier_pump_slice::resolve_probe_evidence_id;
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 
 pub const DEFAULT_FRONTIER_PUMP_CONCURRENCY: usize = 3;
 pub const DEFAULT_FRONTIER_PROBE_MAX_STEPS: usize = 6;
 pub const DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS: u64 = 60;
-pub const MAX_PROBE_SLICE_CHARS: usize = 3_600;
 
 fn default_max_probe_slice_chars() -> usize {
     MAX_PROBE_SLICE_CHARS
@@ -78,38 +83,23 @@ impl Default for FrontierPumpConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProbeFactInput {
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    pub value: Value,
-    #[serde(default)]
-    pub is_credential_or_pivot: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProbeVerdict {
-    pub outcome: FrontierUpdateKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_event_id: Option<String>,
-    #[serde(default)]
-    pub new_facts: Vec<ProbeFactInput>,
-    #[serde(default)]
-    pub summary: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbeSliceOutcome {
     pub surface_key: String,
     pub dimension: String,
     pub new_state: FrontierCellState,
+    #[serde(default)]
+    pub effective_priority: f64,
+    #[serde(default)]
+    pub zero_gain_streak: u32,
     pub evidence_event_id: String,
     pub verified_facts_added: usize,
     pub reopened_cells: usize,
     pub circuit_broken: bool,
+    #[serde(default)]
+    pub rejected_duplicate_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_scope_advisory: Option<String>,
     pub downgraded_to_env_error: bool,
     pub used_steps: usize,
     pub summary: String,
@@ -117,192 +107,21 @@ pub struct ProbeSliceOutcome {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrontierWaveResult {
+    #[serde(default)]
+    pub phase: FrontierWavePhase,
     pub dispatched: usize,
     pub covered_delta: usize,
     pub verified_facts_delta: usize,
     pub reopened_delta: usize,
     pub circuit_broken_delta: usize,
+    #[serde(default)]
+    pub duplicate_scopes_blocked: usize,
     pub uncovered_remaining: usize,
     pub high_priority_remaining: usize,
+    #[serde(default)]
+    pub expandable_remaining: usize,
     pub probe_reports: Vec<ProbeSliceOutcome>,
     pub compact_summary: String,
-}
-
-/// Renders the stateless ~1k-token `<frontier_probe_slice>` dynamic work order for a single
-/// `(surface_key, dimension)` probe without leaking global blackboard history or parent turns.
-pub fn render_probe_slice_prompt(
-    cell: &FrontierCell,
-    active_assets: &[AssetLeaseRecord],
-    iron_rules: &[String],
-    max_steps: usize,
-) -> String {
-    render_probe_slice_prompt_with_facts(cell, active_assets, &[], iron_rules, max_steps)
-}
-
-/// Same as [`render_probe_slice_prompt`], additionally injecting compact verified `Core` facts
-/// (e.g. discovered credentials, auth cookies, or target notes) so stateless probes can compose
-/// with previously verified breakthroughs without receiving full parent chat history.
-pub fn render_probe_slice_prompt_with_facts(
-    cell: &FrontierCell,
-    active_assets: &[AssetLeaseRecord],
-    core_facts: &[String],
-    iron_rules: &[String],
-    max_steps: usize,
-) -> String {
-    render_probe_slice_prompt_with_budget(
-        cell,
-        active_assets,
-        core_facts,
-        iron_rules,
-        max_steps,
-        MAX_PROBE_SLICE_CHARS,
-    )
-}
-
-pub fn render_probe_slice_prompt_with_budget(
-    cell: &FrontierCell,
-    active_assets: &[AssetLeaseRecord],
-    core_facts: &[String],
-    iron_rules: &[String],
-    max_steps: usize,
-    max_slice_chars: usize,
-) -> String {
-    let mut lines = Vec::new();
-    lines.push("<frontier_probe_slice>".to_owned());
-    lines.push(format!("surface_key: {}", cell.surface_key));
-    lines.push(format!("dimension: {}", cell.dimension));
-    lines.push(format!("max_steps: {max_steps}"));
-    if let FrontierCellState::ReopenCandidate {
-        reason,
-        prior_scopes,
-    } = &cell.state
-    {
-        lines.push(format!("reopen_reason: {reason}"));
-        if !prior_scopes.is_empty() {
-            let scopes: Vec<&str> = prior_scopes.iter().map(String::as_str).collect();
-            lines.push(format!("prior_scopes_tested: {}", scopes.join(", ")));
-        }
-    }
-    if !active_assets.is_empty() {
-        lines.push("active_assets:".to_owned());
-        for asset in active_assets.iter().take(8) {
-            lines.push(format!(
-                "  - [{}] {} ({})",
-                asset.kind, asset.id, asset.handle
-            ));
-        }
-    } else {
-        lines.push("active_assets: none".to_owned());
-    }
-    if !core_facts.is_empty() {
-        lines.push("verified_facts:".to_owned());
-        for fact in core_facts.iter().take(6) {
-            lines.push(format!("  - {fact}"));
-        }
-    }
-    if !iron_rules.is_empty() {
-        lines.push("iron_rules:".to_owned());
-        for rule in iron_rules.iter().take(6) {
-            lines.push(format!("  - {rule}"));
-        }
-    }
-    lines.push(
-        "instructions: Combine any relative surface_key with the target_origin in active_assets. Test ONLY this single (surface_key, dimension) hypothesis within max_steps. Return ONLY a JSON object: {\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<optional>\",\"evidence_event_id\":\"<optional>\",\"new_facts\":[{\"key\":\"...\",\"value\":...}],\"summary\":\"<concise>\"}."
-            .to_owned(),
-    );
-    lines.push("</frontier_probe_slice>".to_owned());
-
-    let joined = lines.join("\n");
-    let slice_cap = max_slice_chars.max(256);
-    if joined.len() <= slice_cap {
-        joined
-    } else {
-        let mut end = slice_cap;
-        while end > 0 && !joined.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}\n</frontier_probe_slice>", &joined[..end])
-    }
-}
-
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return Some(trimmed);
-    }
-    if let Some(start) = trimmed.find("```json") {
-        let after = &trimmed[start + 7..];
-        if let Some(end) = after.find("```") {
-            let inner = after[..end].trim();
-            if inner.starts_with('{') && inner.ends_with('}') {
-                return Some(inner);
-            }
-        }
-    }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    (start < end).then_some(&trimmed[start..=end])
-}
-
-/// Parses a structured `ProbeVerdict` from a stateless probe's final text output.
-pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
-    if let Some(slice) = extract_json_object(raw)
-        && let Ok(parsed) = serde_json::from_str::<ProbeVerdict>(slice)
-    {
-        return parsed;
-    }
-    let lower = raw.to_ascii_lowercase();
-    let outcome = if lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("econnrefused")
-        || lower.contains("connection reset")
-    {
-        FrontierUpdateKind::EnvError
-    } else if lower.contains("verified") || lower.contains("vulnerable") || lower.contains("flag{") {
-        FrontierUpdateKind::Verified
-    } else if lower.contains("hard_closed") || lower.contains("mathematically ruled out") {
-        FrontierUpdateKind::HardClosed
-    } else {
-        FrontierUpdateKind::ScopedTried
-    };
-    ProbeVerdict {
-        outcome,
-        scope: None,
-        evidence_event_id: None,
-        new_facts: Vec::new(),
-        summary: raw.trim().chars().take(240).collect(),
-    }
-}
-
-async fn resolve_probe_evidence_id(
-    probe_log: &Arc<dyn EventLog>,
-    preferred: Option<&str>,
-    head_fallback: Option<&str>,
-) -> String {
-    if let Some(id) = preferred.map(str::trim).filter(|s| !s.is_empty())
-        && probe_log
-            .get(&qioqio_core::EventId::from_string(id))
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return id.to_owned();
-    }
-    if let Ok(events) = probe_log.all_events().await {
-        for ev in events.iter().rev() {
-            if matches!(
-                ev.payload,
-                EventPayload::ToolResult { .. } | EventPayload::VerificationResult { .. }
-            ) {
-                return ev.id.to_string();
-            }
-        }
-    }
-    if let Some(id) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
-        return id.to_owned();
-    }
-    head_fallback.unwrap_or("probe-no-event").to_owned()
 }
 
 /// Stateless Frontier Slice Pump orchestrator.
@@ -348,17 +167,22 @@ impl FrontierPump {
             .unwrap_or(self.pump_config.default_max_steps_per_probe)
             .clamp(1, 12);
 
-        let cells = FrontierMatrix::pop_top_k(blackboard.as_ref(), k, &tool_ctx.agent_id).await?;
+        let (phase, cells) =
+            FrontierMatrix::pop_top_k_with_phase(blackboard.as_ref(), k, &tool_ctx.agent_id)
+                .await?;
         if cells.is_empty() {
             let summary = FrontierMatrix::summary(blackboard.as_ref()).await?;
             return Ok(FrontierWaveResult {
+                phase,
                 dispatched: 0,
                 covered_delta: 0,
                 verified_facts_delta: 0,
                 reopened_delta: 0,
                 circuit_broken_delta: 0,
+                duplicate_scopes_blocked: 0,
                 uncovered_remaining: summary.uncovered + summary.reopen_candidates,
                 high_priority_remaining: summary.high_priority_remaining,
+                expandable_remaining: summary.expandable_scoped_tried,
                 probe_reports: Vec::new(),
                 compact_summary: format!(
                     "Wave complete: +0 covered, +0 Verified Facts, {} uncovered remaining",
@@ -409,6 +233,7 @@ impl FrontierPump {
                 let report = pump
                     .execute_single_probe(
                         cell,
+                        phase,
                         &assets,
                         &facts,
                         &rules,
@@ -437,9 +262,12 @@ impl FrontierPump {
         let mut verified_facts_delta = 0usize;
         let mut reopened_delta = 0usize;
         let mut circuit_broken_delta = 0usize;
+        let mut duplicate_scopes_blocked = 0usize;
 
         for (_, report) in indexed_reports {
-            if report.new_state.is_covered() {
+            if report.rejected_duplicate_scope {
+                duplicate_scopes_blocked += 1;
+            } else if report.new_state.is_covered() {
                 covered_delta += 1;
             }
             verified_facts_delta += report.verified_facts_added;
@@ -458,18 +286,32 @@ impl FrontierPump {
         } else {
             "Verified Facts"
         };
-        let compact_summary = format!(
+        let mut compact_summary = format!(
             "Wave complete: +{covered_delta} covered, +{verified_facts_delta} {fact_lbl}, {remaining} uncovered remaining"
         );
+        if phase == FrontierWavePhase::DeepeningRecall {
+            compact_summary.push_str(&format!(
+                " [phase=deepening_recall, expandable_remaining={}]",
+                post.expandable_scoped_tried
+            ));
+        }
+        if duplicate_scopes_blocked > 0 {
+            compact_summary.push_str(&format!(
+                " [duplicate_scopes_blocked={duplicate_scopes_blocked}]"
+            ));
+        }
 
         Ok(FrontierWaveResult {
+            phase,
             dispatched: probe_reports.len(),
             covered_delta,
             verified_facts_delta,
             reopened_delta,
             circuit_broken_delta,
+            duplicate_scopes_blocked,
             uncovered_remaining: remaining,
             high_priority_remaining: post.high_priority_remaining,
+            expandable_remaining: post.expandable_scoped_tried,
             probe_reports,
             compact_summary,
         })
@@ -479,6 +321,7 @@ impl FrontierPump {
     async fn execute_single_probe(
         &self,
         cell: FrontierCell,
+        phase: FrontierWavePhase,
         active_assets: &[AssetLeaseRecord],
         core_facts: &[String],
         iron_rules: &[String],
@@ -488,15 +331,15 @@ impl FrontierPump {
         parent_session_id: &SessionId,
         tool_ctx: &ToolContext,
     ) -> CoreResult<ProbeSliceOutcome> {
-        let prompt =
-            render_probe_slice_prompt_with_budget(
-                &cell,
-                active_assets,
-                core_facts,
-                iron_rules,
-                max_steps,
-                self.pump_config.max_probe_slice_chars,
-            );
+        let prompt = render_probe_slice_prompt_for_phase(
+            &cell,
+            phase,
+            active_assets,
+            core_facts,
+            iron_rules,
+            max_steps,
+            self.pump_config.max_probe_slice_chars,
+        );
         let probe_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
         let probe_sid = SessionId::new();
         // Inherit parent session's configured read & writable roots (e.g. /tmp, /opt) and clean up on drop.
@@ -710,7 +553,16 @@ impl FrontierPump {
             plugin.record_verified_fact_signal(parent_session_id, verified_facts_added);
         }
 
-        // Commit structured verdict back to M04::FrontierMatrix (enforcing 3-strike & EnvError).
+        let effective_scope = match verdict.outcome {
+            FrontierUpdateKind::ScopedTried => verdict
+                .scope
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(cell.dimension.clone())),
+            _ => verdict.scope.filter(|s| !s.trim().is_empty()),
+        };
+
+        // Commit structured verdict back to M04::FrontierMatrix (enforcing exponential decay,
+        // duplicate-scope guard, expansion cap, and EnvError).
         let update_res = FrontierMatrix::record_cell_result(
             blackboard.as_ref(),
             Some(probe_log.as_ref()),
@@ -718,9 +570,13 @@ impl FrontierPump {
                 surface_key: cell.surface_key.clone(),
                 dimension: cell.dimension.clone(),
                 outcome: verdict.outcome,
-                scope: verdict.scope.or_else(|| Some(cell.dimension.clone())),
+                scope: effective_scope,
                 evidence_event_id: evidence_event_id.clone(),
                 linked_new_facts: new_fact_keys,
+                differential_signal: verdict.differential_signal,
+                discovered_new_surfaces: verdict.discovered_new_surfaces,
+                expandable: verdict.expandable,
+                pending_hypotheses: verdict.pending_hypotheses,
                 notes: (!verdict.summary.is_empty()).then_some(verdict.summary.clone()),
                 author: probe_agent,
             },
@@ -728,18 +584,33 @@ impl FrontierPump {
         )
         .await?;
 
+        let prefix_map = load_prefix_damping_map(blackboard.as_ref())
+            .await
+            .unwrap_or_default();
+        let effective_priority = update_res.cell.effective_priority(&prefix_map);
+        let zero_gain_streak = update_res.cell.zero_gain_streak;
+        let summary_text = if let Some(adv) = &update_res.duplicate_scope_advisory {
+            adv.clone()
+        } else {
+            verdict.summary
+        };
+
         // `probe_log` and `probe_session` are dropped here immediately (stateless burn-after-write).
         Ok(ProbeSliceOutcome {
             surface_key: cell.surface_key,
             dimension: cell.dimension,
             new_state: update_res.cell.state,
+            effective_priority,
+            zero_gain_streak,
             evidence_event_id,
             verified_facts_added,
             reopened_cells,
             circuit_broken: update_res.cell.circuit_broken,
+            rejected_duplicate_scope: update_res.rejected_duplicate_scope,
+            duplicate_scope_advisory: update_res.duplicate_scope_advisory,
             downgraded_to_env_error: update_res.downgraded_to_env_error,
             used_steps,
-            summary: verdict.summary,
+            summary: summary_text,
         })
     }
 }

@@ -1,6 +1,8 @@
+pub mod continuation;
 pub mod dag_html;
 pub mod deliverables;
 pub mod frontier;
+pub mod frontier_policy;
 pub mod frontier_sink;
 pub mod governance;
 pub mod ledger;
@@ -37,6 +39,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::m07_deterministic_verifier::VerifierCommand;
 
+pub use continuation::{
+    ContinuationHandoffSnapshot, FrontierQueueItem, ObjectiveFactRef, attach_pending_hypothesis,
+    build_continuation_handoff, render_continuation_handoff_prompt, strip_subjective_directives,
+};
 pub use dag_html::export_dag_html;
 pub use deliverables::{build_blackboard_snapshot, load_deliverables};
 pub use frontier::{
@@ -44,6 +50,13 @@ pub use frontier::{
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
     FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, INFERRED_PRIORITY,
     derive_path_prefix, frontier_cell_key, is_credential_or_pivot_fact, load_frontier_summary,
+};
+pub use frontier_policy::{
+    EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MAX_PENDING_HYPOTHESES_PER_CELL,
+    MIN_DECAYED_PRIORITY, PendingHypothesis, REOPEN_PRIORITY_BONUS, ScopeDuplicateCheck,
+    TriedScopeRecord, cell_tried_scope_keys, check_duplicate_scope, compute_effective_priority,
+    exponential_backoff_multiplier, has_active_differential_signal, is_bounded_subset_scope,
+    is_expandable_scoped_cell, push_pending_hypothesis, rank_frontier_queue,
 };
 pub use frontier_sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
@@ -76,6 +89,9 @@ pub use types::{
     MAX_INTENT_LEASE_SECS, PLUGIN_ID, clamp_intent_lease_secs,
 };
 
+use continuation::{
+    format_frontier_cell_line, format_frontier_status_banner, sort_working_entries_for_projection,
+};
 use deliverables::{
     CancelListeners, CommandVerifyTarget, record_deliverable_inner,
     try_auto_verify_deliverable_from_event_log, verify_deliverable_with_command_inner,
@@ -347,58 +363,14 @@ fn is_undamped_prefix_stats(entry: &BlackboardEntry) -> bool {
         .is_ok_and(|rec| !rec.damped)
 }
 
-fn format_frontier_state_label(state: &FrontierCellState) -> String {
-    match state {
-        FrontierCellState::Uncovered => "uncovered".to_owned(),
-        FrontierCellState::InProgress { .. } => "in_progress".to_owned(),
-        FrontierCellState::Verified { .. } => "verified".to_owned(),
-        FrontierCellState::HardClosed { .. } => "hard_closed".to_owned(),
-        FrontierCellState::ScopedTried { scopes, attempts, .. } => {
-            if scopes.is_empty() {
-                format!("scoped_tried({attempts})")
-            } else {
-                let s: Vec<&str> = scopes.iter().map(String::as_str).collect();
-                format!("scoped_tried({};{})", s.join(","), attempts)
-            }
-        }
-        FrontierCellState::EnvError { retries, .. } => format!("env_error({retries})"),
-        FrontierCellState::ReopenCandidate { reason, .. } => {
-            format!("reopen({})", truncate_chars_safe(reason, 48))
-        }
-    }
-}
-
-fn format_entry_line(entry: &BlackboardEntry) -> String {
+fn format_entry_line_with_prefix(
+    entry: &BlackboardEntry,
+    prefix_map: &std::collections::BTreeMap<String, PrefixDampingRecord>,
+) -> String {
     if entry.key.starts_with(FRONTIER_CELL_PREFIX)
         && let Ok(cell) = serde_json::from_value::<FrontierCell>(entry.value.clone())
     {
-        let mut flags = Vec::new();
-        if cell.is_decoy_candidate {
-            flags.push("decoy");
-        }
-        if cell.circuit_broken {
-            flags.push("circuit_broken");
-        }
-        let flag_suffix = if flags.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", flags.join(","))
-        };
-        let note_suffix = cell
-            .notes
-            .as_deref()
-            .filter(|n| !n.trim().is_empty())
-            .map(|n| format!(" — {}", truncate_chars_safe(n.trim(), 80)))
-            .unwrap_or_default();
-        return format!(
-            "- frontier: {} [{}] state={} prio={:.2}{}{}",
-            cell.surface_key,
-            cell.dimension,
-            format_frontier_state_label(&cell.state),
-            cell.base_priority,
-            flag_suffix,
-            note_suffix
-        );
+        return format_frontier_cell_line(&cell, prefix_map);
     }
     if entry.key.starts_with(ASSET_LEASE_KEY_PREFIX)
         && let Ok(asset) = serde_json::from_value::<AssetLeaseRecord>(entry.value.clone())
@@ -599,33 +571,52 @@ impl HarnessPlugin for StateBlackboardPlugin {
             return Ok(HookDecision::Continue);
         }
 
+        let prefix_map = if self.config.enable_frontier_matrix {
+            load_prefix_damping_map(ctx.blackboard.as_ref())
+                .await
+                .unwrap_or_default()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        if self.config.enable_frontier_matrix {
+            sort_working_entries_for_projection(&mut working, &prefix_map);
+        }
+
         let mut blocks = vec!["[Shared Blackboard Projection]".to_owned()];
         if self.config.enable_frontier_matrix {
-            let dispatchable = working
+            let frontier_cells: Vec<FrontierCell> = working
                 .iter()
                 .filter(|e| e.key.starts_with(FRONTIER_CELL_PREFIX))
                 .filter_map(|e| serde_json::from_value::<FrontierCell>(e.value.clone()).ok())
-                .filter(|c| !c.is_decoy_candidate && !c.circuit_broken && c.state.is_dispatchable())
-                .count();
-            if dispatchable > 0 {
-                blocks.push(format!(
-                    "[Frontier Status] {dispatchable} high-priority uncovered/reopenable cell(s); call `pump_frontier_wave` for parallel probes or `bb_record_fact` / `bb_record_deliverable` to commit verified findings."
-                ));
+                .collect();
+            if let Some(banner) = format_frontier_status_banner(&frontier_cells, &prefix_map) {
+                blocks.push(banner);
             }
         }
         if !core.is_empty() {
             let mut lines = vec!["[Core]".to_owned()];
-            lines.extend(core.iter().map(format_entry_line));
+            lines.extend(
+                core.iter()
+                    .map(|e| format_entry_line_with_prefix(e, &prefix_map)),
+            );
             blocks.push(lines.join("\n"));
         }
         if !working.is_empty() {
             let mut lines = vec!["[Working]".to_owned()];
-            lines.extend(working.iter().map(format_entry_line));
+            lines.extend(
+                working
+                    .iter()
+                    .map(|e| format_entry_line_with_prefix(e, &prefix_map)),
+            );
             blocks.push(lines.join("\n"));
         }
         if !archive.is_empty() {
             let mut lines = vec!["[Archive]".to_owned()];
-            lines.extend(archive.iter().map(format_entry_line));
+            lines.extend(
+                archive
+                    .iter()
+                    .map(|e| format_entry_line_with_prefix(e, &prefix_map)),
+            );
             blocks.push(lines.join("\n"));
         }
         if !intents.is_empty() {

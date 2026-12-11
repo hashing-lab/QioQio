@@ -514,6 +514,9 @@ fn summarize_frontier_cells(cells: &[FrontierCell]) -> FrontierSummary {
         if cell.is_high_priority_remaining() {
             s.high_priority_remaining += 1;
         }
+        if cell.is_expandable_scoped() {
+            s.expandable_scoped_tried += 1;
+        }
         if cell.state.is_covered() {
             s.covered += 1;
         }
@@ -521,7 +524,14 @@ fn summarize_frontier_cells(cells: &[FrontierCell]) -> FrontierSummary {
             FrontierCellState::Verified { .. } => s.verified += 1,
             FrontierCellState::HardClosed { .. } => s.hard_closed += 1,
             FrontierCellState::ScopedTried { .. } => s.scoped_tried += 1,
-            FrontierCellState::Uncovered => s.uncovered += 1,
+            FrontierCellState::Uncovered => {
+                s.uncovered += 1;
+                if cell.effective_trust() == qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed
+                    && !cell.circuit_broken
+                {
+                    s.confirmed_uncovered += 1;
+                }
+            }
             FrontierCellState::InProgress { .. } => s.in_progress += 1,
             FrontierCellState::ReopenCandidate { .. } => s.reopen_candidates += 1,
             FrontierCellState::EnvError { .. } => {

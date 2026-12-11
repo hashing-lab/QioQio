@@ -1,5 +1,6 @@
 //! Targeted integration tests for the decentralized `cyber` frontier-control architecture.
 
+mod backoff_continuation_tests;
 mod frontier_m04_m13;
 mod pump_m11_m07_m02;
 

@@ -193,12 +193,16 @@ async fn minimal_to_infinity_keeps_prefix_and_shares_blackboard_with_delegation(
         is_decoy_candidate: false,
         trust: qioqio_plugins::m04_state_blackboard::FrontierTrust::Confirmed,
         consecutive_scoped_strikes: 0,
+        zero_gain_streak: 0,
         circuit_broken: false,
         circuit_break_reason: None,
         last_fact_version: None,
         evidence_event_id: None,
         meta: None,
         notes: None,
+        tried_scopes: Vec::new(),
+        pending_hypotheses: Vec::new(),
+        reopen_reason: None,
         updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
     };
     let legacy_note = json!({

@@ -23,6 +23,13 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use super::frontier_policy::{derive_path_prefix, is_credential_or_pivot_fact};
+use super::frontier_policy::{
+    FrontierWavePhase, PendingHypothesis, ScopeDuplicateCheck, TriedScopeRecord,
+    check_duplicate_scope, compute_effective_priority, default_expandable_true,
+    is_bounded_subset_scope, is_expandable_scoped_cell, push_pending_hypothesis,
+    rank_frontier_queue,
+};
 use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
 use super::ledger::{slugify, verify_evidence_event};
 use super::types::LEDGER_QUERY_TOP_K;
@@ -33,7 +40,6 @@ pub const INFERRED_PRIORITY: f64 = 0.70;
 pub const DECOY_FLOOR: f64 = 0.05;
 pub const DEFAULT_CIRCUIT_BREAKER_STRIKES: u32 = 3;
 pub const DEFAULT_MAX_ENV_ERROR_RETRIES: u32 = 3;
-const REOPEN_PRIORITY_BONUS: f64 = 0.15;
 
 /// Domain-agnostic confidence / trust level for a `FrontierMatrix` cell.
 ///
@@ -59,31 +65,6 @@ fn default_frontier_trust() -> FrontierTrust {
     FrontierTrust::Confirmed
 }
 
-/// Fixed dictionary action/control leaf names exempt from sibling zero-entropy prefix damping
-/// so dynamic ID labyrinths (e.g. `/items/1001..1099`) never damp real sibling control endpoints.
-const FIXED_ACTION_LEAVES: &[&str] = &[
-    "admin", "auth", "backup", "config", "console", "debug", "delete", "download", "edit",
-    "exec", "export", "graphql", "health", "import", "index", "info", "login", "logout",
-    "metrics", "portal", "register", "reset", "robots", "search", "settings", "status",
-    "token", "upload", "users", "version",
-];
-
-fn is_fixed_action_leaf(surface_key: &str) -> bool {
-    let cand = surface_key
-        .trim()
-        .split_once(' ')
-        .map(|(_, rest)| rest.trim())
-        .unwrap_or(surface_key.trim());
-    let path_only = cand.split(['?', '#']).next().unwrap_or(cand);
-    let stem = path_only
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .map(|seg| seg.split('.').next().unwrap_or(seg))
-        .unwrap_or("");
-    let low = stem.to_ascii_lowercase();
-    FIXED_ACTION_LEAVES.contains(&low.as_str())
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum FrontierCellState {
@@ -102,6 +83,10 @@ pub enum FrontierCellState {
     ScopedTried {
         #[serde(default)]
         scopes: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tried_scopes: Vec<TriedScopeRecord>,
+        #[serde(default = "default_expandable_true")]
+        expandable: bool,
         attempts: u32,
         last_event_id: String,
     },
@@ -156,6 +141,8 @@ pub struct FrontierCell {
     #[serde(default)]
     pub consecutive_scoped_strikes: u32,
     #[serde(default)]
+    pub zero_gain_streak: u32,
+    #[serde(default)]
     pub circuit_broken: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_break_reason: Option<String>,
@@ -167,6 +154,12 @@ pub struct FrontierCell {
     pub meta: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried_scopes: Vec<TriedScopeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_hypotheses: Vec<PendingHypothesis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_reason: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -179,26 +172,21 @@ impl FrontierCell {
         }
     }
 
-    /// Computes effective scheduling priority after zero-entropy sibling subtree damping
-    /// (exempting fixed dictionary action leaves).
+    /// Computes effective scheduling priority combining `FrontierTrust`, `ReopenCandidate`
+    /// boost, exponential zero-gain decay (`0.25^zero_gain_streak`), and sibling prefix damping.
     pub fn effective_priority(&self, prefix_map: &BTreeMap<String, PrefixDampingRecord>) -> f64 {
-        let trust = self.effective_trust();
-        let mut score = match trust {
-            FrontierTrust::IsolatedNoise => self.base_priority.min(DECOY_FLOOR),
-            FrontierTrust::Inferred => self.base_priority.min(INFERRED_PRIORITY).max(0.05),
-            FrontierTrust::Confirmed => self.base_priority.max(0.01),
-        };
-        if matches!(self.state, FrontierCellState::ReopenCandidate { .. })
-            && trust != FrontierTrust::IsolatedNoise
-        {
-            score += REOPEN_PRIORITY_BONUS;
-        }
-        let mult = if is_fixed_action_leaf(&self.surface_key) {
-            1.0
-        } else {
-            matching_prefix_multiplier(&self.path_prefix, prefix_map)
-        };
-        score * mult
+        compute_effective_priority(self, prefix_map)
+    }
+
+    /// Returns `true` when this cell is an eligible non-exhausted `ScopedTried(expandable=true)`
+    /// candidate for Phase 2 deepening recall.
+    pub fn is_expandable_scoped(&self) -> bool {
+        is_expandable_scoped_cell(self)
+    }
+
+    /// Checks whether `scope_key` has already been tested on this cell.
+    pub fn check_scope_duplicate(&self, scope_key: &str) -> ScopeDuplicateCheck {
+        check_duplicate_scope(self, scope_key)
     }
 
     /// High-priority remaining means `Confirmed` trust, non-decoy, non-circuit-broken, and still
@@ -238,6 +226,10 @@ pub struct FrontierSummary {
     pub circuit_broken: usize,
     pub decoy_candidates: usize,
     pub high_priority_remaining: usize,
+    #[serde(default)]
+    pub confirmed_uncovered: usize,
+    #[serde(default)]
+    pub expandable_scoped_tried: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +252,14 @@ pub struct FrontierCellUpdate {
     #[serde(default)]
     pub linked_new_facts: Vec<String>,
     #[serde(default)]
+    pub differential_signal: bool,
+    #[serde(default)]
+    pub discovered_new_surfaces: bool,
+    #[serde(default)]
+    pub expandable: Option<bool>,
+    #[serde(default)]
+    pub pending_hypotheses: Vec<String>,
+    #[serde(default)]
     pub notes: Option<String>,
     pub author: AgentId,
 }
@@ -268,6 +268,10 @@ pub struct FrontierCellUpdate {
 pub struct FrontierUpdateResult {
     pub cell: FrontierCell,
     pub rejected_circuit_broken: bool,
+    #[serde(default)]
+    pub rejected_duplicate_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_scope_advisory: Option<String>,
     pub downgraded_to_env_error: bool,
     pub tripped_circuit_breaker: bool,
 }
@@ -283,64 +287,6 @@ pub fn frontier_cell_key(surface_key: &str, dimension: &str) -> String {
         slugify(norm_dim),
         &hash[..10]
     )
-}
-
-/// Extracts a normalized path/module prefix for isomorphic subtree damping.
-pub fn derive_path_prefix(surface_key: &str) -> String {
-    let trimmed = surface_key.trim();
-    let candidate = trimmed
-        .split_once(' ')
-        .map(|(_, rest)| rest.trim())
-        .unwrap_or(trimmed);
-    let path_only = candidate.split(['?', '#']).next().unwrap_or(candidate);
-
-    if let Some((module, _symbol)) = path_only.split_once("::") {
-        return module.trim().to_owned();
-    }
-
-    if path_only.starts_with('/') {
-        let segs: Vec<&str> = path_only
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        return match segs.len() {
-            0 => "/".to_owned(),
-            1 => format!("/{}", segs[0]),
-            _ => format!("/{}", segs[..segs.len() - 1].join("/")),
-        };
-    }
-
-    if let Some(after_scheme) = path_only.split("://").nth(1) {
-        if let Some((_, tail)) = after_scheme.split_once('/') {
-            return derive_path_prefix(&format!("/{tail}"));
-        }
-        return after_scheme.to_owned();
-    }
-
-    path_only.to_owned()
-}
-
-fn matching_prefix_multiplier(
-    path_prefix: &str,
-    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
-) -> f64 {
-    if let Some(rec) = prefix_map.get(path_prefix) {
-        return rec.weight_multiplier;
-    }
-    let mut best_len = 0usize;
-    let mut best_mult = 1.0_f64;
-    for (prefix, rec) in prefix_map {
-        if !prefix.is_empty()
-            && path_prefix.starts_with(prefix)
-            && (path_prefix.len() == prefix.len()
-                || path_prefix.as_bytes().get(prefix.len()) == Some(&b'/'))
-            && prefix.len() > best_len
-        {
-            best_len = prefix.len();
-            best_mult = rec.weight_multiplier;
-        }
-    }
-    best_mult
 }
 
 async fn is_transport_failure_event(event_log: &dyn EventLog, evidence_event_id: &str) -> bool {
@@ -424,6 +370,27 @@ impl FrontierMatrix {
         Ok(Some(cell))
     }
 
+    pub(crate) async fn save_cell(
+        store: &dyn BlackboardStore,
+        cell: &FrontierCell,
+        author: &AgentId,
+    ) -> CoreResult<()> {
+        Self::write_cell(store, cell, author).await
+    }
+
+    /// Pre-probe hook checking whether `scope_key` was already tested on `(surface_key, dimension)`.
+    pub async fn check_scope_duplicate(
+        store: &dyn BlackboardStore,
+        surface_key: &str,
+        dimension: &str,
+        scope_key: &str,
+    ) -> CoreResult<ScopeDuplicateCheck> {
+        let Some(cell) = Self::get_cell(store, surface_key, dimension).await? else {
+            return Ok(ScopeDuplicateCheck::fresh());
+        };
+        Ok(check_duplicate_scope(&cell, scope_key))
+    }
+
     async fn write_cell(
         store: &dyn BlackboardStore,
         cell: &FrontierCell,
@@ -493,7 +460,7 @@ impl FrontierMatrix {
         let cell_key = frontier_cell_key(surface_key, dimension);
         let effective_base = match trust {
             FrontierTrust::IsolatedNoise => base_priority.min(DECOY_FLOOR),
-            FrontierTrust::Inferred => base_priority.min(INFERRED_PRIORITY).max(0.05),
+            FrontierTrust::Inferred => base_priority.clamp(0.05, INFERRED_PRIORITY),
             FrontierTrust::Confirmed => base_priority.max(0.05),
         };
 
@@ -544,6 +511,7 @@ impl FrontierMatrix {
             is_decoy_candidate,
             trust,
             consecutive_scoped_strikes: 0,
+            zero_gain_streak: 0,
             circuit_broken: false,
             circuit_break_reason: None,
             last_fact_version: None,
@@ -553,6 +521,9 @@ impl FrontierMatrix {
                 .map(str::to_owned),
             meta,
             notes: None,
+            tried_scopes: Vec::new(),
+            pending_hypotheses: Vec::new(),
+            reopen_reason: None,
             updated_at: Utc::now(),
         };
         Self::write_cell(store, &cell, author).await?;
@@ -611,6 +582,8 @@ impl FrontierMatrix {
             return Ok(FrontierUpdateResult {
                 cell,
                 rejected_circuit_broken: true,
+                rejected_duplicate_scope: false,
+                duplicate_scope_advisory: None,
                 downgraded_to_env_error: false,
                 tripped_circuit_breaker: false,
             });
@@ -622,7 +595,7 @@ impl FrontierMatrix {
             false
         };
 
-        let (effective_outcome, downgraded_to_env_error) = if transport_drop
+        let (mut effective_outcome, downgraded_to_env_error) = if transport_drop
             && update.outcome != FrontierUpdateKind::EnvError
         {
             (FrontierUpdateKind::EnvError, true)
@@ -630,8 +603,22 @@ impl FrontierMatrix {
             (update.outcome, false)
         };
 
+        // Guard against turning bounded/sampled subset misses into permanent `HardClosed` tombstones.
+        if effective_outcome == FrontierUpdateKind::HardClosed
+            && (update.expandable == Some(true)
+                || update
+                    .scope
+                    .as_deref()
+                    .is_some_and(is_bounded_subset_scope))
+        {
+            effective_outcome = FrontierUpdateKind::ScopedTried;
+        }
+
         let mut tripped_circuit_breaker = false;
-        let has_new_facts = !update.linked_new_facts.is_empty();
+        let has_gain = !update.linked_new_facts.is_empty()
+            || update.differential_signal
+            || update.discovered_new_surfaces;
+        let now = Utc::now();
 
         match effective_outcome {
             FrontierUpdateKind::Verified => {
@@ -641,12 +628,18 @@ impl FrontierMatrix {
                 cell.trust = FrontierTrust::Confirmed;
                 cell.is_decoy_candidate = false;
                 cell.consecutive_scoped_strikes = 0;
+                cell.zero_gain_streak = 0;
+                cell.reopen_reason = None;
+                cell.pending_hypotheses.clear();
             }
             FrontierUpdateKind::HardClosed => {
                 cell.state = FrontierCellState::HardClosed {
                     evidence_event_id: update.evidence_event_id.clone(),
                 };
                 cell.consecutive_scoped_strikes = 0;
+                cell.zero_gain_streak = 0;
+                cell.reopen_reason = None;
+                cell.pending_hypotheses.clear();
             }
             FrontierUpdateKind::EnvError => {
                 let prev_retries = match &cell.state {
@@ -660,37 +653,98 @@ impl FrontierMatrix {
                 };
             }
             FrontierUpdateKind::ScopedTried => {
-                let mut scopes = match &cell.state {
-                    FrontierCellState::ScopedTried { scopes, .. } => scopes.clone(),
-                    FrontierCellState::ReopenCandidate { prior_scopes, .. } => prior_scopes.clone(),
-                    _ => BTreeSet::new(),
-                };
-                let prev_attempts = match &cell.state {
-                    FrontierCellState::ScopedTried { attempts, .. } => *attempts,
-                    _ => 0,
-                };
-                if let Some(scope) = update
+                let scope_opt = update
                     .scope
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    scopes.insert(scope.to_owned());
+                    .filter(|s| !s.is_empty());
+
+                // Reject exact duplicate scope_key so identical subsets are never re-run blindly.
+                if let Some(scope_key) = scope_opt {
+                    let dup = check_duplicate_scope(&cell, scope_key);
+                    if dup.is_duplicate {
+                        if matches!(cell.state, FrontierCellState::InProgress { .. }) {
+                            let mut scopes: BTreeSet<String> = cell
+                                .tried_scopes
+                                .iter()
+                                .map(|r| r.scope_key.clone())
+                                .collect();
+                            scopes.insert(scope_key.to_owned());
+                            let last_ev = cell
+                                .tried_scopes
+                                .last()
+                                .map(|r| r.evidence_event_id.clone())
+                                .or_else(|| dup.prior_evidence_event_id.clone())
+                                .unwrap_or_else(|| update.evidence_event_id.clone());
+                            let attempts = (cell.tried_scopes.len() as u32).max(1);
+                            cell.state = FrontierCellState::ScopedTried {
+                                scopes,
+                                tried_scopes: cell.tried_scopes.clone(),
+                                expandable: true,
+                                attempts,
+                                last_event_id: last_ev,
+                            };
+                            cell.updated_at = now;
+                            Self::write_cell(store, &cell, &update.author).await?;
+                        }
+                        return Ok(FrontierUpdateResult {
+                            cell,
+                            rejected_circuit_broken: false,
+                            rejected_duplicate_scope: true,
+                            duplicate_scope_advisory: dup.advisory,
+                            downgraded_to_env_error: false,
+                            tripped_circuit_breaker: false,
+                        });
+                    }
                 }
+
+                let mut scopes: BTreeSet<String> = cell
+                    .tried_scopes
+                    .iter()
+                    .map(|r| r.scope_key.clone())
+                    .collect();
+                match &cell.state {
+                    FrontierCellState::ScopedTried { scopes: prev, .. } => {
+                        scopes.extend(prev.iter().cloned());
+                    }
+                    FrontierCellState::ReopenCandidate { prior_scopes, .. } => {
+                        scopes.extend(prior_scopes.iter().cloned());
+                    }
+                    _ => {}
+                }
+                let prev_attempts = match &cell.state {
+                    FrontierCellState::ScopedTried { attempts, .. } => *attempts,
+                    _ => cell.tried_scopes.len() as u32,
+                };
+                if let Some(scope_key) = scope_opt {
+                    scopes.insert(scope_key.to_owned());
+                    cell.tried_scopes.push(TriedScopeRecord {
+                        scope_key: scope_key.to_owned(),
+                        evidence_event_id: update.evidence_event_id.clone(),
+                        recorded_at: now,
+                        differential_signal: update.differential_signal,
+                    });
+                }
+                let expandable = update.expandable.unwrap_or(true);
                 cell.state = FrontierCellState::ScopedTried {
                     scopes,
+                    tried_scopes: cell.tried_scopes.clone(),
+                    expandable,
                     attempts: prev_attempts.saturating_add(1),
                     last_event_id: update.evidence_event_id.clone(),
                 };
-                if has_new_facts {
+                cell.reopen_reason = None;
+
+                if has_gain {
+                    cell.zero_gain_streak = 0;
                     cell.consecutive_scoped_strikes = 0;
                 } else {
-                    cell.consecutive_scoped_strikes =
-                        cell.consecutive_scoped_strikes.saturating_add(1);
+                    cell.zero_gain_streak = cell.zero_gain_streak.saturating_add(1);
+                    cell.consecutive_scoped_strikes = cell.zero_gain_streak;
                     if cell.consecutive_scoped_strikes >= max_strikes {
                         cell.circuit_broken = true;
                         cell.circuit_break_reason = Some(format!(
-                            "3-strike circuit breaker tripped after {} consecutive ScopedTried attempts with 0 new facts on ({}, {})",
+                            "expansion cap reached after {} consecutive zero-gain ScopedTried attempts on ({}, {}); awaits new Verified Fact to reopen",
                             cell.consecutive_scoped_strikes, cell.surface_key, cell.dimension
                         ));
                         tripped_circuit_breaker = true;
@@ -699,23 +753,28 @@ impl FrontierMatrix {
             }
         }
 
+        for hyp in &update.pending_hypotheses {
+            push_pending_hypothesis(&mut cell, hyp, None, None);
+        }
         if let Some(notes) = update.notes {
             cell.notes = Some(notes);
         }
-        cell.updated_at = Utc::now();
+        cell.updated_at = now;
         Self::write_cell(store, &cell, &update.author).await?;
 
         Ok(FrontierUpdateResult {
             cell,
             rejected_circuit_broken: false,
+            rejected_duplicate_scope: false,
+            duplicate_scope_advisory: None,
             downgraded_to_env_error,
             tripped_circuit_breaker,
         })
     }
 
-    /// Auto-Reopen: flips affected non-circuit-broken `ScopedTried` cells to `ReopenCandidate`
-    /// when a new `Verified Fact` arrives (credential/pivot facts reopen across all matching
-    /// or auth-relevant `ScopedTried` cells; targeted facts reopen cells matching `target_hint`).
+    /// Auto-Reopen: flips matching `ScopedTried` cells to high-priority `ReopenCandidate`
+    /// (resetting `zero_gain_streak = 0` and clearing expansion-cap lock) when a new
+    /// `Verified Fact` arrives.
     pub async fn reopen_on_verified_fact(
         store: &dyn BlackboardStore,
         fact_key: &str,
@@ -732,26 +791,41 @@ impl FrontierMatrix {
         let now = Utc::now();
 
         for mut cell in cells {
-            if cell.circuit_broken {
-                continue;
-            }
-            let FrontierCellState::ScopedTried { scopes, .. } = &cell.state else {
+            let FrontierCellState::ScopedTried {
+                scopes, expandable, ..
+            } = &cell.state
+            else {
                 continue;
             };
+            if cell.circuit_broken && !*expandable {
+                continue;
+            }
             let matches_target = target_norm.as_deref().is_some_and(|t| {
                 let s_low = cell.surface_key.to_ascii_lowercase();
                 let p_low = cell.path_prefix.to_ascii_lowercase();
-                s_low.contains(t) || t.contains(&s_low) || p_low.contains(t)
+                let d_low = cell.dimension.to_ascii_lowercase();
+                s_low.contains(t)
+                    || t.contains(&s_low)
+                    || (p_low != "/" && (p_low.contains(t) || t.contains(&p_low)))
+                    || d_low == t
             });
             if !is_credential_or_pivot && !matches_target {
                 continue;
             }
-            let prior_scopes = scopes.clone();
+            let mut prior_scopes = scopes.clone();
+            for rec in &cell.tried_scopes {
+                prior_scopes.insert(rec.scope_key.clone());
+            }
+            let reason = format!("new verified fact '{fact_key}'");
             cell.state = FrontierCellState::ReopenCandidate {
-                reason: format!("new verified fact '{fact_key}'"),
+                reason: reason.clone(),
                 prior_scopes,
             };
+            cell.reopen_reason = Some(reason);
+            cell.zero_gain_streak = 0;
             cell.consecutive_scoped_strikes = 0;
+            cell.circuit_broken = false;
+            cell.circuit_break_reason = None;
             cell.updated_at = now;
             Self::write_cell(store, &cell, author).await?;
             reopened.push(cell.cell_key);
@@ -760,37 +834,39 @@ impl FrontierMatrix {
         Ok(reopened)
     }
 
-    /// Pops Top-`k` eligible (`Uncovered | ReopenCandidate | EnvError`, non-circuit-broken)
-    /// cells ranked by damped effective priority and atomically transitions them to `InProgress`.
-    pub async fn pop_top_k(
+    /// Inspects the current two-phase scheduling queue without mutating blackboard state.
+    pub async fn peek_ranked_queue(
+        store: &dyn BlackboardStore,
+    ) -> CoreResult<(FrontierWavePhase, Vec<(f64, FrontierCell)>)> {
+        let cells = Self::load_all(store).await?;
+        let prefix_map = load_prefix_damping_map(store).await?;
+        Ok(rank_frontier_queue(cells, &prefix_map))
+    }
+
+    /// Two-phase Top-`k` pop:
+    /// - Phase 1 (`BreadthFirst`): pops highest-priority `ReopenCandidate`, `Uncovered`,
+    ///   retryable `EnvError`, or active-differential-signal cells first.
+    /// - Phase 2 (`DeepeningRecall`): once Phase 1 is clear, recalls non-exhausted
+    ///   `ScopedTried(expandable=true)` cells ordered by decayed `effective_priority`.
+    pub async fn pop_top_k_with_phase(
         store: &dyn BlackboardStore,
         k: usize,
         owner: &AgentId,
-    ) -> CoreResult<Vec<FrontierCell>> {
+    ) -> CoreResult<(FrontierWavePhase, Vec<FrontierCell>)> {
         if k == 0 {
-            return Ok(Vec::new());
+            return Ok((FrontierWavePhase::Exhausted, Vec::new()));
         }
-        let cells = Self::load_all(store).await?;
-        let prefix_map = load_prefix_damping_map(store).await?;
-
-        let mut ranked: Vec<(f64, FrontierCell)> = cells
-            .into_iter()
-            .filter(|c| !c.circuit_broken && c.state.is_dispatchable())
-            .map(|c| {
-                let score = c.effective_priority(&prefix_map);
-                (score, c)
-            })
-            .collect();
-
-        ranked.sort_by(|(sa, ca), (sb, cb)| {
-            sb.total_cmp(sa)
-                .then_with(|| ca.surface_key.cmp(&cb.surface_key))
-                .then_with(|| ca.dimension.cmp(&cb.dimension))
-        });
+        let (phase, ranked) = Self::peek_ranked_queue(store).await?;
+        if ranked.is_empty() {
+            return Ok((FrontierWavePhase::Exhausted, Vec::new()));
+        }
 
         let now = Utc::now();
         let mut popped = Vec::with_capacity(k.min(ranked.len()));
         for (_, mut cell) in ranked.into_iter().take(k) {
+            if let FrontierCellState::ReopenCandidate { reason, .. } = &cell.state {
+                cell.reopen_reason = Some(reason.clone());
+            }
             cell.state = FrontierCellState::InProgress {
                 claimed_by: Some(owner.as_str().to_owned()),
                 claimed_at: now,
@@ -799,11 +875,21 @@ impl FrontierMatrix {
             Self::write_cell(store, &cell, owner).await?;
             popped.push(cell);
         }
+        Ok((phase, popped))
+    }
+
+    /// Pops Top-`k` eligible cells using two-phase scheduling and transitions them to `InProgress`.
+    pub async fn pop_top_k(
+        store: &dyn BlackboardStore,
+        k: usize,
+        owner: &AgentId,
+    ) -> CoreResult<Vec<FrontierCell>> {
+        let (_, popped) = Self::pop_top_k_with_phase(store, k, owner).await?;
         Ok(popped)
     }
 
-    /// Lists remaining high-priority cells (non-decoy, non-circuit-broken, uncovered/reopenable)
-    /// sorted by effective priority descending.
+    /// Lists remaining Phase 1 high-priority cells (Confirmed, non-decoy, non-circuit-broken,
+    /// uncovered/reopenable) sorted by effective priority descending.
     pub async fn high_priority_remaining(
         store: &dyn BlackboardStore,
     ) -> CoreResult<Vec<FrontierCell>> {
@@ -820,6 +906,26 @@ impl FrontierMatrix {
                 .then_with(|| ca.dimension.cmp(&cb.dimension))
         });
         Ok(remaining.into_iter().map(|(_, c)| c).collect())
+    }
+
+    /// Lists remaining Phase 2 expandable `ScopedTried` cells (`Confirmed`, non-decoy,
+    /// non-circuit-broken) sorted by decayed effective priority descending.
+    pub async fn expandable_scoped_remaining(
+        store: &dyn BlackboardStore,
+    ) -> CoreResult<Vec<FrontierCell>> {
+        let cells = Self::load_all(store).await?;
+        let prefix_map = load_prefix_damping_map(store).await?;
+        let mut expandable: Vec<(f64, FrontierCell)> = cells
+            .into_iter()
+            .filter(|c| c.effective_trust() == FrontierTrust::Confirmed && is_expandable_scoped_cell(c))
+            .map(|c| (c.effective_priority(&prefix_map), c))
+            .collect();
+        expandable.sort_by(|(sa, ca), (sb, cb)| {
+            sb.total_cmp(sa)
+                .then_with(|| ca.surface_key.cmp(&cb.surface_key))
+                .then_with(|| ca.dimension.cmp(&cb.dimension))
+        });
+        Ok(expandable.into_iter().map(|(_, c)| c).collect())
     }
 
     /// Computes live coverage telemetry summary for HUD, `M07` stop gate, and `M11` pump waves.
@@ -839,8 +945,16 @@ impl FrontierMatrix {
             if cell.is_high_priority_remaining() {
                 out.high_priority_remaining += 1;
             }
+            if is_expandable_scoped_cell(cell) {
+                out.expandable_scoped_tried += 1;
+            }
             match &cell.state {
-                FrontierCellState::Uncovered => out.uncovered += 1,
+                FrontierCellState::Uncovered => {
+                    out.uncovered += 1;
+                    if cell.effective_trust() == FrontierTrust::Confirmed && !cell.circuit_broken {
+                        out.confirmed_uncovered += 1;
+                    }
+                }
                 FrontierCellState::InProgress { .. } => out.in_progress += 1,
                 FrontierCellState::Verified { .. } => {
                     out.verified += 1;
@@ -870,35 +984,4 @@ impl FrontierMatrix {
 /// Convenience helper for telemetry collectors (`crates/cli`) to query frontier progress.
 pub async fn load_frontier_summary(store: &dyn BlackboardStore) -> CoreResult<FrontierSummary> {
     FrontierMatrix::summary(store).await
-}
-
-/// Heuristic detector for credential / pivot / session / role facts that warrant
-/// cross-surface Auto-Reopen of `ScopedTried` cells.
-pub fn is_credential_or_pivot_fact(key: &str, value: &Value) -> bool {
-    let key_l = key.to_ascii_lowercase();
-    let val_l = value.to_string().to_ascii_lowercase();
-    const KEYWORDS: &[&str] = &[
-        "cred",
-        "credential",
-        "token",
-        "jwt",
-        "cookie",
-        "session",
-        "password",
-        "passwd",
-        "secret",
-        "api_key",
-        "apikey",
-        "auth",
-        "role",
-        "admin",
-        "pivot",
-        "tunnel",
-        "ssh",
-        "socks",
-        "bearer",
-    ];
-    KEYWORDS
-        .iter()
-        .any(|kw| key_l.contains(kw) || val_l.contains(kw))
 }

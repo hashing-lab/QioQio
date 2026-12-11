@@ -13,7 +13,7 @@ use qioqio_core::{
 };
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
-use qioqio_plugins::m04_state_blackboard::load_frontier_summary;
+use qioqio_plugins::m04_state_blackboard::{FrontierMatrix, load_frontier_summary};
 use qioqio_profiles::ProfileConfig;
 use serde_json::Value;
 
@@ -200,6 +200,16 @@ impl HarnessTelemetryCollector {
             .await
             .unwrap_or_default();
         let (frontier_display, frontier_progress) = if frontier_summary.total > 0 {
+            let (wave_phase, next_priority_target) =
+                match FrontierMatrix::peek_ranked_queue(self.blackboard.as_ref()).await {
+                    Ok((phase, ranked)) => (
+                        Some(phase.as_str().to_owned()),
+                        ranked
+                            .first()
+                            .map(|(_, c)| format!("{} [{}]", c.surface_key, c.dimension)),
+                    ),
+                    Err(_) => (None, None),
+                };
             (
                 Some(format!(
                     "{}/{}",
@@ -210,6 +220,9 @@ impl HarnessTelemetryCollector {
                     total: frontier_summary.total,
                     uncovered_high_priority: frontier_summary.high_priority_remaining,
                     reopen_candidates: frontier_summary.reopen_candidates,
+                    expandable_scoped_tried: frontier_summary.expandable_scoped_tried,
+                    wave_phase,
+                    next_priority_target,
                 }),
             )
         } else {

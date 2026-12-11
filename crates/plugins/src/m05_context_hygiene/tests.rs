@@ -488,16 +488,14 @@ async fn m05_pure_tool_stream_30_turns_anti_amnesia_and_atomic_tail_boundary() {
     FrontierMatrix::record_cell_result(
         bb.as_ref(),
         Some(log.as_ref()),
-        FrontierCellUpdate {
-            surface_key: "GET /admin".to_owned(),
-            dimension: "auth:unauth".to_owned(),
-            outcome: FrontierUpdateKind::HardClosed,
-            scope: None,
-            evidence_event_id: ev_id.as_str().to_owned(),
-            linked_new_facts: Vec::new(),
-            notes: Some("404 confirmed".to_owned()),
-            author: author.clone(),
-        },
+        FrontierCellUpdate::new(
+            "GET /admin",
+            "auth:unauth",
+            FrontierUpdateKind::HardClosed,
+            ev_id.as_str(),
+            author.clone(),
+        )
+        .with_notes("404 confirmed"),
         3,
     )
     .await

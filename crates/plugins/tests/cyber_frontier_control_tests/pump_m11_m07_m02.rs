@@ -825,16 +825,13 @@ async fn m07_passing_stop_checklist_still_enforces_frontier_and_live_mux_livenes
     qioqio_plugins::m04_state_blackboard::FrontierMatrix::record_cell_result(
         bb.as_ref(),
         None,
-        qioqio_plugins::m04_state_blackboard::FrontierCellUpdate {
-            surface_key: "POST /api/export".to_owned(),
-            dimension: "idor".to_owned(),
-            outcome: qioqio_plugins::m04_state_blackboard::FrontierUpdateKind::HardClosed,
-            scope: None,
-            evidence_event_id: "ev-ok".to_owned(),
-            linked_new_facts: Vec::new(),
-            notes: None,
-            author: author.clone(),
-        },
+        qioqio_plugins::m04_state_blackboard::FrontierCellUpdate::new(
+            "POST /api/export",
+            "idor",
+            qioqio_plugins::m04_state_blackboard::FrontierUpdateKind::HardClosed,
+            "ev-ok",
+            author.clone(),
+        ),
         3,
     )
     .await

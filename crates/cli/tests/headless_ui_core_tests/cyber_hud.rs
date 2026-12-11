@@ -185,16 +185,13 @@ async fn switch_scenario_cyber_and_hud_frontier_telemetry_exposure() {
     FrontierMatrix::record_cell_result(
         bb.as_ref(),
         None,
-        FrontierCellUpdate {
-            surface_key: "POST /api/export".to_owned(),
-            dimension: "auth:role_a".to_owned(),
-            outcome: FrontierUpdateKind::Verified,
-            scope: None,
-            evidence_event_id: "ev-1".to_owned(),
-            linked_new_facts: Vec::new(),
-            notes: None,
-            author: author.clone(),
-        },
+        FrontierCellUpdate::new(
+            "POST /api/export",
+            "auth:role_a",
+            FrontierUpdateKind::Verified,
+            "ev-1",
+            author.clone(),
+        ),
         3,
     )
     .await
@@ -202,16 +199,13 @@ async fn switch_scenario_cyber_and_hud_frontier_telemetry_exposure() {
     FrontierMatrix::record_cell_result(
         bb.as_ref(),
         None,
-        FrontierCellUpdate {
-            surface_key: "GET /api/orders".to_owned(),
-            dimension: "idor".to_owned(),
-            outcome: FrontierUpdateKind::HardClosed,
-            scope: None,
-            evidence_event_id: "ev-2".to_owned(),
-            linked_new_facts: Vec::new(),
-            notes: None,
-            author: author.clone(),
-        },
+        FrontierCellUpdate::new(
+            "GET /api/orders",
+            "idor",
+            FrontierUpdateKind::HardClosed,
+            "ev-2",
+            author.clone(),
+        ),
         3,
     )
     .await

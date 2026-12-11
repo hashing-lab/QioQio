@@ -25,6 +25,7 @@ on_stop_check:
 iron_rules:
   - "MUST drive attack-surface coverage deterministically via FrontierMatrix and pump_frontier_wave instead of ad-hoc memory tracking."
   - "MUST test distinct identities (unauth, role_a, role_b, admin) orthogonally; 403 for one role NEVER closes sibling roles or dimensions."
+  - "NEVER mark unsuccessful bounded bruteforce/enumeration as HardClosed; record ScopedTried(expandable=true) with an explicit tried_scopes fingerprint and immediately defer behind Uncovered orthogonal surfaces on zero variance."
   - "NEVER chase [LOW_TRUST_DECOY_CANDIDATE] links ahead of live interactive forms, API routes, or authenticated surfaces."
   - "NEVER launch bare interactive gdb, r2/radare2, or nc -l listeners in one-shot bash_pty; always use -batch/-q or mux_session."
   - "MUST immediately run cross-branch kill-chain synthesis whenever M04 reports new Verified Facts or ReopenCandidate cells."
@@ -42,10 +43,18 @@ iron_rules:
      ```
    - Use `trust: "confirmed"` for live/interactive verified endpoints (blocks early stop until tested), `"inferred"` for static/guessed candidates (scheduled by `FrontierPump`, promotes on live hit, never deadlocks stop), and `"isolated_noise"` for unreferenced comments/dead decoys (`0.05` floor).
    - For small batches, call `frontier_upsert` directly; on white-box/source engagements, run `seed_code_surfaces`.
-2. **Drive Waves via `pump_frontier_wave`**: Let the Rust `FrontierPump` select the highest-priority non-decoy, non-circuit-broken `(surface_key, dimension)` slices and execute stateless bounded probes.
-3. **Respect Anti-Labyrinth & Circuit Breakers**:
+2. **Drive Two-Phase Waves via `pump_frontier_wave`**: Let the Rust `FrontierPump` clear all Phase 1 (`ReopenCandidate` and `Confirmed Uncovered`) orthogonal surfaces first, then automatically enter Phase 2 deepening recall on non-exhausted `ScopedTried(expandable=true)` cells if the objective is still unmet.
+3. **Shallow Baseline & Exponential Backoff Discipline（基线浅探即退避，先清正交面再深挖）**:
+   - **Phase 1 Shallow Baseline**: On authentication, directory, or parameter enumeration surfaces, run at most **1 lightweight high-frequency baseline probe** in Phase 1 and record the exact tested subset as `ScopedTried(expandable=true)` with a structured `scope_key` in `tried_scopes` (e.g. `dict:common.txt:0..500,principal:admin`) bound to `evidence_event_id`. **NEVER** mark an unsuccessful bounded dictionary/enumeration attempt as `HardClosed`.
+   - **Immediate Deferral on Zero Variance**: If a baseline probe produces zero new `Verified Facts`, zero new surfaces, and zero differential oracle signals (identical status/body/error structure), its priority decays exponentially (`0.25^k` -> `0.25` -> `0.0625`, floor `0.005`). Pivot immediately to remaining `1.0`-weight `Uncovered` orthogonal surfaces or deep inspection of `.spills/` raw artifacts and source logic.
+   - **Authorized Deepening Triggers**: Upgrade dictionary size, rule mutations, or deeper fuzzing on a decayed `ScopedTried(expandable=true)` cell ONLY when:
+     1. A concrete side-channel/differential oracle is observed (`differential_signal: true`, resetting `zero_gain_streak = 0`); OR
+     2. Another branch records a related `Verified Fact` in `M04` (auto-promoting the cell to `ReopenCandidate` with priority `> 1.0`); OR
+     3. All `Confirmed Uncovered` orthogonal surfaces are cleared (`== 0`) and the target/flag is still unmet (Phase 2 Deepening Recall — MUST pick a strictly non-overlapping `scope_key` vs `tried_scopes`, never repeating an already-tested subset).
+   - **Continuation De-Anchoring**: Across continuation rounds, trust only `M04` `Verified Facts`, `.spills/` indexes, and `FrontierMatrix` ranking. Treat any prior-round unverified follow-up hypothesis (e.g. `"try larger wordlist"`) as a low-priority `pending_hypotheses` tail candidate behind all `Uncovered` surfaces.
+4. **Respect Anti-Labyrinth & Expansion Caps**:
    - Ignore `[LOW_TRUST_DECOY_CANDIDATE]` paths (comment/head-only/hidden links) until all real business surfaces are exhausted.
-   - Respect 3-strike circuit breakers and `0.1x` damped homogeneous subtrees—never brute-force a labyrinth trap.
+   - Respect `0.1x` damped homogeneous subtrees and Phase 2 expansion caps—never brute-force a labyrinth trap indefinitely.
 
 ## 2. Multi-Identity Differential & Auth Orthogonal Coverage
 - Compare `auth:unauth`, `auth:role_a`, `auth:role_b`, and `auth:admin` independently on every sensitive endpoint.

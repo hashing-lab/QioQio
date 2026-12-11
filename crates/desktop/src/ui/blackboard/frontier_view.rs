@@ -540,6 +540,7 @@ fn render_cell_inspector(
             scopes,
             attempts,
             last_event_id,
+            ..
         } => {
             let scope_list: Vec<&str> = scopes.iter().map(String::as_str).collect();
             (

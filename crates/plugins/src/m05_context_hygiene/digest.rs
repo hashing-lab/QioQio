@@ -20,9 +20,12 @@ use regex::Regex;
 use crate::m04_state_blackboard::frontier::{
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierMatrix,
 };
+use crate::m04_state_blackboard::frontier_policy::{
+    cell_tried_scope_keys, compute_effective_priority,
+};
 use crate::m04_state_blackboard::governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, PREFIX_DAMPING_KEY_PREFIX,
-    is_entry_stale,
+    is_entry_stale, load_prefix_damping_map,
 };
 
 const MAX_ARG_CHARS: usize = 120;
@@ -142,7 +145,7 @@ pub fn extract_tool_arg_summary(spec: &ToolCallSpec) -> Option<String> {
         }
         "read" | "write" | "edit" | "hashline_edit" | "apply_patch" => {
             let mut s = str_arg(spec, "path")?.to_owned();
-            if let Some(off) = spec.arguments.get("offset").and_then(|v| v.as_u64()) {
+            if let Some(off) = spec.arguments.get("offset").and_then(serde_json::Value::as_u64) {
                 s.push_str(&format!(" @{off}"));
             }
             Some(s)
@@ -169,7 +172,7 @@ pub fn extract_tool_arg_summary(spec: &ToolCallSpec) -> Option<String> {
                     parts.push(format!("{k}={v}"));
                 }
             }
-            if let Some(c) = spec.arguments.get("concurrency").and_then(|v| v.as_u64()) {
+            if let Some(c) = spec.arguments.get("concurrency").and_then(serde_json::Value::as_u64) {
                 parts.push(format!("concurrency={c}"));
             }
             (!parts.is_empty()).then(|| parts.join(" "))
@@ -200,12 +203,11 @@ fn extract_exit_or_http_tag(content: &str) -> Option<String> {
     let mut tags = Vec::new();
     for line in content.lines().take(8) {
         let t = line.trim();
-        if t.contains("[exit ") || t.contains("[exit_code:") || t.contains("[timed out") {
-            if let Some(start) = t.find('[')
-                && let Some(end) = t[start..].find(']')
-            {
-                tags.push(t[start..=start + end].to_owned());
-            }
+        if (t.contains("[exit ") || t.contains("[exit_code:") || t.contains("[timed out"))
+            && let Some(start) = t.find('[')
+            && let Some(end) = t[start..].find(']')
+        {
+            tags.push(t[start..=start + end].to_owned());
         }
         if t.starts_with("[HTTP ") || t.starts_with("HTTP/1.") || t.starts_with("HTTP/2") {
             tags.push(head_chars_safe(t, 40));
@@ -372,6 +374,7 @@ async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> Option<Strin
         }
     }
 
+    let prefix_map = load_prefix_damping_map(store).await.unwrap_or_default();
     let summary = FrontierMatrix::summary(store).await.ok();
     let has_frontier = summary.as_ref().is_some_and(|s| s.total > 0);
     if active_core.is_empty() && !has_frontier {
@@ -383,14 +386,21 @@ async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> Option<Strin
         && s.total > 0
     {
         lines.push(format!(
-            "FrontierMatrix progress: {}/{} covered (verified={}, hard_closed={}, scoped_tried={}, remaining_high_prio={})",
-            s.covered, s.total, s.verified, s.hard_closed, s.scoped_tried, s.high_priority_remaining
+            "FrontierMatrix progress: {}/{} covered (verified={}, hard_closed={}, scoped_tried={}, expandable_scoped={}, remaining_high_prio={})",
+            s.covered,
+            s.total,
+            s.verified,
+            s.hard_closed,
+            s.scoped_tried,
+            s.expandable_scoped_tried,
+            s.high_priority_remaining
         ));
     }
     for fact in active_core {
         lines.push(format!("- {fact}"));
     }
-    let negative_ledger: Vec<String> = frontier_cells
+
+    let hard_closed_ledger: Vec<String> = frontier_cells
         .iter()
         .filter_map(|c| match &c.state {
             FrontierCellState::HardClosed { .. } => {
@@ -402,26 +412,100 @@ async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> Option<Strin
                     head_chars_safe(note, 60)
                 ))
             }
-            FrontierCellState::ScopedTried { scopes, .. } => {
-                let scope_str = if scopes.is_empty() {
-                    "scoped".to_owned()
-                } else {
-                    scopes.iter().cloned().collect::<Vec<_>>().join(",")
-                };
-                Some(format!(
-                    "- [ScopedTried] {} [{}] (scopes={scope_str})",
-                    c.surface_key, c.dimension
-                ))
-            }
             _ => None,
         })
         .take(10)
         .collect();
-    if !negative_ledger.is_empty() {
-        lines.push("Closed/Tried Negative Ledger (do not repeat):".to_owned());
-        lines.extend(negative_ledger);
+    if !hard_closed_ledger.is_empty() {
+        lines.push("HardClosed Surfaces (structurally ruled out):".to_owned());
+        lines.extend(hard_closed_ledger);
+    }
+
+    // Objectively fold ScopedTried entries without asserting false tombstones:
+    // state only which subsets were tried and their decayed scheduling priority.
+    let mut scoped_entries: Vec<(f64, String)> = frontier_cells
+        .iter()
+        .filter_map(|c| match &c.state {
+            FrontierCellState::ScopedTried {
+                attempts,
+                expandable,
+                ..
+            } => {
+                let prio = compute_effective_priority(c, &prefix_map);
+                let tried_keys = cell_tried_scope_keys(c);
+                let scope_str = if tried_keys.is_empty() {
+                    "scoped".to_owned()
+                } else {
+                    head_chars_safe(&tried_keys.join(", "), 96)
+                };
+                let count = (*attempts).max(c.zero_gain_streak).max(1);
+                let line = if c.zero_gain_streak > 0 {
+                    format!(
+                        "- [ScopedTried ×{count} on {}/{} | tried: {scope_str} | 0 variance -> priority decayed to {prio:.4}, deferred behind uncovered surfaces]",
+                        c.surface_key, c.dimension
+                    )
+                } else {
+                    format!(
+                        "- [ScopedTried ×{count} on {}/{} | tried: {scope_str} | signal observed -> priority {prio:.2}, expandable={expandable}]",
+                        c.surface_key, c.dimension
+                    )
+                };
+                Some((prio, line))
+            }
+            _ => None,
+        })
+        .collect();
+    scoped_entries.sort_by(|(pa, la), (pb, lb)| pb.total_cmp(pa).then_with(|| la.cmp(lb)));
+    if !scoped_entries.is_empty() {
+        lines.push("ScopedTried Coverage Ledger (subsets tested; expandable in Phase 2):".to_owned());
+        lines.extend(scoped_entries.into_iter().take(10).map(|(_, l)| l));
     }
     Some(lines.join("\n"))
+}
+
+/// Extracts a normalized target endpoint token (e.g. `http://host:port/path` without query)
+/// from a shell/tool argument summary for folding consecutive zero-variance probe retries.
+fn extract_probe_target_key(arg_summary: Option<&str>) -> Option<String> {
+    let raw = arg_summary?;
+    for tok in raw.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
+        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            let base = cleaned.split(['?', '#']).next().unwrap_or(cleaned);
+            if !base.is_empty() {
+                return Some(base.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_breakthrough_fingerprint(fp: &str) -> bool {
+    let low = fp.to_ascii_lowercase();
+    ["flag{", "ctf{", "root:x:", "all_solved", "verified", "confirmed"]
+        .iter()
+        .any(|sig| low.contains(sig))
+}
+
+struct PendingProbeStreak {
+    target_key: String,
+    fingerprint: String,
+    rendered_lines: Vec<String>,
+}
+
+fn flush_probe_streak(pending: &mut Option<PendingProbeStreak>, out: &mut Vec<String>) {
+    let Some(streak) = pending.take() else {
+        return;
+    };
+    if streak.rendered_lines.len() >= 3 {
+        out.push(format!(
+            "- [ScopedTried ×{} on {}/probe | tried: {} repeated invocations | 0 variance -> deferred behind uncovered surfaces]",
+            streak.rendered_lines.len(),
+            streak.target_key,
+            streak.rendered_lines.len()
+        ));
+    } else {
+        out.extend(streak.rendered_lines);
+    }
 }
 
 /// Builds the full deterministic compaction summary body (excluding sticky goal/pinned header).
@@ -446,6 +530,8 @@ pub async fn build_compaction_digest(
 
     // Consecutive empty-poll fold state: (tool_name, arg_hint, count)
     let mut pending_poll: Option<(String, Option<String>, usize)> = None;
+    // Consecutive zero-variance repeated probe fold state on the same target endpoint.
+    let mut pending_probe: Option<PendingProbeStreak> = None;
     let flush_poll = |pending: &mut Option<(String, Option<String>, usize)>, out: &mut Vec<String>| {
         if let Some((tname, arg, cnt)) = pending.take() {
             let arg_part = arg.map(|a| format!(" ({a})")).unwrap_or_default();
@@ -470,7 +556,7 @@ pub async fn build_compaction_digest(
                 }
             }
             Role::Tool => {
-                let id_key = msg.tool_call_id.as_ref().map(|id| id.as_str());
+                let id_key = msg.tool_call_id.as_ref().map(qioqio_core::ToolCallId::as_str);
                 let (tool_name, arg_opt) = id_key
                     .and_then(|id| call_meta.get(id))
                     .map(|(n, a)| (n.as_str(), a.clone()))
@@ -493,6 +579,7 @@ pub async fn build_compaction_digest(
                 }
 
                 if spills.is_empty() && is_empty_poll_output(tool_name, &msg.content) {
+                    flush_probe_streak(&mut pending_probe, &mut tool_ledger);
                     let same = pending_poll
                         .as_ref()
                         .is_some_and(|(n, a, _)| n == tool_name && *a == arg_opt);
@@ -508,10 +595,12 @@ pub async fn build_compaction_digest(
                 }
 
                 flush_poll(&mut pending_poll, &mut tool_ledger);
+                let target_key_opt = extract_probe_target_key(arg_opt.as_deref());
                 let arg_part = arg_opt.map(|a| format!(" ({a})")).unwrap_or_default();
                 let mut evidence_parts = Vec::new();
-                if let Some(fp) = extract_result_fingerprint(&msg.content) {
-                    evidence_parts.push(fp);
+                let fp_opt = extract_result_fingerprint(&msg.content);
+                if let Some(fp) = &fp_opt {
+                    evidence_parts.push(fp.clone());
                 }
                 if let Some(first_spill) = spills.first() {
                     evidence_parts.push(format!("[Spill: {}]", first_spill.path));
@@ -521,12 +610,38 @@ pub async fn build_compaction_digest(
                 } else {
                     format!(" -> {}", evidence_parts.join(" "))
                 };
-                tool_ledger.push(format!("- {tool_name}{arg_part}{result_part}"));
+                let line = format!("- {tool_name}{arg_part}{result_part}");
+
+                if spills.is_empty()
+                    && let Some(target_key) = target_key_opt
+                    && let Some(fp) = fp_opt
+                    && !is_breakthrough_fingerprint(&fp)
+                {
+                    let continues = pending_probe
+                        .as_ref()
+                        .is_some_and(|s| s.target_key == target_key && s.fingerprint == fp);
+                    if continues {
+                        if let Some(streak) = pending_probe.as_mut() {
+                            streak.rendered_lines.push(line);
+                        }
+                    } else {
+                        flush_probe_streak(&mut pending_probe, &mut tool_ledger);
+                        pending_probe = Some(PendingProbeStreak {
+                            target_key,
+                            fingerprint: fp,
+                            rendered_lines: vec![line],
+                        });
+                    }
+                } else {
+                    flush_probe_streak(&mut pending_probe, &mut tool_ledger);
+                    tool_ledger.push(line);
+                }
             }
             Role::System | Role::User => {}
         }
     }
     flush_poll(&mut pending_poll, &mut tool_ledger);
+    flush_probe_streak(&mut pending_probe, &mut tool_ledger);
 
     let tools_section = if tool_ledger.is_empty() {
         "(none)".to_owned()
