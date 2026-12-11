@@ -479,6 +479,13 @@ pub(crate) fn regex_escape_pattern(raw: &str) -> String {
 }
 
 pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorPlugin> {
+    build_m13_plugin_with_mux(profile, None)
+}
+
+pub(crate) fn build_m13_plugin_with_mux(
+    profile: &ProfileConfig,
+    mux_manager: Option<Arc<qioqio_tools::MuxSessionManager>>,
+) -> Arc<OutputCompressorPlugin> {
     let m13 = &profile.plugins.config.m13_output_compressor;
     let mut cfg = OutputCompressorConfig {
         min_compress_bytes: m13.min_compress_bytes,
@@ -503,7 +510,11 @@ pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorP
         salvage_threshold_pct: m13.salvage_threshold_pct.min(100),
         ..SlotClockConfig::default()
     };
-    Arc::new(OutputCompressorPlugin::new(cfg).with_slot_clock(slot_clock))
+    let mut plugin = OutputCompressorPlugin::new(cfg).with_slot_clock(slot_clock);
+    if let Some(mux) = mux_manager {
+        plugin = plugin.with_mux_manager(mux);
+    }
+    Arc::new(plugin)
 }
 
 #[allow(clippy::too_many_arguments)]

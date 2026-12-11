@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
+use std::sync::Arc;
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
@@ -11,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::error::ToolError;
 use crate::fs_tools::{build_object_schema, resolve_workspace_path};
+use crate::mux_session::{AutoDetachConfig, BashRunOrDetach, MuxSessionManager};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
@@ -28,17 +31,30 @@ struct BashPtyArgs {
     max_output_bytes: Option<usize>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    background: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct BashPtyTool {
     unsandboxed_fallback: bool,
+    mux_detach: Option<(Arc<MuxSessionManager>, AutoDetachConfig)>,
+}
+
+impl fmt::Debug for BashPtyTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BashPtyTool")
+            .field("unsandboxed_fallback", &self.unsandboxed_fallback)
+            .field("mux_detach", &self.mux_detach.as_ref().map(|(_, cfg)| cfg))
+            .finish()
+    }
 }
 
 impl BashPtyTool {
     pub fn new() -> Self {
         Self {
             unsandboxed_fallback: false,
+            mux_detach: None,
         }
     }
 
@@ -47,6 +63,17 @@ impl BashPtyTool {
     /// outer container sandbox).
     pub fn with_unsandboxed_fallback(mut self, enabled: bool) -> Self {
         self.unsandboxed_fallback = enabled;
+        self
+    }
+
+    /// Enables soft-timeout auto-detach and explicit `background: true` promotion into
+    /// the session's `MuxSessionManager` (`bg_<n>`).
+    pub fn with_mux_detach(
+        mut self,
+        mux: Arc<MuxSessionManager>,
+        config: AutoDetachConfig,
+    ) -> Self {
+        self.mux_detach = Some((mux, config));
         self
     }
 }
@@ -65,6 +92,14 @@ impl Tool for BashPtyTool {
     fn spec(&self) -> ToolSpec {
         let schema = build_object_schema(
             vec![
+                (
+                    "background",
+                    json!({
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Launch immediately in background as a managed mux_session (bg_<n>) instead of waiting synchronously; status/completion is pushed via [Background Jobs]."
+                    }),
+                ),
                 (
                     "command",
                     json!({
@@ -181,6 +216,13 @@ impl Tool for BashPtyTool {
         merged_env.extend(parsed.env);
 
         if let Some(provider) = &ctx.sandbox {
+            if parsed.background {
+                return Err(ToolError::InvalidInput {
+                    tool: "bash_pty".to_owned(),
+                    message: "background=true is not supported when an external SandboxProvider is active; use mux_session(action=\"new_session\") or run synchronously".to_owned(),
+                }
+                .into());
+            }
             let handle = ctx.sandbox_handle.as_ref().ok_or_else(|| {
                 ToolError::Sandbox(
                     "SandboxProvider is configured on ToolContext without a SandboxHandle"
@@ -233,37 +275,106 @@ impl Tool for BashPtyTool {
         }
 
         let cancel = ctx.cancel.clone();
-        let os_res = if self.unsandboxed_fallback {
-            run_local_unsandboxed_pty(
-                parsed.command,
-                resolved_cwd,
-                merged_env,
-                timeout_ms,
-                max_output_bytes,
-                cancel,
-            )
-            .await?
+        let pty_res = if self.unsandboxed_fallback
+            && let Some((mux, detach_cfg)) = &self.mux_detach
+            && (parsed.background || detach_cfg.sync_detach_ms > 0)
+        {
+            match mux
+                .run_or_detach_bash(
+                    &parsed.command,
+                    &resolved_cwd,
+                    &merged_env,
+                    timeout_ms,
+                    max_output_bytes,
+                    parsed.background,
+                    *detach_cfg,
+                    cancel,
+                )
+                .await?
+            {
+                BashRunOrDetach::Detached {
+                    session_id,
+                    initial_output,
+                    elapsed_ms,
+                    explicit_background,
+                } => {
+                    let mut body = initial_output;
+                    if !body.is_empty() && !body.ends_with('\n') {
+                        body.push('\n');
+                    }
+                    let mode_tag = if explicit_background {
+                        "BACKGROUNDED"
+                    } else {
+                        "AUTO-DETACHED"
+                    };
+                    body.push_str(&format!(
+                        "[{mode_tag} -> mux_session=\"{session_id}\" (running, {elapsed_ms}ms). \
+                         Do NOT sleep/poll; continue orthogonal exploration now — progress/completion is pushed via [Background Jobs], \
+                         or inspect/stop via mux_session(action=\"capture_pane\"|\"kill_session\", session_id=\"{session_id}\").]"
+                    ));
+                    return Ok(ToolOutput::ok(body)
+                        .with_metadata("auto_detached", json!(true))
+                        .with_metadata("explicit_background", json!(explicit_background))
+                        .with_metadata("mux_session_id", json!(session_id))
+                        .with_metadata("duration_ms", json!(elapsed_ms))
+                        .with_metadata("sandbox", json!(false)));
+                }
+                BashRunOrDetach::Completed {
+                    exit_code,
+                    output,
+                    duration_ms,
+                    truncated,
+                    timed_out,
+                    cancelled,
+                } => PtyRunResult {
+                    exit_code,
+                    output,
+                    timed_out,
+                    cancelled,
+                    truncated,
+                    duration_ms,
+                },
+            }
         } else {
-            run_local_sandboxed_pty(
-                parsed.command,
-                ctx.workspace_root.clone(),
-                ctx.work_dir.clone(),
-                resolved_cwd,
-                merged_env,
-                timeout_ms,
-                max_output_bytes,
-                cancel,
-                LocalSandboxConfig::default(),
-            )
-            .await?
-        };
-        let pty_res = PtyRunResult {
-            exit_code: os_res.exit_code,
-            output: os_res.output,
-            timed_out: os_res.timed_out,
-            cancelled: os_res.cancelled,
-            truncated: os_res.truncated,
-            duration_ms: os_res.duration_ms,
+            if parsed.background {
+                return Err(ToolError::InvalidInput {
+                    tool: "bash_pty".to_owned(),
+                    message: "background=true requires unsandboxed mux auto-detach support; use mux_session(action=\"new_session\") or run synchronously".to_owned(),
+                }
+                .into());
+            }
+            let os_res = if self.unsandboxed_fallback {
+                run_local_unsandboxed_pty(
+                    parsed.command,
+                    resolved_cwd,
+                    merged_env,
+                    timeout_ms,
+                    max_output_bytes,
+                    cancel,
+                )
+                .await?
+            } else {
+                run_local_sandboxed_pty(
+                    parsed.command,
+                    ctx.workspace_root.clone(),
+                    ctx.work_dir.clone(),
+                    resolved_cwd,
+                    merged_env,
+                    timeout_ms,
+                    max_output_bytes,
+                    cancel,
+                    LocalSandboxConfig::default(),
+                )
+                .await?
+            };
+            PtyRunResult {
+                exit_code: os_res.exit_code,
+                output: os_res.output,
+                timed_out: os_res.timed_out,
+                cancelled: os_res.cancelled,
+                truncated: os_res.truncated,
+                duration_ms: os_res.duration_ms,
+            }
         };
 
         if pty_res.cancelled {

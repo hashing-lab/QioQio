@@ -1,0 +1,357 @@
+//! Soft-timeout auto-detach (`bash_pty` -> `MuxSessionManager`) and automatic
+//! tail-only background job status projection.
+//!
+//! When a `bash_pty` command exceeds `sync_detach_ms` (or is launched with
+//! `background: true`), instead of killing the process or blocking the agent
+//! brain for hundreds of seconds, the live PTY session is promoted into
+//! `MuxSessionManager::builtin_sessions` (`bg_<n>`). Subsequent `before_model`
+//! hooks push a compact `[Background Jobs]` status summary at the message tail
+//! (zero static KV-cache prefix impact).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ToolError, ToolsResult};
+
+use super::builtin::spawn_builtin_shell_session;
+use super::{MuxSessionManager, now_ms};
+
+static BG_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const POLL_TICK_MS: u64 = 25;
+const EXPLICIT_BG_SETTLE_MS: u64 = 150;
+const READER_DRAIN_TIMEOUT_MS: u64 = 200;
+const MAX_RETAINED_FINISHED_BG_JOBS: usize = 8;
+
+/// Scenario-configurable parameters governing `bash_pty` auto-detach behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoDetachConfig {
+    /// Soft synchronous wait limit in ms before detaching a still-running command (`0` = disabled).
+    pub sync_detach_ms: u64,
+    /// Maximum concurrent running background `bg_*` jobs allowed per session.
+    pub max_background_jobs: usize,
+    /// Wall-clock safety cap (seconds) for auto-detached background jobs before reaping.
+    pub background_job_max_wall_secs: u64,
+}
+
+impl Default for AutoDetachConfig {
+    fn default() -> Self {
+        Self {
+            sync_detach_ms: 0,
+            max_background_jobs: 4,
+            background_job_max_wall_secs: 300,
+        }
+    }
+}
+
+/// Result of running a `bash_pty` command through the detachable PTY runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BashRunOrDetach {
+    Completed {
+        exit_code: i32,
+        output: String,
+        duration_ms: u64,
+        truncated: bool,
+        timed_out: bool,
+        cancelled: bool,
+    },
+    Detached {
+        session_id: String,
+        initial_output: String,
+        elapsed_ms: u64,
+        explicit_background: bool,
+    },
+}
+
+pub(super) fn should_strip_secret_env_key(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    (u.starts_with("QIOQIO_LLM_") && u.ends_with("_KEY"))
+        || matches!(
+            u.as_str(),
+            "ANTHROPIC_API_KEY"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "OPENAI_API_KEY"
+                | "DEEPSEEK_API_KEY"
+                | "GEMINI_API_KEY"
+                | "GOOGLE_API_KEY"
+                | "OPENROUTER_API_KEY"
+                | "OPEN_ROUTER_API_KEY"
+                | "GROQ_API_KEY"
+                | "TSEC_TOKEN"
+                | "BENCHMARK_TOKEN"
+        )
+}
+
+fn build_sanitized_bash_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| !should_strip_secret_env_key(k))
+        .collect();
+    for (k, v) in extra {
+        if !should_strip_secret_env_key(k) {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env
+}
+
+fn compact_cmd_preview(cmd: &str, max_chars: usize) -> String {
+    let one_line: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max_chars {
+        one_line
+    } else {
+        let head: String = one_line.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{head}...")
+    }
+}
+
+impl MuxSessionManager {
+    /// Reaps any auto-background sessions whose `max_wall_secs` safety cap has expired,
+    /// and returns the count of currently running auto-background jobs.
+    async fn reap_expired_background_jobs(&self) -> usize {
+        let now = now_ms();
+        let mut to_reap = Vec::new();
+        let mut active_bg = 0usize;
+        {
+            let mut sessions = self.builtin_sessions.lock().await;
+            for sess in sessions.values_mut() {
+                if !sess.is_auto_background {
+                    continue;
+                }
+                if sess.check_alive() {
+                    let elapsed_secs = now.saturating_sub(sess.info.created_at_ms) / 1000;
+                    if let Some(cap) = sess.max_wall_secs
+                        && cap > 0
+                        && elapsed_secs >= cap
+                    {
+                        sess.exit_code = Some(124);
+                        sess.finished_at_ms = Some(now);
+                        sess.done_notified = false;
+                        to_reap.push(sess.detach_handles_for_reap());
+                    } else {
+                        active_bg += 1;
+                    }
+                }
+            }
+        }
+        for handles in to_reap {
+            handles.teardown().await;
+        }
+        active_bg
+    }
+
+    /// Executes `bash -c <command>` in a detachable PTY.
+    ///
+    /// - Fast commands exiting within `detach_cfg.sync_detach_ms` return synchronously with
+    ///   full raw output and clean teardown (no session left behind).
+    /// - Commands still running at `sync_detach_ms` (or launched with `explicit_background = true`)
+    ///   are promoted into `self.builtin_sessions` (`bg_<n>`) without killing the child process.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_or_detach_bash(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        timeout_ms: u64,
+        max_output_bytes: usize,
+        explicit_background: bool,
+        detach_cfg: AutoDetachConfig,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> ToolsResult<BashRunOrDetach> {
+        let max_bg = detach_cfg.max_background_jobs.max(1);
+        let active_bg = self.reap_expired_background_jobs().await;
+        if explicit_background && active_bg >= max_bg {
+            return Err(ToolError::Conflict {
+                tool: "bash_pty".to_owned(),
+                message: format!(
+                    "background job limit reached ({active_bg}/{max_bg} running); inspect or kill an existing bg_* session via mux_session first"
+                ),
+            });
+        }
+
+        let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("bg_{seq}");
+        let sanitized_env = build_sanitized_bash_env(env);
+        let start = Instant::now();
+        let mut sess = spawn_builtin_shell_session(
+            &session_id,
+            command,
+            cwd,
+            &sanitized_env,
+            &self.config,
+            true,
+        )?;
+
+        let detach_deadline_ms: Option<u64> = if explicit_background {
+            Some(EXPLICIT_BG_SETTLE_MS.min(timeout_ms))
+        } else if detach_cfg.sync_detach_ms > 0 && active_bg < max_bg {
+            Some(detach_cfg.sync_detach_ms.min(timeout_ms))
+        } else {
+            None
+        };
+
+        loop {
+            if !sess.check_alive() {
+                let tasks = std::mem::take(&mut sess.reader_tasks);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(READER_DRAIN_TIMEOUT_MS),
+                    async {
+                        for task in tasks {
+                            let _ = task.await;
+                        }
+                    },
+                )
+                .await;
+                let (output, truncated) = sess
+                    .output
+                    .lock()
+                    .map(|g| g.raw_text_capped(max_output_bytes))
+                    .unwrap_or_else(|_| (String::new(), false));
+                let exit_code = sess.exit_code.unwrap_or(0);
+                sess.kill().await;
+                return Ok(BashRunOrDetach::Completed {
+                    exit_code,
+                    output,
+                    duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    truncated,
+                    timed_out: false,
+                    cancelled: false,
+                });
+            }
+
+            if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+                let (output, truncated) = sess
+                    .output
+                    .lock()
+                    .map(|g| g.raw_text_capped(max_output_bytes))
+                    .unwrap_or_else(|_| (String::new(), false));
+                sess.kill().await;
+                return Ok(BashRunOrDetach::Completed {
+                    exit_code: 130,
+                    output,
+                    duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    truncated,
+                    timed_out: false,
+                    cancelled: true,
+                });
+            }
+
+            let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some(soft_ms) = detach_deadline_ms
+                && elapsed_ms >= soft_ms
+            {
+                let initial_output = sess
+                    .output
+                    .lock()
+                    .map(|g| g.raw_text_capped(max_output_bytes.min(8_192)).0)
+                    .unwrap_or_default();
+                let wall_cap = detach_cfg
+                    .background_job_max_wall_secs
+                    .max(timeout_ms.div_ceil(1000))
+                    .max(30);
+                sess.is_auto_background = true;
+                sess.max_wall_secs = Some(wall_cap);
+                sess.done_notified = false;
+                {
+                    let mut sessions = self.builtin_sessions.lock().await;
+                    sessions.insert(session_id.clone(), sess);
+                }
+                return Ok(BashRunOrDetach::Detached {
+                    session_id,
+                    initial_output,
+                    elapsed_ms,
+                    explicit_background,
+                });
+            }
+
+            if elapsed_ms >= timeout_ms {
+                let (output, truncated) = sess
+                    .output
+                    .lock()
+                    .map(|g| g.raw_text_capped(max_output_bytes))
+                    .unwrap_or_else(|_| (String::new(), false));
+                sess.kill().await;
+                return Ok(BashRunOrDetach::Completed {
+                    exit_code: 124,
+                    output,
+                    duration_ms: elapsed_ms,
+                    truncated,
+                    timed_out: true,
+                    cancelled: false,
+                });
+            }
+
+            tokio::time::sleep(Duration::from_millis(POLL_TICK_MS)).await;
+        }
+    }
+
+    /// Returns a concise tail-only `[Background Jobs]` status summary whenever any
+    /// auto-detached job is still running or has newly exited since the last turn.
+    pub async fn background_status_projection(&self) -> Option<String> {
+        let _ = self.reap_expired_background_jobs().await;
+        let now = now_ms();
+        let mut lines = Vec::new();
+
+        {
+            let mut sessions = self.builtin_sessions.lock().await;
+            let mut finished_notified_ids: Vec<(u64, String)> = Vec::new();
+            for (id, sess) in sessions.iter_mut() {
+                if !sess.is_auto_background {
+                    continue;
+                }
+                let alive = sess.check_alive();
+                let cmd_preview = compact_cmd_preview(&sess.info.command, 56);
+                let tail = sess
+                    .output
+                    .lock()
+                    .map(|g| g.last_non_empty_line(96))
+                    .unwrap_or_default();
+                if alive {
+                    let elapsed_s = now.saturating_sub(sess.info.created_at_ms) / 1000;
+                    if tail.is_empty() {
+                        lines.push(format!("- {id} (`{cmd_preview}`): RUNNING ({elapsed_s}s)"));
+                    } else {
+                        lines.push(format!(
+                            "- {id} (`{cmd_preview}`): RUNNING ({elapsed_s}s) | last=\"{tail}\""
+                        ));
+                    }
+                } else if !sess.done_notified {
+                    let dur_s = sess
+                        .finished_at_ms
+                        .unwrap_or(now)
+                        .saturating_sub(sess.info.created_at_ms)
+                        / 1000;
+                    let code = sess.exit_code.unwrap_or(0);
+                    sess.done_notified = true;
+                    if tail.is_empty() {
+                        lines.push(format!(
+                            "- {id} (`{cmd_preview}`): DONE exit={code} ({dur_s}s) — inspect via mux_session(capture_pane, session_id=\"{id}\")"
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "- {id} (`{cmd_preview}`): DONE exit={code} ({dur_s}s) | last=\"{tail}\" — inspect via mux_session(capture_pane, session_id=\"{id}\")"
+                        ));
+                    }
+                } else {
+                    finished_notified_ids.push((sess.finished_at_ms.unwrap_or(0), id.clone()));
+                }
+            }
+            if finished_notified_ids.len() > MAX_RETAINED_FINISHED_BG_JOBS {
+                finished_notified_ids.sort_by_key(|(ts, _)| *ts);
+                let drop_count = finished_notified_ids.len() - MAX_RETAINED_FINISHED_BG_JOBS;
+                for (_, old_id) in finished_notified_ids.into_iter().take(drop_count) {
+                    sessions.remove(&old_id);
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            None
+        } else {
+            Some(format!("[Background Jobs]\n{}", lines.join("\n")))
+        }
+    }
+}

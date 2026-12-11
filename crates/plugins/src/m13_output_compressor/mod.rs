@@ -15,6 +15,7 @@ use qioqio_core::{
     HookDecision, ModelHookContext, PluginContext, PluginMetadata, ToolCallNext, ToolCallSpec,
     ToolContext, ToolOutput,
 };
+use qioqio_tools::MuxSessionManager;
 use serde_json::{Value, json};
 
 use crate::m04_state_blackboard::governance::{
@@ -78,6 +79,7 @@ pub struct OutputCompressorPlugin {
     config: OutputCompressorConfig,
     http_dom_strip: AtomicBool,
     slot_clock: SlotClockConfig,
+    mux_manager: Option<Arc<MuxSessionManager>>,
     rtk_bridge: Option<Arc<dyn RtkBridge>>,
     fingerprints: FingerprintTracker,
     saved_bytes: AtomicU64,
@@ -103,6 +105,7 @@ impl OutputCompressorPlugin {
             config,
             http_dom_strip,
             slot_clock: SlotClockConfig::default(),
+            mux_manager: None,
             rtk_bridge,
             fingerprints: FingerprintTracker::new(),
             saved_bytes: AtomicU64::new(0),
@@ -119,6 +122,11 @@ impl OutputCompressorPlugin {
 
     pub fn with_slot_clock(mut self, slot_clock: SlotClockConfig) -> Self {
         self.slot_clock = slot_clock;
+        self
+    }
+
+    pub fn with_mux_manager(mut self, mux_manager: Arc<MuxSessionManager>) -> Self {
+        self.mux_manager = Some(mux_manager);
         self
     }
 
@@ -221,6 +229,12 @@ impl HarnessPlugin for OutputCompressorPlugin {
                 "[Terse Worker Mode] Keep intermediate narration terse; emit concise tool calls and verified facts only."
                     .to_owned(),
             );
+        }
+
+        if let Some(mux) = &self.mux_manager
+            && let Some(bg_status) = mux.background_status_projection().await
+        {
+            parts.push(bg_status);
         }
 
         if !parts.is_empty() {

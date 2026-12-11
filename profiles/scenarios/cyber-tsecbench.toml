@@ -26,6 +26,9 @@ denied_paths = [
   "/var/run/docker.sock",
 ]
 env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK"]
+bash_sync_detach_ms = 25000
+max_background_jobs = 4
+background_job_max_wall_secs = 300
 
 [safety]
 fail_closed = false

@@ -60,6 +60,27 @@ impl RingOutputBuffer {
         let start = lines.len().saturating_sub(limit);
         lines[start..].join("\n")
     }
+
+    pub(super) fn raw_text_capped(&self, max_bytes: usize) -> (String, bool) {
+        if self.bytes.is_empty() {
+            return (String::new(), false);
+        }
+        let raw_vec: Vec<u8> = self.bytes.iter().copied().collect();
+        let truncated = raw_vec.len() > max_bytes;
+        let slice = if truncated {
+            let mut end = max_bytes;
+            while end > 0 && std::str::from_utf8(&raw_vec[..end]).is_err() {
+                if max_bytes - end >= 4 {
+                    break;
+                }
+                end -= 1;
+            }
+            &raw_vec[..end]
+        } else {
+            &raw_vec[..]
+        };
+        (String::from_utf8_lossy(slice).into_owned(), truncated)
+    }
 }
 
 /// Combined output state fed by the reader task: the raw ring buffer for deep
@@ -113,6 +134,26 @@ impl BuiltinOutput {
         }
         self.ring.tail_lines(lines)
     }
+
+    pub(super) fn raw_text_capped(&self, max_bytes: usize) -> (String, bool) {
+        self.ring.raw_text_capped(max_bytes)
+    }
+
+    pub(super) fn last_non_empty_line(&self, max_chars: usize) -> String {
+        let text = self.ring.tail_lines(20);
+        let line = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if line.chars().count() <= max_chars {
+            line.to_owned()
+        } else {
+            let kept: String = line.chars().take(max_chars.saturating_sub(3)).collect();
+            format!("{kept}...")
+        }
+    }
 }
 
 pub(super) enum BuiltinWriter {
@@ -132,9 +173,58 @@ pub(super) struct BuiltinSession {
     pub(super) process: BuiltinProcess,
     pub(super) reader_tasks: Vec<JoinHandle<()>>,
     pub(super) is_pty: bool,
+    pub(super) exit_code: Option<i32>,
+    pub(super) finished_at_ms: Option<u64>,
+    pub(super) max_wall_secs: Option<u64>,
+    pub(super) is_auto_background: bool,
+    pub(super) done_notified: bool,
+}
+
+pub(super) struct ReapedBuiltinHandles {
+    process: Option<BuiltinProcess>,
+    reader_tasks: Vec<JoinHandle<()>>,
+}
+
+impl ReapedBuiltinHandles {
+    pub(super) async fn teardown(self) {
+        for task in self.reader_tasks {
+            task.abort();
+        }
+        match self.process {
+            Some(BuiltinProcess::Pty(child_lock)) => {
+                let taken = child_lock.lock().ok().and_then(|mut g| g.take());
+                if let Some(child) = taken {
+                    let _ = tokio::task::spawn_blocking(move || drop(child)).await;
+                }
+            }
+            Some(BuiltinProcess::Pipe(child_lock)) => {
+                let mut guard = child_lock.lock().await;
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill().await;
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 impl BuiltinSession {
+    pub(super) fn detach_handles_for_reap(&mut self) -> ReapedBuiltinHandles {
+        self.info.alive = false;
+        let reader_tasks = std::mem::take(&mut self.reader_tasks);
+        let process = match &self.process {
+            BuiltinProcess::Pty(child_lock) => {
+                let taken = child_lock.lock().ok().and_then(|mut g| g.take());
+                taken.map(|c| BuiltinProcess::Pty(Arc::new(StdMutex::new(Some(c)))))
+            }
+            BuiltinProcess::Pipe(child_lock) => Some(BuiltinProcess::Pipe(Arc::clone(child_lock))),
+        };
+        ReapedBuiltinHandles {
+            process,
+            reader_tasks,
+        }
+    }
+
     pub(super) fn check_alive(&mut self) -> bool {
         if !self.info.alive {
             return false;
@@ -143,17 +233,21 @@ impl BuiltinSession {
             BuiltinProcess::Pty(child_lock) => {
                 if let Ok(mut guard) = child_lock.lock()
                     && let Some(child) = guard.as_mut()
-                    && let Ok(Some(_)) = child.try_wait()
+                    && let Ok(Some(status)) = child.try_wait()
                 {
                     self.info.alive = false;
+                    self.exit_code = status.code().or(Some(0));
+                    self.finished_at_ms = Some(now_ms());
                 }
             }
             BuiltinProcess::Pipe(child_lock) => {
                 if let Ok(mut guard) = child_lock.try_lock()
                     && let Some(child) = guard.as_mut()
-                    && let Ok(Some(_)) = child.try_wait()
+                    && let Ok(Some(status)) = child.try_wait()
                 {
                     self.info.alive = false;
+                    self.exit_code = status.code().or(Some(0));
+                    self.finished_at_ms = Some(now_ms());
                 }
             }
         }
@@ -189,6 +283,17 @@ pub(super) fn spawn_builtin_session(
     env: &BTreeMap<String, String>,
     config: &MuxConfig,
 ) -> ToolsResult<BuiltinSession> {
+    spawn_builtin_shell_session(id, command, cwd, env, config, false)
+}
+
+pub(super) fn spawn_builtin_shell_session(
+    id: &str,
+    command: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    config: &MuxConfig,
+    use_bash: bool,
+) -> ToolsResult<BuiltinSession> {
     let output = Arc::new(StdMutex::new(BuiltinOutput::new(
         config.max_buffer_bytes,
         config.default_rows,
@@ -196,6 +301,8 @@ pub(super) fn spawn_builtin_session(
     )));
     let (shell_prog, shell_flag) = if cfg!(windows) {
         ("cmd", "/C")
+    } else if use_bash {
+        ("bash", "-c")
     } else {
         ("sh", "-c")
     };
@@ -204,6 +311,13 @@ pub(super) fn spawn_builtin_session(
     pty_cmd.arg(shell_flag).arg(command);
     pty_cmd.current_dir(cwd);
     pty_cmd.size(PtySize::new(config.default_rows, config.default_cols));
+    if use_bash {
+        for (k, _) in std::env::vars() {
+            if super::background_jobs::should_strip_secret_env_key(&k) {
+                pty_cmd.env_remove(&k);
+            }
+        }
+    }
     for (k, v) in env {
         pty_cmd.env(k, v);
     }
@@ -247,8 +361,15 @@ pub(super) fn spawn_builtin_session(
             let mut cmd = TokioCommand::new(shell_prog);
             cmd.arg(shell_flag)
                 .arg(command)
-                .current_dir(cwd)
-                .envs(env)
+                .current_dir(cwd);
+            if use_bash {
+                for (k, _) in std::env::vars() {
+                    if super::background_jobs::should_strip_secret_env_key(&k) {
+                        cmd.env_remove(&k);
+                    }
+                }
+            }
+            cmd.envs(env)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -313,6 +434,11 @@ pub(super) fn spawn_builtin_session(
         process,
         reader_tasks,
         is_pty,
+        exit_code: None,
+        finished_at_ms: None,
+        max_wall_secs: None,
+        is_auto_background: false,
+        done_notified: false,
     })
 }
 

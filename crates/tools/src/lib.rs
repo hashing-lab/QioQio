@@ -25,9 +25,9 @@ pub use fs_tools::{
     resolve_workspace_path,
 };
 pub use mux_session::{
-    INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig, MuxSendMode, MuxSessionInfo,
-    MuxSessionManager, MuxSessionTool, describe_active_backend, detect_rmux, detect_tmux,
-    resolve_backend_kind, rmux_host_available, validate_session_id,
+    AutoDetachConfig, BashRunOrDetach, INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig,
+    MuxSendMode, MuxSessionInfo, MuxSessionManager, MuxSessionTool, describe_active_backend,
+    detect_rmux, detect_tmux, resolve_backend_kind, rmux_host_available, validate_session_id,
 };
 pub use qioqio_core::{Tool, ToolRegistry};
 pub use rule_globs::{

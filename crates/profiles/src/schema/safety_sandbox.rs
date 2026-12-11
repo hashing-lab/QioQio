@@ -158,6 +158,16 @@ pub struct SandboxConfig {
     /// touches an ordinary file outside the workspace. `false` silences the reminder.
     #[serde(default = "default_true")]
     pub cross_workspace_write_prompt: bool,
+    /// Soft synchronous wait threshold (ms) for `bash_pty` before auto-detaching a still-running
+    /// command into `MuxSessionManager` as a background `bg_*` session (`0` = disabled).
+    #[serde(default)]
+    pub bash_sync_detach_ms: u64,
+    /// Maximum concurrent auto-detached / background `bash_pty` jobs managed by `MuxSessionManager`.
+    #[serde(default = "default_max_background_jobs")]
+    pub max_background_jobs: usize,
+    /// Wall-clock safety cap (secs) for auto-detached background `bash_pty` jobs before reaping.
+    #[serde(default = "default_background_job_max_wall_secs")]
+    pub background_job_max_wall_secs: u64,
 }
 
 fn default_sandbox_mode() -> String {
@@ -166,6 +176,14 @@ fn default_sandbox_mode() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_background_jobs() -> usize {
+    4
+}
+
+fn default_background_job_max_wall_secs() -> u64 {
+    300
 }
 
 impl Default for SandboxConfig {
@@ -185,6 +203,9 @@ impl Default for SandboxConfig {
             worktree_auto_merge: true,
             mode: default_sandbox_mode(),
             cross_workspace_write_prompt: true,
+            bash_sync_detach_ms: 0,
+            max_background_jobs: default_max_background_jobs(),
+            background_job_max_wall_secs: default_background_job_max_wall_secs(),
         }
     }
 }

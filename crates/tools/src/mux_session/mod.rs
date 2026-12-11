@@ -2,6 +2,7 @@
 //! host `rmux` (daemon-backed `rmux-sdk`, CLI fallback), or the built-in
 //! pure-Rust `rightkit-pty` + `vt100` fallback.
 
+mod background_jobs;
 mod builtin;
 mod chunked_io;
 mod rmux_backend;
@@ -21,6 +22,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{ToolError, ToolsResult};
 
+pub use background_jobs::{AutoDetachConfig, BashRunOrDetach};
 use builtin::{BuiltinSession, BuiltinWriter, spawn_builtin_session, write_builtin_keys};
 use rmux_backend::RmuxBackend;
 use rmux_sdk::RmuxEndpoint;
@@ -290,6 +292,10 @@ impl MuxSessionManager {
         self.send_keys_with_mode(id, keys, enter, MuxSendMode::Auto).await
     }
 
+    pub(super) async fn has_builtin_session(&self, id: &str) -> bool {
+        self.builtin_sessions.lock().await.contains_key(id)
+    }
+
     pub async fn send_keys_with_mode(
         &self,
         id: &str,
@@ -298,30 +304,34 @@ impl MuxSessionManager {
         mode: MuxSendMode,
     ) -> ToolsResult<()> {
         validate_session_id(id)?;
+        let builtin_target = {
+            let mut sessions = self.builtin_sessions.lock().await;
+            if let Some(sess) = sessions.get_mut(id) {
+                if !sess.check_alive() {
+                    return Err(ToolError::Conflict {
+                        tool: "mux_session".to_owned(),
+                        message: format!("session '{id}' has already exited"),
+                    });
+                }
+                let writer = match &sess.writer {
+                    BuiltinWriter::Pty(w) => BuiltinWriter::Pty(Arc::clone(w)),
+                    BuiltinWriter::Pipe(w) => BuiltinWriter::Pipe(Arc::clone(w)),
+                };
+                Some((writer, sess.is_pty))
+            } else {
+                None
+            }
+        };
+        if let Some((writer, is_pty)) = builtin_target {
+            return write_builtin_keys(writer, is_pty, keys, enter, mode).await;
+        }
         match &self.backend_impl {
             BackendImpl::Tmux(b) => b.send_keys(id, keys, enter, mode).await,
             BackendImpl::Rmux(b) => b.send_keys(id, keys, enter, mode).await,
-            BackendImpl::Builtin => {
-                let (writer, is_pty) = {
-                    let mut sessions = self.builtin_sessions.lock().await;
-                    let sess = sessions.get_mut(id).ok_or_else(|| ToolError::NotFound {
-                        tool: "mux_session".to_owned(),
-                        target: id.to_owned(),
-                    })?;
-                    if !sess.check_alive() {
-                        return Err(ToolError::Conflict {
-                            tool: "mux_session".to_owned(),
-                            message: format!("session '{id}' has already exited"),
-                        });
-                    }
-                    let writer = match &sess.writer {
-                        BuiltinWriter::Pty(w) => BuiltinWriter::Pty(Arc::clone(w)),
-                        BuiltinWriter::Pipe(w) => BuiltinWriter::Pipe(Arc::clone(w)),
-                    };
-                    (writer, sess.is_pty)
-                };
-                write_builtin_keys(writer, is_pty, keys, enter, mode).await
-            }
+            BackendImpl::Builtin => Err(ToolError::NotFound {
+                tool: "mux_session".to_owned(),
+                target: id.to_owned(),
+            }),
         }
     }
 
@@ -330,77 +340,75 @@ impl MuxSessionManager {
         let lines = tail_lines
             .unwrap_or(self.config.default_pane_lines)
             .clamp(1, MAX_PANE_LINES);
+        let builtin_output = {
+            let sessions = self.builtin_sessions.lock().await;
+            sessions.get(id).map(|sess| Arc::clone(&sess.output))
+        };
+        if let Some(output) = builtin_output {
+            let guard = output.lock().map_err(|_| ToolError::Conflict {
+                tool: "mux_session".to_owned(),
+                message: "session output lock poisoned".to_owned(),
+            })?;
+            return Ok(guard.capture(lines));
+        }
         match &self.backend_impl {
             BackendImpl::Tmux(b) => b.capture_pane(id, Some(lines)).await,
             BackendImpl::Rmux(b) => b.capture_pane(id, Some(lines)).await,
-            BackendImpl::Builtin => {
-                let output = {
-                    let sessions = self.builtin_sessions.lock().await;
-                    let sess = sessions.get(id).ok_or_else(|| ToolError::NotFound {
-                        tool: "mux_session".to_owned(),
-                        target: id.to_owned(),
-                    })?;
-                    Arc::clone(&sess.output)
-                };
-                let guard = output.lock().map_err(|_| ToolError::Conflict {
-                    tool: "mux_session".to_owned(),
-                    message: "session output lock poisoned".to_owned(),
-                })?;
-                Ok(guard.capture(lines))
-            }
+            BackendImpl::Builtin => Err(ToolError::NotFound {
+                tool: "mux_session".to_owned(),
+                target: id.to_owned(),
+            }),
         }
     }
 
     pub async fn list_sessions(&self) -> ToolsResult<Vec<MuxSessionInfo>> {
-        match &self.backend_impl {
-            BackendImpl::Tmux(b) => b.list_sessions().await,
-            BackendImpl::Rmux(b) => b.list_sessions().await,
-            BackendImpl::Builtin => {
-                let mut sessions = self.builtin_sessions.lock().await;
-                let mut result = Vec::with_capacity(sessions.len());
-                for sess in sessions.values_mut() {
-                    sess.check_alive();
-                    result.push(sess.info.clone());
-                }
-                Ok(result)
+        let mut result = match &self.backend_impl {
+            BackendImpl::Tmux(b) => b.list_sessions().await?,
+            BackendImpl::Rmux(b) => b.list_sessions().await?,
+            BackendImpl::Builtin => Vec::new(),
+        };
+        let mut sessions = self.builtin_sessions.lock().await;
+        for sess in sessions.values_mut() {
+            sess.check_alive();
+            if !result.iter().any(|existing| existing.id == sess.info.id) {
+                result.push(sess.info.clone());
             }
         }
+        Ok(result)
     }
 
     pub async fn kill_session(&self, id: &str) -> ToolsResult<()> {
         validate_session_id(id)?;
+        let removed_builtin = {
+            let mut sessions = self.builtin_sessions.lock().await;
+            sessions.remove(id)
+        };
+        if let Some(mut sess) = removed_builtin {
+            sess.kill().await;
+            return Ok(());
+        }
         match &self.backend_impl {
             BackendImpl::Tmux(b) => b.kill_session(id).await,
             BackendImpl::Rmux(b) => b.kill_session(id).await,
-            BackendImpl::Builtin => {
-                let removed = {
-                    let mut sessions = self.builtin_sessions.lock().await;
-                    sessions.remove(id)
-                };
-                let mut sess = removed.ok_or_else(|| ToolError::NotFound {
-                    tool: "mux_session".to_owned(),
-                    target: id.to_owned(),
-                })?;
-                sess.kill().await;
-                Ok(())
-            }
+            BackendImpl::Builtin => Err(ToolError::NotFound {
+                tool: "mux_session".to_owned(),
+                target: id.to_owned(),
+            }),
         }
     }
 
     pub async fn cleanup_all(&self) -> ToolsResult<()> {
+        let drained: Vec<BuiltinSession> = {
+            let mut sessions = self.builtin_sessions.lock().await;
+            std::mem::take(&mut *sessions).into_values().collect()
+        };
+        for mut sess in drained {
+            sess.kill().await;
+        }
         match &self.backend_impl {
             BackendImpl::Tmux(b) => b.cleanup_all().await,
             BackendImpl::Rmux(b) => b.cleanup_all().await,
-            BackendImpl::Builtin => {
-                let drained: Vec<BuiltinSession> = {
-                    let mut sessions = self.builtin_sessions.lock().await;
-                    std::mem::take(&mut *sessions).into_values().collect()
-                };
-                for mut sess in drained {
-                    sess.kill().await;
-                }
-                Ok(())
-            }
+            BackendImpl::Builtin => Ok(()),
         }
     }
 }

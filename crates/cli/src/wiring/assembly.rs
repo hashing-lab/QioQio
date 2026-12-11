@@ -34,9 +34,9 @@ use qioqio_plugins::m12_temporary_scaffolds::{
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_profiles::ProfileConfig;
 use qioqio_tools::{
-    ApplyPatchTool, AstGrepWrapperTool, BashPtyTool, CodeModeConfig, DeferredToolMask,
-    HashlineEditTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool, ToolSearchTool,
-    WriteTool,
+    ApplyPatchTool, AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig,
+    DeferredToolMask, HashlineEditTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool,
+    ToolSearchTool, WriteTool,
 };
 
 use crate::interactive::hosted_state::HostedSessionState;
@@ -54,7 +54,7 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
 use super::plugin_configs::{
     build_m06_sandbox_config, build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
-    build_m11_runtime_options, build_m13_plugin, regex_escape_pattern,
+    build_m11_runtime_options, build_m13_plugin_with_mux, regex_escape_pattern,
 };
 use super::profile::resolve_builtin_skills_dir;
 
@@ -183,10 +183,17 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         super::plugin_configs::resolve_sandbox_mode(profile),
         qioqio_sandbox::SandboxMode::Off
     );
-    reg.register_builtin(Arc::new(
-        BashPtyTool::new().with_unsandboxed_fallback(unsandboxed_pty),
-    ))?;
     let mux_manager = Arc::new(MuxSessionManager::new(MuxConfig::default(), workspace_root)?);
+    let auto_detach_cfg = AutoDetachConfig {
+        sync_detach_ms: profile.sandbox.bash_sync_detach_ms,
+        max_background_jobs: profile.sandbox.max_background_jobs,
+        background_job_max_wall_secs: profile.sandbox.background_job_max_wall_secs,
+    };
+    reg.register_builtin(Arc::new(
+        BashPtyTool::new()
+            .with_unsandboxed_fallback(unsandboxed_pty)
+            .with_mux_detach(Arc::clone(&mux_manager), auto_detach_cfg),
+    ))?;
     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
     let session_dir_owned = session_dir.map(Path::to_path_buf);
     reg.register_builtin(Arc::new(
@@ -721,7 +728,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 mount_maybe_standby(&pm, &mut reg, wrapper, is_standby)?;
             }
             "m13_output_compressor" => {
-                let plugin = build_m13_plugin(profile);
+                let plugin = build_m13_plugin_with_mux(profile, Some(Arc::clone(&mux_manager)));
                 output_compressor_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }

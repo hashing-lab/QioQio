@@ -49,9 +49,10 @@ impl MuxSessionManager {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
         // rmux SDK native wait stream for plain substrings: the daemon arms
-        // the wait server-side instead of us polling snapshots.
+        // the wait server-side instead of us polling snapshots (skip for builtin bg_* sessions).
         if self.backend_kind() == MuxBackendKind::Rmux
             && !is_regex
+            && !self.has_builtin_session(id).await
             && let Some(text) = self.rmux_native_wait(id, pattern, deadline).await?
         {
             return Ok(text);

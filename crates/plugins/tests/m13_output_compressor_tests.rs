@@ -614,3 +614,57 @@ async fn m13_lossless_valve_passthrough_and_200kb_minified_js_unified_spill() {
         parsed[0]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m13_before_model_pushes_background_jobs_at_tail_without_mutating_prefix() {
+    let dir = TempDir::new().unwrap();
+    let mux = Arc::new(
+        qioqio_tools::MuxSessionManager::new(qioqio_tools::MuxConfig::default(), dir.path())
+            .unwrap(),
+    );
+    let detach_cfg = qioqio_tools::AutoDetachConfig {
+        sync_detach_ms: 150,
+        max_background_jobs: 4,
+        background_job_max_wall_secs: 60,
+    };
+    let res = mux
+        .run_or_detach_bash(
+            "echo M13_BG_STARTED; sleep 2",
+            dir.path(),
+            &BTreeMap::new(),
+            10_000,
+            8_192,
+            true,
+            detach_cfg,
+            None,
+        )
+        .await
+        .unwrap();
+    let sid = match res {
+        qioqio_tools::BashRunOrDetach::Detached { session_id, .. } => session_id,
+        other => panic!("expected Detached, got {other:?}"),
+    };
+
+    let plugin = OutputCompressorPlugin::default().with_mux_manager(Arc::clone(&mux));
+    let (pctx, _) = make_ctx(dir.path());
+    let mut msgs = Vec::new();
+    let mut mask = None;
+    let mut mctx = ModelHookContext {
+        step: 1,
+        static_system_prefix: "FROZEN_PREFIX",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "planner",
+    };
+    plugin.before_model(&pctx, &mut mctx).await.unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(
+        msgs[0].content.contains("[Background Jobs]") && msgs[0].content.contains(&sid),
+        "tail message should include [Background Jobs] for {sid}, got:\n{}",
+        msgs[0].content
+    );
+    mux.cleanup_all().await.unwrap();
+}

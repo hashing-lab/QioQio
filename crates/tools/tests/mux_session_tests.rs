@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use qioqio_core::{AgentId, CoreError, SessionId, Tool, ToolContext, ToolRegistry};
 use qioqio_tools::{
-    INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig, MuxSessionManager, MuxSessionTool,
-    detect_tmux, register_atomic_tools, register_session_tools, validate_session_id,
+    AutoDetachConfig, BashPtyTool, INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig,
+    MuxSessionManager, MuxSessionTool, detect_tmux, register_atomic_tools, register_session_tools,
+    validate_session_id,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -377,4 +378,120 @@ async fn real_tmux_smoke_test_when_installed() {
     mgr.kill_session("real1").await.unwrap();
     assert!(mgr.list_sessions().await.unwrap().is_empty());
     assert!(!sock.exists(), "socket should be removed after last session kill");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_pty_soft_timeout_auto_detaches_and_pushes_background_status() {
+    let ws = tempdir().unwrap();
+    // Use Auto backend (resolves to Tmux when installed on Linux) to prove bg_* builtin sessions
+    // work seamlessly through MuxSessionManager regardless of primary backend.
+    let mgr = Arc::new(MuxSessionManager::new(MuxConfig::default(), ws.path()).unwrap());
+    let detach_cfg = AutoDetachConfig {
+        sync_detach_ms: 250,
+        max_background_jobs: 2,
+        background_job_max_wall_secs: 60,
+    };
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(Arc::clone(&mgr), detach_cfg);
+    let mux_tool = MuxSessionTool::new(Arc::clone(&mgr));
+    let ctx = test_ctx(ws.path());
+
+    // 1. Fast command finishes synchronously with zero leaked bg_* sessions.
+    let fast = bash
+        .execute(json!({"command": "printf 'fast_sync_ok'"}), &ctx)
+        .await
+        .unwrap();
+    assert!(!fast.is_error);
+    assert!(fast.content.contains("fast_sync_ok"), "got: {}", fast.content);
+    assert_eq!(fast.metadata["exit_code"], json!(0));
+    assert!(!fast.metadata.contains_key("auto_detached"));
+    assert!(mgr.background_status_projection().await.is_none());
+
+    // 2. Slow command exceeds sync_detach_ms=250 -> auto-detaches into bg_* without killing child.
+    let start = Instant::now();
+    let detached = bash
+        .execute(
+            json!({"command": "echo BG_START; sleep 0.6; echo BG_DONE", "timeout_ms": 10000}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let detach_elapsed = start.elapsed();
+    assert!(!detached.is_error);
+    assert_eq!(detached.metadata["auto_detached"], json!(true));
+    assert_eq!(detached.metadata["explicit_background"], json!(false));
+    assert!(
+        detach_elapsed < Duration::from_secs(2),
+        "auto-detach should return near sync_detach_ms, took {detach_elapsed:?}"
+    );
+    let sid = detached.metadata["mux_session_id"]
+        .as_str()
+        .expect("mux_session_id metadata")
+        .to_owned();
+    assert!(sid.starts_with("bg_"), "unexpected session id: {sid}");
+    assert!(detached.content.contains("AUTO-DETACHED"));
+
+    // Status projection shows RUNNING while child is still sleeping.
+    let proj_running = mgr
+        .background_status_projection()
+        .await
+        .expect("running bg projection");
+    assert!(proj_running.contains(&sid), "got: {proj_running}");
+    assert!(proj_running.contains("RUNNING"), "got: {proj_running}");
+
+    // Listed via mux_session tool even when primary backend is Tmux.
+    let listed = mux_tool
+        .execute(json!({"action": "list_sessions"}), &ctx)
+        .await
+        .unwrap();
+    assert!(listed.content.contains(&sid), "list output: {}", listed.content);
+
+    // Wait for completion via mux_session(capture_pane).
+    let pane = wait_for_pane_contains(&mgr, &sid, "BG_DONE", Duration::from_secs(4)).await;
+    assert!(pane.contains("BG_START"));
+    assert!(pane.contains("BG_DONE"));
+
+    // Give process a brief beat to exit and be reaped, then check one-shot DONE announcement.
+    let mut saw_done = false;
+    for _ in 0..20 {
+        if let Some(proj) = mgr.background_status_projection().await
+            && proj.contains("DONE exit=0")
+        {
+            saw_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_done, "expected one-shot DONE exit=0 background announcement");
+    // Second call must NOT repeat the already-announced DONE job.
+    assert!(
+        mgr.background_status_projection().await.is_none(),
+        "DONE announcement must be one-shot"
+    );
+
+    // 3. Explicit background=true detaches immediately and enforces max_background_jobs=2.
+    let bg1 = bash
+        .execute(json!({"command": "sleep 30", "background": true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(bg1.metadata["explicit_background"], json!(true));
+    let bg2 = bash
+        .execute(json!({"command": "sleep 30", "background": true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(bg2.metadata["explicit_background"], json!(true));
+    let bg3_err = bash
+        .execute(json!({"command": "sleep 30", "background": true}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        bg3_err.to_string().contains("background job limit reached"),
+        "expected limit error, got: {bg3_err}"
+    );
+
+    // Cleanup tears down all bg_* sessions cleanly.
+    mgr.cleanup_all().await.unwrap();
+    assert!(mgr.list_sessions().await.unwrap().is_empty());
 }
