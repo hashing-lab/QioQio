@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
-    BlackboardStore, CoreError, CoreResult, EventLog, fnv1a_hex,
+    BlackboardStore, CoreError, CoreResult, EventEnvelope, EventLog, EventPayload, ExecutorKind,
+    SessionState, fnv1a_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,10 +30,7 @@ use super::governance::{
     PrefixDampingRecord, is_entry_stale, load_prefix_damping_map, supersede_entries,
 };
 use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
-use super::policy::{
-    FrontierWavePhase, cell_tried_scope_keys, is_cross_surface_reopen_evidence,
-    rank_frontier_queue,
-};
+use super::policy::{FrontierWavePhase, cell_tried_scope_keys, rank_frontier_queue};
 
 pub const EVIDENCE_KEY_PREFIX: &str = "frontier/evidence/";
 pub const INVARIANT_KEY_PREFIX: &str = "frontier/invariant/";
@@ -86,6 +84,20 @@ fn default_active_status() -> String {
     "active".to_owned()
 }
 
+/// Explicit, domain-agnostic reopen policy attached to an evidence write (replaces heuristic
+/// text/keyword guessing across arbitrary evidence payloads).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReopenScope {
+    /// Observation only: does not reopen existing `ScopedTried` cells.
+    #[default]
+    None,
+    /// Reopens decayed `ScopedTried` cells matching `target_surface`.
+    Target,
+    /// Cross-branch unlock: reopens decayed `ScopedTried` cells across sibling surfaces.
+    CrossSurface,
+}
+
 /// Input for recording a verified evidence item into `M14`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvidenceWriteInput {
@@ -96,6 +108,7 @@ pub struct EvidenceWriteInput {
     pub evidence_event_id: String,
     pub spill_path: Option<String>,
     pub supersedes: Vec<String>,
+    pub reopen_scope: ReopenScope,
     pub author: AgentId,
 }
 
@@ -231,15 +244,35 @@ pub async fn record_evidence(
         Vec::new()
     };
 
-    let cross_surface = is_cross_surface_reopen_evidence(key, &input.value);
-    let reopened_cells = FrontierMatrix::reopen_on_verified_fact(
-        store,
-        key,
-        target_surface.as_deref(),
-        cross_surface,
-        &input.author,
-    )
-    .await?;
+    let reopened_cells = match input.reopen_scope {
+        ReopenScope::None => Vec::new(),
+        ReopenScope::Target => {
+            FrontierMatrix::reopen_on_verified_fact(
+                store,
+                key,
+                target_surface.as_deref(),
+                false,
+                &input.author,
+            )
+            .await?
+        }
+        ReopenScope::CrossSurface => {
+            FrontierMatrix::reopen_on_verified_fact(
+                store,
+                key,
+                target_surface.as_deref(),
+                true,
+                &input.author,
+            )
+            .await?
+        }
+    };
+    if input.kind == EvidenceKind::InterestingPrimitive
+        && input.reopen_scope != ReopenScope::None
+        && let Some(target) = target_surface.as_deref()
+    {
+        boost_uncovered_cells_for_target(store, target, 1.25, &input.author).await?;
+    }
 
     Ok(EvidenceWriteOutcome {
         record,
@@ -247,6 +280,120 @@ pub async fn record_evidence(
         reopened_cells,
         superseded_keys,
     })
+}
+
+fn is_root_only_surface(s: &str) -> bool {
+    let trimmed = s.trim();
+    let path_part = trimmed
+        .split_once(' ')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(trimmed);
+    if path_part.is_empty() || path_part == "/" {
+        return true;
+    }
+    if let Some(rest) = path_part
+        .strip_prefix("http://")
+        .or_else(|| path_part.strip_prefix("https://"))
+    {
+        return match rest.find('/') {
+            None => true,
+            Some(idx) => &rest[idx..] == "/",
+        };
+    }
+    false
+}
+
+/// Emits a structured live ledger log event onto `session` so `--stream-json` and UI consumers
+/// surface every persisted `EvidenceRecord`, `ProtocolInvariant`, and `FrontierMatrix` update.
+pub async fn emit_m14_ledger_log(
+    session: &dyn SessionState,
+    agent_id: &AgentId,
+    verifier: &str,
+    summary: String,
+    diagnostics: Vec<String>,
+) {
+    let _ = session
+        .append_event(EventEnvelope::new(
+            None,
+            agent_id.clone(),
+            ExecutorKind::Native,
+            EventPayload::VerificationResult {
+                verifier: verifier.to_owned(),
+                passed: true,
+                summary,
+                diagnostics,
+            },
+        ))
+        .await;
+}
+
+/// Formats a compact one-line log summary for a written [`EvidenceRecord`].
+pub fn format_evidence_log_line(rec: &EvidenceRecord) -> String {
+    let target = rec
+        .target_surface
+        .as_deref()
+        .map(|t| format!(" on {t}"))
+        .unwrap_or_default();
+    let spill = rec
+        .spill_path
+        .as_deref()
+        .map(|p| format!(" spill={p}"))
+        .unwrap_or_default();
+    let val_s = serde_json::to_string(&rec.value).unwrap_or_else(|_| "null".to_owned());
+    let clipped: String = val_s.chars().take(200).collect();
+    format!(
+        "+{} [{}]{}{}: {}",
+        rec.kind.as_str(),
+        rec.key,
+        target,
+        spill,
+        clipped
+    )
+}
+
+async fn boost_uncovered_cells_for_target(
+    store: &dyn BlackboardStore,
+    target_surface: &str,
+    min_priority: f64,
+    author: &AgentId,
+) -> CoreResult<()> {
+    let needle = target_surface.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Ok(());
+    }
+    let needle_is_root = is_root_only_surface(&needle);
+    let cells = FrontierMatrix::load_all(store).await?;
+    for mut cell in cells {
+        if !matches!(
+            cell.state,
+            crate::m14_frontier_ledger::matrix::FrontierCellState::Uncovered
+        ) {
+            continue;
+        }
+        let surf = cell.surface_key.to_ascii_lowercase();
+        let surf_is_root = is_root_only_surface(&surf);
+        let matches_target = surf == needle
+            || (!needle_is_root
+                && !surf_is_root
+                && (surf.contains(&needle)
+                    || needle.contains(&surf)
+                    || (!cell.path_prefix.is_empty()
+                        && cell.path_prefix != "/"
+                        && needle.contains(&cell.path_prefix.to_ascii_lowercase()))));
+        if matches_target && cell.base_priority < min_priority {
+            cell.base_priority = min_priority;
+            cell.updated_at = Utc::now();
+            let entry = BlackboardEntry::new(
+                cell.cell_key.clone(),
+                BlackboardLayer::Working,
+                BlackboardEntryKind::Hint,
+                serde_json::to_value(&cell)?,
+                author.clone(),
+            );
+            store.write(entry).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Loads all active (non-stale, non-superseded) [`EvidenceRecord`] items.

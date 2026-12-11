@@ -364,6 +364,16 @@ pub(super) async fn exec_run_inner(
     let tool_registry = assembled.tool_registry;
     let assembled_orchestrator = assembled.orchestrator;
     let assembled_frontier_ledger = assembled.frontier_ledger;
+    let mut frontier_seed_plugins: Vec<Arc<dyn qioqio_core::HarnessPlugin>> = Vec::new();
+    if let Some(m02) = &assembled.progressive_skills {
+        frontier_seed_plugins.push(Arc::clone(m02) as Arc<dyn qioqio_core::HarnessPlugin>);
+    }
+    if let Some(m10) = &assembled.safety_guard {
+        frontier_seed_plugins.push(Arc::clone(m10) as Arc<dyn qioqio_core::HarnessPlugin>);
+    }
+    if let Some(m13) = &assembled.output_compressor {
+        frontier_seed_plugins.push(Arc::clone(m13) as Arc<dyn qioqio_core::HarnessPlugin>);
+    }
     if args.work_mode == WorkModeArg::Plan {
         let plan_plugin = Arc::new(crate::interactive::plan_lease::PlanModePlugin::new());
         plan_plugin.set_active(true);
@@ -571,6 +581,7 @@ pub(super) async fn exec_run_inner(
             Arc::clone(&tool_registry),
             assembled_frontier_ledger,
         )
+        .with_seed_plugins(frontier_seed_plugins)
         .with_progress(Arc::clone(&progress));
         driver.run(&args.prompt, &base_ctx).await?
     } else {

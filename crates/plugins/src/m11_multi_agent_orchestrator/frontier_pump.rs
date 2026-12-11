@@ -34,23 +34,27 @@ use crate::m14_frontier_ledger::governance::{
     AssetLeaseRecord, load_active_assets, load_prefix_damping_map,
 };
 use crate::m14_frontier_ledger::ledger::{
-    EvidenceWriteInput, ProtocolInvariant, load_active_evidence, load_protocol_invariants,
-    record_evidence, register_protocol_invariant,
+    EvidenceKind, EvidenceWriteInput, ProtocolInvariant, ReopenScope, emit_m14_ledger_log,
+    format_evidence_log_line, load_active_evidence, load_protocol_invariants, record_evidence,
+    register_protocol_invariant,
 };
 use crate::m14_frontier_ledger::matrix::{
     DEFAULT_CIRCUIT_BREAKER_STRIKES, FrontierCell, FrontierCellState, FrontierCellUpdate,
-    FrontierMatrix, FrontierUpdateKind, is_cross_surface_reopen_evidence,
+    FrontierMatrix, FrontierUpdateKind,
 };
-use crate::m14_frontier_ledger::policy::{FrontierWavePhase, is_mutating_frontier_cell};
+use crate::m14_frontier_ledger::policy::{
+    FrontierWavePhase, is_mutating_frontier_cell, normalize_surface_identity,
+};
 use crate::m14_frontier_ledger::sink::FRONTIER_SINK_ENV_VAR;
 use crate::m14_frontier_ledger::{FrontierLedgerPlugin, PLUGIN_ID as M14_PLUGIN_ID};
 
 use super::delegate::SubagentScopePlugin;
 pub use super::frontier_pump_slice::{
-    MAX_PROBE_SLICE_CHARS, ProbeFactInput, ProbeInvariantInput, ProbeVerdict, parse_probe_verdict,
-    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
-    render_probe_slice_prompt_with_budget, render_probe_slice_prompt_with_facts,
-    render_probe_slice_prompt_with_invariants,
+    MAX_PROBE_SLICE_CHARS, ProbeFactInput, ProbeInvariantInput, ProbeRuntimeGuardPlugin,
+    ProbeVerdict, parse_probe_verdict, render_probe_slice_prompt,
+    render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_budget,
+    render_probe_slice_prompt_with_facts, render_probe_slice_prompt_with_invariants,
+    render_probe_slice_prompt_with_workdir,
 };
 use super::frontier_pump_slice::resolve_probe_evidence_id;
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
@@ -293,12 +297,25 @@ impl FrontierPump {
             .map(|e| {
                 let raw = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
                 let clipped: String = raw.chars().take(160).collect();
+                let target = e
+                    .target_surface
+                    .as_deref()
+                    .map(|t| format!(" on {t}"))
+                    .unwrap_or_default();
                 let spill = e
                     .spill_path
                     .as_deref()
                     .map(|p| format!(" spill={p}"))
                     .unwrap_or_default();
-                format!("[{}] {} (ev:{}{}): {}", e.kind.as_str(), e.key, e.evidence_event_id, spill, clipped)
+                format!(
+                    "[{}] {}{} (ev:{}{}): {}",
+                    e.kind.as_str(),
+                    e.key,
+                    target,
+                    e.evidence_event_id,
+                    spill,
+                    clipped
+                )
             })
             .collect();
         if core_facts.is_empty() {
@@ -470,7 +487,7 @@ impl FrontierPump {
         parent_session_id: &SessionId,
         tool_ctx: &ToolContext,
     ) -> CoreResult<ProbeSliceOutcome> {
-        let prompt = render_probe_slice_prompt_with_invariants(
+        let prompt = render_probe_slice_prompt_with_workdir(
             &cell,
             phase,
             invariants,
@@ -479,6 +496,7 @@ impl FrontierPump {
             iron_rules,
             max_steps,
             self.pump_config.max_probe_slice_chars,
+            Some(&tool_ctx.work_dir),
         );
         let probe_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
         let probe_sid = SessionId::new();
@@ -504,7 +522,9 @@ impl FrontierPump {
         }
         let _probe_grant_cleanup = ProbeGrantCleanup(probe_sid.clone());
         let probe_budget = BudgetLimits {
-            max_steps,
+            // Reserve +2 steps strictly for forced structured-JSON wrap-up so tool-heavy probes
+            // never exit with empty final_output on step exhaustion.
+            max_steps: max_steps.saturating_add(2),
             max_tokens: self.config.default_budget.max_tokens.clamp(4_000, 250_000),
             max_wall_secs: self.pump_config.probe_timeout_secs.max(5),
         };
@@ -574,6 +594,23 @@ impl FrontierPump {
                     };
                     let mut scope_reg = qioqio_core::ToolRegistry::new();
                     pm.mount(Arc::new(SubagentScopePlugin::new(strategy)), &mut scope_reg)?;
+                    let wrap_up = format!(
+                        "[FINAL WRAP-UP STEP] Tool step budget ({max_steps}) reached for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission objectives/flags (use \"verified_fact\" for recon/saved files). Output ONLY the required JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}.",
+                        cell.surface_key, cell.dimension
+                    );
+                    let wrap_headroom = (probe_budget.max_wall_secs / 4).clamp(45, 90);
+                    let soft_wrap_secs = probe_budget.max_wall_secs.saturating_sub(wrap_headroom).max(30);
+                    pm.mount(
+                        Arc::new(
+                            ProbeRuntimeGuardPlugin::new(
+                                max_steps,
+                                wrap_up,
+                                self.options.parent_session.clone(),
+                            )
+                            .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs)),
+                        ),
+                        &mut scope_reg,
+                    )?;
                 }
 
                 let ephemeral_bb: Arc<dyn BlackboardStore> =
@@ -690,7 +727,7 @@ impl FrontierPump {
         // Register any newly discovered verified ProtocolInvariants.
         let mut invariants_added = 0usize;
         for inv in &verdict.new_invariants {
-            if register_protocol_invariant(
+            if let Ok(saved) = register_protocol_invariant(
                 blackboard.as_ref(),
                 &inv.key,
                 &inv.rule,
@@ -698,9 +735,18 @@ impl FrontierPump {
                 &probe_agent,
             )
             .await
-            .is_ok()
             {
                 invariants_added += 1;
+                if let Some(parent) = &self.options.parent_session {
+                    emit_m14_ledger_log(
+                        parent.as_ref(),
+                        &probe_agent,
+                        "m14_invariant",
+                        format!("+invariant [{}]: {}", saved.key, saved.rule),
+                        Vec::new(),
+                    )
+                    .await;
+                }
             }
         }
 
@@ -712,22 +758,51 @@ impl FrontierPump {
             if fact.key.trim().is_empty() {
                 continue;
             }
+            let effective_kind = if fact.kind == EvidenceKind::Deliverable
+                && verdict.outcome != FrontierUpdateKind::Verified
+            {
+                EvidenceKind::VerifiedFact
+            } else {
+                fact.kind
+            };
+            let reopen_scope = if fact.is_credential_or_pivot == Some(true) {
+                ReopenScope::CrossSurface
+            } else if fact.reopen_scope != ReopenScope::None {
+                fact.reopen_scope
+            } else if let Some(t) = fact.target.as_deref()
+                && normalize_surface_identity(t) != normalize_surface_identity(&cell.surface_key)
+            {
+                ReopenScope::Target
+            } else {
+                ReopenScope::None
+            };
             let outcome = record_evidence(
                 blackboard.as_ref(),
                 Some(probe_log.as_ref()),
                 false,
                 EvidenceWriteInput {
-                    kind: fact.kind,
+                    kind: effective_kind,
                     key: fact.key.clone(),
                     target_surface: fact.target.clone().or_else(|| Some(cell.surface_key.clone())),
                     value: fact.value.clone(),
                     evidence_event_id: evidence_event_id.clone(),
                     spill_path: fact.spill_path.clone(),
                     supersedes: Vec::new(),
+                    reopen_scope,
                     author: probe_agent.clone(),
                 },
             )
             .await?;
+            if let Some(parent) = &self.options.parent_session {
+                emit_m14_ledger_log(
+                    parent.as_ref(),
+                    &probe_agent,
+                    "m14_evidence",
+                    format_evidence_log_line(&outcome.record),
+                    Vec::new(),
+                )
+                .await;
+            }
             // Also keep the raw fact key readable for legacy callers/inspectors.
             let mirror = BlackboardEntry::new(
                 fact.key.clone(),
@@ -740,20 +815,6 @@ impl FrontierPump {
             verified_facts_added += 1;
             new_fact_keys.push(fact.key.clone());
             reopened_cells += outcome.reopened_cells.len();
-
-            if let Some(true) = fact.is_credential_or_pivot
-                && !is_cross_surface_reopen_evidence(&fact.key, &fact.value)
-            {
-                let extra = FrontierMatrix::reopen_on_verified_fact(
-                    blackboard.as_ref(),
-                    &fact.key,
-                    fact.target.as_deref().or(Some(&cell.surface_key)),
-                    true,
-                    &probe_agent,
-                )
-                .await?;
-                reopened_cells += extra.len();
-            }
         }
         if verified_facts_added > 0 {
             if let Some(m14) = frontier_ledger {
@@ -801,6 +862,34 @@ impl FrontierPump {
         } else {
             verdict.summary
         };
+        if let Some(parent) = &self.options.parent_session {
+            let st_name = match &update_res.cell.state {
+                FrontierCellState::Uncovered => "uncovered",
+                FrontierCellState::InProgress { .. } => "in_progress",
+                FrontierCellState::ScopedTried { .. } => "scoped_tried",
+                FrontierCellState::Verified { .. } => "verified",
+                FrontierCellState::HardClosed { .. } => "hard_closed",
+                FrontierCellState::ReopenCandidate { .. } => "reopen_candidate",
+                FrontierCellState::EnvError { .. } => "env_error",
+            };
+            emit_m14_ledger_log(
+                parent.as_ref(),
+                &AgentId::from_string(update_res.cell.cell_key.clone()),
+                "m14_cell",
+                format!(
+                    "({}, {}) -> {} prio={:.3} facts=+{} inv=+{} | {}",
+                    cell.surface_key,
+                    cell.dimension,
+                    st_name,
+                    effective_priority,
+                    verified_facts_added,
+                    invariants_added,
+                    summary_text.chars().take(160).collect::<String>()
+                ),
+                Vec::new(),
+            )
+            .await;
+        }
 
         // `probe_log` and `probe_session` are dropped immediately (stateless burn-after-write).
         Ok(ProbeSliceOutcome {

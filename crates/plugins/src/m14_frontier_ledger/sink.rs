@@ -37,15 +37,39 @@ fn default_sink_trust() -> FrontierTrust {
     FrontierTrust::Inferred
 }
 
+fn deserialize_dims<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+        None => Vec::new(),
+    })
+}
+
 /// Canonical JSONL record accepted by `$QIOQIO_FRONTIER_SINK`, `M01` indexers, and `frontier_upsert`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FrontierSinkRecord {
-    #[serde(alias = "surface", alias = "surface_key")]
+    #[serde(alias = "surface", alias = "surface_key", alias = "target")]
     pub uri: String,
-    #[serde(default, alias = "dimensions")]
+    #[serde(
+        default,
+        alias = "dimensions",
+        alias = "dimension",
+        deserialize_with = "deserialize_dims"
+    )]
     pub dims: Vec<String>,
     #[serde(default = "default_sink_trust")]
     pub trust: FrontierTrust,
+    #[serde(default)]
+    pub priority: Option<f64>,
     #[serde(default)]
     pub meta: Option<Value>,
 }
@@ -116,7 +140,11 @@ pub async fn ingest_frontier_records(
                 cleaned
             }
         };
-        let prio = default_priority_for_trust(rec.trust);
+        let prio = rec
+            .priority
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| p.clamp(DECOY_FLOOR, 2.0))
+            .unwrap_or_else(|| default_priority_for_trust(rec.trust));
         for dim in &dims {
             let (_, created) = FrontierMatrix::upsert_cell_with_trust(
                 store,
@@ -279,6 +307,7 @@ impl FrontierSinkHandle for M14FrontierSinkHandle {
                 uri: r.uri.clone(),
                 dims: r.dims.clone(),
                 trust: parse_bridge_trust(&r.trust),
+                priority: None,
                 meta: r.meta.clone(),
             })
             .collect();

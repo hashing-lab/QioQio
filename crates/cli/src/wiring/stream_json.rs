@@ -296,6 +296,25 @@ pub(crate) fn write_persisted_event(
                 }))?;
             }
         }
+        EventPayload::VerificationResult {
+            verifier,
+            passed,
+            summary,
+            diagnostics,
+        } => {
+            let redacted_summary = redactor.redact_str(&summary);
+            let redacted_diag: Vec<String> = diagnostics
+                .into_iter()
+                .map(|d| redactor.redact_str(&d))
+                .collect();
+            write_line(&json!({
+                "type": "verification_result",
+                "verifier": verifier,
+                "passed": passed,
+                "summary": redacted_summary,
+                "diagnostics": redacted_diag,
+            }))?;
+        }
         _ => {}
     }
     Ok(scenario)

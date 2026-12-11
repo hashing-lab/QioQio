@@ -300,10 +300,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
-    // Mount M04/M14 ahead of M01/M05/M07/M11 so bridge handles are available cleanly.
+    // Mount M04/M14 first (bridge handles), then M10/M13 before M11 so cold probes inherit them.
     mount_plan.sort_by_key(|(id, _)| match id.as_str() {
         "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
-        _ => 1u8,
+        "m10_safety_guard" | "m13_output_compressor" => 1u8,
+        "m11_multi_agent_orchestrator" => 3u8,
+        _ => 2u8,
     });
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
@@ -735,12 +737,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 );
                 if let Some(runtime) = &mut rt_opts.native_runtime {
                     runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(Arc::clone(&session))));
-                }
-                if is_hosted && let Some(runtime) = &mut rt_opts.native_runtime {
                     if let Some(guard) = &safety_guard_opt {
                         runtime.base_plugins.push(Arc::clone(guard) as Arc<dyn HarnessPlugin>);
                     }
-                    if let Some(router) = &model_router_opt {
+                    if let Some(comp) = &output_compressor_opt {
+                        runtime.base_plugins.push(Arc::clone(comp) as Arc<dyn HarnessPlugin>);
+                    }
+                    if is_hosted && let Some(router) = &model_router_opt {
                         runtime.route_read_only_to_fast_model = true;
                         runtime.base_plugins.push(Arc::new(DynamicEnabledPlugin::new(
                             Arc::clone(router) as Arc<dyn HarnessPlugin>,

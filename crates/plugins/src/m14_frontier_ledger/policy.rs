@@ -24,18 +24,13 @@ pub const MIN_DECAYED_PRIORITY: f64 = 0.005;
 /// Priority boost applied to `ReopenCandidate` cells so newly evidence-backed targets jump to head.
 pub const REOPEN_PRIORITY_BONUS: f64 = 0.15;
 
-/// Fixed dictionary action/control leaf names exempt from dynamic sibling prefix damping.
-const FIXED_ACTION_LEAVES: &[&str] = &[
-    "admin", "auth", "backup", "config", "console", "debug", "delete", "download", "edit", "exec",
-    "export", "graphql", "health", "import", "index", "info", "login", "logout", "metrics",
-    "portal", "register", "reset", "robots", "search", "settings", "status", "token", "upload",
-    "users", "version",
-];
-
 pub(crate) fn default_expandable_true() -> bool {
     true
 }
 
+/// Morphological classifier exempting static non-parameterized leaf segments (pure ASCII letters
+/// and underscores, `<= 24` chars, zero digits/UUIDs/hashes) from dynamic sibling prefix damping.
+/// Uses pure syntax instead of domain-specific wordlists.
 pub(crate) fn is_fixed_action_leaf(surface_key: &str) -> bool {
     let cand = surface_key
         .trim()
@@ -48,8 +43,9 @@ pub(crate) fn is_fixed_action_leaf(surface_key: &str) -> bool {
         .find(|s| !s.is_empty())
         .map(|seg| seg.split('.').next().unwrap_or(seg))
         .unwrap_or("");
-    let low = stem.to_ascii_lowercase();
-    FIXED_ACTION_LEAVES.contains(&low.as_str())
+    !stem.is_empty()
+        && stem.len() <= 24
+        && stem.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
 }
 
 /// Extracts a normalized URI/module namespace prefix for isomorphic subtree damping.
@@ -107,39 +103,39 @@ pub(crate) fn matching_prefix_multiplier(
     best_mult
 }
 
-/// Domain-agnostic detector for high-leverage access/auth/routing evidence that warrants
-/// auto-reopening previously decayed `ScopedTried` cells across sibling surfaces.
-pub fn is_cross_surface_reopen_evidence(key: &str, value: &Value) -> bool {
-    let key_l = key.to_ascii_lowercase();
-    let val_l = value.to_string().to_ascii_lowercase();
-    const KEYWORDS: &[&str] = &[
-        "cred",
-        "credential",
-        "token",
-        "jwt",
-        "cookie",
-        "session",
-        "password",
-        "passwd",
-        "secret",
-        "api_key",
-        "apikey",
-        "auth",
-        "role",
-        "admin",
-        "pivot",
-        "tunnel",
-        "ssh",
-        "socks",
-        "bearer",
-        "rule",
-        "schema",
-        "account",
-        "principal",
-    ];
-    KEYWORDS
-        .iter()
-        .any(|kw| key_l.contains(kw) || val_l.contains(kw))
+/// Normalizes a surface key into a canonical comparison identity using pure URI/path syntax
+/// (zero domain keyword lists) so concurrent wave selection avoids dispatching two workers
+/// onto aliases of the same endpoint in one wave.
+pub fn normalize_surface_identity(surface_key: &str) -> String {
+    let trimmed = surface_key.trim();
+    let stripped = if let Some((head, rest)) = trimmed.split_once(' ') {
+        let rest_t = rest.trim();
+        if !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_uppercase())
+            && (rest_t.starts_with('/') || rest_t.contains("://"))
+        {
+            rest_t
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let mut s = stripped.to_ascii_lowercase();
+    if let Some(after_scheme) = s.split("://").nth(1) {
+        if let Some((_, path)) = after_scheme.split_once('/') {
+            s = format!("/{path}");
+        } else {
+            s = after_scheme.to_owned();
+        }
+    }
+    let path_only = s.split(['?', '#']).next().unwrap_or(&s);
+    let no_trail = path_only.trim_end_matches('/');
+    if no_trail.is_empty() && path_only.starts_with('/') {
+        "/".to_owned()
+    } else {
+        no_trail.to_owned()
+    }
 }
 
 impl FrontierCellUpdate {
@@ -586,4 +582,36 @@ pub async fn is_shallow_syntax_or_gateway_error(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontier_trust_deserializes_lenient_variants() {
+        assert_eq!(
+            serde_json::from_str::<FrontierTrust>("\"likely\"").unwrap(),
+            FrontierTrust::Inferred
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontierTrust>("\"confirmed\"").unwrap(),
+            FrontierTrust::Confirmed
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontierTrust>("\"decoy\"").unwrap(),
+            FrontierTrust::IsolatedNoise
+        );
+    }
+
+    #[test]
+    fn surface_identity_collapses_method_and_host_aliases() {
+        assert_eq!(normalize_surface_identity("DIR /a/"), "/a");
+        assert_eq!(normalize_surface_identity("GET /a/"), "/a");
+        assert_eq!(
+            normalize_surface_identity("http://10.0.0.1:80/a/"),
+            "/a"
+        );
+        assert_eq!(normalize_surface_identity("module::symbol"), "module::symbol");
+    }
 }

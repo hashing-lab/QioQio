@@ -242,10 +242,12 @@ fn build_fresh_env_pool(
         if let Some(key) = &tier.api_key {
             ep = ep.with_api_key(key.clone());
         }
+        let handshake_ms = super::timeout_scale::effective_llm_timeout_ms(spec.tier_timeout_ms);
+        let idle_ms = super::timeout_scale::effective_llm_timeout_ms(spec.stream_idle_ms);
         let mut cfg = GenaiProviderConfig::new(format!("env-tier{idx}-{}-{adapter}", tier.label))
             .with_endpoint(ep)
-            .with_handshake_timeout_ms(spec.tier_timeout_ms)
-            .with_stream_idle_timeout_ms(spec.stream_idle_ms)
+            .with_handshake_timeout_ms(handshake_ms)
+            .with_stream_idle_timeout_ms(idle_ms)
             .with_output_ceiling(output_ceiling_for(profile, persist));
         if let Some(hint) = cache_hint.clone() {
             cfg = cfg.with_default_cache_hint(hint);

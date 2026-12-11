@@ -14,6 +14,7 @@ pub mod daemon_attach;
 pub mod daemon_bridge;
 pub mod debate;
 pub mod driver_frontier;
+pub(crate) mod driver_frontier_helpers;
 pub mod driver_session;
 pub mod eval_cmd;
 pub mod exec_run;
@@ -27,6 +28,7 @@ pub mod profile;
 pub mod remote_cmd;
 pub mod schedule_cmd;
 pub(crate) mod stream_json;
+pub(crate) mod timeout_scale;
 
 #[cfg(test)]
 mod tests;

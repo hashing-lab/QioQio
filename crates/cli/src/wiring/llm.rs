@@ -87,9 +87,10 @@ fn genai_config_for_provider(
 
     let mut cfg = GenaiProviderConfig::new(provider);
     if let Some(timeout_ms) = profile.model.timeout_ms.filter(|&ms| ms > 0) {
+        let scaled_ms = super::timeout_scale::effective_llm_timeout_ms(timeout_ms);
         cfg = cfg
-            .with_handshake_timeout_ms(timeout_ms)
-            .with_stream_idle_timeout_ms(timeout_ms);
+            .with_handshake_timeout_ms(scaled_ms)
+            .with_stream_idle_timeout_ms(scaled_ms);
     }
     if let Some(hint) = cache_hint {
         cfg = cfg.with_default_cache_hint(hint);

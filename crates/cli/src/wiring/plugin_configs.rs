@@ -557,9 +557,13 @@ pub(crate) fn build_m11_runtime_options(
     if m11.enable_frontier_pump || force_frontier_pump {
         let pump_cfg = FrontierPumpConfig {
             default_concurrency: m11.frontier_pump_concurrency.max(1),
-            default_max_steps_per_probe: m11.frontier_pump_max_steps.max(1),
+            default_max_steps_per_probe: super::timeout_scale::effective_probe_max_steps(
+                m11.frontier_pump_max_steps.max(1),
+            ),
             probe_model: profile.model.classifier_model.clone(),
-            probe_timeout_secs: m11.frontier_pump_timeout_secs.max(5),
+            probe_timeout_secs: super::timeout_scale::effective_probe_timeout_secs(
+                m11.frontier_pump_timeout_secs.max(5),
+            ),
             circuit_breaker_strikes: profile
                 .plugins
                 .config

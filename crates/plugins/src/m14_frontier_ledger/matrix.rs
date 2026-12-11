@@ -23,13 +23,12 @@ use crate::m04_state_blackboard::ledger::slugify;
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
 use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
-pub use super::policy::{
-    derive_path_prefix, is_cross_surface_reopen_evidence, is_shallow_syntax_or_gateway_error,
-};
+pub use super::policy::{derive_path_prefix, is_shallow_syntax_or_gateway_error};
 use super::policy::{
     FrontierWavePhase, ScopeDuplicateCheck, TriedScopeRecord, check_duplicate_scope,
     compute_effective_priority, default_expandable_true, is_bounded_subset_scope,
-    is_expandable_scoped_cell, is_transport_failure_event, rank_frontier_queue_with_options,
+    is_expandable_scoped_cell, is_transport_failure_event, normalize_surface_identity,
+    rank_frontier_queue_with_options,
 };
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
@@ -40,16 +39,29 @@ pub const DEFAULT_CIRCUIT_BREAKER_STRIKES: u32 = 3;
 pub const DEFAULT_MAX_ENV_ERROR_RETRIES: u32 = 3;
 
 /// Domain-agnostic confidence level for a `FrontierMatrix` cell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Deserializes leniently so model-emitted variants (e.g. `"likely"`, `"medium"`) map to
+/// `Inferred` instead of aborting structured payload parsing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrontierTrust {
     #[default]
-    #[serde(alias = "high", alias = "verified")]
     Confirmed,
-    #[serde(alias = "candidate", alias = "static", alias = "medium")]
     Inferred,
-    #[serde(alias = "decoy", alias = "low_confidence", alias = "noise")]
     IsolatedNoise,
+}
+
+impl<'de> Deserialize<'de> for FrontierTrust {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "confirmed" | "high" | "verified" | "certain" | "active" => Self::Confirmed,
+            "isolated_noise" | "decoy" | "low_confidence" | "low" | "noise" => Self::IsolatedNoise,
+            _ => Self::Inferred,
+        })
+    }
 }
 
 fn default_frontier_trust() -> FrontierTrust {
@@ -776,8 +788,26 @@ impl FrontierMatrix {
         }
 
         let now = Utc::now();
-        let mut popped = Vec::with_capacity(k.min(ranked.len()));
-        for (_, mut cell) in ranked.into_iter().take(k) {
+        let mut selected: Vec<FrontierCell> = Vec::with_capacity(k.min(ranked.len()));
+        let mut deferred: Vec<FrontierCell> = Vec::new();
+        let mut seen_surfaces: BTreeSet<String> = BTreeSet::new();
+        for (_, cell) in ranked {
+            let ident = normalize_surface_identity(&cell.surface_key);
+            if selected.len() < k && seen_surfaces.insert(ident) {
+                selected.push(cell);
+            } else {
+                deferred.push(cell);
+            }
+        }
+        for cell in deferred {
+            if selected.len() >= k {
+                break;
+            }
+            selected.push(cell);
+        }
+
+        let mut popped = Vec::with_capacity(selected.len());
+        for mut cell in selected {
             if let FrontierCellState::ReopenCandidate { reason, .. } = &cell.state {
                 cell.reopen_reason = Some(reason.clone());
             }

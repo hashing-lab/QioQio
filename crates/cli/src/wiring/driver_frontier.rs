@@ -30,13 +30,14 @@ use qioqio_plugins::m01_exact_search::surface_seed::seed_code_surfaces_via_sink;
 use qioqio_plugins::m04_state_blackboard::deliverables::load_deliverables;
 use qioqio_plugins::m04_state_blackboard::types::DeliverableStatus;
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FrontierPump, FrontierWaveOptions, FrontierWaveResult, ProbeFactInput, ProbeInvariantInput,
+    FrontierPump, FrontierWaveOptions, FrontierWaveResult, ProbeRuntimeGuardPlugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
-    FrontierMatrix, FrontierSinkRecord, FrontierSummary, FrontierWavePhase, M14FrontierSinkHandle,
-    count_interesting_primitives, count_verified_deliverables, ingest_frontier_records,
-    load_active_evidence, load_protocol_invariants, record_evidence, register_protocol_invariant,
+    EvidenceKind, EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
+    FrontierMatrix, FrontierSummary, FrontierWavePhase, M14FrontierSinkHandle, ReopenScope,
+    count_interesting_primitives, count_verified_deliverables, emit_m14_ledger_log,
+    format_evidence_log_line, ingest_frontier_records, load_active_evidence,
+    load_protocol_invariants, record_evidence, register_protocol_invariant,
 };
 use qioqio_profiles::ProfileConfig;
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,14 @@ use serde_json::json;
 use crate::progress::ProgressReporter;
 
 use super::DEFAULT_STATIC_PREFIX;
+use super::driver_frontier_helpers::{
+    SynthesizerDirective, extract_fallback_root_surfaces, extract_goal_endpoints,
+    parse_seed_payload, parse_synthesizer_directive, render_synthesizer_prompt,
+};
+use super::timeout_scale::{
+    effective_probe_max_steps, effective_seed_timeout_secs, effective_synth_timeout_ms,
+    effective_wall_secs_override,
+};
 
 /// Configuration for [`FrontierDriver`] derived from `ProfileConfig` (`M11` + `M14` + `M07`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,8 +79,11 @@ impl FrontierDriverConfig {
         let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
         let m14 = &profile.plugins.config.m14_frontier_ledger;
         let m07 = &profile.plugins.config.m07_deterministic_verifier;
-        let budget = profile.safety.budget.to_budget_limits();
-        let max_steps_per_probe = m11.frontier_pump_max_steps.clamp(6, 12);
+        let mut budget = profile.safety.budget.to_budget_limits();
+        if let Some(wall_override) = effective_wall_secs_override() {
+            budget.max_wall_secs = wall_override;
+        }
+        let max_steps_per_probe = effective_probe_max_steps(m11.frontier_pump_max_steps);
         let max_waves = (budget.max_steps / max_steps_per_probe.max(1)).clamp(4, 64);
         let static_system_prefix = profile
             .model
@@ -108,34 +120,6 @@ impl FrontierDriverConfig {
             auto_seed_code_surfaces: profile.scenario.id == "code-audit",
         }
     }
-}
-
-/// Structured output expected from the 0-history cold Seed Probe.
-#[derive(Clone, Debug, Default, Deserialize)]
-struct SeedProbePayload {
-    #[serde(default)]
-    surfaces: Vec<FrontierSinkRecord>,
-    #[serde(default)]
-    invariants: Vec<ProbeInvariantInput>,
-    #[serde(default)]
-    evidence: Vec<ProbeFactInput>,
-    #[serde(default)]
-    goal_complete: bool,
-    #[serde(default)]
-    summary: String,
-}
-
-/// Structured output expected from the 0-history stateless `Synthesizer`.
-#[derive(Clone, Debug, Default, Deserialize)]
-struct SynthesizerDirective {
-    #[serde(default)]
-    new_slices: Vec<FrontierSinkRecord>,
-    #[serde(default)]
-    new_invariants: Vec<ProbeInvariantInput>,
-    #[serde(default)]
-    goal_complete: bool,
-    #[serde(default)]
-    final_summary: Option<String>,
 }
 
 /// Objective diagnostic report produced alongside `AgentRunOutcome`.
@@ -205,6 +189,28 @@ impl FrontierDriver {
 
         let iron_rules = base_ctx.session.pinned_constraints().await;
         let tool_ctx = self.build_tool_context(base_ctx);
+        let goal_endpoints = extract_goal_endpoints(goal_prompt);
+        if !goal_endpoints.is_empty() {
+            let rule = format!("Target endpoints: {}", goal_endpoints.join(", "));
+            if let Ok(inv) = register_protocol_invariant(
+                base_ctx.blackboard.as_ref(),
+                "target_endpoints",
+                &rule,
+                Some("goal-endpoints"),
+                &base_ctx.agent_id,
+            )
+            .await
+            {
+                emit_m14_ledger_log(
+                    base_ctx.session.as_ref(),
+                    &base_ctx.agent_id,
+                    "m14_invariant",
+                    format!("+invariant [{}]: {}", inv.key, inv.rule),
+                    Vec::new(),
+                )
+                .await;
+            }
+        }
 
         // Wave 0: Objective resume OR deterministic static seed OR single cold seed probe.
         let initial_summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
@@ -227,7 +233,7 @@ impl FrontierDriver {
                     self.run_cold_seed_probe(goal_prompt, base_ctx, &iron_rules).await?;
                 total_steps = total_steps.saturating_add(seed_steps);
                 total_usage.accumulate(&seed_usage);
-                if seed_complete {
+                if seed_complete || self.is_target_goal_satisfied(base_ctx).await? {
                     let final_out = self
                         .render_final_summary(
                             base_ctx,
@@ -250,11 +256,34 @@ impl FrontierDriver {
                         telemetry,
                     ));
                 }
+                // Never stall/exit with 0/0 after Wave 0: seed concrete targets from goal prompt.
+                let after_seed = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+                if after_seed.total == 0 {
+                    let fallback = extract_fallback_root_surfaces(
+                        goal_prompt,
+                        &self.config.default_sink_dimensions,
+                    );
+                    let dim_refs: Vec<&str> = self
+                        .config
+                        .default_sink_dimensions
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let _ = ingest_frontier_records(
+                        base_ctx.blackboard.as_ref(),
+                        &fallback,
+                        &dim_refs,
+                        Some("wave0-fallback-seed"),
+                        &base_ctx.agent_id,
+                    )
+                    .await;
+                }
             }
         }
 
         let mut zero_gain_waves: u32 = 0;
         let mut last_synthesized_primitives: usize = 0;
+        let mut last_synth_wave: usize = 0;
         let mut last_synth_summary: Option<String> = None;
         let mut termination = RunTermination::Completed;
         let mut goal_reached = false;
@@ -329,32 +358,51 @@ impl FrontierDriver {
                 .await;
 
             if wave.dispatched == 0 {
-                // Frontier exhausted: run one final synthesis check if evidence exists and not yet synthesized.
+                // Frontier exhausted: invoke stateless Synthesizer if evidence exists or target goal is unmet.
                 let ev_count = load_active_evidence(base_ctx.blackboard.as_ref())
                     .await
                     .map(|v| v.len())
                     .unwrap_or(0);
-                if ev_count > 0 && telemetry.synthesizer_invocations == 0 {
-                    let (synth_usage, directive) = self
+                let unmet_goal = self.config.target_flags > 0 && !goal_reached;
+                let max_exhausted_synth = if unmet_goal { 2 } else { 1 };
+                if (ev_count > 0 || unmet_goal)
+                    && telemetry.synthesizer_invocations < max_exhausted_synth
+                {
+                    match self
                         .invoke_stateless_synthesizer(
                             goal_prompt,
                             base_ctx,
                             "frontier_exhausted_final_synthesis",
                         )
-                        .await?;
-                    telemetry.synthesizer_invocations += 1;
-                    total_steps = total_steps.saturating_add(1);
-                    total_usage.accumulate(&synth_usage);
-                    if let Some(s) = directive.final_summary {
-                        last_synth_summary = Some(s);
-                    }
-                    if directive.goal_complete {
-                        goal_reached = true;
-                        break;
-                    }
-                    let post_synth = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
-                    if post_synth.high_priority_remaining > 0 || post_synth.uncovered > 0 {
-                        continue;
+                        .await
+                    {
+                        Ok((synth_usage, directive)) => {
+                            telemetry.synthesizer_invocations += 1;
+                            total_steps = total_steps.saturating_add(1);
+                            total_usage.accumulate(&synth_usage);
+                            if let Some(s) = directive.final_summary {
+                                last_synth_summary = Some(s);
+                            }
+                            if directive.goal_complete {
+                                goal_reached = true;
+                                break;
+                            }
+                            let post_synth =
+                                FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+                            if post_synth.high_priority_remaining > 0 || post_synth.uncovered > 0 {
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            emit_m14_ledger_log(
+                                base_ctx.session.as_ref(),
+                                &base_ctx.agent_id,
+                                "frontier_synthesizer",
+                                format!("synthesizer failed (exhausted): {err}"),
+                                Vec::new(),
+                            )
+                            .await;
+                        }
                     }
                 }
                 break;
@@ -382,7 +430,10 @@ impl FrontierDriver {
             let primitive_trigger = primitives >= self.config.synthesizer_primitive_threshold
                 && primitives > last_synthesized_primitives;
             let plateau_trigger = zero_gain_waves >= self.config.synthesizer_plateau_waves;
-            let new_evidence_trigger = wave.verified_facts_delta > 0;
+            let new_evidence_trigger = wave.verified_facts_delta > 0
+                && (last_synth_wave == 0
+                    || wave_idx >= last_synth_wave.saturating_add(2)
+                    || wave.reopened_delta > 0);
 
             if new_evidence_trigger || primitive_trigger || plateau_trigger {
                 let trigger_reason = if new_evidence_trigger {
@@ -398,29 +449,52 @@ impl FrontierDriver {
                 if plateau_trigger {
                     zero_gain_waves = 0;
                 }
-                let (synth_usage, directive) = self
+                match self
                     .invoke_stateless_synthesizer(goal_prompt, base_ctx, trigger_reason)
-                    .await?;
-                telemetry.synthesizer_invocations += 1;
-                total_steps = total_steps.saturating_add(1);
-                total_usage.accumulate(&synth_usage);
-                if let Some(s) = directive.final_summary {
-                    last_synth_summary = Some(s);
-                }
-                if directive.goal_complete {
-                    let post_s = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
-                    if post_s.high_priority_remaining == 0 || self.is_target_goal_satisfied(base_ctx).await? {
-                        goal_reached = true;
-                        break;
+                    .await
+                {
+                    Ok((synth_usage, directive)) => {
+                        last_synth_wave = wave_idx;
+                        telemetry.synthesizer_invocations += 1;
+                        total_steps = total_steps.saturating_add(1);
+                        total_usage.accumulate(&synth_usage);
+                        if let Some(s) = directive.final_summary {
+                            last_synth_summary = Some(s);
+                        }
+                        if directive.goal_complete {
+                            let post_s =
+                                FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+                            if post_s.high_priority_remaining == 0
+                                || self.is_target_goal_satisfied(base_ctx).await?
+                            {
+                                goal_reached = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        emit_m14_ledger_log(
+                            base_ctx.session.as_ref(),
+                            &base_ctx.agent_id,
+                            "frontier_synthesizer",
+                            format!("synthesizer transient error (continuing waves): {err}"),
+                            Vec::new(),
+                        )
+                        .await;
                     }
                 }
             }
         }
 
         let final_summary_post = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
-        let verified = goal_reached
-            || (matches!(termination, RunTermination::Completed)
-                && final_summary_post.high_priority_remaining == 0);
+        let verified = if self.config.target_flags > 0 {
+            goal_reached
+        } else {
+            goal_reached
+                || (matches!(termination, RunTermination::Completed)
+                    && final_summary_post.total > 0
+                    && final_summary_post.high_priority_remaining == 0)
+        };
         let final_output = self
             .render_final_summary(base_ctx, &telemetry, last_synth_summary.as_deref())
             .await?;
@@ -514,10 +588,33 @@ impl FrontierDriver {
     ) -> Result<(usize, TokenUsage, bool, String)> {
         let seed_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
         let seed_sid = SessionId::new();
+        let parent_reads =
+            qioqio_tools::explicit_read_grants::list_session_read_grants(&base_ctx.session_id);
+        let parent_writes =
+            qioqio_tools::approved_write_scope::list_session_writable_roots(&base_ctx.session_id);
+        if !parent_reads.is_empty() {
+            qioqio_tools::explicit_read_grants::grant_session_read_paths(&seed_sid, parent_reads);
+        }
+        if !parent_writes.is_empty() {
+            qioqio_tools::approved_write_scope::grant_session_writable_roots(
+                &seed_sid,
+                parent_writes,
+            );
+        }
+        struct SeedGrantCleanup(SessionId);
+        impl Drop for SeedGrantCleanup {
+            fn drop(&mut self) {
+                qioqio_tools::explicit_read_grants::clear_session_read_grants(&self.0);
+                qioqio_tools::approved_write_scope::clear_session_writable_roots(&self.0);
+            }
+        }
+        let _seed_grant_cleanup = SeedGrantCleanup(seed_sid.clone());
+        let seed_tool_steps = self.config.max_steps_per_probe.clamp(5, 10);
+        let seed_wall_secs = effective_seed_timeout_secs(180);
         let seed_budget = BudgetLimits {
-            max_steps: self.config.max_steps_per_probe.min(6),
-            max_tokens: self.config.budget.max_tokens.clamp(4_000, 200_000),
-            max_wall_secs: 60,
+            max_steps: seed_tool_steps.saturating_add(2),
+            max_tokens: self.config.budget.max_tokens.clamp(4_000, 250_000),
+            max_wall_secs: seed_wall_secs,
         };
         let seed_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
             seed_sid.clone(),
@@ -529,7 +626,10 @@ impl FrontierDriver {
         let pm = Arc::new(PluginManager::new(1));
         for base in &self.seed_plugins {
             let pid = base.metadata().id.as_str();
-            if pid != "m04_state_blackboard"
+            // Exclude M02/M04/M11/M14 so Wave 0 shares the exact frozen static_system_prefix
+            // with Wave 1..N cold workers and the stateless Synthesizer (PrefixStabilityGuard epoch 0).
+            if pid != "m02_progressive_skills"
+                && pid != "m04_state_blackboard"
                 && pid != "m11_multi_agent_orchestrator"
                 && pid != "m14_frontier_ledger"
             {
@@ -537,10 +637,29 @@ impl FrontierDriver {
                 let _ = pm.mount(Arc::clone(base), &mut tmp);
             }
         }
+        let wrap_up_msg = format!(
+            "[FINAL WRAP-UP STEP] Wave 0 recon tool budget ({seed_tool_steps}) reached. Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission objectives/flags (use \"verified_fact\" for recon/saved files). Reply immediately with ONLY this JSON object summarizing EVERY concrete surface/endpoint, verified protocol invariant, and evidence discovered above: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}."
+        );
+        {
+            let mut tmp = ToolRegistry::new();
+            let wrap_headroom = (seed_budget.max_wall_secs / 4).clamp(45, 90);
+            let soft_wrap_secs = seed_budget.max_wall_secs.saturating_sub(wrap_headroom).max(30);
+            pm.mount(
+                Arc::new(
+                    ProbeRuntimeGuardPlugin::new(
+                        seed_tool_steps,
+                        wrap_up_msg,
+                        Some(Arc::clone(&base_ctx.session)),
+                    )
+                    .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs)),
+                ),
+                &mut tmp,
+            )?;
+        }
 
+        let work_dir_display = base_ctx.work_dir.display();
         let prompt = format!(
-            "<frontier_seed_probe>\ngoal: {goal_prompt}\nmax_steps: {}\ninstructions: Perform fast initial reconnaissance to enumerate concrete surfaces and target protocol invariants. Append discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL or return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"...\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[],\"goal_complete\":false,\"summary\":\"<concise>\"}}.\n</frontier_seed_probe>",
-            seed_budget.max_steps
+            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_tool_steps}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial reconnaissance to discover concrete attack surfaces, protocol invariants, and initial evidence. Append discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL (or call frontier_upsert / frontier_register_invariant) as you go. OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for exploitable clues, and reserve kind=\"deliverable\" STRICTLY for verified final mission objectives/flags.\n</frontier_seed_probe>"
         );
         let task = AgentTask {
             task_id: TaskId::new(),
@@ -593,48 +712,51 @@ impl FrontierDriver {
 
         let payload = parse_seed_payload(&outcome.final_output);
         if !payload.surfaces.is_empty() {
-            let dim_refs: Vec<&str> = self
-                .config
-                .default_sink_dimensions
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let _ = ingest_frontier_records(
-                base_ctx.blackboard.as_ref(),
-                &payload.surfaces,
-                &dim_refs,
-                Some(ev_id.as_str()),
-                &seed_agent,
-            )
-            .await;
+            let dim_refs: Vec<&str> = self.config.default_sink_dimensions.iter().map(String::as_str).collect();
+            if let Ok(rep) = ingest_frontier_records(base_ctx.blackboard.as_ref(), &payload.surfaces, &dim_refs, Some(ev_id.as_str()), &seed_agent).await {
+                let sample: Vec<String> = payload.surfaces.iter().take(6).map(|s| s.uri.clone()).collect();
+                emit_m14_ledger_log(base_ctx.session.as_ref(), &seed_agent, "m14_seed", format!("wave0 seeded +{} cells ({} surfaces)", rep.cells_created, payload.surfaces.len()), sample).await;
+            }
         }
         for inv in &payload.invariants {
-            let _ = register_protocol_invariant(
-                base_ctx.blackboard.as_ref(),
-                &inv.key,
-                &inv.rule,
-                Some(ev_id.as_str()),
-                &seed_agent,
-            )
-            .await;
+            if let Ok(saved) = register_protocol_invariant(base_ctx.blackboard.as_ref(), &inv.key, &inv.rule, Some(ev_id.as_str()), &seed_agent).await {
+                emit_m14_ledger_log(base_ctx.session.as_ref(), &seed_agent, "m14_invariant", format!("+invariant [{}]: {}", saved.key, saved.rule), Vec::new()).await;
+            }
         }
         for fact in &payload.evidence {
-            let _ = record_evidence(
+            let effective_kind = if fact.kind == EvidenceKind::Deliverable && !payload.goal_complete
+            {
+                EvidenceKind::VerifiedFact
+            } else {
+                fact.kind
+            };
+            let reopen_scope = if fact.is_credential_or_pivot == Some(true) {
+                ReopenScope::CrossSurface
+            } else if fact.reopen_scope != ReopenScope::None {
+                fact.reopen_scope
+            } else if fact.target.is_some() {
+                ReopenScope::Target
+            } else {
+                ReopenScope::None
+            };
+            if let Ok(ev_out) = record_evidence(
                 base_ctx.blackboard.as_ref(),
                 Some(seed_log.as_ref()),
                 false,
                 EvidenceWriteInput {
-                    kind: fact.kind,
+                    kind: effective_kind,
                     key: fact.key.clone(),
                     target_surface: fact.target.clone(),
                     value: fact.value.clone(),
                     evidence_event_id: ev_id.clone(),
                     spill_path: fact.spill_path.clone(),
                     supersedes: Vec::new(),
+                    reopen_scope,
                     author: seed_agent.clone(),
                 },
-            )
-            .await;
+            ).await {
+                emit_m14_ledger_log(base_ctx.session.as_ref(), &seed_agent, "m14_evidence", format_evidence_log_line(&ev_out.record), Vec::new()).await;
+            }
         }
 
         Ok((
@@ -655,55 +777,19 @@ impl FrontierDriver {
         trigger_reason: &str,
     ) -> Result<(TokenUsage, SynthesizerDirective)> {
         let summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+        let existing_cells = FrontierMatrix::load_all(base_ctx.blackboard.as_ref()).await?;
         let invariants = load_protocol_invariants(base_ctx.blackboard.as_ref()).await?;
         let evidence = load_active_evidence(base_ctx.blackboard.as_ref()).await?;
-
-        let mut lines = vec![
-            "<frontier_synthesizer_slice>".to_owned(),
-            format!("trigger: {trigger_reason}"),
-            format!("goal: {goal_prompt}"),
-            format!(
-                "frontier_summary: covered={}/{} confirmed_uncovered={} reopen={} scoped_tried={} verified={} hard_closed={}",
-                summary.covered,
-                summary.total,
-                summary.confirmed_uncovered,
-                summary.reopen_candidates,
-                summary.scoped_tried,
-                summary.verified,
-                summary.hard_closed
-            ),
-        ];
-        if !invariants.is_empty() {
-            lines.push("protocol_invariants:".to_owned());
-            for inv in &invariants {
-                lines.push(format!("  - {}: {}", inv.key, inv.rule));
-            }
-        }
-        if !evidence.is_empty() {
-            lines.push("verified_evidence:".to_owned());
-            for rec in &evidence {
-                let spill = rec
-                    .spill_path
-                    .as_deref()
-                    .map(|p| format!(" spill={p}"))
-                    .unwrap_or_default();
-                let val_s = serde_json::to_string(&rec.value).unwrap_or_else(|_| "null".to_owned());
-                lines.push(format!(
-                    "  - [{}] {} (ev:{}{}): {}",
-                    rec.kind.as_str(),
-                    rec.key,
-                    rec.evidence_event_id,
-                    spill,
-                    val_s.chars().take(240).collect::<String>()
-                ));
-            }
-        }
-        lines.push(
-            "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Return ONLY JSON: {\"new_slices\":[{\"uri\":\"...\",\"dims\":[\"...\"],\"trust\":\"confirmed\"}],\"new_invariants\":[{\"key\":\"...\",\"rule\":\"<=120 chars\"}],\"goal_complete\":false,\"final_summary\":\"<concise objective synthesis>\"}."
-                .to_owned(),
+        let synth_prompt = render_synthesizer_prompt(
+            goal_prompt,
+            trigger_reason,
+            &summary,
+            &existing_cells,
+            &invariants,
+            &evidence,
         );
-        lines.push("</frontier_synthesizer_slice>".to_owned());
 
+        let is_final = trigger_reason == "frontier_exhausted_final_synthesis";
         let tools = self
             .tool_registry
             .read()
@@ -712,63 +798,55 @@ impl FrontierDriver {
         let req = LlmRequest {
             model: self.config.synthesizer_model.clone(),
             static_system_prefix: self.config.static_system_prefix.clone(),
-            messages: vec![ChatMessage::user(lines.join("\n"))],
+            messages: vec![ChatMessage::user(synth_prompt)],
             tools,
             visible_tool_mask: Some(BTreeSet::new()),
-            reasoning_effort: Some(ReasoningEffort::High),
+            reasoning_effort: Some(if is_final {
+                ReasoningEffort::Medium
+            } else {
+                ReasoningEffort::Low
+            }),
             cache_hint: Some(CacheHint {
                 mode: CacheMode::Ephemeral,
                 cache_key: None,
             }),
             temperature: Some(0.1),
             max_tokens: None,
-            timeout_ms: Some(90_000),
+            timeout_ms: Some(effective_synth_timeout_ms(if is_final {
+                180_000
+            } else {
+                120_000
+            })),
         };
 
         let resp = self.synthesizer_llm.complete(req).await?;
+        let directive = parse_synthesizer_directive(&resp.content);
+        let synth_agent = AgentId::from_string("frontier-synthesizer");
+        let synth_summary = directive.final_summary.clone().unwrap_or_else(|| resp.content.chars().take(220).collect());
         let synth_event_id = base_ctx
             .session
             .append_event(EventEnvelope::new(
                 None,
-                AgentId::from_string("frontier-synthesizer"),
+                synth_agent.clone(),
                 ExecutorKind::Native,
                 EventPayload::VerificationResult {
                     verifier: "frontier_synthesizer".to_owned(),
                     passed: true,
-                    summary: format!("trigger={trigger_reason}"),
-                    diagnostics: vec![resp.content.chars().take(280).collect()],
+                    summary: format!("trigger={trigger_reason} +{} slices +{} inv | {synth_summary}", directive.new_slices.len(), directive.new_invariants.len()),
+                    diagnostics: directive.new_slices.iter().take(4).map(|s| format!("slice: {} {:?}", s.uri, s.dims)).collect(),
                 },
             ))
             .await?
             .to_string();
 
-        let directive = parse_synthesizer_directive(&resp.content);
-        let synth_agent = AgentId::from_string("frontier-synthesizer");
         if !directive.new_slices.is_empty() {
-            let dim_refs: Vec<&str> = self
-                .config
-                .default_sink_dimensions
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let _ = ingest_frontier_records(
-                base_ctx.blackboard.as_ref(),
-                &directive.new_slices,
-                &dim_refs,
-                Some(synth_event_id.as_str()),
-                &synth_agent,
-            )
-            .await;
+            let dim_refs: Vec<&str> = self.config.default_sink_dimensions.iter().map(String::as_str).collect();
+            let _ = ingest_frontier_records(base_ctx.blackboard.as_ref(), &directive.new_slices, &dim_refs, Some(synth_event_id.as_str()), &synth_agent).await;
         }
         for inv in &directive.new_invariants {
-            let _ = register_protocol_invariant(
-                base_ctx.blackboard.as_ref(),
-                &inv.key,
-                &inv.rule,
-                Some(synth_event_id.as_str()),
-                &synth_agent,
-            )
-            .await;
+            if let Ok(saved) = register_protocol_invariant(base_ctx.blackboard.as_ref(), &inv.key, &inv.rule, Some(synth_event_id.as_str()), &synth_agent).await {
+                emit_m14_ledger_log(base_ctx.session.as_ref(), &synth_agent, "m14_invariant", format!("+invariant [{}]: {}", saved.key, saved.rule), Vec::new()).await;
+            }
         }
         Ok((resp.usage, directive))
     }
@@ -781,30 +859,20 @@ impl FrontierDriver {
         annealing: bool,
     ) {
         let diag = json!({
-            "wave": wave_idx,
-            "phase": wave.phase.as_str(),
-            "dispatched": wave.dispatched,
-            "serialized_mutating": wave.serialized_mutating,
-            "covered_delta": wave.covered_delta,
+            "wave": wave_idx, "phase": wave.phase.as_str(), "dispatched": wave.dispatched,
+            "serialized_mutating": wave.serialized_mutating, "covered_delta": wave.covered_delta,
             "verified_facts_delta": wave.verified_facts_delta,
-            "high_priority_remaining": wave.high_priority_remaining,
-            "annealing": annealing,
+            "high_priority_remaining": wave.high_priority_remaining, "annealing": annealing,
         })
         .to_string();
-        let _ = base_ctx
-            .session
-            .append_event(EventEnvelope::new(
-                None,
-                base_ctx.agent_id.clone(),
-                ExecutorKind::Native,
-                EventPayload::VerificationResult {
-                    verifier: "frontier_driver_wave".to_owned(),
-                    passed: true,
-                    summary: wave.compact_summary.clone(),
-                    diagnostics: vec![diag],
-                },
-            ))
-            .await;
+        emit_m14_ledger_log(
+            base_ctx.session.as_ref(),
+            &base_ctx.agent_id,
+            "frontier_driver_wave",
+            wave.compact_summary.clone(),
+            vec![diag],
+        )
+        .await;
     }
 
     async fn render_final_summary(
@@ -814,17 +882,11 @@ impl FrontierDriver {
         synth_summary: Option<&str>,
     ) -> Result<String> {
         let summary: FrontierSummary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
-        let evidence: Vec<EvidenceRecord> =
-            load_active_evidence(base_ctx.blackboard.as_ref()).await?;
+        let evidence: Vec<EvidenceRecord> = load_active_evidence(base_ctx.blackboard.as_ref()).await?;
         let mut out = vec![format!(
             "[FrontierDriver Summary | scenario={} | waves={} | synth_calls={} | covered={}/{} | verified={} | high_priority_remaining={}]",
-            self.config.scenario_id,
-            telemetry.waves_executed,
-            telemetry.synthesizer_invocations,
-            summary.covered,
-            summary.total,
-            summary.verified,
-            summary.high_priority_remaining
+            self.config.scenario_id, telemetry.waves_executed, telemetry.synthesizer_invocations,
+            summary.covered, summary.total, summary.verified, summary.high_priority_remaining
         )];
         if let Some(s) = synth_summary.filter(|s| !s.trim().is_empty()) {
             out.push(format!("Synthesis: {}", s.trim()));
@@ -832,53 +894,9 @@ impl FrontierDriver {
         if !evidence.is_empty() {
             out.push("Verified Evidence:".to_owned());
             for rec in &evidence {
-                let val_s = serde_json::to_string(&rec.value).unwrap_or_else(|_| "null".to_owned());
-                out.push(format!(
-                    "- [{}] {} (ev:{}): {}",
-                    rec.kind.as_str(),
-                    rec.key,
-                    rec.evidence_event_id,
-                    val_s.chars().take(200).collect::<String>()
-                ));
+                out.push(format!("- {}", format_evidence_log_line(rec)));
             }
         }
         Ok(out.join("\n"))
     }
-}
-
-fn extract_json_slice(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        return Some(trimmed);
-    }
-    if let Some(start) = trimmed.find("```json") {
-        let rest = &trimmed[start + 7..];
-        if let Some(end) = rest.find("```") {
-            let inner = rest[..end].trim();
-            if inner.starts_with('{') && inner.ends_with('}') {
-                return Some(inner);
-            }
-        }
-    }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    (start < end).then_some(&trimmed[start..=end])
-}
-
-fn parse_seed_payload(raw: &str) -> SeedProbePayload {
-    extract_json_slice(raw)
-        .and_then(|s| serde_json::from_str::<SeedProbePayload>(s).ok())
-        .unwrap_or_else(|| SeedProbePayload {
-            summary: raw.trim().chars().take(240).collect(),
-            ..SeedProbePayload::default()
-        })
-}
-
-fn parse_synthesizer_directive(raw: &str) -> SynthesizerDirective {
-    extract_json_slice(raw)
-        .and_then(|s| serde_json::from_str::<SynthesizerDirective>(s).ok())
-        .unwrap_or_else(|| SynthesizerDirective {
-            final_summary: (!raw.trim().is_empty()).then(|| raw.trim().chars().take(360).collect()),
-            ..SynthesizerDirective::default()
-        })
 }

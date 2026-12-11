@@ -91,7 +91,7 @@ pub use m14_frontier_ledger::{
     FrontierCellUpdate, FrontierLedgerConfig, FrontierLedgerPlugin, FrontierMatrix,
     FrontierSinkRecord, FrontierSinkReport, FrontierSummary, FrontierTrust, FrontierUpdateKind,
     FrontierUpdateResult, FrontierWavePhase, INVARIANT_KEY_PREFIX, M14FrontierSinkHandle,
-    ProtocolInvariant, TriedScopeRecord,
+    ProtocolInvariant, ReopenScope, TriedScopeRecord,
 };
 pub use state_bridge::{
     BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,

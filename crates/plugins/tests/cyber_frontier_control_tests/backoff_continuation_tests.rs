@@ -17,7 +17,8 @@ use qioqio_llm::{PrefixStabilityGuard, PrefixValidator};
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceWriteInput, FrontierCellState, FrontierCellUpdate, FrontierLedgerConfig,
     FrontierLedgerPlugin, FrontierMatrix, FrontierUpdateKind, FrontierWavePhase,
-    MIN_DECAYED_PRIORITY, load_prefix_damping_map, record_evidence, register_protocol_invariant,
+    MIN_DECAYED_PRIORITY, ReopenScope, load_prefix_damping_map, record_evidence,
+    register_protocol_invariant,
 };
 use qioqio_plugins::m05_context_hygiene::digest::build_compaction_digest;
 use qioqio_plugins::m07_deterministic_verifier::{
@@ -343,6 +344,7 @@ async fn continuation_deanchors_prior_hypothesis_and_preserves_prefix_stability(
             evidence_event_id: ev_fact.clone(),
             spill_path: Some(".qioqio/spills/routes.raw.log".to_owned()),
             supersedes: Vec::new(),
+            reopen_scope: ReopenScope::Target,
             author: author.clone(),
         },
     )

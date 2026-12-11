@@ -1,0 +1,116 @@
+//! Dynamic runtime timeout scaling and per-knob overrides (`QIOQIO_TIMEOUT_SCALE`, etc.).
+//!
+//! Allows adapting probe, seed, synthesizer, LLM, and session wall-clock budgets at runtime
+//! (e.g. during peak LLM provider latency) via environment variables with zero recompilation.
+
+/// Environment variable scaling all internal timeout budgets (float in `0.25..=10.0`, default `1.0`).
+pub const TIMEOUT_SCALE_ENV: &str = "QIOQIO_TIMEOUT_SCALE";
+/// Optional exact override for per-probe wall timeout in seconds.
+pub const PROBE_TIMEOUT_SECS_ENV: &str = "QIOQIO_PROBE_TIMEOUT_SECS";
+/// Optional exact override for per-probe tool step budget (`4..=12`).
+pub const PROBE_MAX_STEPS_ENV: &str = "QIOQIO_PROBE_MAX_STEPS";
+/// Optional exact override for Wave 0 seed probe wall timeout in seconds.
+pub const SEED_TIMEOUT_SECS_ENV: &str = "QIOQIO_SEED_TIMEOUT_SECS";
+/// Optional exact override for stateless Synthesizer request timeout in seconds.
+pub const SYNTH_TIMEOUT_SECS_ENV: &str = "QIOQIO_SYNTH_TIMEOUT_SECS";
+/// Optional exact override for LLM handshake/stream-idle timeout in milliseconds.
+pub const LLM_TIMEOUT_MS_ENV: &str = "QIOQIO_LLM_TIMEOUT_MS";
+/// Optional exact override for overall session wall-clock budget in seconds.
+pub const WALL_SECS_ENV: &str = "QIOQIO_WALL_SECS";
+
+fn parse_scale(raw: Option<&str>) -> f64 {
+    raw.and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(0.25, 10.0))
+        .unwrap_or(1.0)
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// Active runtime timeout multiplier from `QIOQIO_TIMEOUT_SCALE` (clamped `0.25..=10.0`).
+pub(crate) fn timeout_scale() -> f64 {
+    let raw = std::env::var(TIMEOUT_SCALE_ENV).ok();
+    parse_scale(raw.as_deref())
+}
+
+/// Scales a positive duration value by `scale`, preserving a sensible floor (`min_val`).
+pub(crate) fn scale_u64(base: u64, scale: f64, min_val: u64) -> u64 {
+    let scaled = ((base as f64) * scale).round();
+    if !scaled.is_finite() || scaled <= 0.0 {
+        min_val
+    } else {
+        (scaled as u64).max(min_val)
+    }
+}
+
+pub(crate) fn effective_probe_timeout_secs(profile_secs: u64) -> u64 {
+    if let Some(exact) = env_u64(PROBE_TIMEOUT_SECS_ENV) {
+        return exact.max(15);
+    }
+    scale_u64(profile_secs.max(5), timeout_scale(), 15)
+}
+
+pub(crate) fn effective_probe_max_steps(profile_steps: usize) -> usize {
+    env_usize(PROBE_MAX_STEPS_ENV)
+        .unwrap_or(profile_steps)
+        .clamp(4, 12)
+}
+
+pub(crate) fn effective_seed_timeout_secs(base_secs: u64) -> u64 {
+    if let Some(exact) = env_u64(SEED_TIMEOUT_SECS_ENV) {
+        return exact.max(30);
+    }
+    scale_u64(base_secs.max(30), timeout_scale(), 30)
+}
+
+pub(crate) fn effective_synth_timeout_ms(base_ms: u64) -> u64 {
+    if let Some(exact_secs) = env_u64(SYNTH_TIMEOUT_SECS_ENV) {
+        return exact_secs.saturating_mul(1_000).max(15_000);
+    }
+    scale_u64(base_ms.max(15_000), timeout_scale(), 15_000)
+}
+
+pub(crate) fn effective_llm_timeout_ms(base_ms: u64) -> u64 {
+    if let Some(exact_ms) = env_u64(LLM_TIMEOUT_MS_ENV) {
+        return exact_ms.max(5_000);
+    }
+    scale_u64(base_ms.max(5_000), timeout_scale(), 5_000)
+}
+
+pub(crate) fn effective_wall_secs_override() -> Option<u64> {
+    env_u64(WALL_SECS_ENV)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_scale_clamps_and_defaults() {
+        assert!((parse_scale(None) - 1.0).abs() < 1e-9);
+        assert!((parse_scale(Some("invalid")) - 1.0).abs() < 1e-9);
+        assert!((parse_scale(Some("-2")) - 1.0).abs() < 1e-9);
+        assert!((parse_scale(Some("0.05")) - 0.25).abs() < 1e-9);
+        assert!((parse_scale(Some("2.5")) - 2.5).abs() < 1e-9);
+        assert!((parse_scale(Some("99")) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scale_u64_scales_and_respects_floor() {
+        assert_eq!(scale_u64(180, 2.0, 15), 360);
+        assert_eq!(scale_u64(180, 1.5, 15), 270);
+        assert_eq!(scale_u64(10, 0.25, 15), 15);
+    }
+}

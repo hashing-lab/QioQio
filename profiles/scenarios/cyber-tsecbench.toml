@@ -145,8 +145,8 @@ max_concurrent_workers = 4
 allow_mixed_acp_native = false
 enable_frontier_pump = true
 frontier_pump_concurrency = 3
-frontier_pump_max_steps = 6
-frontier_pump_timeout_secs = 60
+frontier_pump_max_steps = 5
+frontier_pump_timeout_secs = 180
 frontier_pump_slice_chars = 3600
 
 [plugins.config.m13_output_compressor]

@@ -47,24 +47,25 @@ pub use governance::{
 pub use ledger::{
     EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, EvidenceWriteInput, EvidenceWriteOutcome,
     INVARIANT_KEY_PREFIX, MAX_PROTOCOL_INVARIANT_CHARS, MAX_PROTOCOL_INVARIANTS, ProtocolInvariant,
-    count_interesting_primitives, count_verified_deliverables, evidence_storage_key,
-    format_frontier_cell_line, format_frontier_status_banner, invariant_storage_key,
-    load_active_evidence, load_protocol_invariants, record_evidence, register_protocol_invariant,
+    ReopenScope, count_interesting_primitives, count_verified_deliverables, emit_m14_ledger_log,
+    evidence_storage_key, format_evidence_log_line, format_frontier_cell_line,
+    format_frontier_status_banner, invariant_storage_key, load_active_evidence,
+    load_protocol_invariants, record_evidence, register_protocol_invariant,
     render_m14_digest_anchor,
 };
 pub use matrix::{
     DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
     FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, INFERRED_PRIORITY,
-    derive_path_prefix, frontier_cell_key, is_cross_surface_reopen_evidence,
-    is_shallow_syntax_or_gateway_error, load_frontier_summary,
+    derive_path_prefix, frontier_cell_key, is_shallow_syntax_or_gateway_error,
+    load_frontier_summary,
 };
 pub use policy::{
     EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY, REOPEN_PRIORITY_BONUS,
     ScopeDuplicateCheck, TriedScopeRecord, cell_tried_scope_keys, check_duplicate_scope,
     compute_effective_priority, exponential_backoff_multiplier, has_active_differential_signal,
     is_bounded_subset_scope, is_expandable_scoped_cell, is_mutating_frontier_cell,
-    rank_frontier_queue, rank_frontier_queue_with_options,
+    normalize_surface_identity, rank_frontier_queue, rank_frontier_queue_with_options,
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
@@ -547,14 +548,25 @@ fn parse_evidence_args(args: &Value, author: AgentId) -> CoreResult<EvidenceWrit
                 .collect()
         })
         .unwrap_or_default();
+    let target_surface = args
+        .get("target_surface")
+        .or_else(|| args.get("target"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let reopen_scope = args
+        .get("reopen_scope")
+        .and_then(|v| serde_json::from_value::<ReopenScope>(v.clone()).ok())
+        .unwrap_or_else(|| {
+            if target_surface.is_some() {
+                ReopenScope::Target
+            } else {
+                ReopenScope::None
+            }
+        });
     Ok(EvidenceWriteInput {
         kind,
         key,
-        target_surface: args
-            .get("target_surface")
-            .or_else(|| args.get("target"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        target_surface,
         value: args.get("value").cloned().unwrap_or(Value::Null),
         evidence_event_id,
         spill_path: args
@@ -562,6 +574,7 @@ fn parse_evidence_args(args: &Value, author: AgentId) -> CoreResult<EvidenceWrit
             .and_then(Value::as_str)
             .map(str::to_owned),
         supersedes,
+        reopen_scope,
         author,
     })
 }
@@ -729,6 +742,14 @@ impl HarnessPlugin for FrontierLedgerPlugin {
                 self.record_evidence_signal(&ctx.session_id, 1);
                 emit_ledger_mutation(ctx, outcome.storage_key.clone(), BlackboardLayer::Core)
                     .await?;
+                emit_m14_ledger_log(
+                    ctx.session.as_ref(),
+                    &ctx.agent_id,
+                    "m14_evidence",
+                    format_evidence_log_line(&outcome.record),
+                    Vec::new(),
+                )
+                .await;
                 Ok(ToolOutput::ok(serde_json::to_string_pretty(&outcome)?))
             }
             "frontier_register_invariant" => {
@@ -761,6 +782,14 @@ impl HarnessPlugin for FrontierLedgerPlugin {
                     BlackboardLayer::Core,
                 )
                 .await?;
+                emit_m14_ledger_log(
+                    ctx.session.as_ref(),
+                    &ctx.agent_id,
+                    "m14_invariant",
+                    format!("+invariant [{}]: {}", inv.key, inv.rule),
+                    Vec::new(),
+                )
+                .await;
                 Ok(ToolOutput::ok(serde_json::to_string_pretty(&inv)?))
             }
             _ => {

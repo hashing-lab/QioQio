@@ -2,13 +2,20 @@
 //! evidence resolution helpers for `M11::FrontierPump` backed by `M14`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use qioqio_core::{EventLog, EventPayload};
+use async_trait::async_trait;
+use qioqio_core::{
+    ChatMessage, CoreResult, Durability, EventEnvelope, EventLog, EventPayload, ExecutorKind,
+    HarnessPlugin, HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionState,
+    ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
-use crate::m14_frontier_ledger::ledger::{EvidenceKind, ProtocolInvariant};
+use crate::m14_frontier_ledger::ledger::{EvidenceKind, ProtocolInvariant, ReopenScope};
 use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState, FrontierUpdateKind};
 use crate::m14_frontier_ledger::policy::{FrontierWavePhase, cell_tried_scope_keys};
 
@@ -24,6 +31,8 @@ pub struct ProbeFactInput {
     pub value: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_path: Option<String>,
+    #[serde(default)]
+    pub reopen_scope: ReopenScope,
     #[serde(default)]
     pub is_credential_or_pivot: Option<bool>,
 }
@@ -137,12 +146,45 @@ pub fn render_probe_slice_prompt_with_invariants(
     max_steps: usize,
     max_slice_chars: usize,
 ) -> String {
+    render_probe_slice_prompt_with_workdir(
+        cell,
+        phase,
+        invariants,
+        active_assets,
+        core_facts,
+        iron_rules,
+        max_steps,
+        max_slice_chars,
+        None,
+    )
+}
+
+/// Same as [`render_probe_slice_prompt_with_invariants`] while optionally injecting the exact
+/// execution `work_dir` so cold workers never guess non-existent directories or waste step 1.
+#[allow(clippy::too_many_arguments)]
+pub fn render_probe_slice_prompt_with_workdir(
+    cell: &FrontierCell,
+    phase: FrontierWavePhase,
+    invariants: &[ProtocolInvariant],
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+    max_slice_chars: usize,
+    work_dir: Option<&std::path::Path>,
+) -> String {
     let mut lines = Vec::new();
     lines.push("<frontier_probe_slice>".to_owned());
     lines.push(format!("surface_key: {}", cell.surface_key));
     lines.push(format!("dimension: {}", cell.dimension));
     lines.push(format!("wave_phase: {}", phase.as_str()));
     lines.push(format!("max_steps: {max_steps}"));
+    if let Some(dir) = work_dir {
+        lines.push(format!(
+            "work_dir: {} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)",
+            dir.display()
+        ));
+    }
 
     let reopen_reason = match &cell.state {
         FrontierCellState::ReopenCandidate { reason, .. } => Some(reason.as_str()),
@@ -207,7 +249,7 @@ pub fn render_probe_slice_prompt_with_invariants(
         ""
     };
     lines.push(format!(
-        "instructions: {scope_rule}Apply every protocol_invariant. Test ONLY this single (surface_key, dimension) slice within max_steps. Append newly discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL if available. NEVER return hard_closed when only a bounded subset was sampled or when a shallow format/gateway error occurred; return scoped_tried with a concrete scope_key. Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}."
+        "instructions: {scope_rule}Apply every protocol_invariant. Test ONLY this single (surface_key, dimension) slice within max_steps. Append newly discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL if available. NEVER return hard_closed when only a bounded subset was sampled or when a shallow format/gateway error occurred; return scoped_tried with a concrete scope_key. Use kind=\"verified_fact\" for observations/artifacts, \"interesting_primitive\" for actionable leads, and \"deliverable\" ONLY when outcome=\"verified\" and a final mission deliverable is proven. Set \"reopen_scope\":\"cross_surface\" ONLY if a new fact unlocks sibling surfaces; leave omitted/\"none\" for ordinary observations. Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"none|target|cross_surface\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_probe_slice>".to_owned());
 
@@ -257,9 +299,9 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         || lower.contains("connection reset")
     {
         FrontierUpdateKind::EnvError
-    } else if lower.contains("verified") || lower.contains("vulnerable") || lower.contains("flag{") {
+    } else if lower.contains("verified") {
         FrontierUpdateKind::Verified
-    } else if lower.contains("hard_closed") || lower.contains("mathematically ruled out") {
+    } else if lower.contains("hard_closed") {
         FrontierUpdateKind::HardClosed
     } else {
         FrontierUpdateKind::ScopedTried
@@ -306,4 +348,140 @@ pub(super) async fn resolve_probe_evidence_id(
         return id.to_owned();
     }
     head_fallback.unwrap_or("probe-no-event").to_owned()
+}
+
+/// Ephemeral cold-probe guard mounted inside `FrontierDriver` (Wave 0) and `FrontierPump` workers:
+/// 1. Enforces a guaranteed final structured-JSON wrap-up turn (without altering `static_system_prefix`
+///    or wire `tools`, preserving ~90% KV-cache hits and Anthropic protocol validity).
+/// 2. Forwards compact `ToolCall` / `ToolResult` telemetry to the owning `parent_session` so
+///    `--stream-json` and UI renderers observe live progress across cold waves.
+pub struct ProbeRuntimeGuardPlugin {
+    meta: PluginMetadata,
+    tool_step_budget: usize,
+    wrap_up_prompt: String,
+    parent_session: Option<Arc<dyn SessionState>>,
+    current_step: AtomicUsize,
+    started_at: Instant,
+    soft_wrap_after: Option<Duration>,
+}
+
+impl ProbeRuntimeGuardPlugin {
+    pub fn new(
+        tool_step_budget: usize,
+        wrap_up_prompt: impl Into<String>,
+        parent_session: Option<Arc<dyn SessionState>>,
+    ) -> Self {
+        Self {
+            meta: PluginMetadata {
+                id: "m11_probe_runtime_guard".to_owned(),
+                name: "M11 Cold Probe Wrap-Up & Telemetry Guard".to_owned(),
+                version: "0.1.0".to_owned(),
+                durability: Durability::Substrate,
+                description: "Guarantees structured JSON wrap-up before step or wall-clock budget cutoff and streams compact tool progress to the parent session.".to_owned(),
+            },
+            tool_step_budget: tool_step_budget.max(1),
+            wrap_up_prompt: wrap_up_prompt.into(),
+            parent_session,
+            current_step: AtomicUsize::new(0),
+            started_at: Instant::now(),
+            soft_wrap_after: None,
+        }
+    }
+
+    /// Triggers wrap-up gracefully once wall-clock elapsed time reaches `after`, leaving
+    /// headroom for the model to emit its structured JSON summary before the hard timeout.
+    pub fn with_soft_wrap_after(mut self, after: Duration) -> Self {
+        self.soft_wrap_after = Some(after);
+        self
+    }
+
+    fn should_wrap_up(&self, step: usize) -> bool {
+        step >= self.tool_step_budget
+            || self
+                .soft_wrap_after
+                .is_some_and(|limit| self.started_at.elapsed() >= limit)
+    }
+}
+
+fn clip_probe_output(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes)", &raw[..end], raw.len())
+}
+
+#[async_trait]
+impl HarnessPlugin for ProbeRuntimeGuardPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.meta
+    }
+
+    async fn before_model(
+        &self,
+        _ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        self.current_step.store(model_ctx.step, Ordering::SeqCst);
+        if self.should_wrap_up(model_ctx.step) {
+            model_ctx
+                .messages
+                .push(ChatMessage::user(self.wrap_up_prompt.clone()));
+        }
+        Ok(HookDecision::Continue)
+    }
+
+    async fn wrap_tool_call<'a>(
+        &self,
+        ctx: &PluginContext,
+        _tool_ctx: &ToolContext,
+        call: ToolCallSpec,
+        next: ToolCallNext<'a>,
+    ) -> CoreResult<ToolOutput> {
+        if self.should_wrap_up(self.current_step.load(Ordering::SeqCst)) {
+            return Ok(ToolOutput::err(
+                "[FINAL WRAP-UP STEP] Tool execution is closed for this probe slice. Do NOT call any more tools; reply immediately with ONLY the required JSON object summarizing all findings above.",
+            ));
+        }
+        let call_id = call.call_id.clone();
+        let tool_name = call.name.clone();
+        let args_for_log = call.arguments.clone();
+        if let Some(parent) = &self.parent_session {
+            let _ = parent
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::ToolCall {
+                        call_id: call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        arguments: args_for_log,
+                    },
+                ))
+                .await;
+        }
+        let started = Instant::now();
+        let out = next.call(call).await?;
+        if let Some(parent) = &self.parent_session {
+            let mut summary_out = out.clone();
+            summary_out.content = clip_probe_output(&out.content, 2_048);
+            let _ = parent
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::ToolResult {
+                        call_id,
+                        tool_name,
+                        output: summary_out,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    },
+                ))
+                .await;
+        }
+        Ok(out)
+    }
 }
