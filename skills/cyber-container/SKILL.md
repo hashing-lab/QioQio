@@ -17,7 +17,8 @@ pinned: true
 
 ## 2. Unified Easy-First -> Deep Escalation Flow
 - **Fast Triage First**: Fingerprint exposed ports, services, tech stack, auth mechanisms, and binaries immediately using direct `bash_pty` / `read` probes to capture low-hanging wins quickly.
-- **Escalate On Demand**: When facing multi-route web apps, multi-role auth boundaries, or multi-stage internal/AD chains, drive systematic coverage via `FrontierMatrix` + `pump_frontier_wave` + `spawn_subagent` and persist verified credentials/hosts/flags on the blackboard (`bb_write`).
+- **Non-Blocking Scans & Auto-Detach**: Launch slow enumerations/scans with `bash_pty(background=true)` (or let soft-timeout auto-detach move them into `mux_session` `bg_<n>`). Never `sleep`/poll; watch automatic `[Background Jobs]` notifications and keep probing orthogonal surfaces in parallel.
+- **Escalate & Parallelize On Demand**: When facing `>= 2` independent hypotheses, multi-route web apps, multi-role auth boundaries, or multi-stage internal/AD chains, fan out orthogonal scopes via `spawn_subagent` / `pump_frontier_wave` sharing `FrontierMatrix` and `blackboard.db` (`bb_write` / `$QIOQIO_FRONTIER_SINK`).
 - **Respect Time Budget**: Watch `[Clock: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.
 
 ## 3. Multi-Category Tactical Playbooks
