@@ -25,10 +25,10 @@ use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
 pub use super::policy::{derive_path_prefix, is_shallow_syntax_or_gateway_error};
 use super::policy::{
-    FrontierWavePhase, ScopeDuplicateCheck, TriedScopeRecord, check_duplicate_scope,
-    compute_effective_priority, default_expandable_true, is_bounded_subset_scope,
-    is_expandable_scoped_cell, is_transport_failure_event, normalize_surface_identity,
-    rank_frontier_queue_with_options,
+    FrontierWavePhase, ProbeDisposition, ScopeDescriptor, ScopeDuplicateCheck, TriedScopeRecord,
+    check_duplicate_scope, compute_effective_priority, default_expandable_true,
+    is_bounded_subset_scope, is_expandable_scoped_cell, is_transport_failure_event,
+    normalize_surface_identity, rank_frontier_queue_with_options,
 };
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
@@ -242,6 +242,10 @@ pub struct FrontierCellUpdate {
     pub outcome: FrontierUpdateKind,
     #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_descriptor: Option<ScopeDescriptor>,
+    #[serde(default)]
+    pub disposition: ProbeDisposition,
     pub evidence_event_id: String,
     #[serde(default)]
     pub linked_new_facts: Vec<String>,
@@ -526,15 +530,17 @@ impl FrontierMatrix {
         let mut rejected_shallow_hard_close = false;
         if effective_outcome == FrontierUpdateKind::HardClosed {
             let is_bounded = update.expandable == Some(true)
+                || update.scope_descriptor.is_some()
                 || update
                     .scope
                     .as_deref()
                     .is_some_and(is_bounded_subset_scope);
-            let is_shallow = if let Some(log) = event_log {
-                is_shallow_syntax_or_gateway_error(log, &update.evidence_event_id).await
-            } else {
-                false
-            };
+            let is_shallow = update.disposition != ProbeDisposition::TargetEvaluated
+                || if let Some(log) = event_log {
+                    is_shallow_syntax_or_gateway_error(log, &update.evidence_event_id).await
+                } else {
+                    false
+                };
             if is_bounded || is_shallow {
                 effective_outcome = FrontierUpdateKind::ScopedTried;
                 rejected_shallow_hard_close = is_shallow;
@@ -578,11 +584,20 @@ impl FrontierMatrix {
                 };
             }
             FrontierUpdateKind::ScopedTried => {
-                let scope_opt = update
-                    .scope
+                let descriptor_key = update
+                    .scope_descriptor
+                    .as_ref()
+                    .filter(|d| !d.axes.is_empty())
+                    .map(ScopeDescriptor::canonical_scope_key);
+                let scope_opt = descriptor_key
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                    .or_else(|| {
+                        update
+                            .scope
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
 
                 if let Some(scope_key) = scope_opt {
                     let dup = check_duplicate_scope(&cell, scope_key);

@@ -47,7 +47,8 @@ pub use governance::{
 pub use ledger::{
     EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, EvidenceWriteInput, EvidenceWriteOutcome,
     INVARIANT_KEY_PREFIX, MAX_PROTOCOL_INVARIANT_CHARS, MAX_PROTOCOL_INVARIANTS, ProtocolInvariant,
-    ReopenScope, count_interesting_primitives, count_verified_deliverables, emit_m14_ledger_log,
+    ReopenScope, canonical_deliverable_fingerprint, count_externally_verified_deliverables,
+    count_interesting_primitives, count_verified_deliverables, emit_m14_ledger_log,
     evidence_storage_key, format_evidence_log_line, format_frontier_cell_line,
     format_frontier_status_banner, invariant_storage_key, load_active_evidence,
     load_protocol_invariants, record_evidence, register_protocol_invariant,
@@ -61,11 +62,12 @@ pub use matrix::{
     load_frontier_summary,
 };
 pub use policy::{
-    EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY, REOPEN_PRIORITY_BONUS,
-    ScopeDuplicateCheck, TriedScopeRecord, cell_tried_scope_keys, check_duplicate_scope,
-    compute_effective_priority, exponential_backoff_multiplier, has_active_differential_signal,
-    is_bounded_subset_scope, is_expandable_scoped_cell, is_mutating_frontier_cell,
-    normalize_surface_identity, rank_frontier_queue, rank_frontier_queue_with_options,
+    EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY, ProbeDisposition,
+    REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest, ScopeDuplicateCheck, TriedScopeRecord,
+    cell_tried_scope_keys, check_duplicate_scope, compute_effective_priority,
+    exponential_backoff_multiplier, has_active_differential_signal, is_bounded_subset_scope,
+    is_expandable_scoped_cell, is_mutating_frontier_cell, normalize_surface_identity,
+    rank_frontier_queue, rank_frontier_queue_with_options,
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
@@ -494,6 +496,13 @@ fn parse_cell_update_args(
             .get("scope")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        scope_descriptor: args
+            .get("scope_descriptor")
+            .and_then(|v| serde_json::from_value::<ScopeDescriptor>(v.clone()).ok()),
+        disposition: args
+            .get("disposition")
+            .and_then(|v| serde_json::from_value::<ProbeDisposition>(v.clone()).ok())
+            .unwrap_or(ProbeDisposition::TargetEvaluated),
         evidence_event_id,
         linked_new_facts: args
             .get("linked_new_facts")

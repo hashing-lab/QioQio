@@ -22,6 +22,7 @@ use crate::m14_frontier_ledger::governance::{
     AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_THRESHOLD, asset_lease_storage_key,
     observe_prefix_response, register_asset_lease,
 };
+use crate::state_bridge::{SpillRecord, SpillRegistry};
 use crate::storage_quota::{enforce_local_storage_quota, enforce_spills_dir_quota};
 
 pub use dehydrator::{dehydrate_command_output, detect_command_kind};
@@ -81,6 +82,7 @@ pub struct OutputCompressorPlugin {
     slot_clock: SlotClockConfig,
     mux_manager: Option<Arc<MuxSessionManager>>,
     rtk_bridge: Option<Arc<dyn RtkBridge>>,
+    spill_registry: Option<Arc<SpillRegistry>>,
     fingerprints: FingerprintTracker,
     saved_bytes: AtomicU64,
     compressed_calls: AtomicU64,
@@ -107,6 +109,7 @@ impl OutputCompressorPlugin {
             slot_clock: SlotClockConfig::default(),
             mux_manager: None,
             rtk_bridge,
+            spill_registry: None,
             fingerprints: FingerprintTracker::new(),
             saved_bytes: AtomicU64::new(0),
             compressed_calls: AtomicU64::new(0),
@@ -133,6 +136,11 @@ impl OutputCompressorPlugin {
     pub fn with_rtk_bridge(mut self, bridge: Arc<dyn RtkBridge>) -> Self {
         self.config.enable_rtk_bridge = true;
         self.rtk_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_spill_registry(mut self, registry: Arc<SpillRegistry>) -> Self {
+        self.spill_registry = Some(registry);
         self
     }
 
@@ -321,6 +329,16 @@ impl HarnessPlugin for OutputCompressorPlugin {
                 self.config.valve_head_lines,
                 self.config.valve_tail_lines,
             );
+            if let Some(reg) = &self.spill_registry {
+                reg.register(SpillRecord {
+                    tool_call_id: call_id.as_str().to_owned(),
+                    tool_name: tool_name.clone(),
+                    path: spill_abs_path.clone(),
+                    byte_len: raw_len as u64,
+                    line_count: total_lines,
+                    physical_hint: hint.clone(),
+                });
+            }
             let tag = crate::m05_context_hygiene::format_unified_spill_tag(
                 &abs_disp,
                 raw_len,
@@ -455,6 +473,16 @@ impl HarnessPlugin for OutputCompressorPlugin {
             let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
             let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
             let hint = detect_structural_hint(&raw_content);
+            if let Some(reg) = &self.spill_registry {
+                reg.register(SpillRecord {
+                    tool_call_id: call_id.as_str().to_owned(),
+                    tool_name: tool_name.clone(),
+                    path: spill_abs_path.clone(),
+                    byte_len: raw_len as u64,
+                    line_count: total_lines,
+                    physical_hint: hint.clone(),
+                });
+            }
             let tag = crate::m05_context_hygiene::format_unified_spill_tag(
                 &abs_disp,
                 raw_len,

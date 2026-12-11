@@ -138,6 +138,72 @@ pub fn normalize_surface_identity(surface_key: &str) -> String {
     }
 }
 
+/// Typed execution disposition reported by a probe so false-negative `HardClosed` guardrails
+/// operate on explicit structure rather than scanning stdout strings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeDisposition {
+    /// Target surface actually processed the probe request.
+    #[default]
+    TargetEvaluated,
+    /// Rejected at gateway/schema/WAF layer before reaching target logic (e.g. missing header/format).
+    RejectedByGateway,
+    /// Local tool/CLI invocation error or malformed input (never rules out the target).
+    MalformedInvocation,
+}
+
+/// Deterministic 64-bit length-prefixed digest of a structured [`ScopeDescriptor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ScopeDigest(pub u64);
+
+/// Structured, delimiter-safe probe scope replacing fragile colon/comma-joined strings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeDescriptor {
+    #[serde(default)]
+    pub axes: BTreeMap<String, Value>,
+}
+
+impl ScopeDescriptor {
+    pub fn from_axes(axes: BTreeMap<String, Value>) -> Self {
+        Self { axes }
+    }
+
+    pub fn from_single(axis: impl Into<String>, value: Value) -> Self {
+        let mut axes = BTreeMap::new();
+        axes.insert(axis.into(), value);
+        Self { axes }
+    }
+
+    /// Computes a collision-resistant length-prefixed FNV-1a 64-bit digest over sorted axes so
+    /// values containing `:`, `,`, or newlines never collide.
+    pub fn digest(&self) -> ScopeDigest {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0100_0000_01b3;
+        let mut hash = OFFSET;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(PRIME);
+            }
+        };
+        for (k, v) in &self.axes {
+            let k_bytes = k.as_bytes();
+            mix(&mut hash, &(k_bytes.len() as u64).to_le_bytes());
+            mix(&mut hash, k_bytes);
+            let v_canon = serde_json::to_string(v).unwrap_or_default();
+            let v_bytes = v_canon.as_bytes();
+            mix(&mut hash, &(v_bytes.len() as u64).to_le_bytes());
+            mix(&mut hash, v_bytes);
+        }
+        ScopeDigest(hash)
+    }
+
+    /// Canonical, delimiter-safe key derived from [`Self::digest`].
+    pub fn canonical_scope_key(&self) -> String {
+        format!("scope_digest:{:016x}", self.digest().0)
+    }
+}
+
 impl FrontierCellUpdate {
     pub fn new(
         surface_key: impl Into<String>,
@@ -151,6 +217,8 @@ impl FrontierCellUpdate {
             dimension: dimension.into(),
             outcome,
             scope: None,
+            scope_descriptor: None,
+            disposition: ProbeDisposition::TargetEvaluated,
             evidence_event_id: evidence_event_id.into(),
             linked_new_facts: Vec::new(),
             differential_signal: false,
@@ -162,6 +230,16 @@ impl FrontierCellUpdate {
 
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
         self.scope = Some(scope.into());
+        self
+    }
+
+    pub fn with_scope_descriptor(mut self, descriptor: ScopeDescriptor) -> Self {
+        self.scope_descriptor = Some(descriptor);
+        self
+    }
+
+    pub fn with_disposition(mut self, disposition: ProbeDisposition) -> Self {
+        self.disposition = disposition;
         self
     }
 
@@ -613,5 +691,20 @@ mod tests {
             "/a"
         );
         assert_eq!(normalize_surface_identity("module::symbol"), "module::symbol");
+    }
+
+    #[test]
+    fn scope_descriptor_digest_prevents_delimiter_collisions() {
+        let mut a = BTreeMap::new();
+        a.insert("dict".to_owned(), serde_json::json!("a:b,c\nd"));
+        a.insert("user".to_owned(), serde_json::json!("x"));
+        let mut b = BTreeMap::new();
+        b.insert("dict".to_owned(), serde_json::json!("a"));
+        b.insert("user".to_owned(), serde_json::json!("b,c\nd:x"));
+        let da = ScopeDescriptor::from_axes(a);
+        let db = ScopeDescriptor::from_axes(b);
+        assert_ne!(da.digest(), db.digest());
+        assert_ne!(da.canonical_scope_key(), db.canonical_scope_key());
+        assert_eq!(da.digest(), da.clone().digest());
     }
 }

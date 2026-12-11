@@ -6,10 +6,81 @@
 //! - [`DigestAnchorProvider`]: queried by `M05::pre_compact` for compact (`<= 300`-token) state anchors.
 //! - [`FrontierSinkHandle`]: injected into `M01` if and only if `M14` is mounted on the session.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex as StdMutex;
+
 use async_trait::async_trait;
 use qioqio_core::{AgentId, BlackboardStore, CoreResult, PluginContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Single source of truth for cross-plugin runtime constants and environment variable names.
+pub mod consts {
+    /// Environment variable pointing subprocesses to the append-only JSONL frontier sink file.
+    pub const ENV_FRONTIER_SINK: &str = "QIOQIO_FRONTIER_SINK";
+    /// Default workspace-relative directory for lossless raw tool output spills.
+    pub const DEFAULT_SPILLS_DIR_REL: &str = ".qioqio/spills";
+    /// Default filename for the session-scoped frontier sink JSONL sidecar.
+    pub const FRONTIER_SINK_FILENAME: &str = "frontier_sink.jsonl";
+}
+
+/// Strongly typed metadata recorded when `M13` or `M05` spills raw tool output to disk.
+/// Enables `M05` compaction to resolve spilled artifacts by `tool_call_id` with zero regex
+/// parsing of display text (spoofed `[Spill: ...]` literals inside stdout are ignored).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpillRecord {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub path: PathBuf,
+    pub byte_len: u64,
+    pub line_count: usize,
+    #[serde(default)]
+    pub physical_hint: String,
+}
+
+/// Thread-safe in-process registry shared between `M13` (producer) and `M05` (consumer).
+#[derive(Debug, Default)]
+pub struct SpillRegistry {
+    by_call_id: StdMutex<HashMap<String, SpillRecord>>,
+}
+
+impl SpillRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, record: SpillRecord) {
+        if record.tool_call_id.trim().is_empty() {
+            return;
+        }
+        let mut guard = self
+            .by_call_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(record.tool_call_id.clone(), record);
+    }
+
+    pub fn get_by_tool_call_id(&self, tool_call_id: &str) -> Option<SpillRecord> {
+        let guard = self
+            .by_call_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(tool_call_id).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        let guard = self
+            .by_call_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Maximum character budget (~300 tokens) for any single [`DigestAnchorProvider`] snapshot.
 pub const MAX_DIGEST_ANCHOR_CHARS: usize = 1_200;

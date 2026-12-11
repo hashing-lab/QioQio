@@ -481,12 +481,13 @@ pub(crate) fn regex_escape_pattern(raw: &str) -> String {
 
 #[cfg(test)]
 pub(crate) fn build_m13_plugin(profile: &ProfileConfig) -> Arc<OutputCompressorPlugin> {
-    build_m13_plugin_with_mux(profile, None)
+    build_m13_plugin_with_mux(profile, None, None)
 }
 
 pub(crate) fn build_m13_plugin_with_mux(
     profile: &ProfileConfig,
     mux_manager: Option<Arc<qioqio_tools::MuxSessionManager>>,
+    spill_registry: Option<Arc<qioqio_plugins::SpillRegistry>>,
 ) -> Arc<OutputCompressorPlugin> {
     let m13 = &profile.plugins.config.m13_output_compressor;
     let mut cfg = OutputCompressorConfig {
@@ -515,6 +516,9 @@ pub(crate) fn build_m13_plugin_with_mux(
     let mut plugin = OutputCompressorPlugin::new(cfg).with_slot_clock(slot_clock);
     if let Some(mux) = mux_manager {
         plugin = plugin.with_mux_manager(mux);
+    }
+    if let Some(reg) = spill_registry {
+        plugin = plugin.with_spill_registry(reg);
     }
     Arc::new(plugin)
 }
@@ -558,7 +562,7 @@ pub(crate) fn build_m11_runtime_options(
         let pump_cfg = FrontierPumpConfig {
             default_concurrency: m11.frontier_pump_concurrency.max(1),
             default_max_steps_per_probe: super::timeout_scale::effective_probe_max_steps(
-                m11.frontier_pump_max_steps.max(1),
+                m11.frontier_pump_max_steps,
             ),
             probe_model: profile.model.classifier_model.clone(),
             probe_timeout_secs: super::timeout_scale::effective_probe_timeout_secs(

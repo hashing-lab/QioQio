@@ -245,6 +245,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
     let mut output_compressor_opt: Option<Arc<OutputCompressorPlugin>> = None;
+    let spill_registry = Arc::new(qioqio_plugins::SpillRegistry::new());
     let rate_limit_tracker = Arc::new(RateLimitTracker::new());
     let effective_untrusted = crate::interactive::mode_switch::is_untrusted_env()
         || profile.sandbox.read_only_rootfs
@@ -470,7 +471,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 if !m05.pin_safety_rules {
                     cfg.policy_constraint_patterns.clear();
                 }
-                let mut m05_plugin = ContextHygienePlugin::new(cfg);
+                let mut m05_plugin = ContextHygienePlugin::new(cfg)
+                    .with_spill_registry(Arc::clone(&spill_registry));
                 if m04_enabled && let Some(m04) = &blackboard_plugin_opt {
                     m05_plugin =
                         m05_plugin.with_digest_anchor_provider(Arc::clone(m04) as Arc<dyn DigestAnchorProvider>);
@@ -778,7 +780,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 mount_maybe_standby(&pm, &mut reg, wrapper, is_standby)?;
             }
             "m13_output_compressor" => {
-                let plugin = build_m13_plugin_with_mux(profile, Some(Arc::clone(&mux_manager)));
+                let plugin = build_m13_plugin_with_mux(
+                    profile,
+                    Some(Arc::clone(&mux_manager)),
+                    Some(Arc::clone(&spill_registry)),
+                );
                 output_compressor_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }

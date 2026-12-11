@@ -226,8 +226,7 @@ impl FrontierPump {
             .clamp(1, self.options.max_concurrent_workers.max(1));
         let max_steps = wave_opts
             .max_steps_per_probe
-            .unwrap_or(self.pump_config.default_max_steps_per_probe)
-            .clamp(1, 12);
+            .unwrap_or(self.pump_config.default_max_steps_per_probe);
 
         // Enforce read-only concurrent K vs mutating serial K=1.
         let (_, preview_ranked) =
@@ -522,9 +521,13 @@ impl FrontierPump {
         }
         let _probe_grant_cleanup = ProbeGrantCleanup(probe_sid.clone());
         let probe_budget = BudgetLimits {
-            // Reserve +2 steps strictly for forced structured-JSON wrap-up so tool-heavy probes
-            // never exit with empty final_output on step exhaustion.
-            max_steps: max_steps.saturating_add(2),
+            // Reserve +2 steps strictly for forced structured-JSON wrap-up when a step cap is set;
+            // `0` disables step cutoff (wall-clock soft wrap-up still guarantees clean JSON emit).
+            max_steps: if max_steps == 0 {
+                0
+            } else {
+                max_steps.saturating_add(2)
+            },
             max_tokens: self.config.default_budget.max_tokens.clamp(4_000, 250_000),
             max_wall_secs: self.pump_config.probe_timeout_secs.max(5),
         };
@@ -841,6 +844,8 @@ impl FrontierPump {
                 dimension: cell.dimension.clone(),
                 outcome: verdict.outcome,
                 scope: effective_scope,
+                scope_descriptor: verdict.scope_descriptor,
+                disposition: verdict.disposition,
                 evidence_event_id: evidence_event_id.clone(),
                 linked_new_facts: new_fact_keys,
                 differential_signal: verdict.differential_signal,

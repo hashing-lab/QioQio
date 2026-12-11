@@ -26,7 +26,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::state_bridge::DigestAnchorProvider;
+use crate::state_bridge::{DigestAnchorProvider, SpillRecord, SpillRegistry};
 use crate::storage_quota::{
     DEFAULT_SESSION_SPILLS_QUOTA_BYTES, StorageQuotaConfig, enforce_local_storage_quota,
     enforce_spills_dir_quota,
@@ -67,6 +67,7 @@ pub struct ContextHygienePlugin {
     compiled_patterns: Vec<Regex>,
     spill_seq: AtomicU64,
     digest_anchor_providers: Vec<Arc<dyn DigestAnchorProvider>>,
+    spill_registry: Option<Arc<SpillRegistry>>,
 }
 
 impl ContextHygienePlugin {
@@ -94,11 +95,17 @@ impl ContextHygienePlugin {
             compiled_patterns,
             spill_seq: AtomicU64::new(0),
             digest_anchor_providers: Vec::new(),
+            spill_registry: None,
         }
     }
 
     pub fn with_digest_anchor_provider(mut self, provider: Arc<dyn DigestAnchorProvider>) -> Self {
         self.digest_anchor_providers.push(provider);
+        self
+    }
+
+    pub fn with_spill_registry(mut self, registry: Arc<SpillRegistry>) -> Self {
+        self.spill_registry = Some(registry);
         self
     }
 
@@ -231,6 +238,16 @@ impl HarnessPlugin for ContextHygienePlugin {
             &StorageQuotaConfig::default(),
         );
 
+        if let Some(reg) = &self.spill_registry {
+            reg.register(SpillRecord {
+                tool_call_id: call.call_id.as_str().to_owned(),
+                tool_name: call.name.clone(),
+                path: spill_path.clone(),
+                byte_len: byte_len as u64,
+                line_count,
+                physical_hint: "L1 spill".to_owned(),
+            });
+        }
         let preview = build_spill_preview(
             &out.content,
             &spill_path,
@@ -288,12 +305,13 @@ impl HarnessPlugin for ContextHygienePlugin {
             }
         }
 
-        let raw_summary = digest::build_compaction_digest_with_anchors(
+        let raw_summary = digest::build_compaction_digest_full(
             &compact_ctx.messages,
             compact_ctx.pinned_constraints.len(),
             sticky_goal.as_deref(),
             ctx.blackboard.as_ref(),
             &anchor_blocks,
+            self.spill_registry.as_deref(),
         )
         .await;
 

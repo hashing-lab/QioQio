@@ -9,24 +9,12 @@
 //!   single-line minified blobs) plus the canonical `[Spill: <path> | <bytes>B | <lines>L | <hint>]`
 //!   pointer parsed by `M05`.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
-
 pub const DEFAULT_PASSTHROUGH_MAX_BYTES: usize = 16_384;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 4_000;
 pub const VALVE_HEAD_LINES: usize = 80;
 pub const VALVE_TAIL_LINES: usize = 40;
 const VALVE_MINIFIED_HEAD_CHARS: usize = 1_500;
 const VALVE_MINIFIED_TAIL_CHARS: usize = 600;
-
-fn re_api_literal() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"["'](/(?:api|v[0-9]+|graphql|admin|auth|internal|rpc)[A-Za-z0-9_./:?=&%-]*)["']"#)
-            .expect("api literal re")
-    })
-}
 
 /// Returns `true` when `raw` contains NUL bytes or a high ratio of non-printable control bytes
 /// (excluding `\t`, `\n`, `\r`, and ANSI CSI ESC `0x1b`).
@@ -62,31 +50,18 @@ pub fn needs_physical_spill(raw: &str, max_bytes: usize, max_line_bytes: usize) 
     false
 }
 
-/// Passively inspects `raw` (zero mutation) to build a compact structural hint for `[Spill: ...]`.
+/// Passively inspects purely physical properties of `raw` (binary bytes, single-line length)
+/// with zero mutation and zero domain-specific keyword/HTML/API sniffing.
 pub fn detect_structural_hint(raw: &str) -> String {
     let sample_end = raw.floor_char_boundary(raw.len().min(65_536));
     let sample = &raw[..sample_end];
-    let lower = sample.to_ascii_lowercase();
 
-    let mut hints: Vec<String> = Vec::new();
+    let mut hints: Vec<&'static str> = Vec::new();
     if contains_binary_garbage(sample) {
-        hints.push("binary".to_owned());
+        hints.push("binary");
     }
     if raw.lines().any(|l| l.len() > DEFAULT_MAX_LINE_BYTES) {
-        hints.push("minified/long-line".to_owned());
-    }
-    if lower.contains("<form") {
-        hints.push("<form>".to_owned());
-    }
-    if lower.contains("<script") {
-        hints.push("<script>".to_owned());
-    }
-    if lower.contains("type=\"hidden\"") || lower.contains("type='hidden'") {
-        hints.push("hidden-input".to_owned());
-    }
-    let api_count = re_api_literal().find_iter(sample).take(25).count();
-    if api_count > 0 {
-        hints.push(format!("{api_count} api-path literals"));
+        hints.push("minified/long-line");
     }
 
     if hints.is_empty() {

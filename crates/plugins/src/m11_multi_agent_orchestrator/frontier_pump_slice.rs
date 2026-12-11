@@ -17,7 +17,9 @@ use serde_json::Value;
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::ledger::{EvidenceKind, ProtocolInvariant, ReopenScope};
 use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState, FrontierUpdateKind};
-use crate::m14_frontier_ledger::policy::{FrontierWavePhase, cell_tried_scope_keys};
+use crate::m14_frontier_ledger::policy::{
+    FrontierWavePhase, ProbeDisposition, ScopeDescriptor, cell_tried_scope_keys,
+};
 
 pub const MAX_PROBE_SLICE_CHARS: usize = 3_600;
 
@@ -48,6 +50,10 @@ pub struct ProbeVerdict {
     pub outcome: FrontierUpdateKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_descriptor: Option<ScopeDescriptor>,
+    #[serde(default)]
+    pub disposition: ProbeDisposition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_event_id: Option<String>,
     #[serde(default)]
@@ -178,7 +184,11 @@ pub fn render_probe_slice_prompt_with_workdir(
     lines.push(format!("surface_key: {}", cell.surface_key));
     lines.push(format!("dimension: {}", cell.dimension));
     lines.push(format!("wave_phase: {}", phase.as_str()));
-    lines.push(format!("max_steps: {max_steps}"));
+    if max_steps == 0 {
+        lines.push("max_steps: unlimited (bounded by wall-clock soft wrap-up)".to_owned());
+    } else {
+        lines.push(format!("max_steps: {max_steps}"));
+    }
     if let Some(dir) = work_dir {
         lines.push(format!(
             "work_dir: {} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)",
@@ -249,7 +259,7 @@ pub fn render_probe_slice_prompt_with_workdir(
         ""
     };
     lines.push(format!(
-        "instructions: {scope_rule}Apply every protocol_invariant. Test ONLY this single (surface_key, dimension) slice within max_steps. Append newly discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL if available. NEVER return hard_closed when only a bounded subset was sampled or when a shallow format/gateway error occurred; return scoped_tried with a concrete scope_key. Use kind=\"verified_fact\" for observations/artifacts, \"interesting_primitive\" for actionable leads, and \"deliverable\" ONLY when outcome=\"verified\" and a final mission deliverable is proven. Set \"reopen_scope\":\"cross_surface\" ONLY if a new fact unlocks sibling surfaces; leave omitted/\"none\" for ordinary observations. Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"none|target|cross_surface\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}."
+        "instructions: {scope_rule}Apply every protocol_invariant. Test ONLY this single (surface_key, dimension) slice within budget. Append newly discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL if available. NEVER return hard_closed when only a bounded subset was sampled or when a shallow format/gateway error occurred; return scoped_tried with a concrete scope_key. Use kind=\"verified_fact\" for observations/artifacts, \"interesting_primitive\" for actionable leads, and \"deliverable\" ONLY when outcome=\"verified\" and a final mission deliverable is proven. Record ONLY observed technical target mechanics in new_invariants (NEVER restate scope or safety policies). Set \"reopen_scope\":\"cross_surface\" ONLY if a new fact unlocks sibling surfaces; leave omitted/\"none\" for ordinary observations. Return ONLY a JSON object: {{\"outcome\":\"verified|hard_closed|scoped_tried|env_error\",\"scope\":\"<concrete_scope_key>\",\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"none|target|cross_surface\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_probe_slice>".to_owned());
 
@@ -309,6 +319,8 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
     ProbeVerdict {
         outcome,
         scope: None,
+        scope_descriptor: None,
+        disposition: ProbeDisposition::TargetEvaluated,
         evidence_event_id: None,
         new_facts: Vec::new(),
         new_invariants: Vec::new(),
@@ -357,7 +369,7 @@ pub(super) async fn resolve_probe_evidence_id(
 ///    `--stream-json` and UI renderers observe live progress across cold waves.
 pub struct ProbeRuntimeGuardPlugin {
     meta: PluginMetadata,
-    tool_step_budget: usize,
+    tool_step_budget: Option<usize>,
     wrap_up_prompt: String,
     parent_session: Option<Arc<dyn SessionState>>,
     current_step: AtomicUsize,
@@ -366,6 +378,8 @@ pub struct ProbeRuntimeGuardPlugin {
 }
 
 impl ProbeRuntimeGuardPlugin {
+    /// Creates a wrap-up & telemetry guard. `tool_step_budget == 0` disables step-count cutoff
+    /// (unlimited steps, bounded only by `with_soft_wrap_after` and outer session budgets).
     pub fn new(
         tool_step_budget: usize,
         wrap_up_prompt: impl Into<String>,
@@ -379,7 +393,7 @@ impl ProbeRuntimeGuardPlugin {
                 durability: Durability::Substrate,
                 description: "Guarantees structured JSON wrap-up before step or wall-clock budget cutoff and streams compact tool progress to the parent session.".to_owned(),
             },
-            tool_step_budget: tool_step_budget.max(1),
+            tool_step_budget: (tool_step_budget > 0).then_some(tool_step_budget),
             wrap_up_prompt: wrap_up_prompt.into(),
             parent_session,
             current_step: AtomicUsize::new(0),
@@ -396,7 +410,7 @@ impl ProbeRuntimeGuardPlugin {
     }
 
     fn should_wrap_up(&self, step: usize) -> bool {
-        step >= self.tool_step_budget
+        self.tool_step_budget.is_some_and(|cap| step >= cap)
             || self
                 .soft_wrap_after
                 .is_some_and(|limit| self.started_at.elapsed() >= limit)

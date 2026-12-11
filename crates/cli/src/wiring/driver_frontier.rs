@@ -35,9 +35,10 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
     FrontierMatrix, FrontierSummary, FrontierWavePhase, M14FrontierSinkHandle, ReopenScope,
-    count_interesting_primitives, count_verified_deliverables, emit_m14_ledger_log,
-    format_evidence_log_line, ingest_frontier_records, load_active_evidence,
-    load_protocol_invariants, record_evidence, register_protocol_invariant,
+    count_externally_verified_deliverables, count_interesting_primitives,
+    count_verified_deliverables, emit_m14_ledger_log, format_evidence_log_line,
+    ingest_frontier_records, load_active_evidence, load_protocol_invariants, record_evidence,
+    register_protocol_invariant,
 };
 use qioqio_profiles::ProfileConfig;
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,7 @@ pub struct FrontierDriverConfig {
     pub max_steps_per_probe: usize,
     pub max_waves: usize,
     pub target_flags: usize,
+    pub allow_unverified_deliverable_early_exit: bool,
     pub anneal_budget_remaining_pct: u8,
     pub synthesizer_plateau_waves: u32,
     pub synthesizer_primitive_threshold: usize,
@@ -84,7 +86,12 @@ impl FrontierDriverConfig {
             budget.max_wall_secs = wall_override;
         }
         let max_steps_per_probe = effective_probe_max_steps(m11.frontier_pump_max_steps);
-        let max_waves = (budget.max_steps / max_steps_per_probe.max(1)).clamp(4, 64);
+        let step_divisor = if max_steps_per_probe == 0 {
+            8
+        } else {
+            max_steps_per_probe
+        };
+        let max_waves = (budget.max_steps / step_divisor).clamp(4, 64);
         let static_system_prefix = profile
             .model
             .static_system_prefix
@@ -112,6 +119,7 @@ impl FrontierDriverConfig {
             max_steps_per_probe,
             max_waves,
             target_flags: m07.target_flags,
+            allow_unverified_deliverable_early_exit: m07.allow_unverified_deliverable_early_exit,
             anneal_budget_remaining_pct: m14.anneal_budget_remaining_pct.clamp(1, 50),
             synthesizer_plateau_waves: m14.synthesizer_plateau_waves.max(1),
             synthesizer_primitive_threshold: m14.synthesizer_primitive_threshold.max(1),
@@ -566,7 +574,11 @@ impl FrontierDriver {
         if self.config.target_flags == 0 {
             return Ok(false);
         }
-        let m14_delivs = count_verified_deliverables(base_ctx.blackboard.as_ref()).await?;
+        let m14_delivs = if self.config.allow_unverified_deliverable_early_exit {
+            count_verified_deliverables(base_ctx.blackboard.as_ref()).await?
+        } else {
+            count_externally_verified_deliverables(base_ctx.blackboard.as_ref()).await?
+        };
         if m14_delivs >= self.config.target_flags {
             return Ok(true);
         }
@@ -609,10 +621,18 @@ impl FrontierDriver {
             }
         }
         let _seed_grant_cleanup = SeedGrantCleanup(seed_sid.clone());
-        let seed_tool_steps = self.config.max_steps_per_probe.clamp(5, 10);
+        let seed_tool_steps = if self.config.max_steps_per_probe == 0 {
+            0
+        } else {
+            self.config.max_steps_per_probe.clamp(6, 16)
+        };
         let seed_wall_secs = effective_seed_timeout_secs(180);
         let seed_budget = BudgetLimits {
-            max_steps: seed_tool_steps.saturating_add(2),
+            max_steps: if seed_tool_steps == 0 {
+                0
+            } else {
+                seed_tool_steps.saturating_add(2)
+            },
             max_tokens: self.config.budget.max_tokens.clamp(4_000, 250_000),
             max_wall_secs: seed_wall_secs,
         };
@@ -658,8 +678,13 @@ impl FrontierDriver {
         }
 
         let work_dir_display = base_ctx.work_dir.display();
+        let seed_steps_label = if seed_tool_steps == 0 {
+            "unlimited".to_owned()
+        } else {
+            seed_tool_steps.to_string()
+        };
         let prompt = format!(
-            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_tool_steps}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial reconnaissance to discover concrete attack surfaces, protocol invariants, and initial evidence. Append discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL (or call frontier_upsert / frontier_register_invariant) as you go. OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for exploitable clues, and reserve kind=\"deliverable\" STRICTLY for verified final mission objectives/flags.\n</frontier_seed_probe>"
+            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_steps_label}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial reconnaissance to discover concrete attack surfaces, observed technical protocol invariants, and initial evidence. Append discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL (or call frontier_upsert / frontier_register_invariant) as you go. Record ONLY observed target technical mechanics in invariants (NEVER restate scope or safety policies). OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for exploitable clues, and reserve kind=\"deliverable\" STRICTLY for verified final mission objectives.\n</frontier_seed_probe>"
         );
         let task = AgentTask {
             task_id: TaskId::new(),

@@ -27,6 +27,7 @@ use crate::m14_frontier_ledger::matrix::{
 use crate::m14_frontier_ledger::policy::{
     cell_tried_scope_keys, compute_effective_priority,
 };
+use crate::state_bridge::SpillRegistry;
 
 const MAX_ARG_CHARS: usize = 120;
 const MAX_RESULT_CHARS: usize = 180;
@@ -528,6 +529,28 @@ pub async fn build_compaction_digest_with_anchors(
     blackboard: &dyn BlackboardStore,
     provider_anchors: &[String],
 ) -> String {
+    build_compaction_digest_full(
+        messages,
+        pinned_count,
+        sticky_goal,
+        blackboard,
+        provider_anchors,
+        None,
+    )
+    .await
+}
+
+/// Builds the deterministic compaction summary body using a strongly typed [`SpillRegistry`]
+/// when provided (zero regex parsing of display text; spoofed `[Spill: ...]` literals inside
+/// stdout are completely ignored).
+pub async fn build_compaction_digest_full(
+    messages: &[ChatMessage],
+    pinned_count: usize,
+    sticky_goal: Option<&str>,
+    blackboard: &dyn BlackboardStore,
+    provider_anchors: &[String],
+    spill_registry: Option<&SpillRegistry>,
+) -> String {
     let primary_prompt = messages
         .iter()
         .find(|m| m.role == Role::User)
@@ -575,7 +598,27 @@ pub async fn build_compaction_digest_with_anchors(
                     .map(|(n, a)| (n.as_str(), a.clone()))
                     .unwrap_or_else(|| (msg.tool_name.as_deref().unwrap_or("tool"), None));
 
-                let spills = parse_spill_refs(&msg.content);
+                let spills: Vec<SpillRef> = if let Some(reg) = spill_registry {
+                    id_key
+                        .and_then(|id| reg.get_by_tool_call_id(id))
+                        .map(|rec| {
+                            let detail = if rec.physical_hint.is_empty() {
+                                format!("{}B | {}L", rec.byte_len, rec.line_count)
+                            } else {
+                                format!(
+                                    "{}B | {}L | {}",
+                                    rec.byte_len, rec.line_count, rec.physical_hint
+                                )
+                            };
+                            vec![SpillRef {
+                                path: rec.path.to_string_lossy().replace('\\', "/"),
+                                detail,
+                            }]
+                        })
+                        .unwrap_or_default()
+                } else {
+                    parse_spill_refs(&msg.content)
+                };
                 for sp in &spills {
                     if seen_spill_paths.insert(sp.path.clone()) {
                         let caller = match &arg_opt {

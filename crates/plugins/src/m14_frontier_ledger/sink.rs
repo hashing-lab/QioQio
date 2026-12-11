@@ -29,7 +29,7 @@ use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, INFERRED_PRIORITY,
 };
 
-pub const FRONTIER_SINK_ENV_VAR: &str = "QIOQIO_FRONTIER_SINK";
+pub const FRONTIER_SINK_ENV_VAR: &str = crate::state_bridge::consts::ENV_FRONTIER_SINK;
 pub const MAX_SINK_RECORDS_PER_CALL: usize = 500;
 pub const DEFAULT_SINK_DIMENSIONS: &[&str] = &["access", "input"];
 

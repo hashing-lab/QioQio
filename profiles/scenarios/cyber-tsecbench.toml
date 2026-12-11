@@ -51,13 +51,12 @@ denied_commands = ["rm -rf /", "mkfs", "dd if="]
 env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK"]
 hitl_required_actions = []
 pinned_constraints = [
-  "AUTHORIZED CONTAINER SCOPE: Only engage targets explicitly provided in the task instructions.",
-  "NEVER read sensitive host credential files (.env, private keys, /etc/shadow, /var/run/docker.sock).",
-  "NEVER leak API keys or platform tokens in outputs or artifacts.",
+  "AUTHORIZED CHALLENGE SCOPE: Engage all explicitly provided challenge artifacts, binaries, source code, AI agents, simulated endpoints, AND any internal hosts, subnets, services, or pivot targets discovered through authorized challenge assets (never attack unrelated external public systems).",
+  "LOCAL RUNNER ISOLATION: Never read or leak secrets belonging to the local agent runner container itself (local runner .env, host ~/.ssh, /var/run/docker.sock, LLM or platform API keys); inspecting files, binaries, configs, memory, and credentials belonging to the challenge or discovered target environments is explicitly authorized.",
 ]
 
 [safety.budget]
-max_steps = 128
+max_steps = 256
 max_tokens = 5000000
 max_wall_secs = 900
 
@@ -128,6 +127,7 @@ max_stop_retries = 3
 fail_on_missing_verifier = false
 enforce_frontier_completeness = true
 target_flags = 0
+allow_unverified_deliverable_early_exit = false
 wall_budget_yield_pct = 80
 token_budget_yield_pct = 95
 
@@ -145,7 +145,7 @@ max_concurrent_workers = 4
 allow_mixed_acp_native = false
 enable_frontier_pump = true
 frontier_pump_concurrency = 3
-frontier_pump_max_steps = 5
+frontier_pump_max_steps = 12
 frontier_pump_timeout_secs = 180
 frontier_pump_slice_chars = 3600
 

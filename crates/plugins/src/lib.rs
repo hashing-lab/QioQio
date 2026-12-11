@@ -91,11 +91,12 @@ pub use m14_frontier_ledger::{
     FrontierCellUpdate, FrontierLedgerConfig, FrontierLedgerPlugin, FrontierMatrix,
     FrontierSinkRecord, FrontierSinkReport, FrontierSummary, FrontierTrust, FrontierUpdateKind,
     FrontierUpdateResult, FrontierWavePhase, INVARIANT_KEY_PREFIX, M14FrontierSinkHandle,
-    ProtocolInvariant, ReopenScope, TriedScopeRecord,
+    ProbeDisposition, ProtocolInvariant, ReopenScope, ScopeDescriptor, ScopeDigest,
+    TriedScopeRecord,
 };
 pub use state_bridge::{
     BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,
-    MAX_DIGEST_ANCHOR_CHARS, StopDecision, StopGateProvider,
+    MAX_DIGEST_ANCHOR_CHARS, SpillRecord, SpillRegistry, StopDecision, StopGateProvider,
 };
 pub use storage_quota::{
     DEFAULT_EVICTION_DENOMINATOR, DEFAULT_EVICTION_NUMERATOR, DEFAULT_SESSION_SPILLS_QUOTA_BYTES,

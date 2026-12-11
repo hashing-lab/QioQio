@@ -137,6 +137,7 @@ impl FrontierSweepRunner {
             max_steps_per_probe,
             max_waves,
             target_flags: 0,
+            allow_unverified_deliverable_early_exit: true,
             anneal_budget_remaining_pct: 20,
             synthesizer_plateau_waves: 3,
             synthesizer_primitive_threshold: 2,

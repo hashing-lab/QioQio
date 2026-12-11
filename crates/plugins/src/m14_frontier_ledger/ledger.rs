@@ -11,7 +11,7 @@
 //!   never repeat identical `400/422` format mistakes.
 //! - Zero free-text notes, todos, or subjective next-step directives anywhere in the ledger.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use qioqio_core::{
@@ -76,6 +76,8 @@ pub struct EvidenceRecord {
     pub status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supersedes: Vec<String>,
+    #[serde(default)]
+    pub verified_by_external: bool,
     pub author: AgentId,
     pub recorded_at: DateTime<Utc>,
 }
@@ -206,6 +208,7 @@ pub async fn record_evidence(
         spill_path,
         status: default_active_status(),
         supersedes: input.supersedes.clone(),
+        verified_by_external: false,
         author: input.author.clone(),
         recorded_at: Utc::now(),
     };
@@ -429,12 +432,66 @@ pub async fn count_interesting_primitives(store: &dyn BlackboardStore) -> CoreRe
         .count())
 }
 
+/// Produces a domain-agnostic canonical deduplication key for a deliverable value so
+/// re-reporting the same deliverable under multiple evidence keys only counts once.
+pub fn canonical_deliverable_fingerprint(value: &Value) -> String {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(first_tok) = trimmed.split_whitespace().next() {
+                let cleaned = first_tok.trim_matches(|c: char| {
+                    matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.')
+                });
+                if cleaned.len() >= 16 {
+                    return cleaned.to_ascii_lowercase();
+                }
+            }
+            trimmed.to_ascii_lowercase()
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            serde_json::to_string(&sorted).unwrap_or_default()
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
 pub async fn count_verified_deliverables(store: &dyn BlackboardStore) -> CoreResult<usize> {
     let records = load_active_evidence(store).await?;
-    Ok(records
+    let mut distinct = BTreeSet::new();
+    for rec in records
         .iter()
         .filter(|r| r.kind == EvidenceKind::Deliverable)
-        .count())
+    {
+        let fp = canonical_deliverable_fingerprint(&rec.value);
+        if fp.is_empty() {
+            distinct.insert(rec.key.clone());
+        } else {
+            distinct.insert(fp);
+        }
+    }
+    Ok(distinct.len())
+}
+
+/// Counts distinct active deliverables explicitly confirmed by an external deterministic verifier.
+pub async fn count_externally_verified_deliverables(
+    store: &dyn BlackboardStore,
+) -> CoreResult<usize> {
+    let records = load_active_evidence(store).await?;
+    let mut distinct = BTreeSet::new();
+    for rec in records
+        .iter()
+        .filter(|r| r.kind == EvidenceKind::Deliverable && r.verified_by_external)
+    {
+        let fp = canonical_deliverable_fingerprint(&rec.value);
+        if fp.is_empty() {
+            distinct.insert(rec.key.clone());
+        } else {
+            distinct.insert(fp);
+        }
+    }
+    Ok(distinct.len())
 }
 
 /// Registers or updates a global [`ProtocolInvariant`] (`<= 120` chars, max `10` active slots).
@@ -701,4 +758,48 @@ pub async fn render_m14_digest_anchor(store: &dyn BlackboardStore) -> CoreResult
         &lines.join("\n"),
         MAX_DIGEST_ANCHOR_CHARS,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::InMemoryBlackboardStore;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn deliverable_count_deduplicates_same_value_across_keys_and_tracks_external_verification()
+    {
+        let bb = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("probe-1");
+        for (idx, (key, val)) in [
+            ("d1", json!("token_abc1234567890_unique — observed in step 1")),
+            ("d2", json!("token_abc1234567890_unique (re-verified in step 2)")),
+            ("d3", json!("token_abc1234567890_unique")),
+            ("d4", json!("token_second_9876543210_unique")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            record_evidence(
+                &bb,
+                None,
+                false,
+                EvidenceWriteInput {
+                    kind: EvidenceKind::Deliverable,
+                    key: key.to_owned(),
+                    target_surface: Some("/target".to_owned()),
+                    value: val,
+                    evidence_event_id: format!("ev-{idx}"),
+                    spill_path: None,
+                    supersedes: Vec::new(),
+                    reopen_scope: ReopenScope::None,
+                    author: author.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(count_verified_deliverables(&bb).await.unwrap(), 2);
+        assert_eq!(count_externally_verified_deliverables(&bb).await.unwrap(), 0);
+    }
 }

@@ -301,6 +301,8 @@ pub struct M07DeterministicVerifierConfig {
     pub enforce_frontier_completeness: bool,
     #[serde(default)]
     pub target_flags: usize,
+    #[serde(default = "default_true")]
+    pub allow_unverified_deliverable_early_exit: bool,
     #[serde(default = "default_wall_budget_yield_pct")]
     pub wall_budget_yield_pct: u8,
     #[serde(default = "default_token_budget_yield_pct")]
@@ -317,6 +319,7 @@ impl Default for M07DeterministicVerifierConfig {
             poc_replay_command: None,
             enforce_frontier_completeness: false,
             target_flags: 0,
+            allow_unverified_deliverable_early_exit: true,
             wall_budget_yield_pct: default_wall_budget_yield_pct(),
             token_budget_yield_pct: default_token_budget_yield_pct(),
         }

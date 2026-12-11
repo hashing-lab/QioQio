@@ -197,6 +197,7 @@ fn build_test_driver(
         max_steps_per_probe: 6,
         max_waves: 8,
         target_flags,
+        allow_unverified_deliverable_early_exit: true,
         anneal_budget_remaining_pct: 20,
         synthesizer_plateau_waves: 5,
         synthesizer_primitive_threshold: 5,

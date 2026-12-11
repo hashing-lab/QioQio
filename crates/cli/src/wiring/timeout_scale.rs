@@ -7,7 +7,7 @@
 pub const TIMEOUT_SCALE_ENV: &str = "QIOQIO_TIMEOUT_SCALE";
 /// Optional exact override for per-probe wall timeout in seconds.
 pub const PROBE_TIMEOUT_SECS_ENV: &str = "QIOQIO_PROBE_TIMEOUT_SECS";
-/// Optional exact override for per-probe tool step budget (`4..=12`).
+/// Optional exact override for per-probe tool step budget (`0` = unlimited).
 pub const PROBE_MAX_STEPS_ENV: &str = "QIOQIO_PROBE_MAX_STEPS";
 /// Optional exact override for Wave 0 seed probe wall timeout in seconds.
 pub const SEED_TIMEOUT_SECS_ENV: &str = "QIOQIO_SEED_TIMEOUT_SECS";
@@ -32,11 +32,10 @@ fn env_u64(name: &str) -> Option<u64> {
         .filter(|&v| v > 0)
 }
 
-fn env_usize(name: &str) -> Option<usize> {
+fn env_usize_allow_zero(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&v| v > 0)
 }
 
 /// Active runtime timeout multiplier from `QIOQIO_TIMEOUT_SCALE` (clamped `0.25..=10.0`).
@@ -62,10 +61,10 @@ pub(crate) fn effective_probe_timeout_secs(profile_secs: u64) -> u64 {
     scale_u64(profile_secs.max(5), timeout_scale(), 15)
 }
 
+/// Resolves effective per-probe tool step cap; `0` denotes unlimited steps (bounded only by
+/// wall-clock soft wrap-up and outer session budgets).
 pub(crate) fn effective_probe_max_steps(profile_steps: usize) -> usize {
-    env_usize(PROBE_MAX_STEPS_ENV)
-        .unwrap_or(profile_steps)
-        .clamp(4, 12)
+    env_usize_allow_zero(PROBE_MAX_STEPS_ENV).unwrap_or(profile_steps)
 }
 
 pub(crate) fn effective_seed_timeout_secs(base_secs: u64) -> u64 {
