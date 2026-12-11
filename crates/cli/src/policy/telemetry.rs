@@ -22,12 +22,6 @@ pub const DEFAULT_AUTOCOMPACT_TRIGGER_PCT: u8 = 80;
 /// Safety reserve kept free alongside the active output ceiling when computing autocompact thresholds.
 pub const AUTOCOMPACT_SAFETY_RESERVE_TOKENS: u64 = 8_192;
 
-pub(crate) fn autocompact_threshold(window_tokens: u64, configured: Option<u64>) -> u64 {
-    configured.filter(|&v| v > 0).unwrap_or_else(|| {
-        (u128::from(window_tokens) * u128::from(DEFAULT_AUTOCOMPACT_TRIGGER_PCT) / 100) as u64
-    })
-}
-
 /// Resolves the effective context window (in tokens) from explicit profile config or known model IDs,
 /// falling back to `DEFAULT_CONTEXT_WINDOW_TOKENS` (200k) for unknown/mock identifiers.
 pub(crate) fn effective_context_window(
