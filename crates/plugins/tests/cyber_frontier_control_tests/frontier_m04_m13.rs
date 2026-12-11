@@ -474,3 +474,132 @@ async fn m04_three_strike_circuit_breaker_isomorphic_damping_and_m13_anti_labyri
         "seed_code_surfaces should register Vault.sol::withdraw::access_control"
     );
 }
+
+#[test]
+fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
+    use chrono::Utc;
+    use qioqio_plugins::m04_state_blackboard::frontier::{FrontierCell, FrontierCellState};
+    use qioqio_plugins::m04_state_blackboard::governance::{AssetLeaseRecord, AssetStatus};
+    use qioqio_plugins::m11_multi_agent_orchestrator::frontier_pump::render_probe_slice_prompt_with_facts;
+    use qioqio_plugins::m13_output_compressor::dehydrate_http_html;
+
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body><a href=\"/admin\">Admin</a></body></html>";
+    let res = dehydrate_http_html(raw, Some("curl -s -i http://10.0.189.8:8080/login.php"));
+    assert_eq!(res.request_origin.as_deref(), Some("http://10.0.189.8:8080"));
+
+    let cell = FrontierCell {
+        cell_key: "frontier/cell/get-admin-auth-unauth".to_owned(),
+        surface_key: "GET /admin".to_owned(),
+        dimension: "auth:unauth".to_owned(),
+        path_prefix: "/admin".to_owned(),
+        state: FrontierCellState::Uncovered,
+        base_priority: 1.0,
+        is_decoy_candidate: false,
+        consecutive_scoped_strikes: 0,
+        circuit_broken: false,
+        circuit_break_reason: None,
+        last_fact_version: None,
+        notes: None,
+        updated_at: Utc::now(),
+    };
+    let assets = vec![AssetLeaseRecord {
+        id: "target-origin-12345678".to_owned(),
+        kind: "target_origin".to_owned(),
+        handle: "http://10.0.189.8:8080".to_owned(),
+        target: Some("http://10.0.189.8:8080".to_owned()),
+        status: AssetStatus::Active,
+        evidence_event_id: None,
+        superseded_by: None,
+        invalidated_reason: None,
+        updated_at: Utc::now(),
+    }];
+    let facts = vec!["cred/employee: {\"user\":\"emp\"}".to_owned()];
+    let slice = render_probe_slice_prompt_with_facts(&cell, &assets, &facts, &[], 6);
+    assert!(slice.contains("target_origin"), "slice missing target_origin:\n{slice}");
+    assert!(slice.contains("http://10.0.189.8:8080"), "slice missing origin URL:\n{slice}");
+    assert!(slice.contains("verified_facts:"), "slice missing verified_facts:\n{slice}");
+    assert!(slice.contains("cred/employee"), "slice missing core fact:\n{slice}");
+}
+
+#[test]
+fn m13_skips_non_html_and_mixed_stdout_and_normalizes_target_origin() {
+    use qioqio_plugins::m13_output_compressor::{dehydrate_http_html, looks_like_http_or_html};
+
+    let s3_xml = "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\n\r\n<?xml version=\"1.0\"?><ListBucketResult><Contents><Key>flag.txt</Key></Contents></ListBucketResult>";
+    assert!(!looks_like_http_or_html(s3_xml));
+
+    let json_api = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"service\":\"hugegraph\",\"version\":\"1.0\"}";
+    assert!(!looks_like_http_or_html(json_api));
+
+    let mixed_stdout = "===RAW php filter===\nerror\n===HTML===\n<!DOCTYPE html><html><body>hi</body></html>";
+    assert!(!looks_like_http_or_html(mixed_stdout));
+
+    let real_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<!DOCTYPE html><html><body><a href=\"/admin\">Admin</a></body></html>";
+    assert!(looks_like_http_or_html(real_html));
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: /login.php\r\nContent-Length: 0\r\n\r\n";
+    assert!(looks_like_http_or_html(redirect));
+
+    let res_http80 = dehydrate_http_html(
+        real_html,
+        Some("curl -s -A 'Mozilla/5.0 (+https://www.google.com/bot.html)' -H 'Referer: https://evil.example/' http://10.0.189.8:80/login.php"),
+    );
+    assert_eq!(res_http80.request_origin.as_deref(), Some("http://10.0.189.8"));
+    let res_https443 = dehydrate_http_html(real_html, Some("curl -s https://target.local:443/app"));
+    assert_eq!(res_https443.request_origin.as_deref(), Some("https://target.local"));
+}
+
+#[test]
+fn m13_resolves_relative_links_forms_query_links_and_script_src() {
+    use qioqio_plugins::m13_output_compressor::dehydrate_http_html;
+
+    let portal_html = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+        "<!DOCTYPE html><html><head><title>Portal</title></head><body>",
+        "<nav>",
+        "<a href=\"services.php\">Services</a>",
+        "<a href=\"./about.php\">About</a>",
+        "<a href=\"../api/status\">Status</a>",
+        "<a href=\"?lang=en\">English</a>",
+        "<a href=\"https://external.example.com/out\">External</a>",
+        "</nav>",
+        "<form method=\"POST\" action=\"\"><input name=\"user\"><input name=\"pass\"></form>",
+        "<script src=\"js/main.js\"></script>",
+        "<script src=\"https://cdn.example.net/lib.js\"></script>",
+        "</body></html>"
+    );
+    let res = dehydrate_http_html(
+        portal_html,
+        Some("curl -s -i http://10.0.189.8/portal/index.php"),
+    );
+    let routes: Vec<&str> = res
+        .discovered_surfaces
+        .iter()
+        .map(|s| s.surface_key.as_str())
+        .collect();
+    assert!(routes.contains(&"GET /portal/services.php"), "routes={routes:?}");
+    assert!(routes.contains(&"GET /portal/about.php"), "routes={routes:?}");
+    assert!(routes.contains(&"GET /api/status"), "routes={routes:?}");
+    assert!(
+        routes.contains(&"GET /portal/index.php?lang=en"),
+        "routes={routes:?}"
+    );
+    assert!(
+        routes.contains(&"POST /portal/index.php"),
+        "empty form action should inherit request_path; routes={routes:?}"
+    );
+    assert!(
+        !routes.iter().any(|r| r.contains("/out") || r.contains("external")),
+        "cross-origin anchor must not pollute FrontierMatrix; routes={routes:?}"
+    );
+    assert!(
+        res.dehydrated_text.contains("Scripts: /portal/js/main.js"),
+        "dehydrated text missing same-origin script src:\n{}",
+        res.dehydrated_text
+    );
+    assert!(
+        !res.dehydrated_text.contains("lib.js"),
+        "cross-origin CDN script should be excluded:\n{}",
+        res.dehydrated_text
+    );
+}
