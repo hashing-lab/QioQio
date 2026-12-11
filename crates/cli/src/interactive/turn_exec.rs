@@ -164,14 +164,12 @@ pub(crate) fn build_role_executors_with_guards(
     role_llms: &mut BTreeMap<String, RoleLlmWithGuard>,
     llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
 ) -> Result<BTreeMap<String, Arc<dyn AgentExecutor>>> {
-    let auto_threshold = profile.plugins.effective_enabled().iter()
-        .any(|id| id == "m05_context_hygiene")
-        .then(|| crate::policy::telemetry::autocompact_threshold(
-            profile.model.context_window.unwrap_or(crate::policy::DEFAULT_CONTEXT_WINDOW_TOKENS),
-            None,
-        ));
+    let effective_cfg =
+        crate::policy::telemetry::effective_engine_config_for_profile(profile, None);
     let engine_config = EngineConfig {
-        compaction_token_threshold: profile.model.compaction_token_threshold.or(auto_threshold),
+        compaction_token_threshold: engine_config
+            .compaction_token_threshold
+            .or(effective_cfg.compaction_token_threshold),
         ..engine_config.clone()
     };
     let mut active_roles: BTreeSet<String> = ["planner", "worker", "reviewer"]

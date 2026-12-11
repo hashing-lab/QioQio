@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 
 use anyhow::{Result, anyhow, bail};
 use qioqio_core::{
-    AgentId, DefaultSessionState, EngineConfig, EventLog, ExecutionContext, ExecutorRegistry,
+    AgentId, DefaultSessionState, EventLog, ExecutionContext, ExecutorRegistry,
     HarnessPlugin, JsonlTreeEventLog, LlmProvider, SessionId, SessionState, ToolDispatcher,
 };
 use qioqio_llm::PrefixStabilityGuard;
@@ -424,13 +424,8 @@ async fn spawn_controller_with_role_llms(
         )?;
     }
 
-    let m05 = &profile.plugins.config.m05_context_hygiene;
-    let engine_config = EngineConfig {
-        compaction_message_threshold: m05.compaction_message_threshold,
-        compaction_keep_recent: m05.compaction_keep_recent,
-        compaction_target_tokens: m05.compaction_target_tokens,
-        ..EngineConfig::default()
-    };
+    let engine_config =
+        crate::policy::telemetry::effective_engine_config_for_profile(&profile, None);
     let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(SafetyObservingDispatcher::new(
         Arc::new(ToolScheduler::new()),
         Arc::clone(&session),

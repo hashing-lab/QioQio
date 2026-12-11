@@ -544,3 +544,189 @@ fn compaction_token_threshold_cli_override_reaches_engine_config() {
         None
     );
 }
+
+#[tokio::test]
+async fn b01_20_turns_at_35k_tokens_does_not_trigger_premature_compaction() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, RwLock as StdRwLock};
+
+    use async_trait::async_trait;
+    use qioqio_core::{
+        AgentId, AgentTask, BudgetLimits, CoreResult, DefaultSessionState, EventLog, EventPayload,
+        ExecutionContext, FinishReason, HarnessEngine, InMemoryBlackboardStore, InMemoryEventLog,
+        LlmProvider, LlmRequest, LlmResponse, PluginManager, SessionId, SessionState, TokenUsage,
+        Tool, ToolCallId, ToolCallSpec, ToolContext, ToolOutput, ToolRegistry, ToolSpec,
+    };
+    use qioqio_plugins::m05_context_hygiene::ContextHygienePlugin;
+
+    use crate::policy::telemetry::effective_engine_config_for_profile;
+
+    struct EchoTool;
+    #[async_trait]
+    impl Tool for EchoTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new("bash_pty", "run shell", BTreeMap::new())
+        }
+        async fn execute(
+            &self,
+            args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> CoreResult<ToolOutput> {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("echo");
+            // ~5.6 KB per tool output -> 20 turns * ~1.4k tokens + overhead ≈ 35k tokens (>45 msgs)
+            let payload = format!(
+                "cmd={cmd}\n{}",
+                "recon-result-line-0123456789abcdef0123456789abcdef\n".repeat(110)
+            );
+            Ok(ToolOutput::ok(payload))
+        }
+    }
+
+    struct TwentyTurnLlm {
+        requests: Mutex<Vec<LlmRequest>>,
+    }
+    #[async_trait]
+    impl LlmProvider for TwentyTurnLlm {
+        fn provider_id(&self) -> &str {
+            "b01-regression-mock"
+        }
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            let turn = {
+                let mut g = self.requests.lock().unwrap();
+                g.push(request.clone());
+                g.len()
+            };
+            if turn <= 20 {
+                Ok(LlmResponse {
+                    model: request.model,
+                    content: String::new(),
+                    reasoning_content: None,
+                    tool_calls: vec![
+                        ToolCallSpec::new(
+                            ToolCallId::from_string(format!("c-{turn}-a")),
+                            "bash_pty",
+                            serde_json::json!({"command": format!("curl -s http://10.0.189.8/step-{turn}")}),
+                        ),
+                        ToolCallSpec::new(
+                            ToolCallId::from_string(format!("c-{turn}-b")),
+                            "bash_pty",
+                            serde_json::json!({"command": format!("ls /opt/wordlists/step-{turn}")}),
+                        ),
+                    ],
+                    usage: TokenUsage::default(),
+                    finish_reason: FinishReason::ToolCalls,
+                    opaque_state: None,
+                })
+            } else {
+                Ok(LlmResponse {
+                    model: request.model,
+                    content: "done".to_owned(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    finish_reason: FinishReason::Stop,
+                    opaque_state: None,
+                })
+            }
+        }
+    }
+
+    let profiles_dir = resolve_profiles_dir(None);
+    for scenario in ["cyber", "cyber-container"] {
+        let mut profile =
+            load_effective_profile(&profiles_dir, None, Some(scenario), &[], None).unwrap();
+        profile.model.default_model = "glm-5.3".to_owned();
+        profile.model.context_window = Some(200_000);
+        let cfg = effective_engine_config_for_profile(&profile, Some("glm-5.3"));
+        assert!(
+            cfg.compaction_message_threshold.is_none_or(|t| t >= 1000),
+            "{scenario} must not trigger at 40 msgs: {:?}",
+            cfg.compaction_message_threshold
+        );
+        let tok_thresh = cfg
+            .compaction_token_threshold
+            .expect("80% token threshold must be derived");
+        assert!(
+            (150_000..=160_000).contains(&tok_thresh),
+            "{scenario} expected ~159k-160k threshold for 200k window, got {tok_thresh}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio-b01-reg-{scenario}-{}",
+            SessionId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pm = Arc::new(PluginManager::new(2));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(EchoTool)).unwrap();
+        pm.mount(Arc::new(ContextHygienePlugin::default()), &mut reg)
+            .unwrap();
+        let llm = Arc::new(TwentyTurnLlm {
+            requests: Mutex::new(Vec::new()),
+        });
+        let engine =
+            HarnessEngine::with_default_dispatcher(llm.clone(), pm, Arc::new(StdRwLock::new(reg)))
+                .with_config(cfg);
+
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let ctx = ExecutionContext {
+            session_id: session.session_id().clone(),
+            agent_id: AgentId::from_string("planner"),
+            workspace_root: dir.clone(),
+            work_dir: dir.clone(),
+            session,
+            event_log: log.clone(),
+            blackboard: Arc::new(InMemoryBlackboardStore::new()),
+            sandbox: None,
+            sandbox_handle: None,
+            plugin_manager: None,
+            tool_registry: None,
+            blackboard_path: None,
+            env: BTreeMap::new(),
+            cancel_rx: None,
+        };
+        let task = AgentTask {
+            task_id: qioqio_core::TaskId::new(),
+            prompt: "Audit 10.0.189.8 across 20 recon turns".to_owned(),
+            role: "planner".to_owned(),
+            static_system_prefix: "STATIC_PREFIX_B01".to_owned(),
+            model: "glm-5.3".to_owned(),
+            budget: BudgetLimits::default(),
+            metadata: BTreeMap::new(),
+        };
+        let _outcome = engine.run(task, &ctx).await.unwrap();
+
+        let events = log.all_events().await.unwrap();
+        let compactions = events
+            .iter()
+            .filter(|e| matches!(e.payload, EventPayload::CompactionCheckpoint { .. }))
+            .count();
+        assert_eq!(
+            compactions, 0,
+            "{scenario} must trigger 0 compactions over 20 turns (>60 msgs, ~35k tokens)"
+        );
+
+        let reqs = llm.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 21);
+        assert!(
+            reqs.last().unwrap().messages.len() > 45,
+            "expected >45 messages in final turn, got {}",
+            reqs.last().unwrap().messages.len()
+        );
+        // Message prefix and static_system_prefix stay 100% identical across all turns.
+        for r in &reqs {
+            assert_eq!(r.static_system_prefix, "STATIC_PREFIX_B01");
+            assert_eq!(r.messages[0], reqs[0].messages[0]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

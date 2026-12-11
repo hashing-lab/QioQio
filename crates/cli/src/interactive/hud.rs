@@ -233,9 +233,10 @@ impl SwarmHudState {
 /// Estimates default context window size from a model identifier.
 pub fn estimate_context_window(model: &str) -> u64 {
     let lower = model.trim().to_ascii_lowercase();
-    if lower.contains("gemini") {
+    if lower.contains("gemini") || lower.contains("gpt-4.1") {
         1_000_000
     } else if lower.contains("claude")
+        || lower.contains("glm-5")
         || lower.contains("gpt-5")
         || lower.contains("codex")
         || lower.starts_with("o1")

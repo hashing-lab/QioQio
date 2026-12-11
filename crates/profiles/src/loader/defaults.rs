@@ -209,8 +209,8 @@ auto_project_layers = ["core", "working"]
 [plugins.config.m05_context_hygiene]
 spill_threshold_bytes = 16384
 spill_dir = ".qioqio/spills"
-compaction_message_threshold = 40
-compaction_keep_recent = 6
+compaction_message_threshold = 1000
+compaction_keep_recent = 16
 compaction_target_tokens = 4000
 pin_safety_rules = true
 

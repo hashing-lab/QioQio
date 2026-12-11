@@ -19,11 +19,124 @@ pub use super::telemetry_collector::HarnessTelemetryCollector;
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
 /// Default autocompact trigger percentage of context window.
 pub const DEFAULT_AUTOCOMPACT_TRIGGER_PCT: u8 = 80;
+/// Safety reserve kept free alongside the active output ceiling when computing autocompact thresholds.
+pub const AUTOCOMPACT_SAFETY_RESERVE_TOKENS: u64 = 8_192;
 
 pub(crate) fn autocompact_threshold(window_tokens: u64, configured: Option<u64>) -> u64 {
-    configured.unwrap_or_else(|| {
+    configured.filter(|&v| v > 0).unwrap_or_else(|| {
         (u128::from(window_tokens) * u128::from(DEFAULT_AUTOCOMPACT_TRIGGER_PCT) / 100) as u64
     })
+}
+
+/// Resolves the effective context window (in tokens) from explicit profile config or known model IDs,
+/// falling back to `DEFAULT_CONTEXT_WINDOW_TOKENS` (200k) for unknown/mock identifiers.
+pub(crate) fn effective_context_window(
+    profile: &qioqio_profiles::ProfileConfig,
+    model_override: Option<&str>,
+) -> u64 {
+    if let Some(explicit) = profile.model.context_window.filter(|&w| w > 0) {
+        return explicit;
+    }
+    let model = model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| profile.model.default_model.trim());
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("gemini") || lower.contains("gpt-4.1") {
+        1_000_000
+    } else if lower.contains("claude")
+        || lower.contains("glm-5")
+        || lower.contains("gpt-5")
+        || lower.contains("codex")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        200_000
+    } else if lower.contains("deepseek")
+        || lower.contains("gpt-4o")
+        || lower.contains("gpt-4-turbo")
+        || lower.contains("qwen")
+        || lower.contains("glm-4")
+    {
+        128_000
+    } else {
+        DEFAULT_CONTEXT_WINDOW_TOKENS
+    }
+}
+
+/// Resolves the active output ceiling (in tokens) used for compaction headroom calculation.
+pub(crate) fn effective_output_ceiling_tokens(
+    profile: &qioqio_profiles::ProfileConfig,
+    explicit_req_max_tokens: Option<u32>,
+) -> (u32, &'static str) {
+    if let Some(explicit) = qioqio_llm::normalize_manual_max_tokens(
+        explicit_req_max_tokens.or(profile.model.max_tokens),
+    ) {
+        (explicit, "explicit")
+    } else {
+        (
+            qioqio_llm::output_ceiling::probe_start_tier(profile.model.reasoning_effort, None),
+            "adaptive",
+        )
+    }
+}
+
+/// Computes the unified token-budget compaction threshold:
+/// `min(context_window * 80 / 100, context_window.saturating_sub(output_ceiling + 8_192))`
+/// unless an explicit positive `configured` override is supplied.
+pub(crate) fn autocompact_threshold_with_headroom(
+    window_tokens: u64,
+    output_ceiling_tokens: u32,
+    configured: Option<u64>,
+) -> u64 {
+    if let Some(explicit) = configured.filter(|&v| v > 0) {
+        return explicit;
+    }
+    let pct_cap =
+        (u128::from(window_tokens) * u128::from(DEFAULT_AUTOCOMPACT_TRIGGER_PCT) / 100) as u64;
+    let reserve = u64::from(output_ceiling_tokens).saturating_add(AUTOCOMPACT_SAFETY_RESERVE_TOKENS);
+    let headroom_cap = window_tokens.saturating_sub(reserve);
+    if headroom_cap > 0 {
+        pct_cap.min(headroom_cap).max(1)
+    } else {
+        pct_cap.max(1)
+    }
+}
+
+/// Single shared `EngineConfig` builder across headless `run`, interactive CLI, and daemon/Desktop
+/// sessions, unifying 80% token-budget autocompact derivation whenever `m05_context_hygiene` is enabled.
+pub(crate) fn effective_engine_config_for_profile(
+    profile: &qioqio_profiles::ProfileConfig,
+    model_override: Option<&str>,
+) -> qioqio_core::EngineConfig {
+    let m05 = &profile.plugins.config.m05_context_hygiene;
+    let m05_enabled = profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m05_context_hygiene");
+    let compaction_token_threshold = if let Some(explicit) =
+        profile.model.compaction_token_threshold.filter(|&v| v > 0)
+    {
+        Some(explicit)
+    } else if m05_enabled {
+        let window = effective_context_window(profile, model_override);
+        let (output_ceiling, _) = effective_output_ceiling_tokens(profile, None);
+        Some(autocompact_threshold_with_headroom(
+            window,
+            output_ceiling,
+            None,
+        ))
+    } else {
+        None
+    };
+    qioqio_core::EngineConfig {
+        compaction_message_threshold: m05.compaction_message_threshold.filter(|&v| v > 0),
+        compaction_token_threshold,
+        compaction_keep_recent: m05.compaction_keep_recent,
+        compaction_target_tokens: m05.compaction_target_tokens,
+    }
 }
 /// Context occupancy percentage above which `<harness_hud>` appends a warning.
 pub const HUD_HIGH_WATERMARK_PCT: f64 = 75.0;

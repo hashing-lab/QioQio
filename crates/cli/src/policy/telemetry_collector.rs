@@ -11,8 +11,7 @@ use qioqio_core::{
     BlackboardEntryKind, BlackboardLayer, BlackboardQuery, BlackboardStore, EventLog,
     EventPayload, LlmRequest, Role, SessionId, ToolRegistry, ToolSpec,
 };
-use qioqio_llm::output_ceiling::probe_start_tier;
-use qioqio_llm::{PrefixStabilityGuard, normalize_manual_max_tokens};
+use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
 use qioqio_plugins::m04_state_blackboard::load_frontier_summary;
 use qioqio_profiles::ProfileConfig;
@@ -21,11 +20,11 @@ use serde_json::Value;
 use crate::wiring::DEFAULT_STATIC_PREFIX;
 
 use super::telemetry::{
-    ContextBreakdown, DEFAULT_CONTEXT_WINDOW_TOKENS, autocompact_threshold,
-    FrontierHudProgress, HarnessTelemetrySnapshot, KNOWN_MODULE_IDS, McpServerTelemetry,
-    ModulesStatus, SharedActiveMasks, SkillTelemetryEntry, SkillsStatus, ToolTelemetryEntry,
-    ToolTokenEntry, ToolsMcpStatus, detect_mcp_server_name, estimate_text_tokens,
-    estimate_tool_spec_tokens, short_module_id,
+    ContextBreakdown, FrontierHudProgress, HarnessTelemetrySnapshot, KNOWN_MODULE_IDS,
+    McpServerTelemetry, ModulesStatus, SharedActiveMasks, SkillTelemetryEntry, SkillsStatus,
+    ToolTelemetryEntry, ToolTokenEntry, ToolsMcpStatus, autocompact_threshold_with_headroom,
+    detect_mcp_server_name, effective_context_window, effective_output_ceiling_tokens,
+    estimate_text_tokens, estimate_tool_spec_tokens, short_module_id,
 };
 
 /// Shared runtime telemetry collector wired across CLI, `RuntimePolicyPlugin`,
@@ -238,11 +237,7 @@ impl HarnessTelemetryCollector {
             .map(|r| r.model.clone())
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| profile.model.default_model.clone());
-        let window_tokens = profile
-            .model
-            .context_window
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS)
-            .max(1);
+        let window_tokens = effective_context_window(&profile, Some(&model_id)).max(1);
         let used_tokens = system_rules_tokens
             .saturating_add(tools_mcp_tokens)
             .saturating_add(skills_blackboard_tokens)
@@ -250,20 +245,19 @@ impl HarnessTelemetryCollector {
         let used_pct = ((used_tokens as f64 / window_tokens as f64) * 100.0).clamp(0.0, 100.0);
         let free_headroom_tokens = window_tokens.saturating_sub(used_tokens);
 
-        let (output_ceiling_tokens, output_ceiling_source) =
-            if let Some(explicit) = normalize_manual_max_tokens(
-                live_req.and_then(|r| r.max_tokens).or(profile.model.max_tokens),
-            ) {
-                (explicit, "explicit".to_owned())
-            } else {
-                let tier = probe_start_tier(profile.model.reasoning_effort, None);
-                (tier, "adaptive".to_owned())
-            };
+        let (output_ceiling_tokens, output_ceiling_src) =
+            effective_output_ceiling_tokens(&profile, live_req.and_then(|r| r.max_tokens));
+        let output_ceiling_source = output_ceiling_src.to_owned();
 
-        let autocompact_trigger_tokens =
-            autocompact_threshold(window_tokens, profile.model.compaction_token_threshold);
-        let autocompact_trigger_pct =
-            (u128::from(autocompact_trigger_tokens) * 100 / u128::from(window_tokens)).min(100) as u8;
+        let autocompact_trigger_tokens = autocompact_threshold_with_headroom(
+            window_tokens,
+            output_ceiling_tokens,
+            profile.model.compaction_token_threshold,
+        );
+        let autocompact_trigger_pct = ((u128::from(autocompact_trigger_tokens) * 100
+            + u128::from(window_tokens) / 2)
+            / u128::from(window_tokens))
+        .min(100) as u8;
         let headroom_to_autocompact_tokens =
             autocompact_trigger_tokens.saturating_sub(used_tokens);
 

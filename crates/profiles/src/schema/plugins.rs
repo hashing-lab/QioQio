@@ -109,6 +109,10 @@ fn default_frontier_pump_max_steps() -> usize {
     6
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct M02ProgressiveSkillsConfig {
@@ -203,8 +207,8 @@ impl Default for M05ContextHygieneConfig {
         Self {
             spill_threshold_bytes: 16_384,
             spill_dir: ".qioqio/spills".to_owned(),
-            compaction_message_threshold: Some(40),
-            compaction_keep_recent: 6,
+            compaction_message_threshold: Some(1000),
+            compaction_keep_recent: 16,
             compaction_target_tokens: 4000,
             pin_safety_rules: true,
         }
@@ -337,6 +341,13 @@ pub struct M11MultiAgentOrchestratorConfig {
     pub frontier_pump_concurrency: usize,
     #[serde(default = "default_frontier_pump_max_steps")]
     pub frontier_pump_max_steps: usize,
+    /// Allow running subagents to proactively send messages back to the leader session.
+    #[serde(default = "default_true")]
+    pub subagent_to_leader_messaging: bool,
+    /// Allow the leader or user to send mid-flight steering messages to running subagents
+    /// (native live steering queue; ACP persistent-session hard steering without MCP).
+    #[serde(default = "default_true")]
+    pub leader_to_subagent_steering: bool,
 }
 
 impl Default for M11MultiAgentOrchestratorConfig {
@@ -350,6 +361,8 @@ impl Default for M11MultiAgentOrchestratorConfig {
             enable_frontier_pump: false,
             frontier_pump_concurrency: default_frontier_pump_concurrency(),
             frontier_pump_max_steps: default_frontier_pump_max_steps(),
+            subagent_to_leader_messaging: true,
+            leader_to_subagent_steering: true,
         }
     }
 }

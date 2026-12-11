@@ -88,6 +88,11 @@ circuit_breaker_strikes = 3
 enable_lease_invalidation = true
 isomorphic_damping_threshold = 5
 
+[plugins.config.m05_context_hygiene]
+compaction_message_threshold = 1000
+compaction_keep_recent = 16
+compaction_target_tokens = 8000
+
 [plugins.config.m07_deterministic_verifier]
 post_tool_commands = []
 stop_verify_commands = []

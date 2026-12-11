@@ -365,13 +365,14 @@ impl ActorState {
             .tool_registry
             .clone()
             .ok_or_else(|| anyhow!("compact engine is not assembled yet"))?;
-        let m05 = &self.profile.plugins.config.m05_context_hygiene;
-        let config = EngineConfig {
-            compaction_message_threshold: m05.compaction_message_threshold,
-            compaction_keep_recent: keep_recent_override.unwrap_or(m05.compaction_keep_recent),
-            compaction_target_tokens: target_override.unwrap_or(m05.compaction_target_tokens),
-            ..EngineConfig::default()
-        };
+        let mut config =
+            crate::policy::telemetry::effective_engine_config_for_profile(&self.profile, None);
+        if let Some(keep) = keep_recent_override {
+            config.compaction_keep_recent = keep;
+        }
+        if let Some(target) = target_override {
+            config.compaction_target_tokens = target;
+        }
         let mut extra_guards = Vec::new();
         Ok(build_compact_engine(
             &self.profile,
@@ -525,13 +526,8 @@ impl ActorState {
                     detach_tx: None,
                 });
 
-            let m05 = &self.profile.plugins.config.m05_context_hygiene;
-            let engine_config = EngineConfig {
-                compaction_message_threshold: m05.compaction_message_threshold,
-                compaction_keep_recent: m05.compaction_keep_recent,
-                compaction_target_tokens: m05.compaction_target_tokens,
-                ..EngineConfig::default()
-            };
+            let engine_config =
+                crate::policy::telemetry::effective_engine_config_for_profile(&self.profile, None);
             let compact_llm = self
                 .role_llms
                 .get(&self.effective_default_role)
@@ -580,13 +576,8 @@ impl ActorState {
             && let (Some(plugins), Some(tool_registry)) =
                 (&self.base_ctx.plugin_manager, &self.base_ctx.tool_registry)
         {
-            let m05 = &self.profile.plugins.config.m05_context_hygiene;
-            let engine_config = EngineConfig {
-                compaction_message_threshold: m05.compaction_message_threshold,
-                compaction_keep_recent: m05.compaction_keep_recent,
-                compaction_target_tokens: m05.compaction_target_tokens,
-                ..EngineConfig::default()
-            };
+            let engine_config =
+                crate::policy::telemetry::effective_engine_config_for_profile(&self.profile, None);
             let def_role = self.profile.scenario.default_role.clone();
             self.role_executors = build_role_executors_with_guards(
                 &self.profile,

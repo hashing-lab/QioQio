@@ -403,7 +403,8 @@ pub(super) async fn exec_run_inner(
         Vec::new()
     };
 
-    let engine_config = engine_config_for_profile(&profile);
+    let engine_config =
+        crate::policy::telemetry::effective_engine_config_for_profile(&profile, None);
 
     let dispatcher: Arc<dyn qioqio_core::ToolDispatcher> = Arc::new(
         SafetyObservingDispatcher::new(Arc::new(ToolScheduler::new()), Arc::clone(&session)),
