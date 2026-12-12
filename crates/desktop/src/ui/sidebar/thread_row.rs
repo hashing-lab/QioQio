@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui_kit::component::text::Text;
 
-use super::thread_context_menu::{build_thread_context_menu, open_thread_copy_menu};
+use super::thread_context_menu::{build_batch_thread_menu, build_thread_context_menu, open_thread_copy_menu};
 use super::*;
 use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
 
@@ -95,6 +95,7 @@ pub(super) fn format_tooltip_age(last_activity_ms: i64, raw: &str, locale: Local
 pub(super) fn render_orca_thread_row(
     app_state: &Entity<AppState>,
     show_hover_details: bool,
+    rows: &SidebarRows,
     thread: &Thread,
     agent_backend: AgentBackend,
     project: Option<&Project>,
@@ -107,6 +108,9 @@ pub(super) fn render_orca_thread_row(
     locale: Locale,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
+    let is_multi_selected = rows.register(&thread.id);
+    let rows_for_click = rows.clone();
+    let rows_for_context = rows.clone();
     let tid = thread.id.clone();
     let tid_mid = thread.id.clone();
     let tid_ctx = thread.id.clone();
@@ -177,7 +181,9 @@ pub(super) fn render_orca_thread_row(
         )
         .w(px(22.0))
         .h(px(22.0))
-        .bg(if is_active {
+        .bg(if is_multi_selected {
+            palette.accent_soft
+        } else if is_active {
             palette.bg_row_active
         } else {
             palette.bg_row_hover
@@ -474,6 +480,8 @@ pub(super) fn render_orca_thread_row(
 
     h_flex()
         .id(ElementId::Name(format!("wb-card-{prefix}-{}", thread.id).into()))
+        .role(gpui_kit::Role::ListItem)
+        .aria_selected(is_multi_selected || is_active)
         .group(row_group.clone())
         .cursor_pointer()
         .w_full()
@@ -492,14 +500,14 @@ pub(super) fn render_orca_thread_row(
             gpui_kit::transparent_black()
         })
         .hover(|s| {
-            if is_active {
+            if is_active || is_multi_selected {
                 s
             } else {
                 s.bg(palette.bg_row_hover.opacity(0.75))
             }
         })
         // Dropping the builder also clears an already visible or pending GPUI tooltip.
-        .when(show_hover_details, |row| {
+        .when(show_hover_details && !is_multi_selected, |row| {
             row.tooltip_show_delay(THREAD_DETAILS_HOVER_DELAY)
                 .tooltip(move |window, cx| {
                     let details = tooltip_text.clone();
@@ -512,10 +520,15 @@ pub(super) fn render_orca_thread_row(
                     .build(window, cx)
                 })
         })
-        .on_click(move |_, _, cx| {
-            let id = tid.clone();
+        .on_click(move |event, _, cx| {
             st_sel.update(cx, |s, cx| {
-                s.store.select_thread(&id);
+                let current = s.store.active_thread_id.as_deref();
+                let is_range = event.modifiers().shift
+                    && s.store.sidebar_selection.select_range(&rows_for_click.order(), current, &tid);
+                if !is_range {
+                    s.store.sidebar_selection.set_anchor(&tid);
+                    s.store.select_thread(&tid);
+                }
                 cx.notify();
             });
         })
@@ -573,9 +586,24 @@ pub(super) fn render_orca_thread_row(
                     )
                 }),
         )
+        .when(is_multi_selected, |row| {
+            row.child(
+                div()
+                    .id(ElementId::Name(format!("wb-multi-selected-{prefix}-{}", thread.id).into()))
+                    .w(px(right_slot_w))
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pr_1()
+                    .child(Icon::new(LucideIcon::Check).size(palette.icon(15.0)).text_color(palette.accent))
+                    .test_support(),
+            )
+        })
         // Right scaled slot: rest shows [Agent Icon (with orbital+breathing animation when running)] + [Status/Age],
         // hover swaps cleanly in-place to [Quick Archive/Restore] + [···] with zero title layout jitter or `...` age clipping.
-        .child(
+        .when(!is_multi_selected, |row| row.child(
             div()
                 .relative()
                 .w(px(right_slot_w))
@@ -720,10 +748,20 @@ pub(super) fn render_orca_thread_row(
                         )
                         .child(more_popover),
                 ),
-        )
+        ))
         .test_support()
         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
+            let targets = st_ctx.update(cx, |state, cx| {
+                let targets = state.store.sidebar_selection.context_targets(&rows_for_context.order(), &tid_ctx);
+                cx.notify();
+                targets
+            });
+            if targets.len() > 1 {
+                let menu = build_batch_thread_menu(&st_ctx, targets, locale, pal_more, cx);
+                open_context_menu(&st_ctx, ev.position, menu, window, cx);
+                return;
+            }
             let menu = build_thread_context_menu(
                 &st_ctx,
                 tid_ctx.clone(),

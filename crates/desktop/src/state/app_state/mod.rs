@@ -562,6 +562,7 @@ pub struct DesktopStore {
     pub recent_group_open: bool,
     pub archived_group_open: bool,
     pub sidebar_search: String,
+    pub(crate) sidebar_selection: crate::state::sidebar_selection::SidebarSelection,
     pub sidebar_filter: SidebarFilter,
     pub settled_shelf_open: bool,
     pub nav_history: Vec<ThreadId>,

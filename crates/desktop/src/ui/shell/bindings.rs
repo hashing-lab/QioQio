@@ -220,6 +220,16 @@ pub(super) fn with_shell_actions(
                 (store.context_popover_open, had)
             };
             if !had_overlay {
+                let cleared_sidebar = this.app_state.update(cx, |s, cx| {
+                    let cleared = s.store.sidebar_selection.clear_range();
+                    if cleared {
+                        cx.notify();
+                    }
+                    cleared
+                });
+                if cleared_sidebar {
+                    return;
+                }
                 if dock_review_expanded {
                     this.app_state.update(cx, |s, cx| {
                         s.store.diff_review_expanded = false;

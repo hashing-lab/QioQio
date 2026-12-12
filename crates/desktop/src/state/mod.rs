@@ -4,6 +4,7 @@ pub mod harness_bridge;
 pub mod live_turn;
 pub mod mock_engine;
 pub mod remote_workspace;
+pub(crate) mod sidebar_selection;
 
 pub use app_state::{
     AppState, AttachmentPreviewTarget, BlackboardUiState, CompactionSupport,

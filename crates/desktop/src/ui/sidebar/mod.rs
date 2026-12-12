@@ -31,6 +31,8 @@ mod project_groups;
 mod settings_sidebar;
 mod thread_context_menu;
 mod thread_row;
+mod visible_rows;
+use visible_rows::SidebarRows;
 pub(crate) use thread_row::format_sidebar_age;
 use project_groups::{render_project_grouped_threads, render_project_section_bar};
 use settings_sidebar::render_settings_sidebar;
@@ -68,6 +70,7 @@ pub fn render_sidebar(
         return render_settings_sidebar(app_state, settings_search_input, palette, window, cx);
     }
     let store = &app_state.read(cx).store;
+    let rows = SidebarRows::new(&store.sidebar_selection);
     let locale = store.active_locale();
     let active_mode = store.primary_mode;
     let radii = window_corner_radii(window, cx);
@@ -527,6 +530,7 @@ pub fn render_sidebar(
                                         render_orca_thread_row(
                                             app_state,
                                             store.active_context_menu.is_none(),
+                                            &rows,
                                             thread,
                                             store.thread_agent_backend(&thread.id),
                                             find_project(&projects, &thread.project_id),
@@ -560,6 +564,7 @@ pub fn render_sidebar(
                 // Grouped-by-project or Chronological thread list
                 .child(render_project_grouped_threads(
                     app_state,
+                    &rows,
                     &projects,
                     &recent_threads,
                     &active_project_filter,
@@ -603,6 +608,7 @@ pub fn render_sidebar(
                                         render_orca_thread_row(
                                             app_state,
                                             store.active_context_menu.is_none(),
+                                            &rows,
                                             thread,
                                             store.thread_agent_backend(&thread.id),
                                             find_project(&projects, &thread.project_id),

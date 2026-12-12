@@ -291,6 +291,7 @@ impl DesktopStore {
             recent_group_open: true,
             archived_group_open: false,
             sidebar_search: String::new(),
+            sidebar_selection: Default::default(),
             sidebar_filter: SidebarFilter::All,
             settled_shelf_open: true,
             nav_history: initial_history,

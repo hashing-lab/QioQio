@@ -509,6 +509,7 @@ fn add_project_menu_row(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_project_grouped_threads(
     app_state: &Entity<AppState>,
+    rows: &SidebarRows,
     projects: &[Project],
     recent_threads: &[Thread],
     active_project_filter: &Option<ProjectId>,
@@ -550,6 +551,7 @@ pub(super) fn render_project_grouped_threads(
                 render_orca_thread_row(
                     app_state,
                     store.active_context_menu.is_none(),
+                    rows,
                     thread,
                     store.thread_agent_backend(&thread.id),
                     find_project(projects, &thread.project_id),
@@ -858,6 +860,7 @@ pub(super) fn render_project_grouped_threads(
                         render_orca_thread_row(
                             app_state,
                             store.active_context_menu.is_none(),
+                            rows,
                             thread,
                             store.thread_agent_backend(&thread.id),
                             Some(proj),
@@ -934,6 +937,7 @@ pub(super) fn render_project_grouped_threads(
                         render_orca_thread_row(
                             app_state,
                             store.active_context_menu.is_none(),
+                            rows,
                             thread,
                             store.thread_agent_backend(&thread.id),
                             None,

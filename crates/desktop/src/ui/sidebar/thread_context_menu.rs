@@ -1,5 +1,5 @@
 use crate::theme::DesktopPalette;
-use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
+use crate::ui::thread_confirmation::{ThreadAction, confirm_thread_action, request_thread_action};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::{App, ClipboardItem, Entity, Pixels, Point, Window};
 
@@ -271,7 +271,14 @@ pub(super) fn build_thread_context_menu(
                         cx.notify();
                     });
                 } else {
-                    request_thread_action(&st_arch, &id_arch, ThreadAction::Archive, palette, window, cx);
+                    request_thread_action(
+                        &st_arch,
+                        &id_arch,
+                        ThreadAction::Archive,
+                        palette,
+                        window,
+                        cx,
+                    );
                 }
             },
         )
@@ -281,6 +288,60 @@ pub(super) fn build_thread_context_menu(
             Some(LucideIcon::Trash),
             move |window, cx| {
                 request_thread_action(&st_del, &id_del, ThreadAction::Delete, palette, window, cx);
+            },
+        )
+}
+
+/// Batch actions always operate on the exact visible range. Never archive a subset
+/// of a selection that also contains already-archived rows.
+pub(super) fn build_batch_thread_menu(
+    app_state: &Entity<AppState>,
+    targets: Vec<String>,
+    locale: Locale,
+    palette: DesktopPalette,
+    cx: &App,
+) -> ContextMenuBuilder {
+    let threads = &app_state.read(cx).store.threads;
+    let can_archive = targets.iter().all(|id| {
+        threads
+            .iter()
+            .any(|thread| thread.id == *id && !thread.archived)
+    });
+    let count = targets.len();
+    let archive_state = app_state.clone();
+    let delete_state = app_state.clone();
+    let archive_targets = targets.clone();
+    ContextMenuBuilder::new("thread-batch")
+        .when(can_archive, |menu| {
+            menu.item(
+                "thread-batch-archive",
+                ThreadAction::Archive.label(locale, count),
+                Some(LucideIcon::Archive),
+                move |window, cx| {
+                    confirm_thread_action(
+                        &archive_state,
+                        archive_targets.clone(),
+                        ThreadAction::Archive,
+                        palette,
+                        window,
+                        cx,
+                    )
+                },
+            )
+        })
+        .danger_item(
+            "thread-batch-delete",
+            ThreadAction::Delete.label(locale, count),
+            Some(LucideIcon::Trash),
+            move |window, cx| {
+                confirm_thread_action(
+                    &delete_state,
+                    targets.clone(),
+                    ThreadAction::Delete,
+                    palette,
+                    window,
+                    cx,
+                )
             },
         )
 }

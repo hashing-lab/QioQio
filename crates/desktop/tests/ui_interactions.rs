@@ -5067,9 +5067,9 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn ui_thread_batch_archive_and_delete_explicit_selection(cx: &mut TestAppContext) {
-    use gpui_kit::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, PlatformInput};
-    use qioqio_desktop::domain::SessionStatus;
+fn ui_thread_batch_archive_and_delete_from_sidebar_shift_selection(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    use qioqio_desktop::domain::{SessionStatus, SidebarOrganizeMode, SidebarSortOrder};
 
     let ui = UiDriver::launch_with_size(cx, size(px(1280.0), px(900.0)));
     let primary = "th-daemon-ws";
@@ -5077,23 +5077,63 @@ fn ui_thread_batch_archive_and_delete_explicit_selection(cx: &mut TestAppContext
     let untouched = "th-desktop-ui";
     ui.store_update(cx, |s| {
         s.apply_preset(PresetId::IdleWorkspace);
+        s.config.sidebar_organize_mode = SidebarOrganizeMode::ChronologicalList;
+        s.config.sidebar_sort_order = SidebarSortOrder::RecentlyUpdated;
         for thread in &mut s.threads {
             if thread.id == primary || thread.id == secondary {
                 thread.status = SessionStatus::Idle;
+                thread.last_activity_ms = i64::MAX - i64::from(thread.id == secondary);
             }
         }
         s.clear_toasts();
     });
-    let archive = "wb-archive-recent-th-daemon-ws";
     let confirm = "thread-action-confirm";
-    let batch = "thread-action-batch";
-    let checkbox = "thread-action-select-th-hitl-guard";
+    let bulk_archive = "ctx-item-thread-batch-archive";
+    let bulk_delete = "ctx-item-thread-batch-delete";
     let is_archived = |cx: &mut TestAppContext, id: &str| {
         ui.store_read(cx, |s| s.threads.iter().find(|t| t.id == id).map(|t| t.archived))
     };
-    ui.click(cx, archive);
-    ui.click(cx, batch);
-    ui.click(cx, checkbox);
+    let mouse = |cx: &mut TestAppContext, row: &'static str, button, shift| {
+        let pos = ui.bounds(cx, row).center();
+        let modifiers = Modifiers { shift, ..Default::default() };
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                button, position: pos, modifiers, click_count: 1, first_mouse: false,
+            }), cx);
+            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                button, position: pos, modifiers, click_count: 1,
+            }), cx);
+        }).expect("dispatch mouse events to sidebar");
+        ui.render(cx);
+    };
+
+    let first = "wb-card-recent-th-daemon-ws";
+    let last = "wb-card-recent-th-hitl-guard";
+    ui.click(cx, first);
+    mouse(cx, last, MouseButton::Left, true);
+    ui.assert_visible(cx, "wb-multi-selected-recent-th-daemon-ws");
+    ui.assert_visible(cx, "wb-multi-selected-recent-th-hitl-guard");
+    ui.assert_absent(cx, "wb-multi-selected-pinned-th-desktop-ui");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(), Some(primary));
+
+    // A right-click outside the selection acts on that row only and clears the range.
+    mouse(cx, "wb-card-pinned-th-desktop-ui", MouseButton::Right, false);
+    ui.assert_visible(cx, "ctx-item-thread-delete");
+    ui.assert_absent(cx, bulk_delete);
+    ui.assert_absent(cx, "wb-multi-selected-recent-th-daemon-ws");
+    ui.press(cx, "escape");
+
+    ui.click(cx, last);
+    mouse(cx, first, MouseButton::Left, true);
+    mouse(cx, last, MouseButton::Right, false);
+    ui.assert_visible(cx, bulk_archive);
+    ui.assert_visible(cx, bulk_delete);
+    ui.assert_absent(cx, "ctx-item-thread-delete");
+    ui.click(cx, bulk_archive);
+    ui.assert_visible(cx, "thread-action-target-th-daemon-ws");
+    ui.assert_visible(cx, "thread-action-target-th-hitl-guard");
+    ui.assert_absent(cx, "thread-action-batch");
+    ui.assert_absent(cx, "thread-action-target-th-desktop-ui");
     assert_eq!(is_archived(cx, primary), Some(false));
     assert_eq!(is_archived(cx, secondary), Some(false));
     ui.click(cx, confirm);
@@ -5103,33 +5143,24 @@ fn ui_thread_batch_archive_and_delete_explicit_selection(cx: &mut TestAppContext
     assert_eq!(ui.store_read(cx, |s| s.toasts.len()), 1);
 
     ui.click(cx, "sb-archived-toggle");
-    let row = "wb-card-archived-th-daemon-ws";
-    let right_click = |cx: &mut TestAppContext| {
-        let pos = ui.bounds(cx, row).center();
-        cx.update_window(ui.handle.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Right,
-                position: pos,
-                modifiers: Modifiers::default(),
-                click_count: 1,
-                first_mouse: false,
-            }), cx);
-        }).expect("open sidebar right-click menu");
-        ui.render(cx);
-        ui.click(cx, "ctx-item-thread-delete");
-    };
-    right_click(cx);
+    let archived_first = "wb-card-archived-th-daemon-ws";
+    let archived_last = "wb-card-archived-th-hitl-guard";
+    ui.click(cx, archived_first);
+    mouse(cx, archived_last, MouseButton::Left, true);
+    mouse(cx, archived_first, MouseButton::Right, false);
+    ui.assert_absent(cx, bulk_archive);
+    ui.click(cx, bulk_delete);
     ui.assert_visible(cx, "thread-action-dialog");
     ui.press(cx, "enter");
     assert_eq!(is_archived(cx, primary), Some(true));
-    ui.click(cx, "thread-action-cancel");
+    ui.press(cx, "escape");
     ui.assert_absent(cx, "thread-action-dialog");
-    assert_eq!(is_archived(cx, primary), Some(true));
-
-    right_click(cx);
-    ui.click(cx, batch);
-    ui.click(cx, checkbox);
     assert_eq!(is_archived(cx, secondary), Some(true));
+
+    mouse(cx, archived_last, MouseButton::Right, false);
+    ui.click(cx, bulk_delete);
+    ui.assert_visible(cx, "thread-action-target-th-daemon-ws");
+    ui.assert_visible(cx, "thread-action-target-th-hitl-guard");
     ui.click(cx, confirm);
     assert_eq!(is_archived(cx, primary), None);
     assert_eq!(is_archived(cx, secondary), None);
