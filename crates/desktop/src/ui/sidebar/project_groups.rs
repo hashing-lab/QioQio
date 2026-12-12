@@ -549,6 +549,7 @@ pub(super) fn render_project_grouped_threads(
             .children(sorted_recent.into_iter().map(|thread| {
                 render_orca_thread_row(
                     app_state,
+                    store.active_context_menu.is_none(),
                     thread,
                     store.thread_agent_backend(&thread.id),
                     find_project(projects, &thread.project_id),
@@ -856,6 +857,7 @@ pub(super) fn render_project_grouped_threads(
                     grp.children(visible_threads.into_iter().map(|thread| {
                         render_orca_thread_row(
                             app_state,
+                            store.active_context_menu.is_none(),
                             thread,
                             store.thread_agent_backend(&thread.id),
                             Some(proj),
@@ -931,6 +933,7 @@ pub(super) fn render_project_grouped_threads(
                     .children(orphan_threads.into_iter().map(|thread| {
                         render_orca_thread_row(
                             app_state,
+                            store.active_context_menu.is_none(),
                             thread,
                             store.thread_agent_backend(&thread.id),
                             None,

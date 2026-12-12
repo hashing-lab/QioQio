@@ -867,18 +867,16 @@ fn render_tool_step_row(
                                             palette,
                                         )),
                                 )
-                                .child(render_subtle_copy_button(
-                                    app_state,
-                                    format!("wl-copy-command-{key}"),
-                                    if is_bash {
-                                        tr(locale, "Copy command", "复制命令")
-                                    } else {
-                                        tr(locale, "Copy target", "复制目标")
-                                    },
-                                    entry.target.clone(),
-                                    locale,
-                                    palette,
-                                )),
+                                .when(!is_bash, |row| {
+                                    row.child(render_subtle_copy_button(
+                                        app_state,
+                                        format!("wl-copy-command-{key}"),
+                                        tr(locale, "Copy target", "复制目标"),
+                                        entry.target.clone(),
+                                        locale,
+                                        palette,
+                                    ))
+                                }),
                         )
                     })
                     .when(!preview.is_empty(), |card| {
@@ -898,14 +896,16 @@ fn render_tool_step_row(
                                     false,
                                     palette,
                                 ))
-                                .child(render_subtle_copy_button(
-                                    app_state,
-                                    format!("wl-copy-{key}"),
-                                    tr(locale, "Copy full output", "复制完整输出"),
-                                    output.to_owned(),
-                                    locale,
-                                    palette,
-                                )),
+                                .when(!is_bash, |row| {
+                                    row.child(render_subtle_copy_button(
+                                        app_state,
+                                        format!("wl-copy-{key}"),
+                                        tr(locale, "Copy full output", "复制完整输出"),
+                                        output.to_owned(),
+                                        locale,
+                                        palette,
+                                    ))
+                                }),
                         )
                     })
                     .when(is_blackboard, |card| {

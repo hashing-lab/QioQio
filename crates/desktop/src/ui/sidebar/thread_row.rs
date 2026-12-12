@@ -1,5 +1,11 @@
+use std::time::Duration;
+
+use gpui_kit::component::text::Text;
+
 use super::thread_context_menu::{build_thread_context_menu, open_thread_copy_menu};
 use super::*;
+
+const THREAD_DETAILS_HOVER_DELAY: Duration = Duration::from_millis(950);
 
 pub(crate) fn format_sidebar_age(last_activity_ms: i64, raw: &str, locale: Locale) -> SharedString {
     if last_activity_ms > 0 {
@@ -87,6 +93,7 @@ pub(super) fn format_tooltip_age(last_activity_ms: i64, raw: &str, locale: Local
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_orca_thread_row(
     app_state: &Entity<AppState>,
+    show_hover_details: bool,
     thread: &Thread,
     agent_backend: AgentBackend,
     project: Option<&Project>,
@@ -489,7 +496,20 @@ pub(super) fn render_orca_thread_row(
                 s.bg(palette.bg_row_hover.opacity(0.75))
             }
         })
-        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        // Dropping the builder also clears an already visible or pending GPUI tooltip.
+        .when(show_hover_details, |row| {
+            row.tooltip_show_delay(THREAD_DETAILS_HOVER_DELAY)
+                .tooltip(move |window, cx| {
+                    let details = tooltip_text.clone();
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .id("sidebar-thread-hover-details")
+                            .child(Text::from(details.clone()))
+                            .test_support()
+                    })
+                    .build(window, cx)
+                })
+        })
         .on_click(move |_, _, cx| {
             let id = tid.clone();
             st_sel.update(cx, |s, cx| {

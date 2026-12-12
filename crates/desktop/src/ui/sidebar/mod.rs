@@ -526,6 +526,7 @@ pub fn render_sidebar(
                                     pinned_threads.iter().map(|thread| {
                                         render_orca_thread_row(
                                             app_state,
+                                            store.active_context_menu.is_none(),
                                             thread,
                                             store.thread_agent_backend(&thread.id),
                                             find_project(&projects, &thread.project_id),
@@ -601,6 +602,7 @@ pub fn render_sidebar(
                                     archived_threads.iter().map(|thread| {
                                         render_orca_thread_row(
                                             app_state,
+                                            store.active_context_menu.is_none(),
                                             thread,
                                             store.thread_agent_backend(&thread.id),
                                             find_project(&projects, &thread.project_id),

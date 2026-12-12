@@ -4328,17 +4328,16 @@ fn ui_tool_disclosure_interleaved_and_terminal_card(cx: &mut gpui_kit::TestAppCo
     // Click command step row -> compact terminal command + output card expands
     ui.click(cx, "wl-row-t-tool-1-e-cmd");
     ui.assert_visible(cx, "wl-card-t-tool-1-e-cmd");
-    ui.click(cx, "wl-copy-command-t-tool-1-e-cmd");
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-        Some("cargo test --locked -p qioqio-desktop --test qa_audit_timeline"),
-    );
-    ui.click(cx, "wl-copy-t-tool-1-e-cmd");
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
-        Some("cargo test: 38 passed (3 suites, 490.09s)"),
-    );
-    ui.assert_visible(cx, "wl-card-t-tool-1-e-cmd");
+    ui.assert_visible(cx, "code-sel-wrap-wl-input-t-tool-1-e-cmd");
+    ui.assert_visible(cx, "code-sel-wrap-wl-output-t-tool-1-e-cmd");
+    ui.assert_absent(cx, "wl-copy-command-t-tool-1-e-cmd");
+    ui.assert_absent(cx, "wl-copy-t-tool-1-e-cmd");
+
+    // File steps keep their independent copy shortcuts.
+    ui.click(cx, "wl-hdr-t-tool-1");
+    ui.click(cx, "wl-row-t-tool-1-e-read");
+    ui.assert_visible(cx, "wl-copy-command-t-tool-1-e-read");
+    ui.assert_visible(cx, "wl-copy-t-tool-1-e-read");
 }
 
 #[gpui_kit::test]
@@ -4571,6 +4570,70 @@ fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
         f32::from(badge_b.origin.x + badge_b.size.width),
         f32::from(fp_b.origin.x)
     );
+}
+
+#[gpui_kit::test]
+fn ui_sidebar_thread_details_wait_and_yield_to_context_menu(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput,
+    };
+    use std::time::Duration;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let row_id = "wb-card-recent-th-daemon-ws";
+    let tip_id = "sidebar-thread-hover-details";
+    let pos = ui.bounds(cx, row_id).center();
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.background_executor.advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        ui.render(cx);
+    };
+    let open_menu = |cx: &mut TestAppContext| {
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: pos,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position: pos,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("right-click the sidebar row");
+        ui.render(cx);
+        ui.assert_visible(cx, "qioqio-context-menu");
+    };
+
+    ui.hover(cx, row_id);
+    wait(cx, 650);
+    ui.assert_absent(cx, tip_id);
+    open_menu(cx);
+    wait(cx, 1_100);
+    ui.assert_absent(cx, tip_id);
+
+    ui.press(cx, "escape");
+    wait(cx, 1_100);
+    ui.assert_absent(cx, tip_id);
+
+    ui.hover(cx, "sb-new-thread");
+    ui.hover(cx, row_id);
+    wait(cx, 650);
+    ui.assert_absent(cx, tip_id);
+    wait(cx, 400);
+    ui.assert_visible(cx, tip_id);
+    open_menu(cx);
+    ui.assert_absent(cx, tip_id);
 }
 
 #[gpui_kit::test]
