@@ -582,6 +582,7 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
     let rendered = render_probe_slice_structured(SliceProjectionInput {
         cell: &comp_cell,
         phase: FrontierWavePhase::BreadthFirst,
+        mission_context: Some("Goal: verify transform logic and run verifier-cli."),
         max_steps: 12,
         work_dir: Some(ws.path()),
         artifacts_dir: None,
@@ -594,6 +595,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
         iron_rules: &[],
         config: SliceProjectionConfig::default(),
     });
+    assert!(rendered.contains("mission_context (authoritative task goal & verification contract):"));
+    assert!(rendered.contains("Goal: verify transform logic and run verifier-cli."));
     assert!(rendered.contains("aspect: computation_and_transform"));
     assert!(rendered.contains("intent_tags: bytecode, vm_opcodes"));
     assert!(rendered.contains("sub_anchors: jump_table@0x2004, op_handlers@0x1300"));

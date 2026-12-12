@@ -57,7 +57,7 @@ pub use super::frontier_pump_slice::{
     MAX_PROBE_SLICE_CHARS, ProbeArtifactInput, ProbeExpectedJson, ProbeFactInput,
     ProbeInvariantInput, ProbeRuntimeGuardPlugin, ProbeVerdict, compute_soft_wrap_after_secs,
     has_valid_json_object, has_valid_probe_verdict_json, parse_probe_verdict,
-    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
+    probe_verdict_schema_compact, render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
     render_probe_slice_prompt_with_budget, render_probe_slice_prompt_with_facts,
     render_probe_slice_prompt_with_invariants, render_probe_slice_prompt_with_workdir,
 };
@@ -165,6 +165,8 @@ pub struct FrontierWaveOptions {
     pub focus_slot_limiter: Option<Arc<Semaphore>>,
     /// Sibling ready cells on the same local cohesive carrier bundled into this Focus slot.
     pub bundled_cells: Vec<FrontierCell>,
+    /// Authoritative outer mission goal / verification contract propagated to cold workers.
+    pub mission_context: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -481,10 +483,8 @@ impl FrontierPump {
         })
     }
 
-    /// Executes a single 0-history cold worker probe against `cell` with live pre-dispatch lease
-    /// health verification, relevance-ranked non-truncatable slice projection, campaign-wide
-    /// read-only `$QIOQIO_ARTIFACTS_DIR`, ephemeral isolated `$PWD`, per-step real-time
-    /// `$QIOQIO_FRONTIER_SINK` ingestion, and progress-driven budget auto-extension.
+    /// Executes one 0-history cold worker probe against `cell` with live lease verification,
+    /// budget-reserved slice projection, shared read-only artifacts, and isolated scratch `$PWD`.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_single_cell_probe(
         &self,
@@ -549,8 +549,7 @@ impl FrontierPump {
         if let Some(dir) = &artifacts_dir {
             let _ = std::fs::create_dir_all(dir);
         }
-        // Only project artifacts whose backing file actually exists in the active `artifacts_dir`
-        // so stale ledger entries from pruned/relocated directories never mislead cold workers.
+        // Project only artifacts backed by files present in the active `artifacts_dir`.
         let artifacts: Vec<_> = match &artifacts_dir {
             Some(dir) => artifacts
                 .into_iter()
@@ -585,10 +584,37 @@ impl FrontierPump {
             );
         }
 
+        let base_wall_secs = self.pump_config.probe_timeout_secs.max(1);
+        let max_ext = self.pump_config.max_extensions;
+        let mut escalation_cfg = self.pump_config.focus_escalation.clone();
+        if max_ext == 0 && wave_opts.initial_gear == SlotGear::Probe {
+            escalation_cfg.enabled = false;
+        }
+        let progress_tracker = Arc::new(ProbeProgressTracker::new());
+        let active_carriers =
+            crate::m14_frontier_ledger::count_active_carriers(blackboard.as_ref(), phase)
+                .await
+                .unwrap_or(1)
+                .max(1);
+        let gear_controller = Arc::new(SlotGearController::new(
+            wave_opts.initial_gear,
+            max_steps,
+            base_wall_secs,
+            self.pump_config.extension_steps,
+            self.pump_config.extension_timeout_secs,
+            max_ext,
+            escalation_cfg.clone(),
+            Arc::clone(&progress_tracker),
+            wave_opts.focus_slot_limiter.clone(),
+        ));
+        gear_controller.set_active_carriers(active_carriers);
+        let effective_max_steps = gear_controller.current_step_budget();
+
         let prompt = render_probe_slice_structured_bundled(
             SliceProjectionInput {
                 cell: &cell,
                 phase,
+                mission_context: wave_opts.mission_context.as_deref(),
                 invariants: &invariants,
                 active_assets: &active_assets,
                 artifacts: &artifacts,
@@ -596,7 +622,7 @@ impl FrontierPump {
                 evidence: &evidence_items,
                 fallback_core_facts: &fallback_core_facts,
                 iron_rules,
-                max_steps,
+                max_steps: effective_max_steps,
                 work_dir: Some(&worker_cwd),
                 artifacts_dir: artifacts_dir.as_deref(),
                 config: SliceProjectionConfig {
@@ -630,33 +656,6 @@ impl FrontierPump {
             }
         }
         let _probe_grant_cleanup = ProbeGrantCleanup(probe_sid.clone());
-
-        let base_wall_secs = self.pump_config.probe_timeout_secs.max(1);
-        let max_ext = self.pump_config.max_extensions;
-        let mut escalation_cfg = self.pump_config.focus_escalation.clone();
-        if max_ext == 0 && wave_opts.initial_gear == SlotGear::Probe {
-            escalation_cfg.enabled = false;
-        }
-        let progress_tracker = Arc::new(ProbeProgressTracker::new());
-        let active_carriers = crate::m14_frontier_ledger::count_active_carriers(
-            blackboard.as_ref(),
-            phase,
-        )
-        .await
-        .unwrap_or(1)
-        .max(1);
-        let gear_controller = Arc::new(SlotGearController::new(
-            wave_opts.initial_gear,
-            max_steps,
-            base_wall_secs,
-            self.pump_config.extension_steps,
-            self.pump_config.extension_timeout_secs,
-            max_ext,
-            escalation_cfg.clone(),
-            Arc::clone(&progress_tracker),
-            wave_opts.focus_slot_limiter.clone(),
-        ));
-        gear_controller.set_active_carriers(active_carriers);
         let hard_deadlock_secs = gear_controller.deadlock_safety_cap_secs();
         let max_steps_ceiling = if max_steps == 0
             || (escalation_cfg.enabled
@@ -682,8 +681,7 @@ impl FrontierPump {
         };
         let probe_budget = BudgetLimits {
             max_steps: max_steps_ceiling,
-            // Do not prematurely truncate long Focus slots at 250k cumulative tokens; M05 80% compaction
-            // and campaign-level budgets govern total token consumption.
+            // Campaign budgets + M05 80% compaction govern long Focus token usage.
             max_tokens: 0,
             max_wall_secs: hard_deadlock_secs,
         };
@@ -778,8 +776,10 @@ impl FrontierPump {
                     let mut scope_reg = qioqio_core::ToolRegistry::new();
                     pm.mount(Arc::new(SubagentScopePlugin::new(strategy)), &mut scope_reg)?;
                     let wrap_up = format!(
-                        "[FINAL WRAP-UP STEP] Tool step budget reached for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables. Output ONLY the required JSON object.",
-                        cell.surface_key, cell.dimension
+                        "[FINAL WRAP-UP STEP] Slice execution window closed for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables. Reply immediately with ONLY this JSON object: {}.",
+                        cell.surface_key,
+                        cell.dimension,
+                        probe_verdict_schema_compact()
                     );
                     let mut guard = ProbeRuntimeGuardPlugin::new(
                         max_steps,

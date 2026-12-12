@@ -509,6 +509,7 @@ async fn static_skill_baking_injects_worker_prefix_isolates_synthesizer_and_enfo
     let rendered = render_probe_slice_structured(SliceProjectionInput {
         cell: &cell,
         phase: qioqio_plugins::m14_frontier_ledger::FrontierWavePhase::BreadthFirst,
+        mission_context: None,
         invariants: &[],
         active_assets: &[],
         artifacts: &[],

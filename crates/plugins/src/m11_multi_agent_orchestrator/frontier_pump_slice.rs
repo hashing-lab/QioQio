@@ -59,8 +59,9 @@ pub struct ProbeFactInput {
     pub key: String,
     #[serde(default)]
     pub kind: EvidenceKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "target_surface", skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default)]
     pub value: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_path: Option<String>,
@@ -243,6 +244,7 @@ pub fn render_probe_slice_prompt_with_workdir(
     render_probe_slice_structured(SliceProjectionInput {
         cell,
         phase,
+        mission_context: None,
         invariants,
         active_assets,
         artifacts: &[],
@@ -279,10 +281,105 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     (start < end).then_some(&trimmed[start..=end])
 }
 
+/// Single source of truth for the compact `ProbeVerdict` JSON schema projected into
+/// `<frontier_probe_slice>` footers, `[FINAL WRAP-UP STEP]` prompts, and `[FORMAT RECOVERY]`.
+pub fn probe_verdict_schema_compact() -> String {
+    let k_verified = FrontierUpdateKind::Verified.as_str();
+    let k_hard = FrontierUpdateKind::HardClosed.as_str();
+    let k_scoped = FrontierUpdateKind::ScopedTried.as_str();
+    let k_env = FrontierUpdateKind::EnvError.as_str();
+    let d_eval = ProbeDisposition::TargetEvaluated.as_str();
+    let d_auth = ProbeDisposition::AuthRequired.as_str();
+    let d_unreach = ProbeDisposition::Unreachable.as_str();
+    let d_gw = ProbeDisposition::RejectedByGateway.as_str();
+    let e_fact = EvidenceKind::VerifiedFact.as_str();
+    let e_prim = EvidenceKind::InterestingPrimitive.as_str();
+    let e_deliv = EvidenceKind::Deliverable.as_str();
+    let r_none = ReopenScope::None.as_str();
+    let r_target = ReopenScope::Target.as_str();
+    let r_cross = ReopenScope::CrossSurface.as_str();
+    let a_kinds = format!(
+        "{}|{}|{}|{}|{}",
+        ArtifactKind::SourceDump.as_str(),
+        ArtifactKind::RawSpill.as_str(),
+        ArtifactKind::VerifiedScript.as_str(),
+        ArtifactKind::BinarySample.as_str(),
+        ArtifactKind::StructuredData.as_str()
+    );
+    format!(
+        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"scope\":\"<concrete_scope_key>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"summary\":\"<concise>\"}}"
+    )
+}
+
+fn parse_probe_verdict_tolerant(slice: &str) -> Option<ProbeVerdict> {
+    let map = serde_json::from_str::<serde_json::Map<String, Value>>(slice).ok()?;
+    let outcome: FrontierUpdateKind = map
+        .get("outcome")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    let disposition: ProbeDisposition = map
+        .get("disposition")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let parse_vec = |field: &str| -> Vec<Value> {
+        map.get(field)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let new_facts = parse_vec("new_facts")
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<ProbeFactInput>(v).ok())
+        .collect();
+    let new_invariants = parse_vec("new_invariants")
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<ProbeInvariantInput>(v).ok())
+        .collect();
+    let new_artifacts = parse_vec("new_artifacts")
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<ProbeArtifactInput>(v).ok())
+        .collect();
+    Some(ProbeVerdict {
+        outcome,
+        scope: map.get("scope").and_then(Value::as_str).map(str::to_owned),
+        scope_descriptor: map
+            .get("scope_descriptor")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok()),
+        disposition,
+        evidence_event_id: map
+            .get("evidence_event_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        new_facts,
+        new_invariants,
+        new_artifacts,
+        differential_signal: map
+            .get("differential_signal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        discovered_new_surfaces: map
+            .get("discovered_new_surfaces")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        expandable: map.get("expandable").and_then(Value::as_bool),
+        summary: map
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
 /// Returns `true` iff `raw` contains a valid JSON object deserializing into [`ProbeVerdict`].
 pub fn has_valid_probe_verdict_json(raw: &str) -> bool {
     extract_json_object(raw)
-        .and_then(|slice| serde_json::from_str::<ProbeVerdict>(slice).ok())
+        .and_then(|slice| {
+            serde_json::from_str::<ProbeVerdict>(slice)
+                .ok()
+                .or_else(|| parse_probe_verdict_tolerant(slice))
+        })
         .is_some()
 }
 
@@ -295,10 +392,13 @@ pub fn has_valid_json_object(raw: &str) -> bool {
 
 /// Parses a structured `ProbeVerdict` from a stateless probe's final text output.
 pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
-    if let Some(slice) = extract_json_object(raw)
-        && let Ok(parsed) = serde_json::from_str::<ProbeVerdict>(slice)
-    {
-        return parsed;
+    if let Some(slice) = extract_json_object(raw) {
+        if let Ok(parsed) = serde_json::from_str::<ProbeVerdict>(slice) {
+            return parsed;
+        }
+        if let Some(recovered) = parse_probe_verdict_tolerant(slice) {
+            return recovered;
+        }
     }
     let lower = raw.to_ascii_lowercase();
     let outcome = if lower.contains("timed out")
@@ -565,6 +665,16 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 clock_line.push_str(&format!(
                     " · loop_stall {}/{}",
                     snap.loop_stall_steps, loop_lim
+                ));
+            }
+            if snap.gear == SlotGear::Focus
+                && snap.competition_mode == super::step_activity::QueueCompetitionMode::Competitive
+                && let Some(yield_lim) = snap.competitive_yield_limit
+                && snap.distinct_since_delta > 0
+            {
+                clock_line.push_str(&format!(
+                    " · no_delta {}/{}",
+                    snap.distinct_since_delta, yield_lim
                 ));
             }
             if snap.gear == SlotGear::Focus
@@ -861,5 +971,20 @@ mod tests {
             guard.on_stop(&ctx, &json_stop).await.unwrap(),
             HookDecision::Continue
         ));
+    }
+
+    #[test]
+    fn parse_probe_verdict_recovers_missing_value_target_surface_and_partial_bad_entries() {
+        let raw = r#"{"outcome":"scoped_tried","scope":"s1","new_facts":[{"key":"k1","kind":"verified_fact","target_surface":"http://h/a"},{"bad":true}],"new_invariants":[{"key":"inv1","rule":"r1","host":"h","priority":"high"}],"summary":"ok"}"#;
+        assert!(has_valid_probe_verdict_json(raw));
+        let v = parse_probe_verdict(raw);
+        assert_eq!(v.outcome, FrontierUpdateKind::ScopedTried);
+        assert_eq!(v.scope.as_deref(), Some("s1"));
+        assert_eq!(v.new_facts.len(), 1);
+        assert_eq!(v.new_facts[0].key, "k1");
+        assert_eq!(v.new_facts[0].target.as_deref(), Some("http://h/a"));
+        assert_eq!(v.new_facts[0].value, Value::Null);
+        assert_eq!(v.new_invariants.len(), 1);
+        assert!(probe_verdict_schema_compact().contains("\"expandable\":true"));
     }
 }

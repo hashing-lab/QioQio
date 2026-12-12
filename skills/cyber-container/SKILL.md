@@ -17,11 +17,10 @@ pinned: true
      - Methodology & payloads: `rg -i "<keyword>" /opt/cheatsheet` (`hacktricks`, `hacktricks-cloud`, `PayloadsAllTheThings`, `InternalAllTheThings`, `Active-Directory-Exploitation-Cheat-Sheet`).
    - For multi-candidate enumeration, write a wordlist file and run a single concurrent tool (`ffuf`/`hydra`) or pooled Python script rather than one-by-one commands; when new clues surface, run only the **Delta-only** newly added candidates.
 
-## 2. Unified Easy-First -> Deep Escalation Flow
+## 2. Container Execution Flow
 - **Fast Triage First**: Fingerprint exposed ports, services, tech stack, auth mechanisms, and binaries immediately using direct `bash_pty` / `read` probes to capture low-hanging wins quickly.
-- **Non-Blocking Scans & Auto-Detach**: Launch slow enumerations/scans with `bash_pty(background=true)` (or let soft-timeout auto-detach move them into `mux_session` `bg_<n>`). Never `sleep`/poll; watch automatic `[Background Jobs]` notifications and keep probing orthogonal surfaces in parallel.
-- **Escalate & Parallelize On Demand**: When facing `>= 2` independent hypotheses, multi-route web apps, multi-role auth boundaries, or multi-stage internal/AD chains, fan out orthogonal scopes via `spawn_subagent` / `pump_frontier_wave` sharing `FrontierMatrix` and `blackboard.db` (`bb_write` / `$QIOQIO_FRONTIER_SINK`).
-- **Respect Time Budget**: Watch `[Slice Budget: ...]` / `[Clock: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.
+- **Host-Scheduled Concurrency**: Multi-surface concurrency and single-carrier Focus escalation are managed automatically by the host `FrontierDriver` — do NOT call `spawn_subagent`, `pump_frontier_wave`, or `bb_write`; stream new surfaces, facts, scripts, and detached tunnel leases directly to `$QIOQIO_FRONTIER_SINK`.
+- **Respect Time Budget**: Watch `[Slice Budget: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.
 
 ## 3. Multi-Category Tactical Playbooks
 - **Web / API**: Fingerprint & route discovery (`httpx`/`katana`/`ffuf`/`gobuster`) -> JS/hidden params (`arjun`) -> auth/session/IDOR/JWT (`jwt_tool`) -> SQLi (`sqlmap`), SSTI, SSRF (`SSRFmap`), XXE, upload, deserialization (`ysoserial-all.jar`/`JNDI-Injection-Exploit`).

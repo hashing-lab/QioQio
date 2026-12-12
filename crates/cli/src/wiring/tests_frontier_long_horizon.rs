@@ -477,6 +477,7 @@ async fn test_2_uncontested_long_horizon_past_36_steps_vs_competitive_yield() {
             12,
             &FrontierWaveOptions {
                 initial_gear: SlotGear::Focus,
+                mission_context: Some(Arc::from("Verify artifact and invoke submit-tool.")),
                 ..FrontierWaveOptions::default()
             },
             Arc::clone(&bb_a),
@@ -486,6 +487,9 @@ async fn test_2_uncontested_long_horizon_past_36_steps_vs_competitive_yield() {
         .await
         .unwrap();
 
+    let first_prompt_a = llm_a.captured_prompts.lock().unwrap()[0].clone();
+    assert!(first_prompt_a.contains("max_steps: 96"));
+    assert!(first_prompt_a.contains("Verify artifact and invoke submit-tool."));
     assert_eq!(executed_a.load(Ordering::SeqCst), 40);
     assert!(matches!(out_a.new_state, FrontierCellState::Verified { .. }));
     assert_eq!(guard_a.epoch(), 0);

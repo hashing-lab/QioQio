@@ -772,7 +772,7 @@ impl Tool for FrontierUpsertTool {
             json!({
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Optional orthogonal dimensions (converged into discovery|auth_session|access_state|input_execution|lateral_trust)"
+                "description": "Optional orthogonal aspects (converged into structure_and_surface|state_and_identity|dataflow_and_input|computation_and_transform|runtime_and_trace|dependency_and_pivot)"
             }),
         );
         params.insert(

@@ -89,7 +89,7 @@ enable_lease_invalidation = true
 isomorphic_damping_threshold = 5
 enforce_evidence_events = true
 max_projection_chars = 12000
-default_sink_dimensions = ["access", "input"]
+default_sink_dimensions = ["state_and_identity", "dataflow_and_input"]
 anneal_budget_remaining_pct = 20
 synthesizer_plateau_waves = 3
 synthesizer_primitive_threshold = 2
@@ -130,7 +130,7 @@ enable_frontier_pump = true
 frontier_pump_concurrency = 3
 frontier_pump_max_steps = 12
 frontier_pump_timeout_secs = 180
-frontier_pump_slice_chars = 16384
+frontier_pump_slice_chars = 65536
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false

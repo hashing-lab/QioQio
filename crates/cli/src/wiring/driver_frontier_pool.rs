@@ -93,6 +93,8 @@ pub(super) async fn run_continuous_frontier_pool(
         .saturating_mul(capacity)
         .max(driver.config().max_waves);
     let use_background_synth = driver.config().async_synthesizer && capacity > 1;
+    let mission_context: Option<Arc<str>> =
+        (!goal_prompt.trim().is_empty()).then(|| Arc::<str>::from(goal_prompt));
 
     let mut in_flight: JoinSet<Result<CompletedWorkerSlot>> = JoinSet::new();
     let mut locked_mutating_hosts: HashSet<String> = HashSet::new();
@@ -274,6 +276,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 initial_gear,
                 focus_slot_limiter: (!auto_focus).then(|| Arc::clone(&focus_limiter)),
                 bundled_cells: slot.bundled_cells,
+                mission_context: mission_context.clone(),
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;

@@ -309,6 +309,7 @@ async fn t1_slice_recall_and_non_truncatable_contract_under_130_evidence_and_15_
         let rendered = render_probe_slice_structured(SliceProjectionInput {
             cell: &cell,
             phase: FrontierWavePhase::BreadthFirst,
+            mission_context: None,
             invariants: &invariants,
             active_assets: &[],
             artifacts: &[],
@@ -352,6 +353,7 @@ async fn t1_slice_recall_and_non_truncatable_contract_under_130_evidence_and_15_
     let full = render_probe_slice_structured(SliceProjectionInput {
         cell: &cell,
         phase: FrontierWavePhase::BreadthFirst,
+        mission_context: None,
         invariants: &invariants,
         active_assets: &[],
         artifacts: &[],

@@ -34,7 +34,7 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     ProbeRuntimeGuardPlugin, SlotGear, SlotGearController, build_cold_probe_scope_plugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, DetachedLeaseManager, EvidenceKind,
+    ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, ArtifactCommitRequest, DetachedLeaseManager, EvidenceKind,
     EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
     FrontierMatrix, FrontierSummary, FrontierWavePhase, InvariantPriority, InvariantScope,
     M14FrontierSinkHandle, MAX_PROTOCOL_INVARIANTS, ObservedServiceEndpoint, ReopenScope,
@@ -117,7 +117,10 @@ impl Default for FrontierDriverConfig {
             synth_max_evidence: DEFAULT_SYNTH_MAX_EVIDENCE,
             synthesizer_timeout_secs: DEFAULT_SYNTH_TIMEOUT_SECS,
             synthesizer_final_timeout_secs: DEFAULT_SYNTH_FINAL_TIMEOUT_SECS,
-            default_sink_dimensions: vec!["access_state".to_owned(), "input_execution".to_owned()],
+            default_sink_dimensions: vec![
+                AnalysisAspect::StateAndIdentity.as_str().to_owned(),
+                AnalysisAspect::DataflowAndInput.as_str().to_owned(),
+            ],
             budget: BudgetLimits::default(),
             auto_seed_code_surfaces: false,
             max_protocol_invariants: MAX_PROTOCOL_INVARIANTS,
@@ -718,8 +721,13 @@ impl FrontierDriver {
                 let _ = pm.mount(Arc::clone(base), &mut tmp);
             }
         }
+        let aspect_choices = AnalysisAspect::ALL
+            .iter()
+            .map(|a| a.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
         let wrap_up_msg = format!(
-            "[FINAL WRAP-UP STEP] Wave 0 discovery tool budget ({seed_tool_steps}) reached. Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables (use \"verified_fact\" for observations/saved files). Reply immediately with ONLY this JSON object summarizing EVERY concrete surface/endpoint, verified protocol invariant, evidence, and downloaded files/artifacts discovered above: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"new_artifacts\":[{{\"kind\":\"source_dump|raw_spill|verified_script|binary_sample|structured_data\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}."
+            "[FINAL WRAP-UP STEP] Wave 0 discovery tool budget ({seed_tool_steps}) reached. Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables (use \"verified_fact\" for observations/saved files). Reply immediately with ONLY this JSON object summarizing EVERY concrete surface/artifact, verified protocol invariant, evidence, and downloaded files/artifacts discovered above (choose dims from {aspect_choices} or concise target-matched aspect tags; use trust=\"confirmed\" ONLY for live-observed targets and \"inferred\" for guesses): {{\"surfaces\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"<aspect_or_tag>\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"new_artifacts\":[{{\"kind\":\"source_dump|raw_spill|verified_script|binary_sample|structured_data\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}."
         );
         {
             let mut tmp = ToolRegistry::new();
@@ -745,7 +753,7 @@ impl FrontierDriver {
             seed_tool_steps.to_string()
         };
         let prompt = format!(
-            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_steps_label}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial discovery to map concrete target surfaces, observed technical protocol invariants, initial evidence, and downloaded samples/source files. Stream discoveries/artifacts to $QIOQIO_FRONTIER_SINK as JSONL as you go (e.g. {{\"record_kind\":\"artifact\",\"artifact_kind\":\"binary_sample|source_dump\",\"source_path\":\"...\"}} so later cold workers reuse them via $QIOQIO_ARTIFACTS_DIR). Record ONLY observed target technical mechanics in invariants (NEVER restate scope or safety policies). OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"new_artifacts\":[{{\"kind\":\"source_dump|raw_spill|verified_script|binary_sample|structured_data\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for high-value leads, and reserve kind=\"deliverable\" STRICTLY for verified final mission deliverables.\n</frontier_seed_probe>"
+            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_steps_label}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial discovery to map concrete target surfaces or local artifacts, observed technical protocol invariants, initial evidence, and downloaded samples/source files. Stream discoveries/artifacts to $QIOQIO_FRONTIER_SINK as JSONL as you go (e.g. {{\"record_kind\":\"artifact\",\"artifact_kind\":\"binary_sample|source_dump\",\"source_path\":\"...\"}} so later cold workers reuse them via $QIOQIO_ARTIFACTS_DIR). Choose surface dims from canonical aspects ({aspect_choices}) or concise target-matched aspect tags rather than forcing HTTP access tags onto local artifacts/modules; set trust=\"confirmed\" ONLY for live-observed targets/artifacts and \"inferred\" for static/guessed candidates. Record ONLY observed target technical mechanics in invariants (NEVER restate scope or safety policies). OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"<aspect_or_tag>\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"new_artifacts\":[{{\"kind\":\"source_dump|raw_spill|verified_script|binary_sample|structured_data\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for high-value leads, and reserve kind=\"deliverable\" STRICTLY for verified final mission deliverables.\n</frontier_seed_probe>"
         );
         let task = AgentTask {
             task_id: TaskId::new(),

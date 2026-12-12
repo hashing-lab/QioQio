@@ -145,7 +145,7 @@ fn default_frontier_pump_timeout_secs() -> u64 {
 }
 
 fn default_frontier_pump_slice_chars() -> usize {
-    16_384
+    65_536
 }
 
 fn default_frontier_pump_extension_steps() -> usize {
