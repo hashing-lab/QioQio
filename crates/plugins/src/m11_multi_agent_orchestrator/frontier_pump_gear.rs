@@ -33,6 +33,7 @@ pub const DEFAULT_FOCUS_MAX_STEPS: usize = 36;
 pub const DEFAULT_FOCUS_WALL_SECS: u64 = 600;
 pub const DEFAULT_STAGNATION_STEP_LIMIT: usize = 6;
 pub const DEFAULT_DEADLOCK_SAFETY_CAP_SECS: u64 = 1_200;
+pub const DEFAULT_OUTER_CAP_DEADLOCK_GRACE_SECS: u64 = 180;
 pub const DEFAULT_TOOL_EXEC_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_DEADLINE_POLL_INTERVAL_MS: u64 = 150;
 pub const DEFAULT_WRAPUP_TEMPERATURE_MILLIS: u32 = 100;
@@ -298,6 +299,7 @@ pub struct SlotGearController {
     base_focus_step_budget: AtomicUsize,
     wall_budget_secs: Arc<AtomicU64>,
     base_focus_wall_secs: AtomicU64,
+    outer_wall_cap_secs: Option<u64>,
     active_carriers: Arc<AtomicUsize>,
     focus_entered_step: AtomicUsize,
     extension_steps: usize,
@@ -368,6 +370,7 @@ impl SlotGearController {
             base_focus_step_budget: AtomicUsize::new(base_focus_steps),
             wall_budget_secs: Arc::new(AtomicU64::new(wall_secs.max(1))),
             base_focus_wall_secs: AtomicU64::new(base_focus_wall),
+            outer_wall_cap_secs: None,
             active_carriers: Arc::new(AtomicUsize::new(1)),
             focus_entered_step: AtomicUsize::new(0),
             extension_steps,
@@ -382,6 +385,30 @@ impl SlotGearController {
             progress,
             focus_limiter,
             focus_permit: std::sync::Mutex::new(held_permit),
+        }
+    }
+
+    /// Clamps this slot's effective wall-clock target (across Probe, Focus, extensions, and
+    /// uncontested mode) to `cap` seconds so a single Focus worker cannot starve outer
+    /// `FrontierDriver` Synthesizer/curation headroom.
+    pub fn with_outer_wall_cap_secs(mut self, cap: Option<u64>) -> Self {
+        self.outer_wall_cap_secs = cap.filter(|&v| v > 0);
+        if let Some(c) = self.outer_wall_cap_secs {
+            let cur_base = self.base_focus_wall_secs.load(Ordering::SeqCst);
+            self.base_focus_wall_secs
+                .store(cur_base.min(c).max(1), Ordering::SeqCst);
+            let cur_wall = self.wall_budget_secs.load(Ordering::SeqCst);
+            self.wall_budget_secs
+                .store(cur_wall.min(c).max(1), Ordering::SeqCst);
+        }
+        self.refresh_effective_focus_budgets();
+        self
+    }
+
+    fn apply_outer_wall_cap(&self, raw: u64) -> u64 {
+        match self.outer_wall_cap_secs {
+            Some(cap) if cap > 0 => raw.min(cap).max(1),
+            _ => raw.max(1),
         }
     }
 
@@ -431,7 +458,8 @@ impl SlotGearController {
             }
             QueueCompetitionMode::Competitive => base_wall,
         };
-        self.wall_budget_secs.store(eff_wall.max(1), Ordering::SeqCst);
+        self.wall_budget_secs
+            .store(self.apply_outer_wall_cap(eff_wall), Ordering::SeqCst);
     }
 
     /// Records a completed tool invocation in the sliding-window activity monitor.
@@ -507,6 +535,9 @@ impl SlotGearController {
     }
 
     pub fn deadlock_safety_cap_secs(&self) -> u64 {
+        if let Some(cap) = self.outer_wall_cap_secs {
+            return cap.saturating_add(DEFAULT_OUTER_CAP_DEADLOCK_GRACE_SECS);
+        }
         let base_cap = self.escalation.deadlock_safety_cap_secs;
         let current_wall = self.current_wall_budget_secs();
         let max_wall = if self.escalation.enabled || self.gear() == SlotGear::Focus {
@@ -599,8 +630,8 @@ impl SlotGearController {
         self.base_focus_step_budget
             .store(base_steps, Ordering::SeqCst);
         let cur_wall = self.wall_budget_secs.load(Ordering::SeqCst);
-        self.base_focus_wall_secs
-            .store(cur_wall.max(self.escalation.focus_wall_secs), Ordering::SeqCst);
+        let next_base = self.apply_outer_wall_cap(cur_wall.max(self.escalation.focus_wall_secs));
+        self.base_focus_wall_secs.store(next_base, Ordering::SeqCst);
         self.refresh_effective_focus_budgets();
         true
     }
@@ -622,8 +653,12 @@ impl SlotGearController {
             self.step_budget
                 .fetch_add(self.extension_steps, Ordering::SeqCst);
         }
-        self.wall_budget_secs
-            .fetch_add(self.extension_timeout_secs, Ordering::SeqCst);
+        let next_wall = self.apply_outer_wall_cap(
+            self.wall_budget_secs
+                .load(Ordering::SeqCst)
+                .saturating_add(self.extension_timeout_secs),
+        );
+        self.wall_budget_secs.store(next_wall, Ordering::SeqCst);
         true
     }
 

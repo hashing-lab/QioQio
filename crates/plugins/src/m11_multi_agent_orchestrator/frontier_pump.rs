@@ -170,6 +170,9 @@ pub struct FrontierWaveOptions {
     pub bundled_cells: Vec<FrontierCell>,
     /// Authoritative outer mission goal / verification contract propagated to cold workers.
     pub mission_context: Option<Arc<str>>,
+    /// Optional outer wall-clock ceiling (seconds) clamping Probe/Focus slot lifetimes so a single
+    /// long Focus worker leaves headroom for Synthesizer curation before round budget exhaustion.
+    pub max_wall_secs_cap: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -550,9 +553,9 @@ impl FrontierPump {
                 .collect(),
             None => artifacts,
         };
-        let prior_invocations = crate::m14_frontier_ledger::load_prior_invocations_for_surface(
+        let prior_invocations = crate::m14_frontier_ledger::load_prior_invocations_for_carrier(
             blackboard.as_ref(),
-            &cell.surface_key,
+            &cell,
             artifacts_dir.as_deref(),
             crate::m14_frontier_ledger::DEFAULT_MAX_INVOCATIONS_PER_SURFACE,
         )
@@ -589,17 +592,20 @@ impl FrontierPump {
                 .await
                 .unwrap_or(1)
                 .max(1);
-        let gear_controller = Arc::new(SlotGearController::new(
-            wave_opts.initial_gear,
-            max_steps,
-            base_wall_secs,
-            self.pump_config.extension_steps,
-            self.pump_config.extension_timeout_secs,
-            max_ext,
-            escalation_cfg.clone(),
-            Arc::clone(&progress_tracker),
-            wave_opts.focus_slot_limiter.clone(),
-        ));
+        let gear_controller = Arc::new(
+            SlotGearController::new(
+                wave_opts.initial_gear,
+                max_steps,
+                base_wall_secs,
+                self.pump_config.extension_steps,
+                self.pump_config.extension_timeout_secs,
+                max_ext,
+                escalation_cfg.clone(),
+                Arc::clone(&progress_tracker),
+                wave_opts.focus_slot_limiter.clone(),
+            )
+            .with_outer_wall_cap_secs(wave_opts.max_wall_secs_cap),
+        );
         gear_controller.set_active_carriers(active_carriers);
         let effective_max_steps = gear_controller.current_step_budget();
 
@@ -793,7 +799,8 @@ impl FrontierPump {
                         progress: Arc::clone(&progress_tracker),
                     })
                     .with_gear_controller(Arc::clone(&gear_controller))
-                    .with_inference_profiles(profiles, wave_opts.reasoning_effort_override);
+                    .with_inference_profiles(profiles, wave_opts.reasoning_effort_override)
+                    .with_reasoning_prohibitions(self.options.reasoning_prohibitions.clone());
                     if let Some(tracker) = &self.options.liveness_tracker {
                         guard = guard.with_liveness_tracker(Arc::clone(tracker));
                     }

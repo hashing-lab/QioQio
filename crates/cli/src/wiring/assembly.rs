@@ -97,6 +97,7 @@ pub(crate) struct AssembledPlugins {
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     pub frontier_worker_static_prefix: String,
     pub forced_skill_iron_rules: Vec<String>,
+    pub forced_skill_reasoning_prohibitions: Vec<String>,
     pub static_skill_cmd_guard: Option<Arc<dyn HarnessPlugin>>,
     pub telemetry: Arc<HarnessTelemetryCollector>,
     pub scenario_switch: Arc<ScenarioSwitchController>,
@@ -718,15 +719,17 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .static_system_prefix
                     .clone()
                     .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
-                let (worker_prefix, _, skill_cmd_guard) = if m14_enabled && !is_hosted {
+                let baked_skills = if m14_enabled && !is_hosted {
                     bake_frontier_static_skills(
                         &base_prefix,
                         progressive_skills_opt.as_deref(),
                         workspace_root,
                     )
                 } else {
-                    (base_prefix, Vec::new(), None)
+                    bake_frontier_static_skills(&base_prefix, None, workspace_root)
                 };
+                let worker_prefix = baked_skills.static_prefix;
+                let skill_cmd_guard = baked_skills.cmd_guard;
                 let cfg = MultiAgentOrchestratorConfig {
                     default_model: profile.model.default_model.clone(),
                     default_static_prefix: worker_prefix,
@@ -755,6 +758,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     mock_script,
                     llm_trace,
                     is_standby && !is_hosted,
+                    &baked_skills.reasoning_prohibitions,
                 );
                 if let Some(runtime) = &mut rt_opts.native_runtime {
                     runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(Arc::clone(&session))));
@@ -964,16 +968,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         .static_system_prefix
         .clone()
         .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
-    let (frontier_worker_static_prefix, forced_skill_iron_rules, static_skill_cmd_guard) =
-        if m14_enabled && !is_hosted {
-            bake_frontier_static_skills(
-                &base_prefix,
-                progressive_skills_opt.as_deref(),
-                workspace_root,
-            )
-        } else {
-            (base_prefix, Vec::new(), None)
-        };
+    let baked = if m14_enabled && !is_hosted {
+        bake_frontier_static_skills(&base_prefix, progressive_skills_opt.as_deref(), workspace_root)
+    } else {
+        bake_frontier_static_skills(&base_prefix, None, workspace_root)
+    };
 
     Ok(AssembledPlugins {
         plugins: pm,
@@ -985,9 +984,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         orchestrator: orchestrator_opt,
         blackboard_plugin: blackboard_plugin_opt,
         frontier_ledger: frontier_ledger_opt,
-        frontier_worker_static_prefix,
-        forced_skill_iron_rules,
-        static_skill_cmd_guard,
+        frontier_worker_static_prefix: baked.static_prefix,
+        forced_skill_iron_rules: baked.iron_rules,
+        forced_skill_reasoning_prohibitions: baked.reasoning_prohibitions,
+        static_skill_cmd_guard: baked.cmd_guard,
         telemetry,
         scenario_switch,
     })

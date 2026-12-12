@@ -234,6 +234,8 @@ pub struct OrchestratorRuntimeOptions {
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     pub lease_manager: Option<Arc<DetachedLeaseManager>>,
     pub liveness_tracker: Option<Arc<crate::state_bridge::LivenessTracker>>,
+    /// Skill-declared prohibitions reinforced dynamically after `ReasoningPhaseGuard` salvages.
+    pub reasoning_prohibitions: Vec<String>,
     pub ctf_verifier_command: Option<VerifierCommand>,
     pub ctf_deliverable_verifier: Option<Arc<dyn CtfDeliverableVerifier>>,
 }
@@ -257,6 +259,7 @@ impl Default for OrchestratorRuntimeOptions {
             frontier_ledger: None,
             lease_manager: None,
             liveness_tracker: None,
+            reasoning_prohibitions: Vec::new(),
             ctf_verifier_command: None,
             ctf_deliverable_verifier: None,
         }
@@ -340,6 +343,11 @@ impl OrchestratorRuntimeOptions {
         tracker: Arc<crate::state_bridge::LivenessTracker>,
     ) -> Self {
         self.liveness_tracker = Some(tracker);
+        self
+    }
+
+    pub fn with_reasoning_prohibitions(mut self, prohibitions: Vec<String>) -> Self {
+        self.reasoning_prohibitions = prohibitions;
         self
     }
 

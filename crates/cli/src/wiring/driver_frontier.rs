@@ -30,15 +30,13 @@ use qioqio_plugins::m04_state_blackboard::types::DeliverableStatus;
 use qioqio_plugins::m11_multi_agent_orchestrator::FrontierPump;
 use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, DetachedLeaseManager, EvidenceRecord,
-    FrontierLedgerPlugin, FrontierMatrix, FrontierSummary,
-    FrontierWavePhase, InvariantPriority, InvariantScope, M14FrontierSinkHandle,
-    MAX_PROTOCOL_INVARIANTS, ObservedServiceEndpoint, ServiceRebindReport,
+    FrontierLedgerPlugin, FrontierMatrix, FrontierSummary, FrontierWavePhase,
+    M14FrontierSinkHandle, MAX_PROTOCOL_INVARIANTS, ObservedServiceEndpoint, ServiceRebindReport,
     apply_volatile_binding_fence, count_externally_verified_deliverables,
     count_verified_deliverables, emit_m14_ledger_log, ensure_artifacts_dir, extract_target_host,
     format_evidence_log_line, ingest_frontier_records, invalidate_ephemeral_leases_on_resume,
     load_active_evidence, match_and_rebind_rotated_services, normalize_host_key,
-    recover_orphaned_in_progress_cells, register_protocol_invariant_scoped,
-    resolve_persistent_artifacts_dir,
+    recover_orphaned_in_progress_cells, resolve_persistent_artifacts_dir,
 };
 use qioqio_profiles::ProfileConfig;
 use serde::{Deserialize, Serialize};
@@ -349,31 +347,9 @@ impl FrontierDriver {
 
         let iron_rules = base_ctx.session.pinned_constraints().await;
         let tool_ctx = self.build_tool_context(base_ctx);
+        // Extract explicit mission endpoints strictly for internal routing/volatile-fence
+        // plumbing (never pollute global ProtocolInvariants with raw prompt regex extracts).
         let goal_endpoints = extract_goal_endpoints(goal_prompt);
-        if !goal_endpoints.is_empty() {
-            let rule = format!("Target endpoints: {}", goal_endpoints.join(", "));
-            if let Ok(inv) = register_protocol_invariant_scoped(
-                base_ctx.blackboard.as_ref(),
-                "target_endpoints",
-                &rule,
-                InvariantScope::Global,
-                InvariantPriority::Critical,
-                Some("goal-endpoints"),
-                self.config.max_protocol_invariants,
-                &base_ctx.agent_id,
-            )
-            .await
-            {
-                emit_m14_ledger_log(
-                    base_ctx.session.as_ref(),
-                    &base_ctx.agent_id,
-                    "m14_invariant",
-                    format!("+invariant [{}]: {}", inv.key, inv.rule),
-                    Vec::new(),
-                )
-                .await;
-            }
-        }
 
         // Recover any cells orphaned in `InProgress` by a previously killed/timed-out round.
         if let Ok(recovered) =
@@ -585,6 +561,23 @@ impl FrontierDriver {
         }
         tctx.cancel = base_ctx.cancel_rx.clone();
         tctx
+    }
+
+    /// Computes the maximum wall-clock budget (seconds) a newly dispatched Probe/Focus slot may
+    /// consume so outer `budget.max_wall_secs` always retains headroom for Synthesizer curation.
+    pub(crate) fn compute_slot_wall_budget_cap(&self, elapsed: Duration) -> Option<u64> {
+        let max_wall = self.config.budget.max_wall_secs;
+        if max_wall == 0 {
+            return None;
+        }
+        let remaining = max_wall.saturating_sub(elapsed.as_secs());
+        let synth_reserve = self
+            .config
+            .synthesizer_timeout_secs
+            .clamp(60, 180)
+            .min(max_wall / 5);
+        let slot_cap = remaining.saturating_sub(synth_reserve);
+        Some(slot_cap.max(30).min(remaining.max(1)))
     }
 
     pub(crate) fn remaining_budget_pct(&self, steps: usize, tokens: u64, elapsed: Duration) -> u8 {

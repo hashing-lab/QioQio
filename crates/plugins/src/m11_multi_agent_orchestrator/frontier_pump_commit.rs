@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use crate::m04_state_blackboard::StateBlackboardPlugin;
 use crate::m14_frontier_ledger::FrontierLedgerPlugin;
-use crate::m14_frontier_ledger::artifacts::{ARTIFACT_KEY_PREFIX, ArtifactCommitRequest, commit_artifact};
+use crate::m14_frontier_ledger::artifacts::{
+    ARTIFACT_KEY_PREFIX, ArtifactCommitRequest, commit_artifact_in_workdir,
+};
 use crate::m14_frontier_ledger::curation::CURATION_KEY_PREFIX;
 use crate::m14_frontier_ledger::governance::{ASSET_LEASE_KEY_PREFIX, load_prefix_damping_map};
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
@@ -212,10 +214,11 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
             } else {
                 raw_p
             };
-            let _ = commit_artifact(
+            let _ = commit_artifact_in_workdir(
                 blackboard.as_ref(),
                 Some(probe_log.as_ref()),
                 art_dir,
+                Some(worker_cwd),
                 ArtifactCommitRequest {
                     kind: art.kind,
                     source_path: resolved,

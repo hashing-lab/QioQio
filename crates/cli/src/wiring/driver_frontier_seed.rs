@@ -18,8 +18,8 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, ArtifactCommitRequest, EvidenceKind,
-    EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, ReopenScope, SinkIngestContext, commit_artifact,
-    emit_m14_ledger_log, extract_target_host, format_evidence_log_line, ingest_frontier_records,
+    EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, ReopenScope, SinkIngestContext,
+    commit_artifact_in_workdir, emit_m14_ledger_log, extract_target_host, format_evidence_log_line, ingest_frontier_records,
     ingest_frontier_sink_delta_extended, is_relative_service_route, record_evidence,
     register_protocol_invariant_scoped, resolve_persistent_artifacts_dir,
 };
@@ -304,10 +304,11 @@ pub(super) async fn run_cold_seed_probe(
             } else {
                 raw_p
             };
-            if let Ok(saved) = commit_artifact(
+            if let Ok(saved) = commit_artifact_in_workdir(
                 base_ctx.blackboard.as_ref(),
                 Some(seed_log.as_ref()),
                 art_dir,
+                Some(&base_ctx.work_dir),
                 ArtifactCommitRequest {
                     kind: art.kind,
                     source_path: resolved,

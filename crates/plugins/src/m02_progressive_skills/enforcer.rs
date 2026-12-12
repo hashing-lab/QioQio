@@ -34,6 +34,7 @@ pub struct ActiveSkillContract {
     pub forbid_cmd_patterns: Vec<(String, Regex)>,
     pub on_stop_check: Vec<String>,
     pub iron_rules: Vec<String>,
+    pub reasoning_prohibitions: Vec<String>,
 }
 
 #[derive(Default, Debug)]
@@ -206,6 +207,15 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         }
     }
     let iron_rules = extract_iron_rules(&entry.frontmatter, body);
+    let reasoning_prohibitions = entry
+        .frontmatter
+        .prohibitions
+        .on_reasoning_guard
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
     ActiveSkillContract {
         name: entry.frontmatter.name.clone(),
         sha256,
@@ -213,6 +223,7 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         forbid_cmd_patterns: compiled,
         on_stop_check: entry.frontmatter.on_stop_check.clone(),
         iron_rules,
+        reasoning_prohibitions,
     }
 }
 

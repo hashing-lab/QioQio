@@ -147,3 +147,19 @@ max_line_bytes = 4000
 valve_head_lines = 80
 valve_tail_lines = 40
 spill_dir = ".qioqio/spills"
+
+[[model.model_overrides]]
+model_pattern = "glm-5*"
+min_effort_floor = "high"
+gateway_thinking_mode = "anthropic_output_config_effort"
+
+[model.model_overrides.reasoning_guard]
+repetition_warmup_chars = 6000
+
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 12000
+max_reasoning_secs = 75
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 20000
+max_reasoning_secs = 120

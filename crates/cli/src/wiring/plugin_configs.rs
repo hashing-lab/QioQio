@@ -559,13 +559,15 @@ pub(crate) fn build_m11_runtime_options(
     mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
     llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
     force_frontier_pump: bool,
+    reasoning_prohibitions: &[String],
 ) -> OrchestratorRuntimeOptions {
     let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
     let mut opts = OrchestratorRuntimeOptions::default()
         .with_max_concurrent_workers(m11.max_concurrent_workers)
         .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
         .with_expose_spawn_subagent_tool(true)
-        .with_parent_session(session);
+        .with_parent_session(session)
+        .with_reasoning_prohibitions(reasoning_prohibitions.to_vec());
     if m11.enable_frontier_pump || force_frontier_pump {
         let m14 = &profile.plugins.config.m14_frontier_ledger;
         let scale = super::timeout_scale::timeout_scale();
@@ -661,8 +663,9 @@ pub(crate) fn build_m11_runtime_options(
             let guarded_probe: Arc<dyn qioqio_core::LlmProvider> =
                 Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
                     probe_llm,
-                    super::model_override::effective_reasoning_phase_guard_config_for_profile(
+                    super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
                         profile,
+                        reasoning_prohibitions,
                     ),
                 ));
             let traced_probe = crate::policy::TracingLlmProvider::wrap_optional(
@@ -677,16 +680,29 @@ pub(crate) fn build_m11_runtime_options(
     opts
 }
 
+/// Epoch-0 static skill bundle baked for `FrontierDriver` + `FrontierPump` cold workers.
+pub(crate) struct BakedFrontierSkills {
+    pub static_prefix: String,
+    pub iron_rules: Vec<String>,
+    pub reasoning_prohibitions: Vec<String>,
+    pub cmd_guard: Option<Arc<dyn qioqio_core::HarnessPlugin>>,
+}
+
 /// Bakes profile-level `force_enable` skills once at epoch 0 into an immutable static prefix
-/// for `FrontierDriver` + `FrontierPump` cold workers, alongside pinned `iron_rules` and a
-/// zero-prompt-mutation `forbid_cmd_regex` command guard plugin.
+/// for `FrontierDriver` + `FrontierPump` cold workers, alongside pinned `iron_rules`,
+/// `prohibitions.on_reasoning_guard`, and a zero-prompt-mutation `forbid_cmd_regex` command guard.
 pub(crate) fn bake_frontier_static_skills(
     base_prefix: &str,
     m02: Option<&ProgressiveSkillsPlugin>,
     workspace_root: &Path,
-) -> (String, Vec<String>, Option<Arc<dyn qioqio_core::HarnessPlugin>>) {
+) -> BakedFrontierSkills {
     let Some(plugin) = m02 else {
-        return (base_prefix.to_owned(), Vec::new(), None);
+        return BakedFrontierSkills {
+            static_prefix: base_prefix.to_owned(),
+            iron_rules: Vec::new(),
+            reasoning_prohibitions: Vec::new(),
+            cmd_guard: None,
+        };
     };
     let bundle = plugin.render_forced_skills_static_bundle(workspace_root, workspace_root);
     let combined_prefix = if bundle.prefix_block.is_empty() {
@@ -698,7 +714,12 @@ pub(crate) fn bake_frontier_static_skills(
         Arc::new(StaticSkillCommandGuardPlugin::new(bundle.contracts))
             as Arc<dyn qioqio_core::HarnessPlugin>
     });
-    (combined_prefix, bundle.iron_rules, cmd_guard)
+    BakedFrontierSkills {
+        static_prefix: combined_prefix,
+        iron_rules: bundle.iron_rules,
+        reasoning_prohibitions: bundle.reasoning_prohibitions,
+        cmd_guard,
+    }
 }
 
 /// Seeds session-scoped external read & writable root grants from the active profile's

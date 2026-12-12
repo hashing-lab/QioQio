@@ -1,23 +1,24 @@
 //! Dual-phase streaming watchdog (`ReasoningPhaseGuardProvider`) that bounds runaway
-//! `PureReasoning` deliberation without ever truncating active `SubstantiveEmission`
-//! (`TextDelta` or `ToolCallDelta`) streams.
+//! `PureReasoning` deliberation and repetitive numeric simulation without ever truncating active
+//! `SubstantiveEmission` (`TextDelta` or `ToolCallDelta`) streams.
 //!
 //! Guarantees:
 //! - **Zero `crates/core/` changes**: operates as a pure `LlmProvider` decorator over
 //!   `PrefixStabilityGuard` / `GenaiLlmProvider`.
 //! - **Substantive-emission immunity**: once the first non-empty `TextDelta` or any
 //!   `ToolCallDelta` arrives, the guard enters `StreamOutputPhase::SubstantiveEmission` and
-//!   lifts all reasoning char/time limits so long tool-call arguments or wrap-up JSON never
-//!   get truncated mid-flight.
+//!   lifts all reasoning char/time/repetition limits so long tool-call arguments or wrap-up JSON
+//!   never get truncated mid-flight.
 //! - **Mandatory-thinking compatible salvage**: when `PureReasoning` exceeds the configured
-//!   tier ceiling, the runaway stream is aborted, head+tail reasoning anchors are extracted,
-//!   and at most ONE salvage retry is issued with `static_system_prefix + tools` 100%
-//!   byte-identical (`PrefixStabilityGuard` epoch 0), `ReasoningEffort::Low` (never
-//!   `thinking: disabled` or `tool_choice: any`), and a concise trailing `User` nudge.
+//!   tier ceiling or enters repetitive simulation, the runaway stream is aborted, anchors are
+//!   extracted (dropping repetitive simulation tails), and at most ONE salvage retry is issued
+//!   with `static_system_prefix + tools` 100% byte-identical (`PrefixStabilityGuard` epoch 0),
+//!   `ReasoningEffort::Minimal`, and dynamic tail prohibitions (skill-supplied or generic default).
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -28,6 +29,8 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::reasoning_repetition::{ReasoningRepetitionDetector, RepetitionDetectorConfig};
+
 pub const DEFAULT_PROBE_MAX_REASONING_CHARS: usize = 16_000;
 pub const DEFAULT_PROBE_MAX_REASONING_SECS: u64 = 90;
 pub const DEFAULT_FOCUS_MAX_REASONING_CHARS: usize = 36_000;
@@ -37,7 +40,28 @@ pub const DEFAULT_WRAPUP_MAX_REASONING_SECS: u64 = 75;
 pub const DEFAULT_SALVAGE_HEAD_CHARS: usize = 1_200;
 pub const DEFAULT_SALVAGE_TAIL_CHARS: usize = 1_800;
 
+/// Domain-agnostic fallback prohibition applied when no active skill declares custom
+/// `prohibitions.on_reasoning_guard` entries.
+pub const DEFAULT_REASONING_PROHIBITION: &str = "PROHIBITED: Do NOT perform repetitive arithmetic, table enumeration, or step-by-step simulation in internal reasoning. Offload all calculation and verification to an executable tool or script immediately.";
+
 const STREAM_CHANNEL_CAPACITY: usize = 64;
+
+tokio::task_local! {
+    static ACTIVE_SALVAGE_HOOK: Arc<ReasoningSalvageHook>;
+}
+
+/// Runs `fut` with a per-worker [`ReasoningSalvageHook`] bound in task-local scope so
+/// [`ReasoningPhaseGuardProvider::stream`] attributes salvage triggers accurately even when
+/// multiple concurrent workers share a single `Arc<dyn LlmProvider>`.
+pub async fn scope_reasoning_salvage_hook<F>(
+    hook: Arc<ReasoningSalvageHook>,
+    fut: F,
+) -> F::Output
+where
+    F: Future,
+{
+    ACTIVE_SALVAGE_HOOK.scope(hook, fut).await
+}
 
 /// Streaming output phase tracked per model call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +78,63 @@ pub enum ReasoningGuardTier {
     Probe,
     Focus,
     WrapUp,
+}
+
+/// Reason why a pure-reasoning phase was cut short for salvage retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SalvageTrigger {
+    CharsExceeded,
+    SecsExceeded,
+    RepetitiveSimulation,
+}
+
+impl SalvageTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CharsExceeded => "reasoning_chars_exceeded",
+            Self::SecsExceeded => "reasoning_secs_exceeded",
+            Self::RepetitiveSimulation => "reasoning_repetitive_simulation",
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::CharsExceeded => 1,
+            Self::SecsExceeded => 2,
+            Self::RepetitiveSimulation => 3,
+        }
+    }
+
+    fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::CharsExceeded),
+            2 => Some(Self::SecsExceeded),
+            3 => Some(Self::RepetitiveSimulation),
+            _ => None,
+        }
+    }
+}
+
+/// Per-worker atomic hook notified whenever a scoped [`ReasoningPhaseGuardProvider::stream`]
+/// call triggers salvage recovery.
+#[derive(Debug, Default)]
+pub struct ReasoningSalvageHook {
+    count: AtomicU64,
+    last_trigger: AtomicU8,
+}
+
+impl ReasoningSalvageHook {
+    pub fn record(&self, trigger: SalvageTrigger) {
+        self.last_trigger.store(trigger.to_u8(), Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn snapshot(&self) -> (u64, Option<SalvageTrigger>) {
+        let count = self.count.load(Ordering::SeqCst);
+        let trigger = SalvageTrigger::from_u8(self.last_trigger.load(Ordering::SeqCst));
+        (count, trigger)
+    }
 }
 
 /// Soft pure-reasoning bounds for a single tier (`0` disables that axis).
@@ -91,6 +172,8 @@ pub struct ReasoningGuardModelOverride {
     pub salvage_head_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub salvage_tail_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repetition_warmup_chars: Option<usize>,
 }
 
 /// Typed configuration for [`ReasoningPhaseGuardProvider`].
@@ -102,6 +185,12 @@ pub struct ReasoningPhaseGuardConfig {
     pub wrapup: ReasoningPhaseLimits,
     pub salvage_head_chars: usize,
     pub salvage_tail_chars: usize,
+    #[serde(default)]
+    pub repetition: RepetitionDetectorConfig,
+    /// Optional domain prohibitions sourced from active `SKILL.md` frontmatter
+    /// (`prohibitions.on_reasoning_guard`); falls back to [`DEFAULT_REASONING_PROHIBITION`].
+    #[serde(default)]
+    pub prohibitions: Vec<String>,
     #[serde(default)]
     pub model_overrides: Vec<ReasoningGuardModelOverride>,
 }
@@ -124,6 +213,8 @@ impl Default for ReasoningPhaseGuardConfig {
             },
             salvage_head_chars: DEFAULT_SALVAGE_HEAD_CHARS,
             salvage_tail_chars: DEFAULT_SALVAGE_TAIL_CHARS,
+            repetition: RepetitionDetectorConfig::default(),
+            prohibitions: Vec::new(),
             model_overrides: Vec::new(),
         }
     }
@@ -200,7 +291,25 @@ impl ReasoningPhaseGuardConfig {
         if let Some(v) = rule.salvage_tail_chars {
             eff.salvage_tail_chars = v;
         }
+        if let Some(v) = rule.repetition_warmup_chars {
+            eff.repetition.warmup_chars = v;
+        }
         eff
+    }
+}
+
+/// Returns non-empty trimmed prohibition lines, falling back to [`DEFAULT_REASONING_PROHIBITION`].
+pub fn effective_reasoning_prohibitions(custom: &[String]) -> Vec<String> {
+    let cleaned: Vec<String> = custom
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if cleaned.is_empty() {
+        vec![DEFAULT_REASONING_PROHIBITION.to_owned()]
+    } else {
+        cleaned
     }
 }
 
@@ -208,6 +317,7 @@ impl ReasoningPhaseGuardConfig {
 #[derive(Debug, Default)]
 pub struct ReasoningPhaseGuardMetrics {
     reasoning_phase_salvaged: AtomicU64,
+    repetitive_simulation_salvaged: AtomicU64,
 }
 
 impl ReasoningPhaseGuardMetrics {
@@ -215,24 +325,16 @@ impl ReasoningPhaseGuardMetrics {
         self.reasoning_phase_salvaged.load(Ordering::Relaxed)
     }
 
-    fn record_salvage(&self) {
+    pub fn repetitive_salvaged_count(&self) -> u64 {
+        self.repetitive_simulation_salvaged.load(Ordering::Relaxed)
+    }
+
+    fn record_salvage(&self, trigger: SalvageTrigger) {
         self.reasoning_phase_salvaged
             .fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Reason why a pure-reasoning phase was cut short for salvage retry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SalvageTrigger {
-    CharsExceeded,
-    SecsExceeded,
-}
-
-impl SalvageTrigger {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::CharsExceeded => "reasoning_chars_exceeded",
-            Self::SecsExceeded => "reasoning_secs_exceeded",
+        if trigger == SalvageTrigger::RepetitiveSimulation {
+            self.repetitive_simulation_salvaged
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -291,9 +393,28 @@ impl HeadTailAccumulator {
             (false, true) => head.to_owned(),
             (true, false) => tail.to_owned(),
             (false, false) if omitted > 0 => {
-                format!("{head}\n\n[... {omitted} chars of repetitive middle deliberation omitted ...]\n\n{tail}")
+                format!(
+                    "{head}\n\n[... {omitted} chars of repetitive middle deliberation omitted ...]\n\n{tail}"
+                )
             }
             (false, false) => format!("{head}\n{tail}"),
+        }
+    }
+
+    /// Renders only the opening decomposition anchor, explicitly discarding the trailing
+    /// repetitive numeric simulation tail so salvage retries never re-prime mental arithmetic.
+    fn render_head_only(&self) -> String {
+        let head = self.head.trim();
+        if head.is_empty() {
+            return String::new();
+        }
+        let omitted = self.total_chars.saturating_sub(self.head_chars);
+        if omitted > 0 {
+            format!(
+                "{head}\n\n[... {omitted} chars of repetitive numeric/simulation tail discarded ...]"
+            )
+        } else {
+            head.to_owned()
         }
     }
 }
@@ -323,22 +444,37 @@ pub fn classify_request_tier(req: &LlmRequest) -> ReasoningGuardTier {
 fn build_salvage_request(
     original: &LlmRequest,
     tier: ReasoningGuardTier,
+    reason: SalvageTrigger,
     excerpt: &str,
+    prohibitions: &[String],
 ) -> LlmRequest {
     let mut req = original.clone();
     req.reasoning_effort = Some(ReasoningEffort::Minimal);
-    let action_directive = if tier == ReasoningGuardTier::WrapUp
-        || original.effective_tools().is_empty()
-    {
+    let is_wrapup = tier == ReasoningGuardTier::WrapUp || original.effective_tools().is_empty();
+    let action_directive = if is_wrapup {
         "Stop deliberating immediately and emit ONLY the required final structured JSON response now."
     } else {
-        "Stop deliberating immediately and emit your next concrete tool call (or final structured JSON verdict if ready) right now. Keep internal reasoning ultra-brief."
+        "Stop deliberating immediately and emit your next concrete tool/script call (or final structured JSON verdict if ready) right now. Keep internal reasoning ultra-brief (<= 3 lines)."
+    };
+    let reason_summary = match reason {
+        SalvageTrigger::RepetitiveSimulation => {
+            "Your prior internal reasoning entered a repetitive manual calculation/simulation loop and was aborted early."
+        }
+        SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded => {
+            "Your prior internal deliberation exceeded the single-turn reasoning cap and was cut short."
+        }
+    };
+    let prohibition_block = if is_wrapup {
+        String::new()
+    } else {
+        let lines = effective_reasoning_prohibitions(prohibitions);
+        format!("\n{}", lines.join("\n"))
     };
     let nudge = if excerpt.is_empty() {
-        format!("[REASONING BUDGET GUARD] {action_directive}")
+        format!("[REASONING BUDGET GUARD] {reason_summary}{prohibition_block}\n{action_directive}")
     } else {
         format!(
-            "[REASONING BUDGET GUARD] Your prior internal deliberation exceeded the single-turn reasoning cap and was cut short. Key anchors preserved below:\n<reasoning_anchors>\n{excerpt}\n</reasoning_anchors>\n{action_directive}"
+            "[REASONING BUDGET GUARD] {reason_summary}{prohibition_block}\nKey opening context preserved below:\n<reasoning_anchors>\n{excerpt}\n</reasoning_anchors>\n{action_directive}"
         )
     };
     req.messages.push(ChatMessage::user(nudge));
@@ -401,20 +537,24 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         }
         let tier = classify_request_tier(&request);
         let limits = eff_cfg.limits_for(tier);
-        if limits.is_unbounded() {
+        if limits.is_unbounded() && !eff_cfg.repetition.is_enabled() {
             return self.inner.stream(request).await;
         }
 
+        let call_hook = ACTIVE_SALVAGE_HOOK.try_with(Arc::clone).ok();
         let mut primary_stream = self.inner.stream(request.clone()).await?;
         let inner = Arc::clone(&self.inner);
         let metrics = Arc::clone(&self.metrics);
         let head_limit = eff_cfg.salvage_head_chars;
         let tail_limit = eff_cfg.salvage_tail_chars;
+        let repetition_cfg = eff_cfg.repetition;
+        let prohibitions = eff_cfg.prohibitions;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
         tokio::spawn(async move {
             let mut phase = StreamOutputPhase::PureReasoning;
             let mut acc = HeadTailAccumulator::new(head_limit, tail_limit);
+            let mut rep_detector = ReasoningRepetitionDetector::new(repetition_cfg);
             let mut reasoning_started_at: Option<Instant> = None;
             let mut trigger: Option<SalvageTrigger> = None;
 
@@ -446,8 +586,13 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                         if phase == StreamOutputPhase::PureReasoning && !delta.is_empty() {
                             let started = *reasoning_started_at.get_or_insert_with(Instant::now);
                             acc.push(&delta);
+                            let repetitive = rep_detector.push(&delta, acc.total_chars());
                             if tx.send(Ok(LlmStreamChunk::ReasoningDelta(delta))).await.is_err() {
                                 return;
+                            }
+                            if repetitive {
+                                trigger = Some(SalvageTrigger::RepetitiveSimulation);
+                                break;
                             }
                             if limits.max_reasoning_chars > 0
                                 && acc.total_chars() >= limits.max_reasoning_chars
@@ -496,7 +641,10 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
 
             // Actively drop the runaway upstream stream before initiating the salvage call.
             drop(primary_stream);
-            metrics.record_salvage();
+            metrics.record_salvage(reason);
+            if let Some(hook) = &call_hook {
+                hook.record(reason);
+            }
             tracing::warn!(
                 tier = ?tier,
                 trigger = reason.as_str(),
@@ -504,8 +652,13 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                 "reasoning_phase_salvaged: aborting runaway PureReasoning stream and issuing low-effort salvage retry"
             );
 
-            let excerpt = acc.render_excerpt();
-            let salvage_req = build_salvage_request(&request, tier, &excerpt);
+            let excerpt = if reason == SalvageTrigger::RepetitiveSimulation {
+                acc.render_head_only()
+            } else {
+                acc.render_excerpt()
+            };
+            let salvage_req =
+                build_salvage_request(&request, tier, reason, &excerpt, &prohibitions);
             match inner.stream(salvage_req).await {
                 Ok(mut salvage_stream) => {
                     while let Some(chunk) = salvage_stream.recv().await {
@@ -525,257 +678,5 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use qioqio_core::{FinishReason, TokenUsage, ToolCallSpec, ToolSpec};
-    use serde_json::json;
-
-    use super::*;
-    use crate::PrefixStabilityGuard;
-
-    struct ScriptedStreamProvider {
-        calls: Mutex<Vec<LlmRequest>>,
-        scripts: Mutex<VecDeque<Vec<LlmStreamChunk>>>,
-        delay_per_chunk: Duration,
-    }
-
-    impl ScriptedStreamProvider {
-        fn new(scripts: Vec<Vec<LlmStreamChunk>>, delay_per_chunk: Duration) -> Self {
-            Self {
-                calls: Mutex::new(Vec::new()),
-                scripts: Mutex::new(scripts.into()),
-                delay_per_chunk,
-            }
-        }
-
-        fn recorded_calls(&self) -> Vec<LlmRequest> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl LlmProvider for ScriptedStreamProvider {
-        fn provider_id(&self) -> &str {
-            "scripted-stream"
-        }
-
-        async fn complete(&self, _request: LlmRequest) -> CoreResult<LlmResponse> {
-            unreachable!("tests exercise stream()")
-        }
-
-        async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
-            self.calls.lock().unwrap().push(request);
-            let chunks = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
-            let delay = self.delay_per_chunk;
-            let (tx, rx) = mpsc::channel(32);
-            tokio::spawn(async move {
-                for chunk in chunks {
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            Ok(rx)
-        }
-    }
-
-    fn text_response(content: &str, model: &str) -> LlmResponse {
-        LlmResponse {
-            content: content.to_owned(),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            usage: TokenUsage::default(),
-            model: model.to_owned(),
-            finish_reason: FinishReason::Stop,
-            opaque_state: None,
-        }
-    }
-
-    fn sample_request(effort: ReasoningEffort) -> LlmRequest {
-        LlmRequest {
-            model: "test-model".to_owned(),
-            static_system_prefix: "FROZEN_PREFIX_V1".to_owned(),
-            messages: vec![ChatMessage::user("inspect artifact")],
-            tools: vec![ToolSpec::new(
-                "run_tool",
-                "Run a command",
-                Default::default(),
-            )],
-            visible_tool_mask: None,
-            reasoning_effort: Some(effort),
-            cache_hint: None,
-            temperature: None,
-            max_tokens: None,
-            timeout_ms: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn runaway_pure_reasoning_salvages_with_zero_prefix_drift_and_complete_tool_call() {
-        let runaway_chunks = vec![
-            LlmStreamChunk::ReasoningDelta("HEAD_ANCHOR: first step ".repeat(3)),
-            LlmStreamChunk::ReasoningDelta("MIDDLE_LOOP_NOISE ".repeat(20)),
-            LlmStreamChunk::ReasoningDelta("TAIL_ANCHOR: stuck at offset 0x40".to_owned()),
-            LlmStreamChunk::Done(text_response("should never reach", "test-model")),
-        ];
-        let salvage_tc = ToolCallSpec {
-            call_id: "call_salvage_1".to_owned().into(),
-            name: "run_tool".to_owned(),
-            arguments: json!({"cmd": "python3 profile.py"}),
-            opaque_state: None,
-        };
-        let salvage_chunks = vec![
-            LlmStreamChunk::ToolCallDelta {
-                index: 0,
-                call_id: Some("call_salvage_1".to_owned()),
-                name: Some("run_tool".to_owned()),
-                arguments_delta: r#"{"cmd":"python3 profile.py"}"#.to_owned(),
-            },
-            LlmStreamChunk::Done(LlmResponse {
-                content: String::new(),
-                reasoning_content: None,
-                tool_calls: vec![salvage_tc.clone()],
-                usage: TokenUsage::default(),
-                model: "test-model".to_owned(),
-                finish_reason: FinishReason::ToolCalls,
-                opaque_state: None,
-            }),
-        ];
-
-        let inner = Arc::new(ScriptedStreamProvider::new(
-            vec![runaway_chunks, salvage_chunks],
-            Duration::ZERO,
-        ));
-        let prefix_guard = Arc::new(PrefixStabilityGuard::new(Arc::clone(&inner) as Arc<dyn LlmProvider>));
-        let guard = ReasoningPhaseGuardProvider::new(
-            Arc::clone(&prefix_guard) as Arc<dyn LlmProvider>,
-            ReasoningPhaseGuardConfig {
-                enabled: true,
-                probe: ReasoningPhaseLimits {
-                    max_reasoning_chars: 120,
-                    max_reasoning_secs: 30,
-                },
-                salvage_head_chars: 40,
-                salvage_tail_chars: 60,
-                ..ReasoningPhaseGuardConfig::default()
-            },
-        );
-
-        let mut stream = guard.stream(sample_request(ReasoningEffort::Low)).await.unwrap();
-        let mut final_resp = None;
-        while let Some(item) = stream.recv().await {
-            if let LlmStreamChunk::Done(resp) = item.unwrap() {
-                final_resp = Some(resp);
-            }
-        }
-
-        let resp = final_resp.expect("salvage stream produces final response");
-        assert_eq!(resp.tool_calls, vec![salvage_tc]);
-        assert_eq!(guard.salvaged_count(), 1);
-        assert_eq!(prefix_guard.epoch(), 0, "PrefixStabilityGuard must see zero drift");
-
-        let calls = inner.recorded_calls();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].static_system_prefix, calls[1].static_system_prefix);
-        assert_eq!(calls[0].tools, calls[1].tools);
-        assert_eq!(calls[1].reasoning_effort, Some(ReasoningEffort::Minimal));
-        let trailing = calls[1].messages.last().unwrap().content.as_str();
-        assert!(trailing.contains("HEAD_ANCHOR"));
-        assert!(trailing.contains("[REASONING BUDGET GUARD]"));
-    }
-
-    #[tokio::test]
-    async fn substantive_tool_call_emission_is_immune_past_reasoning_char_cap() {
-        let huge_args = "x".repeat(400);
-        let tc = ToolCallSpec {
-            call_id: "call_long_json".to_owned().into(),
-            name: "run_tool".to_owned(),
-            arguments: json!({"payload": huge_args}),
-            opaque_state: None,
-        };
-        let chunks = vec![
-            LlmStreamChunk::ReasoningDelta("short thought".to_owned()),
-            LlmStreamChunk::ToolCallDelta {
-                index: 0,
-                call_id: Some("call_long_json".to_owned()),
-                name: Some("run_tool".to_owned()),
-                arguments_delta: format!(r#"{{"payload":"{}"}}"#, huge_args),
-            },
-            // Even a trailing reasoning delta after substantive emission must never trip salvage.
-            LlmStreamChunk::ReasoningDelta("R".repeat(500)),
-            LlmStreamChunk::Done(LlmResponse {
-                content: String::new(),
-                reasoning_content: None,
-                tool_calls: vec![tc.clone()],
-                usage: TokenUsage::default(),
-                model: "test-model".to_owned(),
-                finish_reason: FinishReason::ToolCalls,
-                opaque_state: None,
-            }),
-        ];
-
-        let inner = Arc::new(ScriptedStreamProvider::new(vec![chunks], Duration::ZERO));
-        let guard = ReasoningPhaseGuardProvider::new(
-            Arc::clone(&inner) as Arc<dyn LlmProvider>,
-            ReasoningPhaseGuardConfig {
-                enabled: true,
-                probe: ReasoningPhaseLimits {
-                    max_reasoning_chars: 50,
-                    max_reasoning_secs: 10,
-                },
-                ..ReasoningPhaseGuardConfig::default()
-            },
-        );
-
-        let mut stream = guard.stream(sample_request(ReasoningEffort::Low)).await.unwrap();
-        let mut final_resp = None;
-        while let Some(item) = stream.recv().await {
-            if let LlmStreamChunk::Done(resp) = item.unwrap() {
-                final_resp = Some(resp);
-            }
-        }
-
-        let resp = final_resp.expect("stream completes without interruption");
-        assert_eq!(resp.tool_calls, vec![tc]);
-        assert_eq!(guard.salvaged_count(), 0);
-        assert_eq!(inner.recorded_calls().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn pure_reasoning_time_cap_measures_from_first_reasoning_delta_not_ttft() {
-        // First chunk takes 150ms (slow TTFT) and is substantive text -> must NOT trip 1s/0s guard.
-        // Second test: pure reasoning exceeds 1s -> trips salvage.
-        let slow_substantive = vec![
-            LlmStreamChunk::TextDelta("ready".to_owned()),
-            LlmStreamChunk::Done(text_response("ready", "test-model")),
-        ];
-        let inner = Arc::new(ScriptedStreamProvider::new(
-            vec![slow_substantive],
-            Duration::from_millis(60),
-        ));
-        let guard = ReasoningPhaseGuardProvider::new(
-            Arc::clone(&inner) as Arc<dyn LlmProvider>,
-            ReasoningPhaseGuardConfig {
-                enabled: true,
-                probe: ReasoningPhaseLimits {
-                    max_reasoning_chars: 10_000,
-                    max_reasoning_secs: 1,
-                },
-                ..ReasoningPhaseGuardConfig::default()
-            },
-        );
-        let mut stream = guard.stream(sample_request(ReasoningEffort::Low)).await.unwrap();
-        let mut final_resp = None;
-        while let Some(item) = stream.recv().await {
-            if let LlmStreamChunk::Done(resp) = item.unwrap() {
-                final_resp = Some(resp);
-            }
-        }
-        assert_eq!(final_resp.unwrap().content, "ready");
-        assert_eq!(guard.salvaged_count(), 0);
-    }
-}
+#[path = "reasoning_guard_tests.rs"]
+mod tests;

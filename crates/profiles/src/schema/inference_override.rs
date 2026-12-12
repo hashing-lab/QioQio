@@ -36,6 +36,7 @@ pub struct ReasoningGuardOverride {
     pub wrapup: Option<ReasoningGuardTierOverride>,
     pub salvage_head_chars: Option<usize>,
     pub salvage_tail_chars: Option<usize>,
+    pub repetition_warmup_chars: Option<usize>,
 }
 
 /// Optional per-role `ReasoningEffort` overrides (`probe`, `focus`, `synthesizer`, `wrapup`).

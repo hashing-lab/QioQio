@@ -340,6 +340,7 @@ pub fn build_distilled_skill_md(
         forbid_cmd_regex: Vec::new(),
         on_stop_check: Vec::new(),
         iron_rules: Vec::new(),
+        prohibitions: Default::default(),
     };
     let yaml_raw = yaml_serde::to_string(&fm)?;
     let yaml_clean = yaml_raw

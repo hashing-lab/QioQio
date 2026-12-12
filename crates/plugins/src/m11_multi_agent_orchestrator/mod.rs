@@ -6,6 +6,7 @@ pub mod frontier_pump;
 pub mod frontier_pump_commit;
 pub mod frontier_pump_gear;
 pub mod frontier_pump_slice;
+pub mod reasoning_imprint;
 pub mod roster_ctf;
 pub mod rosters;
 pub mod runtime;
@@ -54,6 +55,7 @@ pub use step_activity::{
 pub use frontier_pump_slice::{
     ProbeExpectedJson, ProbeRuntimeGuardPlugin, compute_soft_wrap_after_secs,
 };
+pub use reasoning_imprint::{DEFAULT_IMPRINT_DECAY_TURNS, ReasoningImprintTracker};
 
 /// Builds a `CompileExec`-scoped plugin for cold exploration probes (such as Wave 0 seed probes)
 /// so they execute direct tools without recursively invoking `spawn_subagent`.

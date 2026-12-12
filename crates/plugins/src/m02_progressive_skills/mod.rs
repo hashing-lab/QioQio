@@ -127,6 +127,24 @@ impl M02PolicyOptions {
     }
 }
 
+/// Structured runtime prohibitions declared in `SKILL.md` frontmatter and reinforced
+/// dynamically by host guardrails when a matching runtime event occurs (zero free-text
+/// body scraping, zero domain literals in Rust).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillProhibitions {
+    /// Prohibitions reinforced on `ReasoningPhaseGuard` salvage retries and for the next `K`
+    /// turns in the dynamic tail (`PrefixStabilityGuard` epoch 0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_reasoning_guard: Vec<String>,
+}
+
+impl SkillProhibitions {
+    pub fn is_empty(&self) -> bool {
+        self.on_reasoning_guard.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SkillFrontmatter {
     pub name: String,
@@ -153,6 +171,9 @@ pub struct SkillFrontmatter {
     /// Optional concise iron rules pinned into M05 and propagated to subagents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub iron_rules: Vec<String>,
+    /// Optional structured runtime prohibitions reinforced on guard triggers.
+    #[serde(default, skip_serializing_if = "SkillProhibitions::is_empty")]
+    pub prohibitions: SkillProhibitions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +223,7 @@ pub struct ProgressiveSkillsPlugin {
 pub struct ForcedSkillsStaticBundle {
     pub prefix_block: String,
     pub iron_rules: Vec<String>,
+    pub reasoning_prohibitions: Vec<String>,
     pub contracts: Vec<ActiveSkillContract>,
     pub loaded_skills: Vec<String>,
 }
@@ -440,6 +462,8 @@ impl ProgressiveSkillsPlugin {
         let mut blocks = Vec::new();
         let mut iron_rules = Vec::new();
         let mut seen_rules = BTreeSet::new();
+        let mut reasoning_prohibitions = Vec::new();
+        let mut seen_prohibitions = BTreeSet::new();
         let mut contracts = Vec::new();
         let mut loaded_skills = Vec::new();
         let mut seen_names = BTreeSet::new();
@@ -478,12 +502,18 @@ impl ProgressiveSkillsPlugin {
                     iron_rules.push(pinned);
                 }
             }
+            for prohib in &contract.reasoning_prohibitions {
+                if seen_prohibitions.insert(prohib.clone()) {
+                    reasoning_prohibitions.push(prohib.clone());
+                }
+            }
             loaded_skills.push(contract.name.clone());
             contracts.push(contract);
         }
         ForcedSkillsStaticBundle {
             prefix_block: blocks.join("\n\n"),
             iron_rules,
+            reasoning_prohibitions,
             contracts,
             loaded_skills,
         }

@@ -372,6 +372,7 @@ pub(super) async fn exec_run_inner(
     let assembled_frontier_ledger = assembled.frontier_ledger;
     let frontier_worker_static_prefix = assembled.frontier_worker_static_prefix;
     let forced_skill_iron_rules = assembled.forced_skill_iron_rules;
+    let forced_skill_reasoning_prohibitions = assembled.forced_skill_reasoning_prohibitions;
     let mut frontier_seed_plugins: Vec<Arc<dyn qioqio_core::HarnessPlugin>> = Vec::new();
     if let Some(m02) = &assembled.progressive_skills {
         frontier_seed_plugins.push(Arc::clone(m02) as Arc<dyn qioqio_core::HarnessPlugin>);
@@ -602,7 +603,10 @@ pub(super) async fn exec_run_inner(
         let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> =
             Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
                 raw_synth_llm,
-                super::model_override::effective_reasoning_phase_guard_config_for_profile(&profile),
+                super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+                    &profile,
+                    &forced_skill_reasoning_prohibitions,
+                ),
             ));
         let synth_llm = TracingLlmProvider::wrap(
             guarded_synth_llm,

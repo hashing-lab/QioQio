@@ -205,12 +205,64 @@ fn set_readonly_permissions(path: &Path, executable: bool) -> std::io::Result<()
     }
 }
 
+/// Normalizes an artifact's original path to be relative to `work_dir` (and free of ephemeral
+/// `.qioqio/worker_scratch/worker-<id>/` prefixes) so top-level artifacts stay stable across
+/// continuation rounds (`validator.bin`) while nested workspace paths (`src/a/mod.rs` vs
+/// `src/b/mod.rs`) keep their multi-directory identity.
+pub fn normalize_artifact_origin_path(source_path: &Path, work_dir: Option<&Path>) -> Option<String> {
+    let rel_buf = if let Some(wd) = work_dir {
+        if let Ok(rel) = source_path.strip_prefix(wd) {
+            rel.to_path_buf()
+        } else if let (Ok(canon_src), Ok(canon_wd)) =
+            (std::fs::canonicalize(source_path), std::fs::canonicalize(wd))
+            && let Ok(rel) = canon_src.strip_prefix(&canon_wd)
+        {
+            rel.to_path_buf()
+        } else {
+            source_path.to_path_buf()
+        }
+    } else {
+        source_path.to_path_buf()
+    };
+    let raw = rel_buf.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let slash_norm = raw.replace('\\', "/");
+    let stripped_scratch = if let Some(idx) = slash_norm.find(".qioqio/worker_scratch/worker-") {
+        let after = &slash_norm[idx + ".qioqio/worker_scratch/worker-".len()..];
+        after
+            .find('/')
+            .map(|slash| &after[slash + 1..])
+            .unwrap_or(slash_norm.as_str())
+    } else {
+        slash_norm.as_str()
+    };
+    let mut cleaned = stripped_scratch.trim();
+    while let Some(rest) = cleaned.strip_prefix("./") {
+        cleaned = rest;
+    }
+    (!cleaned.is_empty()).then(|| cleaned.to_owned())
+}
+
 /// Copies a verified worker file into `artifacts_dir` with read-only permissions (`0o444` or
 /// `0o555` for verified scripts) and indexes the [`ArtifactRecord`] in `M14`.
 pub async fn commit_artifact(
     store: &dyn BlackboardStore,
     event_log: Option<&dyn EventLog>,
     artifacts_dir: &Path,
+    req: ArtifactCommitRequest,
+) -> CoreResult<ArtifactRecord> {
+    commit_artifact_in_workdir(store, event_log, artifacts_dir, None, req).await
+}
+
+/// Same as [`commit_artifact`] while normalizing `ArtifactRecord.origin_path` relative to
+/// `work_dir` when the source file resides under `work_dir`.
+pub async fn commit_artifact_in_workdir(
+    store: &dyn BlackboardStore,
+    event_log: Option<&dyn EventLog>,
+    artifacts_dir: &Path,
+    work_dir: Option<&Path>,
     req: ArtifactCommitRequest,
 ) -> CoreResult<ArtifactRecord> {
     let ev_id = req.evidence_event_id.trim();
@@ -294,12 +346,7 @@ pub async fn commit_artifact(
         .map(normalize_host_key)
         .filter(|h| !h.is_empty());
 
-    let origin_path = req
-        .source_path
-        .to_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let origin_path = normalize_artifact_origin_path(&req.source_path, work_dir);
 
     let record = ArtifactRecord {
         artifact_id: artifact_id.clone(),
@@ -431,6 +478,30 @@ mod tests {
         assert_eq!(
             resolve_persistent_artifacts_dir(None, None, fallback),
             PathBuf::from("/data/campaign/task-a/round-1/session/artifacts")
+        );
+    }
+
+    #[test]
+    fn normalize_artifact_origin_path_strips_workdir_and_worker_scratch_preserving_nested_subdirs() {
+        let wd = Path::new("/data/campaign/round-1/work");
+        assert_eq!(
+            normalize_artifact_origin_path(&wd.join("sample.dat"), Some(wd)),
+            Some("sample.dat".to_owned())
+        );
+        assert_eq!(
+            normalize_artifact_origin_path(&wd.join("src/a/mod.rs"), Some(wd)),
+            Some("src/a/mod.rs".to_owned())
+        );
+        assert_eq!(
+            normalize_artifact_origin_path(
+                Path::new("/data/campaign/round-1/work/.qioqio/worker_scratch/worker-abc/sample.dat"),
+                None
+            ),
+            Some("sample.dat".to_owned())
+        );
+        assert_eq!(
+            normalize_artifact_origin_path(Path::new("/opt/shared/tool.dat"), Some(wd)),
+            Some("/opt/shared/tool.dat".to_owned())
         );
     }
 }

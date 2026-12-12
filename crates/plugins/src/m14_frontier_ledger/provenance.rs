@@ -26,8 +26,13 @@ use serde_json::Value;
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 use crate::state_bridge::consts::INVOCATIONS_SUBDIR;
 
-use super::carrier::{ArtifactAliasIndex, resolve_carrier_root};
+use super::artifacts::load_artifacts;
+use super::carrier::{
+    ArtifactAliasIndex, CarrierKind, resolve_carrier_root, resolve_cell_carrier,
+    sole_known_remote_host_from,
+};
 use super::governance::is_entry_stale;
+use super::matrix::{FrontierCell, FrontierMatrix};
 use super::policy::normalize_surface_identity;
 
 pub const INVOCATION_KEY_PREFIX: &str = "frontier/invocation/";
@@ -609,6 +614,96 @@ pub async fn load_prior_invocations_for_surface(
     Ok(out)
 }
 
+fn invocation_surface_carrier_key(
+    surface_key: &str,
+    alias_index: &ArtifactAliasIndex,
+    sole_remote: Option<&str>,
+) -> String {
+    let root = resolve_carrier_root(surface_key, alias_index);
+    if let Some(host) = root.matched_artifact_host {
+        format!("host:{host}")
+    } else if root.kind == CarrierKind::RelativeServiceRoute
+        && let Some(host) = sole_remote
+    {
+        format!("host:{host}")
+    } else {
+        root.structural_carrier_key
+    }
+}
+
+/// Loads up to `limit` newest [`PriorInvocationRecord`] entries for `cell`, prioritizing exact
+/// surface matches first and then inheriting sibling invocations belonging to the same unified
+/// carrier (`resolve_cell_carrier`) while preserving strict isolation across distinct carriers.
+pub async fn load_prior_invocations_for_carrier(
+    store: &dyn BlackboardStore,
+    cell: &FrontierCell,
+    artifacts_dir: Option<&Path>,
+    limit: usize,
+) -> CoreResult<Vec<PriorInvocationRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut exact =
+        load_prior_invocations_for_surface(store, &cell.surface_key, artifacts_dir, limit).await?;
+    if exact.len() >= limit {
+        return Ok(exact);
+    }
+
+    let artifacts = load_artifacts(store).await.unwrap_or_default();
+    let alias_index = ArtifactAliasIndex::from_records(&artifacts);
+    let cells = FrontierMatrix::load_all(store).await.unwrap_or_default();
+    let sole_remote = sole_known_remote_host_from(&cells, &artifacts);
+    let target_carrier =
+        resolve_cell_carrier(cell, &alias_index, sole_remote.as_deref()).carrier_key;
+    let mut seen_sha: HashSet<String> = exact.iter().map(|r| r.payload_sha256.clone()).collect();
+
+    let entries = store
+        .list(BlackboardQuery {
+            layer: None,
+            kind: None,
+            prefix: Some(INVOCATION_KEY_PREFIX.to_owned()),
+            top_k: LEDGER_QUERY_TOP_K,
+        })
+        .await?;
+    let mut siblings = Vec::new();
+    for entry in entries {
+        if is_entry_stale(&entry) {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_value::<PriorInvocationRecord>(entry.value) else {
+            continue;
+        };
+        if seen_sha.contains(&rec.payload_sha256) {
+            continue;
+        }
+        if invocation_surface_carrier_key(&rec.surface_key, &alias_index, sole_remote.as_deref())
+            != target_carrier
+        {
+            continue;
+        }
+        if let Some(dir) = artifacts_dir
+            && !dir.join(&rec.payload_artifact_path).is_file()
+        {
+            continue;
+        }
+        siblings.push(rec);
+    }
+    siblings.sort_by(|a, b| {
+        b.recorded_at
+            .cmp(&a.recorded_at)
+            .then_with(|| a.payload_sha256.cmp(&b.payload_sha256))
+    });
+    for rec in siblings {
+        if exact.len() >= limit {
+            break;
+        }
+        if seen_sha.insert(rec.payload_sha256.clone()) {
+            exact.push(rec);
+        }
+    }
+    Ok(exact)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +725,101 @@ mod tests {
         let tokens = extract_input_path_tokens("cat > memo.txt && ./runner_blob --mode=fast");
         assert!(!tokens.iter().any(|t| t.contains("memo.txt")));
         assert!(tokens.iter().any(|t| t == "./runner_blob"));
+    }
+
+    #[tokio::test]
+    async fn load_prior_invocations_for_carrier_inherits_same_carrier_and_isolates_other_hosts() {
+        use super::super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact_in_workdir};
+        use qioqio_core::{InMemoryBlackboardStore, InMemoryEventLog};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("round-1/work");
+        let art_dir = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let artifact_file = work_dir.join("sample_item.dat");
+        std::fs::write(&artifact_file, b"payload-bytes").unwrap();
+
+        let bb = InMemoryBlackboardStore::new();
+        let log = InMemoryEventLog::new();
+        let saved = commit_artifact_in_workdir(
+            &bb,
+            Some(&log),
+            &art_dir,
+            Some(&work_dir),
+            ArtifactCommitRequest {
+                kind: ArtifactKind::BinarySample,
+                source_path: artifact_file,
+                target_host: Some("10.0.1.10:9105".to_owned()),
+                label: None,
+                evidence_event_id: "ev-art".to_owned(),
+                tool_exit_code: Some(0),
+                author: AgentId::from_string("w1"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.origin_path.as_deref(), Some("sample_item.dat"));
+
+        let (sha, rel_path) =
+            persist_invocation_payload_readonly(&art_dir, b"run_probe --mode=1").unwrap();
+        let rec = PriorInvocationRecord {
+            surface_key: "sample_item.dat".to_owned(),
+            tool_name: "bash_pty".to_owned(),
+            payload_sha256: sha.clone(),
+            payload_artifact_path: rel_path,
+            exit_code: Some(0),
+            is_error: false,
+            output_byte_len: 12,
+            output_head_slice: EventSliceRef {
+                event_id: "ev-1".to_owned(),
+                byte_len: 12,
+                head_excerpt: "checked ok".to_owned(),
+            },
+            yielded_ledger_delta: false,
+            recorded_at: Utc::now(),
+        };
+        bb.write(BlackboardEntry::new(
+            invocation_storage_key("sample_item.dat", &sha),
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            serde_json::to_value(&rec).unwrap(),
+            AgentId::from_string("w1"),
+        ))
+        .await
+        .unwrap();
+
+        let (sibling_cell, _) = FrontierMatrix::upsert_cell(
+            &bb,
+            "http://10.0.1.10:9105/download",
+            "structure_and_surface",
+            1.0,
+            false,
+            &AgentId::from_string("w1"),
+        )
+        .await
+        .unwrap();
+        let inherited =
+            load_prior_invocations_for_carrier(&bb, &sibling_cell, Some(&art_dir), 8)
+                .await
+                .unwrap();
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].payload_sha256, sha);
+
+        let (unrelated_cell, _) = FrontierMatrix::upsert_cell(
+            &bb,
+            "http://10.0.1.99:9105/download",
+            "structure_and_surface",
+            1.0,
+            false,
+            &AgentId::from_string("w1"),
+        )
+        .await
+        .unwrap();
+        let isolated =
+            load_prior_invocations_for_carrier(&bb, &unrelated_cell, Some(&art_dir), 8)
+                .await
+                .unwrap();
+        assert!(isolated.is_empty());
     }
 }

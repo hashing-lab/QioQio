@@ -330,12 +330,20 @@ async fn static_skill_baking_injects_worker_prefix_isolates_synthesizer_and_enfo
     m02.set_builtin_skill_roots(vec![repo_skills]);
 
     let base_prefix = "BASE_PLANNING_PREFIX";
-    let (worker_prefix, iron_rules, cmd_guard) =
+    let baked =
         super::plugin_configs::bake_frontier_static_skills(base_prefix, Some(&m02), ws.path());
+    let worker_prefix = baked.static_prefix;
+    let iron_rules = baked.iron_rules;
+    let cmd_guard = baked.cmd_guard;
     assert!(worker_prefix.contains("<forced_skill name=\"cyber\""));
     assert!(worker_prefix.contains("<forced_skill name=\"cyber-container\""));
+    assert!(worker_prefix.contains("## 0. Hard Prohibitions"));
     assert!(worker_prefix.contains("Delta-only"));
     assert!(!iron_rules.is_empty());
+    assert!(
+        !baked.reasoning_prohibitions.is_empty(),
+        "cyber SKILL.md must declare prohibitions.on_reasoning_guard"
+    );
     let cmd_guard = cmd_guard.expect("forbid_cmd_regex contracts must build static command guard");
 
     // Verify StaticSkillCommandGuardPlugin blocks forbidden one-shot shell commands in cold workers

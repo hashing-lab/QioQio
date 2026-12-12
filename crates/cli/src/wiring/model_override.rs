@@ -89,10 +89,21 @@ pub(crate) fn resolve_synthesizer_effort_override(
 
 /// Builds [`ReasoningPhaseGuardConfig`] combining base defaults, `QIOQIO_TIMEOUT_SCALE` / env
 /// overrides, and data-driven per-model rules from `profile.model.model_overrides`.
+#[cfg(test)]
 pub(crate) fn effective_reasoning_phase_guard_config_for_profile(
     profile: &ProfileConfig,
 ) -> ReasoningPhaseGuardConfig {
+    effective_reasoning_phase_guard_config_for_profile_with_prohibitions(profile, &[])
+}
+
+/// Same as [`effective_reasoning_phase_guard_config_for_profile`] while attaching skill-declared
+/// `prohibitions.on_reasoning_guard` entries (falling back to the generic default when empty).
+pub(crate) fn effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+    profile: &ProfileConfig,
+    prohibitions: &[String],
+) -> ReasoningPhaseGuardConfig {
     let mut cfg = effective_reasoning_phase_guard_config();
+    cfg.prohibitions = prohibitions.to_vec();
     let scale = timeout_scale();
     cfg.model_overrides = profile
         .model
@@ -123,6 +134,7 @@ pub(crate) fn effective_reasoning_phase_guard_config_for_profile(
                 ),
                 salvage_head_chars: guard.salvage_head_chars,
                 salvage_tail_chars: guard.salvage_tail_chars,
+                repetition_warmup_chars: guard.repetition_warmup_chars,
             })
         })
         .collect();

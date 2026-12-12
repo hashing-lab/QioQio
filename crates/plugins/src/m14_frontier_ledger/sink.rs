@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::state_bridge::{BridgeSinkRecord, BridgeSinkReport, FrontierSinkHandle};
 
-use super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact};
+use super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact_in_workdir};
 use super::carrier::{is_relative_service_route};
 use super::dimensions::{WaitCondition, extract_target_host, normalize_host_key};
 use super::governance::{AssetLeaseRecord, AssetStatus, register_asset_lease};
@@ -545,10 +545,11 @@ pub async fn ingest_frontier_sink_delta_extended(
                         } else {
                             raw_p
                         };
-                        if commit_artifact(
+                        if commit_artifact_in_workdir(
                             store,
                             ingest_ctx.event_log,
                             artifacts_dir,
+                            ingest_ctx.work_dir,
                             ArtifactCommitRequest {
                                 kind: art.artifact_kind,
                                 source_path: resolved,

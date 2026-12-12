@@ -17,9 +17,16 @@ iron_rules:
   - "MUST bind every reported finding or closure to concrete file:line citations and a real evidence_event_id via frontier_record_evidence / frontier_record_result."
   - "NEVER mark a surface HardClosed after shallow syntax/build/tool errors or partial single-branch checks; record ScopedTried(expandable=true) with the exact checked scope fingerprint."
   - "MUST register verified repository build, test, or middleware invariants via frontier_register_invariant (<=120 chars) so subsequent 0-history probes inherit them automatically."
+prohibitions:
+  on_reasoning_guard:
+    - "PROHIBITED: Never trace deep multi-hop dataflow, state transitions, or byte/format math purely in thought text. Immediately verify via targeted code reads, search tools, or a minimal reproduction script."
 ---
 
 # White-Box Code Audit & M14 Frontier Playbook
+
+## 0. Hard Prohibitions
+- **Zero Mental Dataflow/Math Simulation**: NEVER trace deep multi-hop taint chains, complex state transitions, or byte/format math purely in thought text; immediately verify with targeted file reads, search tools, or a minimal reproduction script.
+- **Zero Uncited Findings or Premature `HardClosed`**: NEVER report a vulnerability without concrete `file:line` + `evidence_event_id`, and NEVER mark a surface `HardClosed` on build/tool errors or single-branch checks.
 
 ## 1. Deterministic Surface Seeding (`seed_code_surfaces` & `$QIOQIO_FRONTIER_SINK`)
 1. **Enumerate the Denominator First**:

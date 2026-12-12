@@ -788,6 +788,7 @@ async fn test_4_model_inference_override_decoupling_and_prefix_stability() {
                 wrapup: None,
                 salvage_head_chars: Some(12),
                 salvage_tail_chars: Some(12),
+                repetition_warmup_chars: None,
             }),
         },
         ModelInferenceOverride {

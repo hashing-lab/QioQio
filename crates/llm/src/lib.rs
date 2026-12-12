@@ -12,6 +12,7 @@ pub mod policy_filter;
 pub mod prefix_guard;
 pub mod reasoning;
 pub mod reasoning_guard;
+pub mod reasoning_repetition;
 
 pub use qioqio_core::LlmProvider;
 
@@ -40,8 +41,15 @@ pub use reasoning::{
 pub use reasoning_guard::{
     DEFAULT_FOCUS_MAX_REASONING_CHARS, DEFAULT_FOCUS_MAX_REASONING_SECS,
     DEFAULT_PROBE_MAX_REASONING_CHARS, DEFAULT_PROBE_MAX_REASONING_SECS,
-    DEFAULT_SALVAGE_HEAD_CHARS, DEFAULT_SALVAGE_TAIL_CHARS, DEFAULT_WRAPUP_MAX_REASONING_CHARS,
-    DEFAULT_WRAPUP_MAX_REASONING_SECS, ReasoningGuardModelOverride, ReasoningGuardTier,
-    ReasoningPhaseGuardConfig, ReasoningPhaseGuardMetrics, ReasoningPhaseGuardProvider,
-    ReasoningPhaseLimits, StreamOutputPhase, classify_request_tier,
+    DEFAULT_REASONING_PROHIBITION, DEFAULT_SALVAGE_HEAD_CHARS, DEFAULT_SALVAGE_TAIL_CHARS,
+    DEFAULT_WRAPUP_MAX_REASONING_CHARS, DEFAULT_WRAPUP_MAX_REASONING_SECS,
+    ReasoningGuardModelOverride, ReasoningGuardTier, ReasoningPhaseGuardConfig,
+    ReasoningPhaseGuardMetrics, ReasoningPhaseGuardProvider, ReasoningPhaseLimits,
+    ReasoningSalvageHook, SalvageTrigger, StreamOutputPhase, classify_request_tier,
+    effective_reasoning_prohibitions, scope_reasoning_salvage_hook,
+};
+pub use reasoning_repetition::{
+    DEFAULT_REPETITION_MAX_UNIQUE_RATIO_PCT, DEFAULT_REPETITION_MIN_NUMERIC_SEGMENTS,
+    DEFAULT_REPETITION_MIN_SINGLE_REPEATS, DEFAULT_REPETITION_WARMUP_CHARS,
+    DEFAULT_REPETITION_WINDOW_SEGMENTS, RepetitionDetectorConfig,
 };

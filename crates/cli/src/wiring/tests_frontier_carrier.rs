@@ -841,3 +841,155 @@ async fn test_6_async_synthesizer_curation_audit_events_and_cold_worker_disclosu
     );
     assert!(rendered.contains("stale_guess -> verified_offset"));
 }
+
+#[test]
+fn focus_outer_wall_cap_clamps_uncontested_slot_and_preserves_synthesizer_headroom() {
+    use qioqio_plugins::m11_multi_agent_orchestrator::{
+        FocusEscalationConfig, ProbeProgressTracker, SlotGear, SlotGearController,
+    };
+
+    let progress = Arc::new(ProbeProgressTracker::new());
+    let ctrl = SlotGearController::new(
+        SlotGear::Focus,
+        12,
+        180,
+        4,
+        120,
+        2,
+        FocusEscalationConfig::default(),
+        progress,
+        None,
+    )
+    .with_outer_wall_cap_secs(Some(1_020));
+    ctrl.set_active_carriers(1);
+    assert_eq!(
+        ctrl.current_wall_budget_secs(),
+        1_020,
+        "uncontested Focus wall budget must be clamped by outer cap instead of 1800s"
+    );
+    assert_eq!(
+        ctrl.deadlock_safety_cap_secs(),
+        1_200,
+        "deadlock safety cap must remain tightly bounded above outer cap"
+    );
+
+    let ws = LocalTempDir::new("wall-cap");
+    let (synth_raw, _) = ScriptedCarrierLlm::new(vec![]);
+    let synth_llm: Arc<dyn LlmProvider> = Arc::new(synth_raw);
+    let reg = Arc::new(RwLock::new(ToolRegistry::new()));
+    let pump = FrontierPump::new(
+        MultiAgentOrchestratorConfig::default(),
+        FrontierPumpConfig::default(),
+        Arc::new(ExecutorRegistry::new()),
+        OrchestratorRuntimeOptions::default(),
+    );
+    let mut cfg = FrontierDriverConfig::default();
+    cfg.budget.max_wall_secs = 1_200;
+    cfg.synthesizer_timeout_secs = 180;
+    let driver = FrontierDriver::new(cfg, pump, synth_llm, reg, None);
+    assert_eq!(
+        driver.compute_slot_wall_budget_cap(std::time::Duration::from_secs(0)),
+        Some(1_020)
+    );
+    assert_eq!(
+        driver.compute_slot_wall_budget_cap(std::time::Duration::from_secs(300)),
+        Some(720)
+    );
+    let _ = ws.path();
+}
+
+#[tokio::test]
+async fn frontier_driver_does_not_auto_register_target_endpoints_invariant() {
+    use qioqio_plugins::m14_frontier_ledger::load_protocol_invariants;
+
+    let ws = LocalTempDir::new("no-target-endpoints-inv");
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let sid = SessionId::new();
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let exec_ctx = ExecutionContext {
+        session_id: sid,
+        agent_id: AgentId::from_string("driver"),
+        workspace_root: ws.path().to_path_buf(),
+        work_dir: ws.path().to_path_buf(),
+        session,
+        event_log: log,
+        blackboard: Arc::clone(&bb),
+        sandbox: None,
+        sandbox_handle: None,
+        plugin_manager: None,
+        tool_registry: None,
+        blackboard_path: None,
+        env: Default::default(),
+        cancel_rx: None,
+    };
+
+    let (worker_raw, _) = ScriptedCarrierLlm::new(vec![
+        r#"{"outcome":"verified","summary":"done"}"#.to_owned(),
+    ]);
+    let worker_llm: Arc<dyn LlmProvider> = Arc::new(worker_raw);
+    let (synth_raw, _) = ScriptedCarrierLlm::new(vec![
+        r#"{"goal_reached":true,"final_summary":"done"}"#.to_owned(),
+    ]);
+    let synth_llm: Arc<dyn LlmProvider> = Arc::new(synth_raw);
+    let reg = Arc::new(RwLock::new(ToolRegistry::new()));
+    let pump = FrontierPump::new(
+        MultiAgentOrchestratorConfig::default(),
+        FrontierPumpConfig::default(),
+        Arc::new(ExecutorRegistry::new()),
+        OrchestratorRuntimeOptions::default()
+            .with_frontier_pump_config(FrontierPumpConfig::default())
+            .with_native_runtime(NativeSubagentRuntime::new(worker_llm, Arc::clone(&reg))),
+    );
+    let cfg = FrontierDriverConfig {
+        max_waves: 1,
+        concurrency: 1,
+        auto_seed_code_surfaces: false,
+        ..FrontierDriverConfig::default()
+    };
+    let driver = FrontierDriver::new(cfg, pump, synth_llm, reg, None);
+
+    let _ = driver
+        .run("Inspect target endpoint http://10.0.189.144:9105 for artifacts", &exec_ctx)
+        .await
+        .unwrap();
+    let invariants = load_protocol_invariants(bb.as_ref()).await.unwrap();
+    assert!(
+        !invariants.iter().any(|i| i.key == "target_endpoints"),
+        "driver must not auto-pollute ProtocolInvariants with raw target_endpoints: {invariants:?}"
+    );
+}
+
+#[test]
+fn cyber_tsecbench_profile_resolves_glm5_reasoning_guard_and_prohibitions() {
+    use qioqio_profiles::{FiveLayerSources, ProfileLoader, ProfileSource};
+
+    let profile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/scenarios/cyber-tsecbench.toml");
+    let scenario_src = ProfileSource::file(profile_path);
+    let loaded = ProfileLoader::load_five_layer(&FiveLayerSources {
+        user: None,
+        model: None,
+        scenario: Some(&scenario_src),
+        project_overlays: &[],
+        cli_overlays: &[],
+        cli_overrides: None,
+    })
+    .expect("load cyber-tsecbench via 5-layer ProfileLoader");
+    let custom_prohib = vec!["CUSTOM_GUARD_RULE".to_owned()];
+    let cfg = super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+        &loaded.profile,
+        &custom_prohib,
+    );
+    let eff = cfg.effective_for_model("glm-5.3");
+    assert_eq!(eff.focus.max_reasoning_chars, 20_000);
+    assert_eq!(eff.focus.max_reasoning_secs, 120);
+    assert_eq!(eff.probe.max_reasoning_chars, 12_000);
+    assert_eq!(eff.repetition.warmup_chars, 6_000);
+    assert_eq!(eff.prohibitions, custom_prohib);
+}

@@ -32,6 +32,7 @@ use super::frontier_pump_gear::{
     ActiveLlmCallGuard, FrontierInferenceProfiles, InferenceRole, SlotGear, SlotGearController,
     StepBudgetDecision,
 };
+use super::reasoning_imprint::ReasoningImprintTracker;
 use super::step_activity::ToolStepObservation;
 use super::slice_projection::{
     DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook, SliceProjectionConfig,
@@ -493,6 +494,7 @@ pub struct ProbeRuntimeGuardPlugin {
     inference_profiles: Option<FrontierInferenceProfiles>,
     reasoning_effort_override: Option<ReasoningEffort>,
     liveness: Option<Arc<crate::state_bridge::LivenessTracker>>,
+    reasoning_imprint: ReasoningImprintTracker,
 }
 
 impl ProbeRuntimeGuardPlugin {
@@ -524,7 +526,13 @@ impl ProbeRuntimeGuardPlugin {
             inference_profiles: None,
             reasoning_effort_override: None,
             liveness: None,
+            reasoning_imprint: ReasoningImprintTracker::default(),
         }
+    }
+
+    pub fn with_reasoning_prohibitions(mut self, prohibitions: Vec<String>) -> Self {
+        self.reasoning_imprint = self.reasoning_imprint.with_prohibitions(prohibitions);
+        self
     }
 
     pub fn with_liveness_tracker(
@@ -687,6 +695,9 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             clock_line.push(']');
             injected_parts.push(clock_line);
         }
+        if let Some(imprint) = self.reasoning_imprint.next_turn_directive(wrapping) {
+            injected_parts.push(imprint);
+        }
         if wrapping {
             injected_parts.push(self.wrap_up_prompt.clone());
         }
@@ -738,7 +749,11 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 req.temperature = Some(temp);
             }
         }
-        next.call(req).await
+        qioqio_llm::scope_reasoning_salvage_hook(
+            self.reasoning_imprint.hook(),
+            next.call(req),
+        )
+        .await
     }
 
     async fn wrap_tool_call<'a>(
@@ -905,88 +920,5 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use qioqio_core::{
-        AgentId, BudgetLimits, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog,
-        SessionId,
-    };
-    use super::*;
-
-    fn test_plugin_ctx() -> PluginContext {
-        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
-        let sid = SessionId::new();
-        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
-            sid.clone(),
-            Arc::clone(&log),
-            BudgetLimits::default(),
-            Vec::new(),
-        ));
-        PluginContext {
-            session_id: sid,
-            agent_id: AgentId::from_string("probe"),
-            executor_kind: ExecutorKind::Native,
-            workspace_root: PathBuf::from("/tmp"),
-            work_dir: PathBuf::from("/tmp"),
-            session,
-            event_log: log,
-            blackboard: Arc::new(InMemoryBlackboardStore::new()),
-            sandbox: None,
-            sandbox_handle: None,
-            metadata: Default::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn probe_guard_on_stop_retries_once_on_early_prose_only() {
-        let guard = ProbeRuntimeGuardPlugin::new(12, "wrap-json", None)
-            .with_expected_json(ProbeExpectedJson::ProbeVerdict);
-        let ctx = test_plugin_ctx();
-
-        let prose_stop = StopContext {
-            stop_retry_count: 0,
-            max_stop_retries: 1,
-            last_response: Some("Slice complete — all findings saved to file.".to_owned()),
-            last_head_event_id: None,
-            work_dir: PathBuf::from("/tmp"),
-            diagnostics: Vec::new(),
-        };
-        assert!(matches!(
-            guard.on_stop(&ctx, &prose_stop).await.unwrap(),
-            HookDecision::Retry { .. }
-        ));
-
-        let second_stop = StopContext {
-            stop_retry_count: 1,
-            ..prose_stop.clone()
-        };
-        assert!(matches!(
-            guard.on_stop(&ctx, &second_stop).await.unwrap(),
-            HookDecision::Continue
-        ));
-
-        let json_stop = StopContext {
-            last_response: Some(r#"{"outcome":"verified","summary":"ok"}"#.to_owned()),
-            ..prose_stop
-        };
-        assert!(matches!(
-            guard.on_stop(&ctx, &json_stop).await.unwrap(),
-            HookDecision::Continue
-        ));
-    }
-
-    #[test]
-    fn parse_probe_verdict_recovers_missing_value_target_surface_and_partial_bad_entries() {
-        let raw = r#"{"outcome":"scoped_tried","scope":"s1","new_facts":[{"key":"k1","kind":"verified_fact","target_surface":"http://h/a"},{"bad":true}],"new_invariants":[{"key":"inv1","rule":"r1","host":"h","priority":"high"}],"summary":"ok"}"#;
-        assert!(has_valid_probe_verdict_json(raw));
-        let v = parse_probe_verdict(raw);
-        assert_eq!(v.outcome, FrontierUpdateKind::ScopedTried);
-        assert_eq!(v.scope.as_deref(), Some("s1"));
-        assert_eq!(v.new_facts.len(), 1);
-        assert_eq!(v.new_facts[0].key, "k1");
-        assert_eq!(v.new_facts[0].target.as_deref(), Some("http://h/a"));
-        assert_eq!(v.new_facts[0].value, Value::Null);
-        assert_eq!(v.new_invariants.len(), 1);
-        assert!(probe_verdict_schema_compact().contains("\"expandable\":true"));
-    }
-}
+#[path = "frontier_pump_slice_tests.rs"]
+mod tests;

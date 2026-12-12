@@ -160,9 +160,38 @@ pub(super) async fn run_continuous_frontier_pool(
         let remaining_pct =
             driver.remaining_budget_pct(*total_steps, total_usage.total(), started.elapsed());
         if remaining_pct == 0 {
-            termination = RunTermination::BudgetExceeded {
-                reason: "frontier driver budget exhausted".to_owned(),
-            };
+            if let Some(handle) = active_synth.take() {
+                if let Ok(synth_out) = handle.await {
+                    let _ = handle_synth_output(
+                        driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage,
+                        total_steps, &mut last_synthesized_version, &mut last_synth_summary,
+                        &mut goal_reached,
+                    )
+                    .await;
+                }
+            } else if completions_total > 0
+                && telemetry.synthesizer_invocations == 0
+                && !goal_reached
+            {
+                let synth_out = run_synthesizer_snapshot(
+                    driver,
+                    goal_prompt,
+                    base_ctx,
+                    "budget_exhausted_final_curation",
+                    last_synthesized_version,
+                )
+                .await;
+                let _ = handle_synth_output(
+                    driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage, total_steps,
+                    &mut last_synthesized_version, &mut last_synth_summary, &mut goal_reached,
+                )
+                .await;
+            }
+            if !goal_reached {
+                termination = RunTermination::BudgetExceeded {
+                    reason: "frontier driver budget exhausted".to_owned(),
+                };
+            }
             break;
         }
 
@@ -287,6 +316,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 focus_slot_limiter: (!auto_focus).then(|| Arc::clone(&focus_limiter)),
                 bundled_cells: slot.bundled_cells,
                 mission_context: mission_context.clone(),
+                max_wall_secs_cap: driver.compute_slot_wall_budget_cap(started.elapsed()),
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;

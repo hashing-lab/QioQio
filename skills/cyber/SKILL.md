@@ -27,9 +27,18 @@ iron_rules:
   - "NEVER launch bare interactive gdb, r2/radare2, or nc -l listeners in one-shot bash_pty; always use -batch/-q or mux_session."
   - "MUST immediately persist verified target quirks (`<=120` chars) and evidence/artifacts via `$QIOQIO_FRONTIER_SINK` and structured JSON verdicts so stateless cross-branch synthesis and later workers reuse them."
   - "NEVER hand-simulate multi-byte transforms, crypto/encoding math, checksums, disassembly traces, or candidate sweeps inside long thought chains; keep reasoning terse and immediately execute a short Python/analysis script via bash_pty."
+prohibitions:
+  on_reasoning_guard:
+    - "PROHIBITED: Never hand-simulate multi-byte transforms, cipher/encoding math, checksums, disassembly traces, or candidate tables in thought text. Immediately offload all computation, sweeps, and verification to a short Python script via bash_pty."
 ---
 
 # Cyber Operations & Deterministic Frontier Playbook
+
+## 0. Hard Prohibitions
+- **Zero Mental Simulation / Hand-Computation**: NEVER compute multi-byte transforms, cipher/XOR/encoding tables, checksums, disassembly traces, or candidate sweeps inside thought text; keep reasoning concise and immediately run a short `python3` / `z3` / `unicorn` / `objdump` script via `bash_pty`.
+- **Zero Blind Deliverable Guessing**: NEVER fabricate, guess, or spam unverified deliverables/flags without live tool or verifier confirmation.
+- **Zero Interactive-Block Commands**: NEVER run bare interactive `gdb`, `r2`/`radare2`, `nc -l`, or `sleep`/polling loops in one-shot `bash_pty` (always use `-batch`/`-q`, `background: true`, or `mux_session`).
+- **Zero Orchestrator Tool Calls Inside Cold Workers**: NEVER invoke hidden orchestration tools (`bb_write`, `frontier_*`, `spawn_subagent`, `pump_frontier_wave`); persist discoveries exclusively via `$QIOQIO_FRONTIER_SINK` and your final JSON verdict.
 
 ## 1. Easy-First & Deterministic Frontier Control
 1. **Real-Time Per-Step Ingestion (`$QIOQIO_FRONTIER_SINK`)**:
@@ -58,7 +67,7 @@ iron_rules:
    - **Breadth-First Triage Before Deepening**: Clear all reachable surfaces, source/config leaks, known component defects, credential reuse, and low-cost logic checks FIRST. Unguided weak-password brute-force is strictly a **last resort** (deferred behind uncovered orthogonal surfaces until concrete naming/password clues trigger `ReopenCandidate` or Phase 2 Deepening Recall begins).
    - **Component Fingerprint -> Local PoC/Template Check**: Whenever you identify a distinct product, framework, OA, CMS, middleware, gateway, or service fingerprint, check preinstalled local PoC / template repositories first (if present in the current environment; skip immediately if absent) before spending steps on ad-hoc trial-and-error.
    - **Wordlist + Batch/Concurrent Execution (Delta-Only Re-runs)**: For any enumeration or multi-candidate check, NEVER fire single-item commands one by one. Write a candidate wordlist file and execute it in one concurrent/batch run (e.g., `ffuf` or a short async/pooled Python script); when new clues arrive, append ONLY the **Delta-only** newly derived candidates and test strictly the unseen delta (never re-run already-tested baseline lists). Commit working `exit_code == 0` scripts to `$QIOQIO_ARTIFACTS_DIR`.
-   - **Script-First Computation (Zero Mental Simulation)**: Whenever testing bytewise/word-level transforms, cipher/encoding hypotheses, protocol framing, or symbolic constraints, keep reasoning terse and delegate ALL computation to a concise `python3` / `z3` / `unicorn` / `objdump` script via `bash_pty` immediately. Never burn a turn hand-computing byte tables in thought text.
+   - **Script-First Computation**: Delegate ALL byte/word transforms, cipher/encoding hypotheses, protocol framing, and symbolic constraints immediately to a concise `python3` / `z3` / `unicorn` / `objdump` script via `bash_pty` (see `§0 Hard Prohibitions`).
    - **Profile Before Hypothesis & Scripted Multi-Round Elimination (Unknown Data / Transform Analysis)**: Facing opaque byte streams, obfuscated control flow, stripped transforms, or unknown protocol state:
      1. **10-line Statistical Profile First (`bash_pty` + `python3`)**: Before guessing any cipher or algorithm, compute byte-frequency histogram / collision rate, Shannon entropy, and stride autocorrelation. High byte repetition / same-residue collisions at stride `p` point directly to stateless per-element bijections (rotations, shifts, affine add/sub, single-table substitution) — note that two distinct plaintexts at different residues can still produce equal ciphertext bytes without breaking period-`p` bijection! Immediately deprioritize stream ciphers, PRNGs, and strong hashes when period-`p` collisions dominate.
      2. **Observed-Constant Synthesis & Complete Multi-Stage Composition Sweep**: Extract immediate constants, masks, and table scalars already observed in the binary, bytecode, or adjacent code; when single-stage transforms fail on an opaque buffer, run a fast scripted sweep over **all stage orderings of 2-stage and 3-stage invertible bytewise compositions** — explicitly combining `{key/table XOR/ADD/SUB}`, `{bit rotations ROL/ROR 1..7}`, and **`{global byte constant ADD/SUB/XOR c ∈ 0..255}`** (testing rotation before, between, and after key/constant steps!) before sweeping speculative external standard algorithms. Falsify an entire hypothesis family per script run and stream meaningful intermediate findings to `$QIOQIO_FRONTIER_SINK`.

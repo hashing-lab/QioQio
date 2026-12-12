@@ -195,6 +195,7 @@ async fn m02_coverage_contract_respects_session_stop_budget() {
             forbid_cmd_patterns: Vec::new(),
             on_stop_check: vec!["frontier_completeness".to_owned()],
             iron_rules: Vec::new(),
+            reasoning_prohibitions: Vec::new(),
         },
     );
     let m07 = DeterministicVerifierPlugin::default().with_options(DeterministicVerifierOptions {

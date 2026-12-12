@@ -50,7 +50,8 @@ use crate::state_bridge::{
 pub use artifacts::{
     ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
     ArtifactRecord, artifact_display_name, artifact_storage_key, commit_artifact,
-    ensure_artifacts_dir, load_artifacts, load_artifacts_for_host, resolve_persistent_artifacts_dir,
+    commit_artifact_in_workdir, ensure_artifacts_dir, load_artifacts, load_artifacts_for_host,
+    normalize_artifact_origin_path, resolve_persistent_artifacts_dir,
 };
 pub use carrier::{
     ArtifactAliasIndex, CarrierKind, CarrierRoot, CellCarrierBinding, LOCAL_LOCATOR_SCHEMES,
@@ -117,7 +118,8 @@ pub use provenance::{
     DEFAULT_MAX_INVOCATIONS_PER_SURFACE, DEFAULT_MAX_PAYLOAD_BYTES,
     DEFAULT_MIN_INLINE_PAYLOAD_BYTES, DEFAULT_OUTPUT_HEAD_CHARS, EventSliceRef,
     INVOCATION_KEY_PREFIX, PriorInvocationRecord, ProvenanceConfig, capture_probe_invocations,
-    load_prior_invocations_for_surface, sha256_hex, snapshot_existing_files,
+    load_prior_invocations_for_carrier, load_prior_invocations_for_surface, sha256_hex,
+    snapshot_existing_files,
 };
 pub use scheduler::{
     ClaimedPoolCell, DEFAULT_ORIGIN_HOST_KEY, LOCAL_CARRIER_HOST_KEY,
