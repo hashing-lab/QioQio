@@ -27,6 +27,8 @@ pub const PROBE_MAX_REASONING_SECS_ENV: &str = "QIOQIO_PROBE_MAX_REASONING_SECS"
 pub const FOCUS_MAX_REASONING_CHARS_ENV: &str = "QIOQIO_FOCUS_MAX_REASONING_CHARS";
 /// Optional exact override for focus-tier `PureReasoning` elapsed-secs soft cap (`0` = unbounded).
 pub const FOCUS_MAX_REASONING_SECS_ENV: &str = "QIOQIO_FOCUS_MAX_REASONING_SECS";
+/// Optional provider-level minimum `ReasoningEffort` floor (`low|medium|high|max`).
+pub const MIN_REASONING_EFFORT_ENV: &str = "QIOQIO_MIN_REASONING_EFFORT";
 
 fn parse_scale(raw: Option<&str>) -> f64 {
     raw.and_then(|s| s.trim().parse::<f64>().ok())
@@ -134,6 +136,26 @@ pub(crate) fn effective_reasoning_phase_guard_config() -> qioqio_llm::ReasoningP
         cfg.focus.max_reasoning_chars = chars;
     }
     cfg
+}
+
+/// Resolves an optional provider-level minimum `ReasoningEffort` floor from
+/// `QIOQIO_MIN_REASONING_EFFORT` (`low|medium|high|max`).
+pub(crate) fn parse_min_reasoning_effort(raw: Option<&str>) -> Option<qioqio_core::ReasoningEffort> {
+    let val = raw?.trim().to_ascii_lowercase();
+    match val.as_str() {
+        "zero" | "none" => Some(qioqio_core::ReasoningEffort::Zero),
+        "minimal" => Some(qioqio_core::ReasoningEffort::Minimal),
+        "low" => Some(qioqio_core::ReasoningEffort::Low),
+        "medium" => Some(qioqio_core::ReasoningEffort::Medium),
+        "high" => Some(qioqio_core::ReasoningEffort::High),
+        "max" => Some(qioqio_core::ReasoningEffort::Max),
+        _ => None,
+    }
+}
+
+pub(crate) fn effective_min_reasoning_effort() -> Option<qioqio_core::ReasoningEffort> {
+    let raw = std::env::var(MIN_REASONING_EFFORT_ENV).ok();
+    parse_min_reasoning_effort(raw.as_deref())
 }
 
 #[cfg(test)]

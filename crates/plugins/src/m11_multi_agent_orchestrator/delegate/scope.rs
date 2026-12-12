@@ -111,11 +111,94 @@ impl HarnessPlugin for SubagentScopePlugin {
             )));
         }
         if !self.allowed.contains(&call.name) {
+            let valid_ident = !call.name.is_empty()
+                && call
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if !valid_ident {
+                let mut names: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
+                names.sort_unstable();
+                return Ok(ToolOutput::err(format!(
+                    "malformed tool name '{}'; retry with an exact allowed tool name: {}",
+                    call.name,
+                    names.join(", ")
+                )));
+            }
             return Err(CoreError::SafetyViolation(format!(
                 "subagent strategy {:?} forbids tool '{}'",
                 self.strategy, call.name
             )));
         }
         next.call(call).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use qioqio_core::{
+        AgentId, BudgetLimits, DefaultSessionState, EventLog, ExecutorKind,
+        InMemoryBlackboardStore, InMemoryEventLog, SessionId, SessionState, ToolCallId,
+        ToolContext,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn malformed_tool_name_returns_recoverable_error_while_forbidden_tool_fails_closed() {
+        let plugin = SubagentScopePlugin::new(SubagentStrategy::StaticSearch);
+        let sid = SessionId::new();
+        let aid = AgentId::from_string("w1");
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            sid.clone(),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let pctx = PluginContext {
+            session_id: sid.clone(),
+            agent_id: aid.clone(),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: std::env::temp_dir(),
+            work_dir: std::env::temp_dir(),
+            session,
+            event_log: log,
+            blackboard: Arc::new(InMemoryBlackboardStore::new()),
+            sandbox: None,
+            sandbox_handle: None,
+            metadata: BTreeMap::new(),
+        };
+        let tctx = ToolContext::new(sid, aid, std::env::temp_dir());
+
+        let bad_call = ToolCallSpec {
+            call_id: ToolCallId::from("c1"),
+            name: "bash_py</arg_value>".to_owned(),
+            arguments: json!({}),
+            opaque_state: None,
+        };
+        let next = ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) }));
+        let out = plugin
+            .wrap_tool_call(&pctx, &tctx, bad_call, next)
+            .await
+            .expect("malformed tool name should be recoverable, not fatal");
+        assert!(out.is_error);
+        assert!(out.content.contains("malformed tool name"));
+
+        let forbidden_call = ToolCallSpec {
+            call_id: ToolCallId::from("c2"),
+            name: "bash_pty".to_owned(),
+            arguments: json!({}),
+            opaque_state: None,
+        };
+        let next2 = ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) }));
+        let err = plugin
+            .wrap_tool_call(&pctx, &tctx, forbidden_call, next2)
+            .await
+            .expect_err("valid forbidden tool must still fail closed");
+        assert!(err.to_string().contains("forbids tool 'bash_pty'"));
     }
 }

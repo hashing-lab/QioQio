@@ -5,7 +5,7 @@ use genai::resolver::{AuthData, Endpoint};
 use genai::{ModelIden, ServiceTarget};
 use serde::{Deserialize, Serialize};
 
-use qioqio_core::{CacheHint, CoreError, CoreResult};
+use qioqio_core::{CacheHint, CoreError, CoreResult, ReasoningEffort};
 
 use crate::output_ceiling::OutputCeiling;
 
@@ -95,6 +95,10 @@ pub struct GenaiProviderConfig {
     /// Controls standard `output_config.effort` relaying on custom Anthropic-compatible endpoints.
     #[serde(default)]
     pub anthropic_effort_relay: AnthropicEffortRelayMode,
+    /// Optional provider-level floor on `LlmRequest::reasoning_effort` (e.g. `High`) so callers
+    /// can raise the minimum wire reasoning tier at runtime without losing logical role tiers.
+    #[serde(default)]
+    pub min_reasoning_effort: Option<ReasoningEffort>,
     /// Adaptive output-ceiling manager consulted before every request. Defaults to the
     /// process-wide handle; every provider built from this config shares it.
     #[serde(skip)]
@@ -114,6 +118,7 @@ impl Default for GenaiProviderConfig {
             handshake_timeout_ms: None,
             stream_idle_timeout_ms: None,
             anthropic_effort_relay: AnthropicEffortRelayMode::AdapterDefault,
+            min_reasoning_effort: None,
             output_ceiling: OutputCeiling::default(),
         }
     }
@@ -178,6 +183,11 @@ impl GenaiProviderConfig {
 
     pub fn with_anthropic_effort_relay(mut self, mode: AnthropicEffortRelayMode) -> Self {
         self.anthropic_effort_relay = mode;
+        self
+    }
+
+    pub fn with_min_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.min_reasoning_effort = effort;
         self
     }
 

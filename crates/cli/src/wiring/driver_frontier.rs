@@ -771,7 +771,28 @@ impl FrontierDriver {
             pm,
             Arc::clone(&self.tool_registry),
         );
-        let outcome = engine.run(task, &exec_ctx).await?;
+        let outcome = match engine.run(task, &exec_ctx).await {
+            Ok(out) => out,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Wave 0 seed probe aborted; flushing sink delta and falling back to Wave 1"
+                );
+                AgentRunOutcome {
+                    task_id: TaskId::new(),
+                    agent_id: seed_agent.clone(),
+                    executor_kind: ExecutorKind::Native,
+                    final_output: String::new(),
+                    steps: 0,
+                    usage: TokenUsage::default(),
+                    verified: false,
+                    termination: RunTermination::Blocked {
+                        reason: err.to_string(),
+                    },
+                    head_event_id: seed_log.head().await.ok().flatten(),
+                }
+            }
+        };
         let ev_id = outcome
             .head_event_id
             .map(|id| id.to_string())

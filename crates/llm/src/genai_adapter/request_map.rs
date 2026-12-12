@@ -168,6 +168,27 @@ pub(super) fn to_genai_request(req: &LlmRequest, use_previous_response_id: bool)
     chat_req
 }
 
+fn effort_rank(effort: ReasoningEffort) -> u8 {
+    match effort {
+        ReasoningEffort::Zero => 0,
+        ReasoningEffort::Minimal => 1,
+        ReasoningEffort::Low => 2,
+        ReasoningEffort::Medium => 3,
+        ReasoningEffort::High => 4,
+        ReasoningEffort::Max => 5,
+    }
+}
+
+fn clamp_min_effort(
+    effort: ReasoningEffort,
+    floor: Option<ReasoningEffort>,
+) -> ReasoningEffort {
+    match floor {
+        Some(min_eff) if effort_rank(effort) < effort_rank(min_eff) => min_eff,
+        _ => effort,
+    }
+}
+
 fn anthropic_effort_label(effort: ReasoningEffort) -> &'static str {
     match effort {
         ReasoningEffort::Zero | ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
@@ -233,7 +254,8 @@ pub(super) fn to_genai_options(
     if let Some(max_tokens) = max_tokens {
         opts = opts.with_max_tokens(max_tokens);
     }
-    if let Some(effort) = req.reasoning_effort {
+    if let Some(raw_effort) = req.reasoning_effort.or(config.min_reasoning_effort) {
+        let effort = clamp_min_effort(raw_effort, config.min_reasoning_effort);
         let relay_anthropic_effort = config.anthropic_effort_relay
             == AnthropicEffortRelayMode::OutputConfigEffort
             && config.uses_anthropic_adapter(&req.model);

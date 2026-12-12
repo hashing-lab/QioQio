@@ -85,7 +85,11 @@ fn genai_config_for_provider(
         None
     };
 
-    let mut cfg = GenaiProviderConfig::new(provider);
+    let mut cfg = GenaiProviderConfig::new(provider).with_min_reasoning_effort(
+        super::timeout_scale::parse_min_reasoning_effort(
+            get_env(super::timeout_scale::MIN_REASONING_EFFORT_ENV).as_deref(),
+        ),
+    );
     if let Some(timeout_ms) = profile.model.timeout_ms.filter(|&ms| ms > 0) {
         let scaled_ms = super::timeout_scale::effective_llm_timeout_ms(timeout_ms);
         cfg = cfg
@@ -656,6 +660,21 @@ mod tests {
         )
         .unwrap();
 
+        let (floored_pool, _) = build_live_pool(
+            &profile,
+            None,
+            false,
+            |name| match name {
+                "ANTHROPIC_API_KEY" => Some("anth-test-key".to_owned()),
+                "ANTHROPIC_BASE_URL" => Some(base_url.clone()),
+                "QIOQIO_MIN_REASONING_EFFORT" => Some("high".to_owned()),
+                _ => None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
         let sse_body = concat!(
             "event: message_start\n",
             "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"custom-reasoning-v5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
@@ -673,7 +692,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let mut captured = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut headers = Vec::new();
@@ -732,9 +751,30 @@ mod tests {
             }
         }
 
+        let mut floored_stream = floored_pool
+            .stream(LlmRequest {
+                model: "custom-reasoning-v5".to_owned(),
+                static_system_prefix: String::new(),
+                messages: vec![ChatMessage::user("ping")],
+                tools: Vec::new(),
+                visible_tool_mask: None,
+                reasoning_effort: Some(qioqio_core::ReasoningEffort::Low),
+                cache_hint: None,
+                temperature: None,
+                max_tokens: None,
+                timeout_ms: Some(5_000),
+            })
+            .await
+            .unwrap();
+        while let Some(chunk) = floored_stream.recv().await {
+            if matches!(chunk.unwrap(), LlmStreamChunk::Done(_)) {
+                break;
+            }
+        }
+
         let bodies = server.await.unwrap();
-        assert_eq!(bodies.len(), 2);
-        for body in &bodies {
+        assert_eq!(bodies.len(), 3);
+        for body in &bodies[..2] {
             assert_eq!(
                 body["output_config"]["effort"], "low",
                 "custom Anthropic endpoint must always relay output_config.effort"
@@ -745,5 +785,9 @@ mod tests {
                 "must never emit thinking.type=disabled on mandatory-thinking compatible gateways"
             );
         }
+        assert_eq!(
+            bodies[2]["output_config"]["effort"], "high",
+            "QIOQIO_MIN_REASONING_EFFORT=high must clamp low effort up to high on the wire"
+        );
     }
 }
