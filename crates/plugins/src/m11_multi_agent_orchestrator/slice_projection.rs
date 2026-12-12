@@ -270,11 +270,23 @@ pub fn render_probe_slice_structured(input: SliceProjectionInput<'_>) -> String 
     let mut header_lines = vec![
         "<frontier_probe_slice>".to_owned(),
         format!("surface_key: {}", cell.surface_key),
-        format!("dimension: {}", cell.dimension),
+        format!("aspect: {}", cell.dimension),
     ];
-    if !cell.sub_tags.is_empty() {
-        let tags: Vec<&str> = cell.sub_tags.iter().map(String::as_str).collect();
-        header_lines.push(format!("sub_tags: {}", tags.join(", ")));
+    if !cell.intent_tags.is_empty() {
+        let tags: Vec<&str> = cell
+            .intent_tags
+            .iter()
+            .map(crate::m14_frontier_ledger::ShortToken::as_str)
+            .collect();
+        header_lines.push(format!("intent_tags: {}", tags.join(", ")));
+    }
+    if !cell.sub_anchors.is_empty() {
+        let anchors: Vec<&str> = cell
+            .sub_anchors
+            .iter()
+            .map(crate::m14_frontier_ledger::ShortToken::as_str)
+            .collect();
+        header_lines.push(format!("sub_anchors: {}", anchors.join(", ")));
     }
     header_lines.push(format!("wave_phase: {}", input.phase.as_str()));
     if input.max_steps == 0 {

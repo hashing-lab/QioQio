@@ -13,7 +13,8 @@ use qioqio_plugins::m07_deterministic_verifier::VerifierCommand;
 use qioqio_plugins::m08_clean_critic::{CleanCriticConfig, Rubric, RubricCriterion};
 use qioqio_plugins::m09_model_router::{ModelRouterConfig, StageRouteConfig, WorkflowStage};
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FrontierPumpConfig, NativeSubagentRuntime, OrchestratorRuntimeOptions,
+    FocusEscalationConfig, FrontierInferenceProfiles, FrontierPumpConfig, NativeSubagentRuntime,
+    OrchestratorRuntimeOptions,
 };
 use qioqio_plugins::m13_output_compressor::{
     OutputCompressorConfig, OutputCompressorPlugin, SlotClockConfig,
@@ -567,6 +568,28 @@ pub(crate) fn build_m11_runtime_options(
         .with_parent_session(session);
     if m11.enable_frontier_pump || force_frontier_pump {
         let m14 = &profile.plugins.config.m14_frontier_ledger;
+        let scale = super::timeout_scale::timeout_scale();
+        let focus_escalation = FocusEscalationConfig {
+            enabled: m11.frontier_pump_focus_enabled,
+            focus_max_steps: m11.frontier_pump_focus_max_steps,
+            focus_wall_secs: super::timeout_scale::scale_u64(
+                m11.frontier_pump_focus_wall_secs.max(60),
+                scale,
+                60,
+            ),
+            stagnation_step_limit: m11.frontier_pump_stagnation_steps.max(1),
+            deadlock_safety_cap_secs: super::timeout_scale::scale_u64(
+                m11.frontier_pump_deadlock_cap_secs.max(300),
+                scale,
+                300,
+            ),
+            tool_exec_timeout_secs: super::timeout_scale::scale_u64(
+                m11.frontier_pump_tool_timeout_secs.max(30),
+                scale,
+                30,
+            ),
+            single_carrier_auto_focus: true,
+        };
         let pump_cfg = FrontierPumpConfig {
             default_concurrency: m11.frontier_pump_concurrency.max(1),
             default_max_steps_per_probe: super::timeout_scale::effective_probe_max_steps(
@@ -584,6 +607,8 @@ pub(crate) fn build_m11_runtime_options(
             isolate_worker_cwd: m11.isolate_worker_cwd,
             evidence_clip_chars: m14.evidence_clip_chars.max(120),
             lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
+            inference_profiles: FrontierInferenceProfiles::default(),
+            focus_escalation,
             ..FrontierPumpConfig::default()
         };
         opts = opts.with_frontier_pump_config(pump_cfg);

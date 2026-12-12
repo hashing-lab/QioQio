@@ -17,6 +17,7 @@ use qioqio_core::{
     CacheHint, ChatMessage, CoreResult, EventId, FinishReason, LlmProvider, LlmRequest,
     LlmResponse, LlmStream, LlmStreamChunk, ReasoningEffort, TokenUsage, ToolCallSpec, ToolSpec,
 };
+use qioqio_plugins::LivenessTracker;
 use qioqio_plugins::m10_safety_guard::redaction::is_sensitive_env_key;
 use qioqio_profiles::ProfileConfig;
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,7 @@ pub struct LlmTraceSink {
     redactor: SecretRedactor,
     next_seq: AtomicU64,
     write_lock: Mutex<()>,
+    liveness: Arc<LivenessTracker>,
 }
 
 impl LlmTraceSink {
@@ -141,6 +143,20 @@ impl LlmTraceSink {
     pub fn for_session_dir(
         session_dir: &Path,
         source_redactor: Option<&SecretRedactor>,
+    ) -> Arc<Self> {
+        Self::for_session_dir_with_liveness(
+            session_dir,
+            source_redactor,
+            Arc::new(LivenessTracker::new()),
+        )
+    }
+
+    /// Creates a trace sink wired to a shared transient [`LivenessTracker`] so every real
+    /// streaming LLM chunk across all roles advances liveness without polluting `events.jsonl`.
+    pub fn for_session_dir_with_liveness(
+        session_dir: &Path,
+        source_redactor: Option<&SecretRedactor>,
+        liveness: Arc<LivenessTracker>,
     ) -> Arc<Self> {
         let path = session_dir.join(LLM_TRACE_FILE_NAME);
         let seed_literals = source_redactor
@@ -158,7 +174,12 @@ impl LlmTraceSink {
             redactor,
             next_seq: AtomicU64::new(existing_count.saturating_add(1)),
             write_lock: Mutex::new(()),
+            liveness,
         })
+    }
+
+    pub fn liveness(&self) -> &Arc<LivenessTracker> {
+        &self.liveness
     }
 
     pub fn path(&self) -> &Path {
@@ -308,6 +329,7 @@ impl LlmProvider for TracingLlmProvider {
         let sink = Arc::clone(&self.sink);
         let role = self.role.clone();
         tokio::spawn(async move {
+            let _in_flight_guard = sink.liveness().enter_llm_stream();
             let mut ttft_ms: Option<u64> = None;
             let mut final_response: Option<LlmTraceResponse> = None;
             let mut final_error: Option<String> = None;
@@ -319,6 +341,7 @@ impl LlmProvider for TracingLlmProvider {
                         | LlmStreamChunk::ReasoningDelta(_)
                         | LlmStreamChunk::ToolCallDelta { .. },
                     ) => {
+                        sink.liveness().record_llm_delta();
                         if ttft_ms.is_none() {
                             ttft_ms =
                                 Some(start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);

@@ -14,7 +14,7 @@
 //!   weak-primitive threshold, or 3 consecutive zero-gain plateau waves) to compose multi-hop
 //!   findings from `M14` + `.spills/` pointers and inject new frontier slices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -30,18 +30,21 @@ use qioqio_plugins::m01_exact_search::surface_seed::seed_code_surfaces_via_sink;
 use qioqio_plugins::m04_state_blackboard::deliverables::load_deliverables;
 use qioqio_plugins::m04_state_blackboard::types::DeliverableStatus;
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FrontierPump, ProbeExpectedJson, ProbeRuntimeGuardPlugin, build_cold_probe_scope_plugin,
-    compute_soft_wrap_after_secs,
+    FocusEscalationConfig, FrontierInferenceProfiles, FrontierPump, ProbeExpectedJson,
+    ProbeProgressTracker, ProbeRuntimeGuardPlugin, SlotGear, SlotGearController,
+    build_cold_probe_scope_plugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, DetachedLeaseManager, EvidenceKind, EvidenceRecord, EvidenceWriteInput,
     FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin, FrontierMatrix, FrontierSummary,
     FrontierWavePhase, InvariantPriority, InvariantScope, M14FrontierSinkHandle,
     MAX_PROTOCOL_INVARIANTS, ObservedServiceEndpoint, ReopenScope, ServiceRebindReport,
-    count_externally_verified_deliverables, count_verified_deliverables, emit_m14_ledger_log,
-    ensure_artifacts_dir, format_evidence_log_line, ingest_frontier_records,
-    invalidate_ephemeral_leases_on_resume, load_active_evidence, match_and_rebind_rotated_services,
-    record_evidence, recover_orphaned_in_progress_cells, register_protocol_invariant_scoped,
+    apply_volatile_binding_fence, count_externally_verified_deliverables,
+    count_verified_deliverables, emit_m14_ledger_log, ensure_artifacts_dir, extract_target_host,
+    format_evidence_log_line, ingest_frontier_records, invalidate_ephemeral_leases_on_resume,
+    load_active_evidence, match_and_rebind_rotated_services, normalize_host_key, record_evidence,
+    recover_orphaned_in_progress_cells, register_protocol_invariant_scoped,
+    resolve_persistent_artifacts_dir,
 };
 use qioqio_profiles::ProfileConfig;
 use serde::{Deserialize, Serialize};
@@ -376,6 +379,36 @@ impl FrontierDriver {
 
         // Wave 0: Objective resume OR deterministic static seed OR single cold seed probe.
         let initial_summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
+        if initial_summary.total > 0 {
+            let static_hosts: BTreeSet<String> = goal_endpoints
+                .iter()
+                .filter_map(|ep| extract_target_host(ep))
+                .map(|h| normalize_host_key(&h))
+                .filter(|h| !h.is_empty())
+                .collect();
+            if let Ok(fence) = apply_volatile_binding_fence(
+                base_ctx.blackboard.as_ref(),
+                &static_hosts,
+                &base_ctx.agent_id,
+            )
+            .await
+                && (fence.cells_fenced > 0 || fence.leases_invalidated > 0)
+            {
+                emit_m14_ledger_log(
+                    base_ctx.session.as_ref(),
+                    &base_ctx.agent_id,
+                    "m14_volatile_fence",
+                    format!(
+                        "fenced {} volatile cells across {} hosts (invalidated {} prior ephemeral leases)",
+                        fence.cells_fenced,
+                        fence.fenced_hosts.len(),
+                        fence.leases_invalidated
+                    ),
+                    Vec::new(),
+                )
+                .await;
+            }
+        }
         if initial_summary.total == 0 {
             if self.config.auto_seed_code_surfaces {
                 let _ = seed_code_surfaces_via_sink(
@@ -507,13 +540,34 @@ impl FrontierDriver {
         tctx.sandbox = base_ctx.sandbox.clone();
         tctx.sandbox_handle = base_ctx.sandbox_handle.clone();
         tctx.env = base_ctx.env.clone();
-        if !tctx.env.contains_key(ARTIFACTS_DIR_ENV_VAR)
-            && let Ok(art_dir) = ensure_artifacts_dir(&base_ctx.work_dir)
-        {
-            tctx.env.insert(
-                ARTIFACTS_DIR_ENV_VAR.to_owned(),
-                art_dir.display().to_string(),
-            );
+        if !tctx.env.contains_key(ARTIFACTS_DIR_ENV_VAR) {
+            let env_override = std::env::var(ARTIFACTS_DIR_ENV_VAR).ok();
+            let resolved = if env_override
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                || base_ctx
+                    .blackboard_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .is_some_and(|p| !p.as_os_str().is_empty())
+            {
+                let dir = resolve_persistent_artifacts_dir(
+                    env_override.as_deref(),
+                    base_ctx.blackboard_path.as_deref(),
+                    &base_ctx.work_dir,
+                );
+                let _ = std::fs::create_dir_all(&dir);
+                Some(dir)
+            } else {
+                ensure_artifacts_dir(&base_ctx.work_dir).ok()
+            };
+            if let Some(art_dir) = resolved {
+                tctx.env.insert(
+                    ARTIFACTS_DIR_ENV_VAR.to_owned(),
+                    art_dir.display().to_string(),
+                );
+            }
         }
         tctx.cancel = base_ctx.cancel_rx.clone();
         tctx
@@ -600,21 +654,44 @@ impl FrontierDriver {
             self.config.max_steps_per_probe.clamp(6, 16)
         };
         let seed_wall_secs = effective_seed_timeout_secs(DEFAULT_SEED_TIMEOUT_SECS);
+        let seed_escalation = FocusEscalationConfig {
+            enabled: false,
+            ..FocusEscalationConfig::default()
+        };
+        let seed_gear = Arc::new(SlotGearController::new(
+            SlotGear::Probe,
+            seed_tool_steps,
+            seed_wall_secs,
+            0,
+            0,
+            0,
+            seed_escalation,
+            Arc::new(ProbeProgressTracker::new()),
+            None,
+        ));
         let seed_budget = BudgetLimits {
             max_steps: if seed_tool_steps == 0 {
                 0
             } else {
-                seed_tool_steps.saturating_add(2)
+                seed_tool_steps.saturating_add(3)
             },
-            max_tokens: self.config.budget.max_tokens.clamp(4_000, 250_000),
-            max_wall_secs: seed_wall_secs,
+            max_tokens: 0,
+            max_wall_secs: seed_gear.deadlock_safety_cap_secs(),
         };
-        let seed_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        let raw_seed_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
             seed_sid.clone(),
             Arc::clone(&seed_log),
             seed_budget,
             iron_rules.to_vec(),
         ));
+        let seed_liveness = self.pump.liveness_tracker();
+        let seed_session: Arc<dyn SessionState> = match &seed_liveness {
+            Some(tracker) => qioqio_plugins::LivenessObservingSession::wrap(
+                raw_seed_session,
+                Arc::clone(tracker),
+            ),
+            None => raw_seed_session,
+        };
         let seed_agent = AgentId::from_string("frontier-seed-wave0");
         let pm = Arc::new(PluginManager::new(1));
         for base in &self.seed_plugins {
@@ -636,19 +713,18 @@ impl FrontierDriver {
         {
             let mut tmp = ToolRegistry::new();
             pm.mount(build_cold_probe_scope_plugin(), &mut tmp)?;
-            let soft_wrap_secs = compute_soft_wrap_after_secs(seed_budget.max_wall_secs);
-            pm.mount(
-                Arc::new(
-                    ProbeRuntimeGuardPlugin::new(
-                        seed_tool_steps,
-                        wrap_up_msg,
-                        Some(Arc::clone(&base_ctx.session)),
-                    )
-                    .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs))
-                    .with_expected_json(ProbeExpectedJson::AnyJsonObject),
-                ),
-                &mut tmp,
-            )?;
+            let mut seed_guard = ProbeRuntimeGuardPlugin::new(
+                seed_tool_steps,
+                wrap_up_msg,
+                Some(Arc::clone(&base_ctx.session)),
+            )
+            .with_gear_controller(Arc::clone(&seed_gear))
+            .with_inference_profiles(FrontierInferenceProfiles::default(), None)
+            .with_expected_json(ProbeExpectedJson::AnyJsonObject);
+            if let Some(tracker) = &seed_liveness {
+                seed_guard = seed_guard.with_liveness_tracker(Arc::clone(tracker));
+            }
+            pm.mount(Arc::new(seed_guard), &mut tmp)?;
         }
 
         let work_dir_display = base_ctx.work_dir.display();

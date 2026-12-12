@@ -123,6 +123,28 @@ impl OutputCompressorPlugin {
         )
     }
 
+    /// Creates a sibling compressor sharing `config`, `mux_manager`, `rtk_bridge`, and
+    /// `spill_registry` while disabling the outer campaign slot clock (used for bounded frontier
+    /// slices that inject their own slice-level budget clock).
+    pub fn clone_without_slot_clock(&self) -> Self {
+        let clock = SlotClockConfig {
+            enabled: false,
+            ..SlotClockConfig::default()
+        };
+        Self {
+            meta: self.meta.clone(),
+            config: self.config.clone(),
+            http_dom_strip: AtomicBool::new(self.http_dom_strip.load(Ordering::Relaxed)),
+            slot_clock: clock,
+            mux_manager: self.mux_manager.clone(),
+            rtk_bridge: self.rtk_bridge.clone(),
+            spill_registry: self.spill_registry.clone(),
+            fingerprints: FingerprintTracker::new(),
+            saved_bytes: AtomicU64::new(0),
+            compressed_calls: AtomicU64::new(0),
+        }
+    }
+
     pub fn with_slot_clock(mut self, slot_clock: SlotClockConfig) -> Self {
         self.slot_clock = slot_clock;
         self

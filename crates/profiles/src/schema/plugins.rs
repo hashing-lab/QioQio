@@ -427,6 +427,18 @@ pub struct M11MultiAgentOrchestratorConfig {
     #[serde(default = "default_frontier_pump_max_extensions")]
     pub frontier_pump_max_extensions: u8,
     #[serde(default = "default_true")]
+    pub frontier_pump_focus_enabled: bool,
+    #[serde(default = "default_frontier_pump_focus_max_steps")]
+    pub frontier_pump_focus_max_steps: usize,
+    #[serde(default = "default_frontier_pump_focus_wall_secs")]
+    pub frontier_pump_focus_wall_secs: u64,
+    #[serde(default = "default_frontier_pump_stagnation_steps")]
+    pub frontier_pump_stagnation_steps: usize,
+    #[serde(default = "default_frontier_pump_deadlock_cap_secs")]
+    pub frontier_pump_deadlock_cap_secs: u64,
+    #[serde(default = "default_frontier_pump_tool_timeout_secs")]
+    pub frontier_pump_tool_timeout_secs: u64,
+    #[serde(default = "default_true")]
     pub isolate_worker_cwd: bool,
     /// Allow running subagents to proactively send messages back to the leader session.
     #[serde(default = "default_true")]
@@ -453,6 +465,12 @@ impl Default for M11MultiAgentOrchestratorConfig {
             frontier_pump_extension_steps: default_frontier_pump_extension_steps(),
             frontier_pump_extension_timeout_secs: default_frontier_pump_extension_timeout_secs(),
             frontier_pump_max_extensions: default_frontier_pump_max_extensions(),
+            frontier_pump_focus_enabled: true,
+            frontier_pump_focus_max_steps: default_frontier_pump_focus_max_steps(),
+            frontier_pump_focus_wall_secs: default_frontier_pump_focus_wall_secs(),
+            frontier_pump_stagnation_steps: default_frontier_pump_stagnation_steps(),
+            frontier_pump_deadlock_cap_secs: default_frontier_pump_deadlock_cap_secs(),
+            frontier_pump_tool_timeout_secs: default_frontier_pump_tool_timeout_secs(),
             isolate_worker_cwd: true,
             subagent_to_leader_messaging: true,
             leader_to_subagent_steering: true,
@@ -528,6 +546,26 @@ impl Default for M13OutputCompressorConfig {
             spill_dir: ".qioqio/spills".to_owned(),
         }
     }
+}
+
+fn default_frontier_pump_focus_max_steps() -> usize {
+    36
+}
+
+fn default_frontier_pump_focus_wall_secs() -> u64 {
+    600
+}
+
+fn default_frontier_pump_stagnation_steps() -> usize {
+    6
+}
+
+fn default_frontier_pump_deadlock_cap_secs() -> u64 {
+    1_200
+}
+
+fn default_frontier_pump_tool_timeout_secs() -> u64 {
+    180
 }
 
 fn default_m14_backend() -> BlackboardBackend {

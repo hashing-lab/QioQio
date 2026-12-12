@@ -1,0 +1,556 @@
+//! Domain-agnostic slot gear controller, per-role inference profiles, and stream-safe
+//! probe deadline orchestration for `M11::FrontierPump`.
+//!
+//! Guarantees:
+//! - **Zero mid-stream LLM cancellation**: active streaming model calls are governed by
+//!   provider-level TTFT (`handshake_timeout_ms`) and chunk liveness (`stream_idle_timeout_ms`),
+//!   never aborted mid-token by the slice target wall-clock timer.
+//! - **Step-boundary budget evaluation & wrap-up immunity**: slice step/time limits are evaluated
+//!   strictly at step boundaries; once `[FINAL WRAP-UP STEP]` begins, the final structured JSON
+//!   turn completes uninterrupted under the `wrapup` inference profile (keeping `req.tools`
+//!   untouched so `PrefixStabilityGuard` stays at epoch 0).
+//! - **Momentum-driven escalation (`SlotGear::Probe` -> `SlotGear::Focus`)**: workers producing
+//!   objective `M14` ledger gains escalate in-place to long-horizon continuous execution,
+//!   terminating on stagnation (`stagnation_step_limit`) instead of a short fixed timer.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use qioqio_core::ReasoningEffort;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::slice_projection::ProbeProgressTracker;
+
+pub const DEFAULT_FOCUS_MAX_STEPS: usize = 36;
+pub const DEFAULT_FOCUS_WALL_SECS: u64 = 600;
+pub const DEFAULT_STAGNATION_STEP_LIMIT: usize = 6;
+pub const DEFAULT_DEADLOCK_SAFETY_CAP_SECS: u64 = 1_200;
+pub const DEFAULT_TOOL_EXEC_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_DEADLINE_POLL_INTERVAL_MS: u64 = 150;
+pub const DEFAULT_WRAPUP_TEMPERATURE_MILLIS: u32 = 100;
+
+/// Active execution gear for a frontier worker slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotGear {
+    #[default]
+    Probe,
+    Focus,
+}
+
+impl SlotGear {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Focus => "focus",
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Probe => 0,
+            Self::Focus => 1,
+        }
+    }
+
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Focus,
+            _ => Self::Probe,
+        }
+    }
+}
+
+/// Role-specific inference tier selected in `wrap_model_call`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceRole {
+    #[default]
+    Probe,
+    Focus,
+    WrapUp,
+}
+
+/// Per-role LLM request controls applied via `wrap_model_call` without mutating static prefix
+/// or tool schemas.
+///
+/// `max_tokens` defaults to `None` so providers apply the model's full output ceiling and never
+/// truncate long reasoning or tool-call generation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InferenceProfile {
+    pub reasoning_effort: ReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+/// Decoupled inference profiles for short probe turns, escalated focus turns, and wrap-up JSON turns.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrontierInferenceProfiles {
+    pub probe: InferenceProfile,
+    pub focus: InferenceProfile,
+    pub wrapup: InferenceProfile,
+}
+
+impl Default for FrontierInferenceProfiles {
+    fn default() -> Self {
+        Self {
+            probe: InferenceProfile {
+                reasoning_effort: ReasoningEffort::Low,
+                max_tokens: None,
+                temperature: None,
+            },
+            focus: InferenceProfile {
+                reasoning_effort: ReasoningEffort::Medium,
+                max_tokens: None,
+                temperature: None,
+            },
+            wrapup: InferenceProfile {
+                reasoning_effort: ReasoningEffort::Low,
+                max_tokens: None,
+                temperature: Some(DEFAULT_WRAPUP_TEMPERATURE_MILLIS as f32 / 1_000.0),
+            },
+        }
+    }
+}
+
+impl FrontierInferenceProfiles {
+    pub fn for_role(&self, role: InferenceRole) -> &InferenceProfile {
+        match role {
+            InferenceRole::Probe => &self.probe,
+            InferenceRole::Focus => &self.focus,
+            InferenceRole::WrapUp => &self.wrapup,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_focus_max_steps() -> usize {
+    DEFAULT_FOCUS_MAX_STEPS
+}
+
+fn default_focus_wall_secs() -> u64 {
+    DEFAULT_FOCUS_WALL_SECS
+}
+
+fn default_stagnation_step_limit() -> usize {
+    DEFAULT_STAGNATION_STEP_LIMIT
+}
+
+fn default_deadlock_safety_cap_secs() -> u64 {
+    DEFAULT_DEADLOCK_SAFETY_CAP_SECS
+}
+
+fn default_tool_exec_timeout_secs() -> u64 {
+    DEFAULT_TOOL_EXEC_TIMEOUT_SECS
+}
+
+/// Configuration for momentum-driven in-place escalation (`Probe` -> `Focus`), stagnation
+/// shutdown, per-tool execution timeouts, and outer deadlock safety bounds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusEscalationConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_focus_max_steps")]
+    pub focus_max_steps: usize,
+    #[serde(default = "default_focus_wall_secs")]
+    pub focus_wall_secs: u64,
+    #[serde(default = "default_stagnation_step_limit")]
+    pub stagnation_step_limit: usize,
+    #[serde(default = "default_deadlock_safety_cap_secs")]
+    pub deadlock_safety_cap_secs: u64,
+    #[serde(default = "default_tool_exec_timeout_secs")]
+    pub tool_exec_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub single_carrier_auto_focus: bool,
+}
+
+impl Default for FocusEscalationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            focus_max_steps: DEFAULT_FOCUS_MAX_STEPS,
+            focus_wall_secs: DEFAULT_FOCUS_WALL_SECS,
+            stagnation_step_limit: DEFAULT_STAGNATION_STEP_LIMIT,
+            deadlock_safety_cap_secs: DEFAULT_DEADLOCK_SAFETY_CAP_SECS,
+            tool_exec_timeout_secs: DEFAULT_TOOL_EXEC_TIMEOUT_SECS,
+            single_carrier_auto_focus: true,
+        }
+    }
+}
+
+/// Outcome of a step-boundary budget evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepBudgetDecision {
+    Continue,
+    EscalatedToFocus,
+    EnterWrapUp,
+}
+
+/// Snapshot of the current slice's live gear and remaining step/time budgets for dynamic prompt
+/// clock rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceBudgetSnapshot {
+    pub gear: SlotGear,
+    pub step: usize,
+    pub step_budget: usize,
+    pub elapsed_secs: u64,
+    pub target_wall_secs: u64,
+    pub stagnant_steps: usize,
+    pub stagnation_limit: usize,
+    pub in_wrapup: bool,
+}
+
+/// RAII guard marking an in-flight LLM stream active so the outer safety watcher never cancels
+/// an actively streaming response.
+pub struct ActiveLlmCallGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl ActiveLlmCallGuard {
+    pub fn enter(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self { flag }
+    }
+}
+
+impl Drop for ActiveLlmCallGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Shared step-boundary gear, budget, and stream-liveness controller for a single frontier slot.
+pub struct SlotGearController {
+    gear: AtomicU8,
+    in_wrapup: AtomicBool,
+    llm_call_active: Arc<AtomicBool>,
+    tool_call_active: Arc<AtomicBool>,
+    started_at: Instant,
+    step_budget: AtomicUsize,
+    wall_budget_secs: Arc<AtomicU64>,
+    extension_steps: usize,
+    extension_timeout_secs: u64,
+    max_extensions: u8,
+    extensions_granted: AtomicU8,
+    last_observed_gains: AtomicUsize,
+    stagnant_steps: AtomicUsize,
+    last_evaluated_step: AtomicUsize,
+    escalation: FocusEscalationConfig,
+    progress: Arc<ProbeProgressTracker>,
+    focus_limiter: Option<Arc<Semaphore>>,
+    focus_permit: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl SlotGearController {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        initial_gear: SlotGear,
+        initial_step_budget: usize,
+        initial_wall_secs: u64,
+        extension_steps: usize,
+        extension_timeout_secs: u64,
+        max_extensions: u8,
+        escalation: FocusEscalationConfig,
+        progress: Arc<ProbeProgressTracker>,
+        focus_limiter: Option<Arc<Semaphore>>,
+    ) -> Self {
+        let mut effective_gear = initial_gear;
+        let mut held_permit = None;
+        if effective_gear == SlotGear::Focus
+            && let Some(sem) = &focus_limiter
+        {
+            match Arc::clone(sem).try_acquire_owned() {
+                Ok(p) => held_permit = Some(p),
+                Err(_) => effective_gear = SlotGear::Probe,
+            }
+        }
+        let step_budget = if effective_gear == SlotGear::Focus {
+            if escalation.focus_max_steps == 0 || initial_step_budget == 0 {
+                0
+            } else {
+                initial_step_budget.max(escalation.focus_max_steps)
+            }
+        } else {
+            initial_step_budget
+        };
+        let wall_secs = if effective_gear == SlotGear::Focus {
+            initial_wall_secs.max(escalation.focus_wall_secs)
+        } else {
+            initial_wall_secs
+        };
+        Self {
+            gear: AtomicU8::new(effective_gear.to_u8()),
+            in_wrapup: AtomicBool::new(false),
+            llm_call_active: Arc::new(AtomicBool::new(false)),
+            tool_call_active: Arc::new(AtomicBool::new(false)),
+            started_at: Instant::now(),
+            step_budget: AtomicUsize::new(step_budget),
+            wall_budget_secs: Arc::new(AtomicU64::new(wall_secs.max(1))),
+            extension_steps,
+            extension_timeout_secs,
+            max_extensions,
+            extensions_granted: AtomicU8::new(0),
+            last_observed_gains: AtomicUsize::new(0),
+            stagnant_steps: AtomicUsize::new(0),
+            last_evaluated_step: AtomicUsize::new(usize::MAX),
+            escalation,
+            progress,
+            focus_limiter,
+            focus_permit: std::sync::Mutex::new(held_permit),
+        }
+    }
+
+    pub fn gear(&self) -> SlotGear {
+        SlotGear::from_u8(self.gear.load(Ordering::SeqCst))
+    }
+
+    pub fn in_wrapup(&self) -> bool {
+        self.in_wrapup.load(Ordering::SeqCst)
+    }
+
+    pub fn active_role(&self) -> InferenceRole {
+        if self.in_wrapup() {
+            InferenceRole::WrapUp
+        } else if self.gear() == SlotGear::Focus {
+            InferenceRole::Focus
+        } else {
+            InferenceRole::Probe
+        }
+    }
+
+    pub fn extensions_granted(&self) -> u8 {
+        self.extensions_granted.load(Ordering::SeqCst)
+    }
+
+    pub fn llm_call_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.llm_call_active)
+    }
+
+    pub fn tool_call_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tool_call_active)
+    }
+
+    pub fn wall_budget_secs_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.wall_budget_secs)
+    }
+
+    pub fn current_wall_budget_secs(&self) -> u64 {
+        self.wall_budget_secs.load(Ordering::SeqCst)
+    }
+
+    pub fn current_step_budget(&self) -> usize {
+        self.step_budget.load(Ordering::SeqCst)
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn tool_exec_timeout_secs(&self) -> u64 {
+        self.escalation.tool_exec_timeout_secs
+    }
+
+    pub fn deadlock_safety_cap_secs(&self) -> u64 {
+        let base_cap = self.escalation.deadlock_safety_cap_secs;
+        let current_wall = self.current_wall_budget_secs();
+        base_cap.max(current_wall.saturating_mul(2))
+    }
+
+    pub fn snapshot(&self, step: usize) -> SliceBudgetSnapshot {
+        SliceBudgetSnapshot {
+            gear: self.gear(),
+            step,
+            step_budget: self.current_step_budget(),
+            elapsed_secs: self.elapsed_secs(),
+            target_wall_secs: self.current_wall_budget_secs(),
+            stagnant_steps: self.stagnant_steps.load(Ordering::SeqCst),
+            stagnation_limit: self.escalation.stagnation_step_limit,
+            in_wrapup: self.in_wrapup(),
+        }
+    }
+
+    /// Evaluates whether the worker made new objective `M14` gains since the previous step and,
+    /// if eligible, escalates `Probe -> Focus` (or grants a step/time extension).
+    pub fn record_step_progress_and_maybe_escalate(&self, step: usize) -> bool {
+        if self.in_wrapup() {
+            return false;
+        }
+        let gains = self.progress.total_gains();
+        let prev = self.last_observed_gains.load(Ordering::SeqCst);
+        if gains > prev {
+            self.last_observed_gains.store(gains, Ordering::SeqCst);
+            self.stagnant_steps.store(0, Ordering::SeqCst);
+            if self.gear() == SlotGear::Probe && self.escalation.enabled {
+                return self.try_escalate_to_focus();
+            }
+            return false;
+        }
+        // Only increment stagnation once per distinct model step > 0.
+        if step > 0 {
+            let prev_step = self.last_evaluated_step.swap(step, Ordering::SeqCst);
+            if prev_step != step {
+                self.stagnant_steps.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        false
+    }
+
+    fn try_escalate_to_focus(&self) -> bool {
+        if let Some(sem) = &self.focus_limiter {
+            let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
+                return self.try_grant_probe_extension();
+            };
+            if let Ok(mut guard) = self.focus_permit.lock() {
+                *guard = Some(permit);
+            }
+        }
+        if self
+            .gear
+            .compare_exchange(
+                SlotGear::Probe.to_u8(),
+                SlotGear::Focus.to_u8(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.extensions_granted.fetch_add(1, Ordering::SeqCst);
+        let cur_steps = self.step_budget.load(Ordering::SeqCst);
+        if self.escalation.focus_max_steps == 0 {
+            self.step_budget.store(0, Ordering::SeqCst);
+        } else if cur_steps > 0 {
+            self.step_budget.store(
+                cur_steps.max(self.escalation.focus_max_steps),
+                Ordering::SeqCst,
+            );
+        }
+        let cur_wall = self.wall_budget_secs.load(Ordering::SeqCst);
+        self.wall_budget_secs.store(
+            cur_wall.max(self.escalation.focus_wall_secs),
+            Ordering::SeqCst,
+        );
+        true
+    }
+
+    fn try_grant_probe_extension(&self) -> bool {
+        let granted = self.extensions_granted.load(Ordering::SeqCst);
+        if granted >= self.max_extensions {
+            return false;
+        }
+        if self
+            .extensions_granted
+            .compare_exchange(granted, granted + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let cur_steps = self.step_budget.load(Ordering::SeqCst);
+        if cur_steps > 0 {
+            self.step_budget
+                .fetch_add(self.extension_steps, Ordering::SeqCst);
+        }
+        self.wall_budget_secs
+            .fetch_add(self.extension_timeout_secs, Ordering::SeqCst);
+        true
+    }
+
+    /// Evaluates slice limits strictly at a step boundary (never mid-stream).
+    /// Returns `EnterWrapUp` once budget or focus stagnation is reached, granting wrap-up immunity
+    /// for the final structured JSON response.
+    pub fn evaluate_step_boundary(&self, step: usize) -> StepBudgetDecision {
+        if self.in_wrapup() {
+            return StepBudgetDecision::EnterWrapUp;
+        }
+        let escalated = self.record_step_progress_and_maybe_escalate(step);
+        if escalated {
+            return StepBudgetDecision::EscalatedToFocus;
+        }
+
+        let cap = self.step_budget.load(Ordering::SeqCst);
+        let wall = self.wall_budget_secs.load(Ordering::SeqCst);
+        let elapsed = self.elapsed_secs();
+        let step_hit = cap > 0 && step >= cap;
+        let time_hit = wall > 0 && elapsed >= wall;
+
+        let stagnant_hit = self.gear() == SlotGear::Focus
+            && self.escalation.stagnation_step_limit > 0
+            && self.stagnant_steps.load(Ordering::SeqCst) >= self.escalation.stagnation_step_limit;
+
+        if !(step_hit || time_hit || stagnant_hit) {
+            return StepBudgetDecision::Continue;
+        }
+
+        // Before entering wrap-up in Probe gear, check if gains arrived since the last check
+        // that allow one last extension when Focus escalation was disabled or permit-capped.
+        if self.gear() == SlotGear::Probe
+            && !stagnant_hit
+            && self.progress.total_gains() > self.last_observed_gains.load(Ordering::SeqCst)
+        {
+            self.last_observed_gains
+                .store(self.progress.total_gains(), Ordering::SeqCst);
+            let extended = if self.escalation.enabled {
+                self.try_escalate_to_focus()
+            } else {
+                self.try_grant_probe_extension()
+            };
+            if extended {
+                return if self.gear() == SlotGear::Focus {
+                    StepBudgetDecision::EscalatedToFocus
+                } else {
+                    StepBudgetDecision::Continue
+                };
+            }
+        }
+
+        self.in_wrapup.store(true, Ordering::SeqCst);
+        StepBudgetDecision::EnterWrapUp
+    }
+}
+
+/// Stream-safe outer deadline future for a frontier worker slot.
+///
+/// - Never aborts an actively streaming LLM call (`llm_call_active == true`), an in-flight
+///   step-boundary handoff, or a wrap-up turn (`in_wrapup == true`) at the slice target wall clock;
+/// - Still catches genuinely hung tool executions (`tool_call_active == true && !in_wrapup`)
+///   once `wall_budget_secs` elapses (or falls back to `wall_budget_secs` for external executors
+///   where no runtime guard is mounted);
+/// - Enforces `hard_deadlock_secs` as an absolute last-resort ceiling against deadlocks.
+pub async fn wait_for_safe_probe_deadline(
+    controller: Arc<SlotGearController>,
+    hard_deadlock_secs: u64,
+    guard_attached: bool,
+) {
+    let started = Instant::now();
+    let poll = Duration::from_millis(DEFAULT_DEADLINE_POLL_INTERVAL_MS);
+    loop {
+        let elapsed = started.elapsed().as_secs();
+        let cap = hard_deadlock_secs.max(controller.current_wall_budget_secs());
+        if elapsed >= cap {
+            break;
+        }
+        let target = controller.current_wall_budget_secs();
+        if elapsed >= target {
+            if !guard_attached {
+                break;
+            }
+            let llm_busy = controller.llm_call_active.load(Ordering::SeqCst);
+            let tool_busy = controller.tool_call_active.load(Ordering::SeqCst);
+            let wrapping = controller.in_wrapup();
+            // Only abort at `target` when a non-wrapup tool subprocess is genuinely hung;
+            // never interrupt a live LLM stream or the step-boundary handoff into wrap-up.
+            if tool_busy && !llm_busy && !wrapping {
+                break;
+            }
+        }
+        tokio::time::sleep(poll).await;
+    }
+}

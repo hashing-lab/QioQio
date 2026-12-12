@@ -249,6 +249,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
     let mut output_compressor_opt: Option<Arc<OutputCompressorPlugin>> = None;
+    let mut context_hygiene_opt: Option<Arc<ContextHygienePlugin>> = None;
     let spill_registry = Arc::new(qioqio_plugins::SpillRegistry::new());
     let rate_limit_tracker = Arc::new(RateLimitTracker::new());
     let effective_untrusted = crate::interactive::mode_switch::is_untrusted_env()
@@ -484,7 +485,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     m05_plugin =
                         m05_plugin.with_digest_anchor_provider(Arc::clone(m14) as Arc<dyn DigestAnchorProvider>);
                 }
-                mount_maybe_standby(&pm, &mut reg, Arc::new(m05_plugin), is_standby)?;
+                let plugin = Arc::new(m05_plugin);
+                context_hygiene_opt = Some(Arc::clone(&plugin));
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m06_sandbox_isolation" => {
                 if let Some(plugin) = sandbox_plugin_override.take() {
@@ -762,7 +765,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         runtime.base_plugins.push(skill_guard);
                     }
                     if let Some(comp) = &output_compressor_opt {
-                        runtime.base_plugins.push(Arc::clone(comp) as Arc<dyn HarnessPlugin>);
+                        runtime.base_plugins.push(Arc::new(comp.clone_without_slot_clock()));
+                    }
+                    if let Some(hygiene) = &context_hygiene_opt {
+                        runtime.base_plugins.push(Arc::clone(hygiene) as Arc<dyn HarnessPlugin>);
                     }
                     if is_hosted && let Some(router) = &model_router_opt {
                         runtime.route_read_only_to_fast_model = true;

@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use qioqio_core::{
     AgentRunOutcome, EventId, EventPayload, LlmStreamChunk, ModelStreamUpdate, SessionState,
 };
+use qioqio_plugins::LivenessTracker;
 use qioqio_plugins::m10_safety_guard::{Redactor, redaction::is_sensitive_env_key};
+use qioqio_plugins::state_bridge::consts::DEFAULT_LIVENESS_HEARTBEAT_INTERVAL_SECS;
 use qioqio_profiles::ProfileConfig;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -67,6 +70,8 @@ pub(super) struct StreamJson {
     redactor: SecretRedactor,
     safety_redactor: Redactor,
     initial_scenario: String,
+    liveness: Arc<LivenessTracker>,
+    heartbeat_interval: Duration,
 }
 
 impl StreamJson {
@@ -75,6 +80,7 @@ impl StreamJson {
         workspace_secrets: Vec<String>,
         credential_secrets: &[String],
         initial_scenario: String,
+        liveness: Arc<LivenessTracker>,
     ) -> (Arc<dyn SessionState>, Self) {
         // Stdout stays redacted even when the session profile disables M10 output redaction.
         let redactor = SecretRedactor::from_profile(&ProfileConfig::default(), workspace_secrets);
@@ -90,6 +96,8 @@ impl StreamJson {
                 redactor,
                 safety_redactor: Redactor::new(&[]),
                 initial_scenario,
+                liveness,
+                heartbeat_interval: Duration::from_secs(DEFAULT_LIVENESS_HEARTBEAT_INTERVAL_SECS),
             },
         )
     }
@@ -103,19 +111,46 @@ impl StreamJson {
             redactor,
             safety_redactor,
             initial_scenario,
+            liveness,
+            heartbeat_interval,
         } = self;
 
         let mut attempts = HashMap::new();
         let mut active_scenario = initial_scenario;
+        let last_stdout_emit = std::cell::Cell::new(Instant::now());
+        let last_reported_pulses = std::cell::Cell::new(liveness.snapshot().total_pulses());
         observer
-            .forward_with_persisted(
+            .forward_with_persisted_and_tick(
                 finished,
                 &redactor,
                 &safety_redactor,
-                |request_id, update| write_model_update(&mut attempts, request_id, update),
+                Some(heartbeat_interval),
+                |request_id, update| {
+                    last_stdout_emit.set(Instant::now());
+                    last_reported_pulses.set(liveness.snapshot().total_pulses());
+                    write_model_update(&mut attempts, request_id, update)
+                },
                 |env| {
-                    if let Some(scenario) = write_persisted_event(env.payload, &redactor, true, 16 * 1024)? {
+                    if let Some(scenario) =
+                        write_persisted_event(env.payload, &redactor, true, 16 * 1024)?
+                    {
                         active_scenario = scenario;
+                    }
+                    last_stdout_emit.set(Instant::now());
+                    last_reported_pulses.set(liveness.snapshot().total_pulses());
+                    Ok(())
+                },
+                || {
+                    let snap = liveness.snapshot();
+                    let pulses = snap.total_pulses();
+                    // Emit transient liveness pulse ONLY when stdout has been quiet AND real
+                    // upstream I/O pulses advanced (true deadlocks emit zero heartbeats).
+                    if last_stdout_emit.get().elapsed() >= heartbeat_interval
+                        && pulses > last_reported_pulses.get()
+                    {
+                        last_reported_pulses.set(pulses);
+                        last_stdout_emit.set(Instant::now());
+                        write_line(&heartbeat_json(snap))?;
                     }
                     Ok(())
                 },
@@ -123,6 +158,16 @@ impl StreamJson {
             .await?;
         Ok((redactor, safety_redactor, active_scenario))
     }
+}
+
+pub(crate) fn heartbeat_json(snap: qioqio_plugins::LivenessSnapshot) -> Value {
+    json!({
+        "type": "heartbeat",
+        "stream_deltas": snap.stream_deltas,
+        "tool_io_pulses": snap.tool_io_pulses,
+        "in_flight_llm": snap.in_flight_llm,
+        "in_flight_tools": snap.in_flight_tools,
+    })
 }
 
 pub(crate) fn write_model_update(
@@ -338,4 +383,111 @@ pub(crate) fn write_line(event: &impl serde::Serialize) -> Result<()> {
     stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use qioqio_core::{
+        BudgetLimits, DefaultSessionState, EventId, EventLog, InMemoryEventLog, LlmStreamChunk,
+        ModelStreamUpdate, SessionId, SessionState,
+    };
+    use qioqio_plugins::m10_safety_guard::Redactor;
+    use qioqio_plugins::{LivenessObservingSession, LivenessTracker};
+    use qioqio_profiles::ProfileConfig;
+
+    use super::heartbeat_json;
+    use crate::interactive::turn_exec::NativeStreamObserver;
+    use crate::policy::SecretRedactor;
+
+    #[tokio::test]
+    async fn transient_liveness_heartbeat_fires_only_on_real_pulses_with_zero_event_log_writes() {
+        let liveness = Arc::new(LivenessTracker::new());
+        let parent_log = Arc::new(InMemoryEventLog::new());
+        let parent_raw: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            Arc::clone(&parent_log) as Arc<dyn EventLog>,
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let (observed_parent, observer) = NativeStreamObserver::wrap(parent_raw);
+
+        let child_log = Arc::new(InMemoryEventLog::new());
+        let child_raw: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            Arc::clone(&child_log) as Arc<dyn EventLog>,
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let child_session = LivenessObservingSession::wrap(child_raw, Arc::clone(&liveness));
+
+        let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
+        let redactor = SecretRedactor::from_profile(&ProfileConfig::default(), Vec::new());
+        let safety = Redactor::new(&[]);
+        let emitted_heartbeats = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let hb_out = Arc::clone(&emitted_heartbeats);
+        let liv_reader = Arc::clone(&liveness);
+
+        let reader_task = tokio::spawn(async move {
+            let mut last_pulses = liv_reader.snapshot().total_pulses();
+            observer
+                .forward_with_persisted_and_tick(
+                    fin_rx,
+                    &redactor,
+                    &safety,
+                    Some(Duration::from_millis(20)),
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                    || {
+                        let snap = liv_reader.snapshot();
+                        let p = snap.total_pulses();
+                        if p > last_pulses {
+                            last_pulses = p;
+                            hb_out.lock().unwrap().push(heartbeat_json(snap));
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        });
+
+        // 1. Completely idle for 60ms -> MUST emit 0 heartbeats (deadlocks stay silent).
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(emitted_heartbeats.lock().unwrap().len(), 0);
+
+        // 2. Real stream deltas arrive on child session -> MUST emit transient heartbeat.
+        let req_id = EventId::new();
+        child_session.observe_model_stream(
+            &req_id,
+            ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta("thinking...".to_owned())),
+        );
+        child_session.observe_model_stream(
+            &req_id,
+            ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta("ok".to_owned())),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let count_after_active = emitted_heartbeats.lock().unwrap().len();
+        assert!(count_after_active >= 1);
+        assert_eq!(
+            emitted_heartbeats.lock().unwrap()[0]["type"],
+            serde_json::json!("heartbeat")
+        );
+        assert_eq!(
+            emitted_heartbeats.lock().unwrap()[0]["stream_deltas"],
+            serde_json::json!(2)
+        );
+
+        // 3. Freeze again for 60ms -> count MUST NOT advance when stalled.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(emitted_heartbeats.lock().unwrap().len(), count_after_active);
+
+        drop(observed_parent);
+        let _ = fin_tx.send(());
+        reader_task.await.unwrap();
+        assert!(parent_log.head().await.unwrap().is_none());
+        assert!(child_log.head().await.unwrap().is_none());
+    }
 }

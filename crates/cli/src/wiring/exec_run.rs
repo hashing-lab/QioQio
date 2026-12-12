@@ -253,7 +253,12 @@ pub(super) async fn exec_run_inner(
     if redact_enabled {
         enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
     }
-    let llm_trace = LlmTraceSink::for_session_dir(&session_dir, Some(enriching_session.redactor()));
+    let liveness = Arc::new(qioqio_plugins::LivenessTracker::new());
+    let llm_trace = LlmTraceSink::for_session_dir_with_liveness(
+        &session_dir,
+        Some(enriching_session.redactor()),
+        Arc::clone(&liveness),
+    );
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
     let session = if let Some(sender) = stream_json {
         let (session, output) = StreamJson::observe(
@@ -261,6 +266,7 @@ pub(super) async fn exec_run_inner(
             workspace_secrets.clone(),
             &explicit_cred_secrets,
             profile.scenario.id.clone(),
+            Arc::clone(&liveness),
         );
         let _ = sender.send(output);
         session
@@ -377,7 +383,7 @@ pub(super) async fn exec_run_inner(
         frontier_seed_plugins.push(Arc::clone(m10) as Arc<dyn qioqio_core::HarnessPlugin>);
     }
     if let Some(m13) = &assembled.output_compressor {
-        frontier_seed_plugins.push(Arc::clone(m13) as Arc<dyn qioqio_core::HarnessPlugin>);
+        frontier_seed_plugins.push(Arc::new(m13.clone_without_slot_clock()) as Arc<dyn qioqio_core::HarnessPlugin>);
     }
     if args.work_mode == WorkModeArg::Plan {
         let plan_plugin = Arc::new(crate::interactive::plan_lease::PlanModePlugin::new());
@@ -509,7 +515,14 @@ pub(super) async fn exec_run_inner(
             qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR.to_owned(),
             sink_path.display().to_string(),
         );
-        let raw_artifacts = session_dir.join("artifacts");
+        let env_artifacts =
+            std::env::var(qioqio_plugins::m14_frontier_ledger::ARTIFACTS_DIR_ENV_VAR).ok();
+        let raw_artifacts =
+            qioqio_plugins::m14_frontier_ledger::resolve_persistent_artifacts_dir(
+                env_artifacts.as_deref(),
+                Some(&bb_path),
+                &session_dir,
+            );
         let artifacts_path = if raw_artifacts.is_relative() {
             std::env::current_dir()?.join(raw_artifacts)
         } else {
@@ -599,7 +612,8 @@ pub(super) async fn exec_run_inner(
         driver_cfg.synthesizer_system_prefix = Some(planning_prefix);
         let driver = FrontierDriver::new(
             driver_cfg,
-            orch.build_frontier_pump(),
+            orch.build_frontier_pump()
+                .with_liveness_tracker(Arc::clone(&liveness)),
             synth_llm,
             Arc::clone(&tool_registry),
             assembled_frontier_ledger,

@@ -8,10 +8,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use qioqio_core::{AgentId, BlackboardStore, CoreResult, PluginContext};
+use qioqio_core::{
+    AgentId, BlackboardStore, BudgetLimits, BudgetUsage, CoreResult, EventEnvelope, EventId,
+    EventLog, FollowUpTask, ModelStreamUpdate, PluginContext, SessionId, SessionState,
+    SessionStatus, SteeringMessage, TokenUsage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,12 +28,16 @@ pub mod consts {
     pub const ENV_ARTIFACTS_DIR: &str = "QIOQIO_ARTIFACTS_DIR";
     /// Default workspace-relative directory for lossless raw tool output spills.
     pub const DEFAULT_SPILLS_DIR_REL: &str = ".qioqio/spills";
+    /// Directory basename for campaign-wide shared read-only artifacts co-located with blackboard state.
+    pub const ARTIFACTS_DIR_NAME: &str = "artifacts";
     /// Default runtime-relative directory for campaign-wide shared read-only artifacts.
     pub const DEFAULT_ARTIFACTS_DIR_REL: &str = ".qioqio/artifacts";
     /// Default runtime-relative directory holding ephemeral per-worker isolated `$PWD` directories.
     pub const DEFAULT_WORKER_SCRATCH_DIR_REL: &str = ".qioqio/worker_scratch";
     /// Default filename for the session-scoped frontier sink JSONL sidecar.
     pub const FRONTIER_SINK_FILENAME: &str = "frontier_sink.jsonl";
+    /// Default interval (seconds) between transient liveness heartbeat flushes when stdout is quiet.
+    pub const DEFAULT_LIVENESS_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 }
 
 /// Strongly typed metadata recorded when `M13` or `M05` spills raw tool output to disk.
@@ -171,5 +180,190 @@ pub fn clip_digest_anchor(raw: &str, max_chars: usize) -> String {
         format!("{head}...")
     } else {
         head
+    }
+}
+
+/// Point-in-time snapshot of real in-process streaming and tool execution activity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LivenessSnapshot {
+    pub stream_deltas: u64,
+    pub tool_io_pulses: u64,
+    pub in_flight_llm: usize,
+    pub in_flight_tools: usize,
+}
+
+impl LivenessSnapshot {
+    /// Total real I/O pulses observed (strictly driven by upstream deltas and tool boundaries).
+    pub fn total_pulses(self) -> u64 {
+        self.stream_deltas.saturating_add(self.tool_io_pulses)
+    }
+}
+
+/// Lock-free transient liveness tracker shared across the session stream writer, `FrontierDriver`,
+/// cold workers, Wave 0 seed, and streaming `Synthesizer`.
+///
+/// Never persists to `events.jsonl` and never mutates session `head_event_id`.
+/// Pulses are incremented strictly by real upstream I/O progress so true deadlocks stay silent.
+#[derive(Debug, Default)]
+pub struct LivenessTracker {
+    stream_deltas: AtomicU64,
+    tool_io_pulses: AtomicU64,
+    in_flight_llm: AtomicUsize,
+    in_flight_tools: AtomicUsize,
+}
+
+impl LivenessTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_llm_delta(&self) {
+        self.stream_deltas.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tool_io(&self) {
+        self.tool_io_pulses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn enter_llm_stream(self: &Arc<Self>) -> InFlightLlmGuard {
+        self.in_flight_llm.fetch_add(1, Ordering::Relaxed);
+        InFlightLlmGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub fn enter_tool_exec(self: &Arc<Self>) -> InFlightToolGuard {
+        self.in_flight_tools.fetch_add(1, Ordering::Relaxed);
+        self.record_tool_io();
+        InFlightToolGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub fn snapshot(&self) -> LivenessSnapshot {
+        LivenessSnapshot {
+            stream_deltas: self.stream_deltas.load(Ordering::Relaxed),
+            tool_io_pulses: self.tool_io_pulses.load(Ordering::Relaxed),
+            in_flight_llm: self.in_flight_llm.load(Ordering::Relaxed),
+            in_flight_tools: self.in_flight_tools.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// RAII guard decrementing `in_flight_llm` when an LLM stream exits.
+pub struct InFlightLlmGuard {
+    tracker: Arc<LivenessTracker>,
+}
+
+impl Drop for InFlightLlmGuard {
+    fn drop(&mut self) {
+        self.tracker.in_flight_llm.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// RAII guard decrementing `in_flight_tools` and recording completion pulse on exit.
+pub struct InFlightToolGuard {
+    tracker: Arc<LivenessTracker>,
+}
+
+impl Drop for InFlightToolGuard {
+    fn drop(&mut self) {
+        self.tracker.in_flight_tools.fetch_sub(1, Ordering::Relaxed);
+        self.tracker.record_tool_io();
+    }
+}
+
+/// Thin `SessionState` wrapper that counts real `ModelStreamUpdate::Delta(_)` chunks in a shared
+/// [`LivenessTracker`] without writing any transient heartbeat records to durable `events.jsonl`.
+pub struct LivenessObservingSession {
+    inner: Arc<dyn SessionState>,
+    liveness: Arc<LivenessTracker>,
+}
+
+impl LivenessObservingSession {
+    pub fn wrap(inner: Arc<dyn SessionState>, liveness: Arc<LivenessTracker>) -> Arc<dyn SessionState> {
+        Arc::new(Self { inner, liveness })
+    }
+}
+
+#[async_trait]
+impl SessionState for LivenessObservingSession {
+    fn session_id(&self) -> &SessionId {
+        self.inner.session_id()
+    }
+
+    fn event_log(&self) -> Arc<dyn EventLog> {
+        self.inner.event_log()
+    }
+
+    fn observe_model_stream(&self, request_id: &EventId, update: ModelStreamUpdate) {
+        if matches!(update, ModelStreamUpdate::Delta(_)) {
+            self.liveness.record_llm_delta();
+        }
+        self.inner.observe_model_stream(request_id, update);
+    }
+
+    async fn status(&self) -> SessionStatus {
+        self.inner.status().await
+    }
+
+    async fn set_status(&self, status: SessionStatus) -> CoreResult<()> {
+        self.inner.set_status(status).await
+    }
+
+    async fn head_event(&self) -> CoreResult<Option<EventId>> {
+        self.inner.head_event().await
+    }
+
+    async fn append_event(&self, event: EventEnvelope) -> CoreResult<EventId> {
+        self.inner.append_event(event).await
+    }
+
+    async fn rollback_to(&self, event_id: &EventId) -> CoreResult<()> {
+        self.inner.rollback_to(event_id).await
+    }
+
+    async fn enqueue_followup(&self, task: FollowUpTask) -> CoreResult<()> {
+        self.inner.enqueue_followup(task).await
+    }
+
+    async fn pop_followup(&self) -> CoreResult<Option<FollowUpTask>> {
+        self.inner.pop_followup().await
+    }
+
+    async fn push_steering(&self, msg: SteeringMessage) -> CoreResult<()> {
+        self.inner.push_steering(msg).await
+    }
+
+    async fn drain_steering(&self) -> CoreResult<Vec<SteeringMessage>> {
+        self.inner.drain_steering().await
+    }
+
+    async fn budget_limits(&self) -> BudgetLimits {
+        self.inner.budget_limits().await
+    }
+
+    async fn set_budget_limits(&self, limits: BudgetLimits) -> CoreResult<()> {
+        self.inner.set_budget_limits(limits).await
+    }
+
+    async fn budget_usage(&self) -> BudgetUsage {
+        self.inner.budget_usage().await
+    }
+
+    async fn record_usage(&self, usage: &TokenUsage) -> CoreResult<()> {
+        self.inner.record_usage(usage).await
+    }
+
+    async fn increment_step(&self) -> CoreResult<usize> {
+        self.inner.increment_step().await
+    }
+
+    async fn pinned_constraints(&self) -> Vec<String> {
+        self.inner.pinned_constraints().await
+    }
+
+    async fn pin_constraint(&self, rule: String) -> CoreResult<()> {
+        self.inner.pin_constraint(rule).await
     }
 }

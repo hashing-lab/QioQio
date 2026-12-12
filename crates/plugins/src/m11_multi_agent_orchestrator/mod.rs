@@ -4,6 +4,7 @@ pub mod comm_tools;
 pub mod delegate;
 pub mod frontier_pump;
 pub mod frontier_pump_commit;
+pub mod frontier_pump_gear;
 pub mod frontier_pump_slice;
 pub mod roster_ctf;
 pub mod rosters;
@@ -36,6 +37,13 @@ pub use comm::{
     WaitSubagentResult, parse_acp_to_leader_line,
 };
 pub use delegate::OrchestratorSubagentDelegate;
+pub use frontier_pump_gear::{
+    ActiveLlmCallGuard, DEFAULT_DEADLOCK_SAFETY_CAP_SECS, DEFAULT_FOCUS_MAX_STEPS,
+    DEFAULT_FOCUS_WALL_SECS, DEFAULT_STAGNATION_STEP_LIMIT, DEFAULT_TOOL_EXEC_TIMEOUT_SECS,
+    FocusEscalationConfig, FrontierInferenceProfiles, InferenceProfile, InferenceRole,
+    SliceBudgetSnapshot, SlotGear, SlotGearController, StepBudgetDecision,
+    wait_for_safe_probe_deadline,
+};
 pub use frontier_pump_slice::{
     ProbeExpectedJson, ProbeRuntimeGuardPlugin, compute_soft_wrap_after_secs,
 };

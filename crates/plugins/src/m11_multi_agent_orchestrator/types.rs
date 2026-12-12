@@ -233,6 +233,7 @@ pub struct OrchestratorRuntimeOptions {
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     pub lease_manager: Option<Arc<DetachedLeaseManager>>,
+    pub liveness_tracker: Option<Arc<crate::state_bridge::LivenessTracker>>,
     pub ctf_verifier_command: Option<VerifierCommand>,
     pub ctf_deliverable_verifier: Option<Arc<dyn CtfDeliverableVerifier>>,
 }
@@ -255,6 +256,7 @@ impl Default for OrchestratorRuntimeOptions {
             blackboard_plugin: None,
             frontier_ledger: None,
             lease_manager: None,
+            liveness_tracker: None,
             ctf_verifier_command: None,
             ctf_deliverable_verifier: None,
         }
@@ -330,6 +332,14 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_frontier_ledger(mut self, plugin: Arc<FrontierLedgerPlugin>) -> Self {
         self.frontier_ledger = Some(plugin);
+        self
+    }
+
+    pub fn with_liveness_tracker(
+        mut self,
+        tracker: Arc<crate::state_bridge::LivenessTracker>,
+    ) -> Self {
+        self.liveness_tracker = Some(tracker);
         self
     }
 

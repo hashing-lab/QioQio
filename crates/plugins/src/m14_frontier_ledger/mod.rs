@@ -12,6 +12,7 @@
 //! - Implements `state_bridge::{StopGateProvider, DigestAnchorProvider, FrontierSinkHandle}`.
 
 pub mod artifacts;
+pub mod coalesce;
 pub mod dimensions;
 pub mod governance;
 pub mod lease_host;
@@ -46,13 +47,14 @@ use crate::state_bridge::{
 pub use artifacts::{
     ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
     ArtifactRecord, artifact_storage_key, commit_artifact, ensure_artifacts_dir, load_artifacts,
-    load_artifacts_for_host,
+    load_artifacts_for_host, resolve_persistent_artifacts_dir,
 };
+pub use coalesce::{DEFAULT_MAX_SHORT_TOKEN_LEN, ShortToken, split_carrier_and_sub_anchor};
 pub use dimensions::{
-    ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY, WaitCondition,
-    bump_ledger_version, canonicalize_surface_key_structural, current_ledger_version,
-    extract_target_host, hosts_match, is_compatible_surface_dimension, is_uuid_segment,
-    normalize_host_key, select_host_fair_top_k,
+    AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY,
+    WaitCondition, bump_ledger_version, canonicalize_surface_key_structural,
+    current_ledger_version, extract_target_host, hosts_match, is_compatible_surface_dimension,
+    is_uuid_segment, normalize_host_key, select_host_fair_top_k,
 };
 pub use governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,
@@ -101,16 +103,18 @@ pub use scheduler::{
     unlock_waiting_cells_on_lease,
 };
 pub use service_registry::{
-    ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,
-    ServiceIdentityRecord, ServiceRebindReport, invalidate_ephemeral_leases_on_resume,
+    EndpointMutability, ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,
+    ServiceIdentityRecord, ServiceRebindReport, VolatileFenceReport, apply_volatile_binding_fence,
+    archive_vanished_volatile_cells, invalidate_ephemeral_leases_on_resume,
     load_service_identities, match_and_rebind_rotated_services, rebind_service_endpoint,
-    rebind_service_endpoints_batch, register_service_identity, service_identity_storage_key,
+    rebind_service_endpoints_batch, register_service_identity, release_rebind_fence_for_host,
+    service_identity_storage_key,
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
     FrontierUpsertTool, M14FrontierSinkHandle, MAX_SINK_RECORDS_PER_CALL, SinkArtifactLine,
-    SinkEvidenceLine, SinkIngestContext, SinkLeaseLine, SinkRecordKind, ingest_frontier_records,
-    ingest_frontier_records_with_mode, ingest_frontier_sink_delta,
+    SinkEvidenceLine, SinkIngestContext, SinkLeaseLine, SinkRecordKind, SinkServiceIdentityLine,
+    ingest_frontier_records, ingest_frontier_records_with_mode, ingest_frontier_sink_delta,
     ingest_frontier_sink_delta_extended,
 };
 pub use tools::{

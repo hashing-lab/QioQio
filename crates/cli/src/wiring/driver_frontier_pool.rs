@@ -11,7 +11,10 @@ use qioqio_core::{
     AgentId, EventEnvelope, EventPayload, ExecutionContext, ExecutorKind, ReasoningEffort,
     RunTermination, TokenUsage, ToolContext,
 };
-use qioqio_plugins::m11_multi_agent_orchestrator::{FrontierWaveOptions, ProbeSliceOutcome};
+use qioqio_plugins::m11_multi_agent_orchestrator::{
+    FrontierWaveOptions, ProbeSliceOutcome, SlotGear,
+};
+use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
     FrontierMatrix, FrontierWavePhase, claim_next_pool_cell, count_interesting_primitives,
     current_ledger_version, emit_m14_ledger_log, ingest_frontier_records, load_active_evidence,
@@ -77,6 +80,14 @@ pub(super) async fn run_continuous_frontier_pool(
     let mut in_flight_host_counts: HashMap<String, usize> = HashMap::new();
     let mut in_flight_surfaces: HashSet<String> = HashSet::new();
     let mut in_flight_phase1: usize = 0;
+    // Reserve at least 1 breadth-probe lane when concurrency > 1 so escalating Focus slots
+    // cannot starve unrelated hosts in multi-node campaigns.
+    let focus_permits = if capacity > 1 {
+        capacity.saturating_sub(1).max(1)
+    } else {
+        1
+    };
+    let focus_limiter = Arc::new(Semaphore::new(focus_permits));
 
     let mut active_synth: Option<JoinHandle<BackgroundSynthOutput>> = None;
     let mut last_synthesized_version: u64 = 0;
@@ -182,12 +193,21 @@ pub(super) async fn run_continuous_frontier_pool(
             let tctx = tool_ctx.clone();
             let rules = iron_rules.to_vec();
             let max_steps = driver.config().max_steps_per_probe;
+            let auto_focus = slot.cell.sub_anchors.len() >= 2
+                || (!slot.cell.sub_anchors.is_empty() && pre_total_cells <= 2);
+            let initial_gear = if auto_focus {
+                SlotGear::Focus
+            } else {
+                SlotGear::Probe
+            };
             let wave_opts = FrontierWaveOptions {
                 concurrency: Some(capacity),
                 max_steps_per_probe: Some(max_steps),
                 freeze_inferred: annealing,
                 reasoning_effort_override: annealing.then_some(ReasoningEffort::High),
                 model_override: annealing.then(|| driver.config().synthesizer_model.clone()),
+                initial_gear,
+                focus_slot_limiter: (!auto_focus).then(|| Arc::clone(&focus_limiter)),
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;
@@ -489,6 +509,7 @@ async fn spawn_background_synthesizer(
     let model = driver.config().synthesizer_model.clone();
     let static_prefix = driver.effective_synthesizer_prefix().to_owned();
     let reason = trigger_reason.to_owned();
+    let liveness = driver.pump().liveness_tracker();
 
     Ok(tokio::spawn(async move {
         let synth_agent = AgentId::from_string("frontier-synthesizer");
@@ -503,6 +524,7 @@ async fn spawn_background_synthesizer(
                 synth_prompt,
                 is_final,
                 timeout_ms,
+                liveness: liveness.as_ref(),
             },
         )
         .await;
@@ -728,14 +750,16 @@ async fn emit_slot_wave_event(
         "covered_delta": covered_delta,
         "verified_facts_delta": done.outcome.verified_facts_added,
         "extensions_granted": done.outcome.extensions_granted,
+        "final_gear": done.outcome.final_gear.as_str(),
         "high_priority_remaining": post_summary.high_priority_remaining,
         "annealing": done.annealing,
     })
     .to_string();
     let summary = format!(
-        "Slot #{slot_idx} ({}, {}) complete: +{covered_delta} covered, +{} facts, {} high-priority remaining",
+        "Slot #{slot_idx} ({}, {}) [gear={}] complete: +{covered_delta} covered, +{} facts, {} high-priority remaining",
         done.outcome.surface_key,
         done.outcome.dimension,
+        done.outcome.final_gear.as_str(),
         done.outcome.verified_facts_added,
         post_summary.high_priority_remaining
     );

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
-use crate::state_bridge::consts::{DEFAULT_ARTIFACTS_DIR_REL, ENV_ARTIFACTS_DIR};
+use crate::state_bridge::consts::{ARTIFACTS_DIR_NAME, DEFAULT_ARTIFACTS_DIR_REL, ENV_ARTIFACTS_DIR};
 
 use super::dimensions::{hosts_match, normalize_host_key};
 use super::governance::is_entry_stale;
@@ -101,9 +101,31 @@ pub fn artifact_storage_key(artifact_id: &str) -> String {
     }
 }
 
+/// Resolves the persistent campaign-wide shared artifacts directory with strict precedence:
+/// 1. Explicit non-empty override (e.g. `QIOQIO_ARTIFACTS_DIR` environment variable).
+/// 2. Sibling `<blackboard_path.parent()>/artifacts` so artifacts share the exact lifecycle of
+///    the persistent `blackboard.db` across multi-round continuations.
+/// 3. Fallback `<fallback_base>/artifacts`.
+pub fn resolve_persistent_artifacts_dir(
+    env_override: Option<&str>,
+    blackboard_path: Option<&Path>,
+    fallback_base: &Path,
+) -> PathBuf {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    if let Some(parent) = blackboard_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return parent.join(ARTIFACTS_DIR_NAME);
+    }
+    fallback_base.join(ARTIFACTS_DIR_NAME)
+}
+
 /// Ensures the campaign-wide shared read-only artifact directory exists and returns its path.
 pub fn ensure_artifacts_dir(base_dir: &Path) -> std::io::Result<PathBuf> {
-    let dir = if base_dir.ends_with("artifacts") {
+    let dir = if base_dir.ends_with(ARTIFACTS_DIR_NAME) {
         base_dir.to_path_buf()
     } else {
         base_dir.join(DEFAULT_ARTIFACTS_DIR_REL)
@@ -335,4 +357,41 @@ pub async fn load_artifacts_for_host(
     }
     matching.extend(global);
     Ok(matching)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_persistent_artifacts_dir_prefers_env_then_blackboard_parent_then_fallback() {
+        let bb = Path::new("/data/campaign/task-a/blackboard.db");
+        let fallback = Path::new("/data/campaign/task-a/round-1/session");
+
+        // 1. Explicit env override wins.
+        assert_eq!(
+            resolve_persistent_artifacts_dir(Some("/custom/artifacts"), Some(bb), fallback),
+            PathBuf::from("/custom/artifacts")
+        );
+        // Blank env override falls through to blackboard parent sibling.
+        assert_eq!(
+            resolve_persistent_artifacts_dir(Some("   "), Some(bb), fallback),
+            PathBuf::from("/data/campaign/task-a/artifacts")
+        );
+        // 2. Without env override, co-locates next to persistent blackboard.db across rounds.
+        assert_eq!(
+            resolve_persistent_artifacts_dir(None, Some(bb), fallback),
+            PathBuf::from("/data/campaign/task-a/artifacts")
+        );
+        // 3. Bare filename blackboard with empty parent falls back to session dir.
+        assert_eq!(
+            resolve_persistent_artifacts_dir(None, Some(Path::new("blackboard.db")), fallback),
+            PathBuf::from("/data/campaign/task-a/round-1/session/artifacts")
+        );
+        // 4. Missing blackboard path falls back to session dir.
+        assert_eq!(
+            resolve_persistent_artifacts_dir(None, None, fallback),
+            PathBuf::from("/data/campaign/task-a/round-1/session/artifacts")
+        );
+    }
 }

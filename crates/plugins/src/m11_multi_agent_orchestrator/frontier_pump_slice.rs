@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use qioqio_core::{
     ChatMessage, CoreResult, Durability, EventEnvelope, EventLog, EventPayload, ExecutorKind,
-    HarnessPlugin, HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionState,
-    StopContext, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    HarnessPlugin, HookDecision, LlmRequest, LlmResponse, ModelCallNext, ModelHookContext,
+    PluginContext, PluginMetadata, ReasoningEffort, SessionState, StopContext, ToolCallNext,
+    ToolCallSpec, ToolContext, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,6 +27,10 @@ use crate::m14_frontier_ledger::sink::{
     FRONTIER_SINK_ENV_VAR, SinkIngestContext, ingest_frontier_sink_delta_extended,
 };
 
+use super::frontier_pump_gear::{
+    ActiveLlmCallGuard, FrontierInferenceProfiles, InferenceRole, SlotGear, SlotGearController,
+    StepBudgetDecision,
+};
 use super::slice_projection::{
     DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook, SliceProjectionConfig,
     SliceProjectionInput, render_probe_slice_structured,
@@ -380,6 +385,10 @@ pub struct ProbeRuntimeGuardPlugin {
     expected_json: ProbeExpectedJson,
     live_sink: Option<ProbeLiveSinkHook>,
     extension: Option<Arc<ProbeExtensionState>>,
+    gear_controller: Option<Arc<SlotGearController>>,
+    inference_profiles: Option<FrontierInferenceProfiles>,
+    reasoning_effort_override: Option<ReasoningEffort>,
+    liveness: Option<Arc<crate::state_bridge::LivenessTracker>>,
 }
 
 impl ProbeRuntimeGuardPlugin {
@@ -407,7 +416,19 @@ impl ProbeRuntimeGuardPlugin {
             expected_json: ProbeExpectedJson::None,
             live_sink: None,
             extension: None,
+            gear_controller: None,
+            inference_profiles: None,
+            reasoning_effort_override: None,
+            liveness: None,
         }
+    }
+
+    pub fn with_liveness_tracker(
+        mut self,
+        tracker: Arc<crate::state_bridge::LivenessTracker>,
+    ) -> Self {
+        self.liveness = Some(tracker);
+        self
     }
 
     /// Triggers wrap-up gracefully once wall-clock elapsed time reaches `after`, leaving
@@ -438,7 +459,29 @@ impl ProbeRuntimeGuardPlugin {
         self
     }
 
+    /// Attaches the step-boundary gear controller (`Probe` -> `Focus` escalation, wrap-up immunity,
+    /// and stream/tool liveness flags).
+    pub fn with_gear_controller(mut self, controller: Arc<SlotGearController>) -> Self {
+        self.gear_controller = Some(controller);
+        self
+    }
+
+    /// Attaches decoupled per-role `InferenceProfile`s applied inside `wrap_model_call` without
+    /// modifying `static_system_prefix` or `tools`.
+    pub fn with_inference_profiles(
+        mut self,
+        profiles: FrontierInferenceProfiles,
+        reasoning_effort_override: Option<ReasoningEffort>,
+    ) -> Self {
+        self.inference_profiles = Some(profiles);
+        self.reasoning_effort_override = reasoning_effort_override;
+        self
+    }
+
     fn should_wrap_up(&self, step: usize) -> bool {
+        if let Some(ctrl) = &self.gear_controller {
+            return ctrl.evaluate_step_boundary(step) == StepBudgetDecision::EnterWrapUp;
+        }
         let cap = self.tool_step_budget.load(Ordering::SeqCst);
         let soft_secs = self.soft_wrap_after_secs.load(Ordering::SeqCst);
         let step_hit = cap > 0 && step >= cap;
@@ -488,12 +531,93 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
         self.current_step.store(model_ctx.step, Ordering::SeqCst);
-        if self.should_wrap_up(model_ctx.step) {
-            model_ctx
-                .messages
-                .push(ChatMessage::user(self.wrap_up_prompt.clone()));
+        let wrapping = self.should_wrap_up(model_ctx.step);
+        let mut injected_parts: Vec<String> = Vec::new();
+        if let Some(ctrl) = &self.gear_controller {
+            let snap = ctrl.snapshot(model_ctx.step);
+            let step_budget_label = if snap.step_budget == 0 {
+                "unlimited".to_owned()
+            } else {
+                snap.step_budget.to_string()
+            };
+            let rem_secs = snap.target_wall_secs.saturating_sub(snap.elapsed_secs);
+            let clock_line = if snap.gear == SlotGear::Focus && snap.stagnation_limit > 0 {
+                format!(
+                    "[Slice Budget: gear={} · step {}/{} · elapsed {}s/{}s · remaining {}s · stagnant {}/{}]",
+                    snap.gear.as_str(),
+                    snap.step,
+                    step_budget_label,
+                    snap.elapsed_secs,
+                    snap.target_wall_secs,
+                    rem_secs,
+                    snap.stagnant_steps,
+                    snap.stagnation_limit
+                )
+            } else {
+                format!(
+                    "[Slice Budget: gear={} · step {}/{} · elapsed {}s/{}s · remaining {}s]",
+                    snap.gear.as_str(),
+                    snap.step,
+                    step_budget_label,
+                    snap.elapsed_secs,
+                    snap.target_wall_secs,
+                    rem_secs
+                )
+            };
+            injected_parts.push(clock_line);
+        }
+        if wrapping {
+            injected_parts.push(self.wrap_up_prompt.clone());
+        }
+        if !injected_parts.is_empty() {
+            let suffix = injected_parts.join("\n");
+            if let Some(last) = model_ctx.messages.last_mut()
+                && matches!(last.role, qioqio_core::Role::User)
+            {
+                if !last.content.ends_with('\n') {
+                    last.content.push('\n');
+                }
+                last.content.push_str(&suffix);
+            } else {
+                model_ctx.messages.push(ChatMessage::user(suffix));
+            }
         }
         Ok(HookDecision::Continue)
+    }
+
+    async fn wrap_model_call<'a>(
+        &self,
+        _ctx: &PluginContext,
+        mut req: LlmRequest,
+        next: ModelCallNext<'a>,
+    ) -> CoreResult<LlmResponse> {
+        let _active_llm = self
+            .gear_controller
+            .as_ref()
+            .map(|c| ActiveLlmCallGuard::enter(c.llm_call_active_flag()));
+        if let Some(profiles) = &self.inference_profiles {
+            let role = self
+                .gear_controller
+                .as_ref()
+                .map_or(InferenceRole::Probe, |c| c.active_role());
+            let prof = profiles.for_role(role);
+            let eff = match role {
+                InferenceRole::WrapUp => prof.reasoning_effort,
+                InferenceRole::Probe | InferenceRole::Focus => self
+                    .reasoning_effort_override
+                    .unwrap_or(prof.reasoning_effort),
+            };
+            req.reasoning_effort = Some(eff);
+            // Respect explicit profile max_tokens only if configured; default `None` leaves the
+            // model's full output ceiling uncapped.
+            if let Some(mt) = prof.max_tokens {
+                req.max_tokens = Some(mt);
+            }
+            if let Some(temp) = prof.temperature {
+                req.temperature = Some(temp);
+            }
+        }
+        next.call(req).await
     }
 
     async fn wrap_tool_call<'a>(
@@ -503,7 +627,13 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
-        if self.should_wrap_up(self.current_step.load(Ordering::SeqCst)) {
+        let step_now = self.current_step.load(Ordering::SeqCst);
+        let wrapping = if let Some(ctrl) = &self.gear_controller {
+            ctrl.in_wrapup() || ctrl.evaluate_step_boundary(step_now) == StepBudgetDecision::EnterWrapUp
+        } else {
+            self.should_wrap_up(step_now)
+        };
+        if wrapping {
             return Ok(ToolOutput::err(
                 "[FINAL WRAP-UP STEP] Tool execution is closed for this probe slice. Do NOT call any more tools; reply immediately with ONLY the required JSON object summarizing all findings above.",
             ));
@@ -526,7 +656,30 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 .await;
         }
         let started = Instant::now();
-        let out = next.call(call).await?;
+        let _active_tool = self
+            .gear_controller
+            .as_ref()
+            .map(|c| ActiveLlmCallGuard::enter(c.tool_call_active_flag()));
+        let _liveness_tool = self
+            .liveness
+            .as_ref()
+            .map(crate::state_bridge::LivenessTracker::enter_tool_exec);
+        let tool_timeout_secs = self
+            .gear_controller
+            .as_ref()
+            .map_or(0, |c| c.tool_exec_timeout_secs());
+        let out = if tool_timeout_secs > 0 {
+            match tokio::time::timeout(Duration::from_secs(tool_timeout_secs), next.call(call)).await
+            {
+                Ok(res) => res?,
+                Err(_) => ToolOutput::err(format!(
+                    "tool '{tool_name}' timed out after {tool_timeout_secs}s (independent tool_exec_timeout_secs); move long-running work to background mux_session or narrow scope."
+                )),
+            }
+        } else {
+            next.call(call).await?
+        };
+        drop(_active_tool);
         // Per-step real-time sink ingestion so discoveries/evidence/artifacts/leases are
         // persisted immediately into M14 and never lost if a later step times out.
         if let Some(hook) = &self.live_sink
@@ -564,6 +717,9 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 let gains = rep.objective_gains();
                 if gains > 0 {
                     hook.progress.record_gains(gains, rep.cells_created);
+                    if let Some(ctrl) = &self.gear_controller {
+                        let _ = ctrl.record_step_progress_and_maybe_escalate(step_now);
+                    }
                 }
             }
         }

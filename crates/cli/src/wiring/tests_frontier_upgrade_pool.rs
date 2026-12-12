@@ -22,11 +22,11 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     OrchestratorRuntimeOptions,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    AssetLeaseKind, AssetLeaseRecord, AssetStatus, EvidenceKind, EvidenceWriteInput,
-    ExplorationDimension, FrontierCellState, FrontierCellUpdate, FrontierLedgerConfig,
+    AnalysisAspect, AssetLeaseKind, AssetLeaseRecord, AssetStatus, EndpointMutability,
+    EvidenceKind, EvidenceWriteInput, FrontierCellState, FrontierCellUpdate, FrontierLedgerConfig,
     FrontierLedgerPlugin, FrontierMatrix, FrontierSinkRecord, FrontierTrust, FrontierUpdateKind,
     InvariantPriority, InvariantScope, ObservedServiceEndpoint, ProbeDisposition, ReopenScope,
-    ServiceFingerprint, ServiceIdentityRecord, WaitCondition, current_ledger_version,
+    ServiceFingerprint, ServiceIdentityRecord, ShortToken, WaitCondition, current_ledger_version,
     ingest_frontier_records, load_active_assets, load_active_evidence, load_protocol_invariants,
     load_service_identities, record_evidence, register_asset_lease,
     register_protocol_invariant_scoped, register_service_identity,
@@ -168,11 +168,11 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
     .await
     .unwrap()
     .expect("canonical numeric cell exists");
-    assert_eq!(user_cell.canonical_dimension, Some(ExplorationDimension::AccessState));
+    assert_eq!(user_cell.canonical_dimension, Some(AnalysisAspect::StateAndIdentity));
     assert!(user_cell.linked_evidence_ids.contains("ev-link-1"));
     assert!(user_cell.linked_evidence_ids.contains("ev-link-2"));
-    assert!(user_cell.sub_tags.contains("access_control"));
-    assert!(user_cell.sub_tags.contains("rbac"));
+    assert!(user_cell.intent_tags.contains(&ShortToken::new("access_control").unwrap()));
+    assert!(user_cell.intent_tags.contains(&ShortToken::new("rbac").unwrap()));
 
     // 2. Baseline unauth probe -> AuthRequired -> AwaitingHigherPrivilege -> boost -> auto-unlock.
     let bb2: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
@@ -572,6 +572,7 @@ async fn t5_service_ip_rotation_swap_auto_rebind_and_resume_lease_invalidation()
             service_id: "svc-web".to_owned(),
             current_endpoint: "172.18.0.2:80".to_owned(),
             previous_endpoints: Vec::new(),
+            mutability: EndpointMutability::Volatile,
             fingerprint: ServiceFingerprint {
                 open_ports: BTreeSet::from([80]),
                 banner_or_title_sig: Some("Alpha Web Portal".to_owned()),
@@ -588,6 +589,7 @@ async fn t5_service_ip_rotation_swap_auto_rebind_and_resume_lease_invalidation()
             service_id: "svc-api".to_owned(),
             current_endpoint: "172.18.0.4:80".to_owned(),
             previous_endpoints: Vec::new(),
+            mutability: EndpointMutability::Volatile,
             fingerprint: ServiceFingerprint {
                 open_ports: BTreeSet::from([80, 8443]),
                 banner_or_title_sig: Some("Beta API Gateway".to_owned()),

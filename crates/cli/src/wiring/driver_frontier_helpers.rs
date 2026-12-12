@@ -1,12 +1,14 @@
 //! Prompt rendering, JSON payload parsing, and endpoint extraction helpers for [`FrontierDriver`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use qioqio_core::{
-    AgentId, CacheHint, CacheMode, ChatMessage, LlmProvider, LlmRequest, ReasoningEffort,
-    SessionState, TokenUsage, ToolSpec,
+    AgentId, CacheHint, CacheMode, ChatMessage, LlmProvider, LlmRequest, LlmResponse,
+    LlmStreamChunk, ReasoningEffort, SessionState, TokenUsage, ToolSpec,
 };
+use qioqio_plugins::LivenessTracker;
 use qioqio_plugins::m11_multi_agent_orchestrator::{ProbeFactInput, ProbeInvariantInput};
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierSinkRecord,
@@ -236,6 +238,34 @@ pub(crate) struct SynthCallParams<'a> {
     pub synth_prompt: String,
     pub is_final: bool,
     pub timeout_ms: u64,
+    pub liveness: Option<&'a Arc<LivenessTracker>>,
+}
+
+/// Consumes a streaming model call until `Done` so long thinking/generation turns are protected
+/// by chunk-idle heartbeats rather than killed by a fixed non-streaming total HTTP wall timeout.
+async fn complete_via_stream(
+    llm: &dyn LlmProvider,
+    request: LlmRequest,
+    liveness: Option<&Arc<LivenessTracker>>,
+) -> Result<LlmResponse> {
+    let _in_flight = liveness.map(LivenessTracker::enter_llm_stream);
+    let mut stream = llm.stream(request).await?;
+    loop {
+        match stream.recv().await {
+            Some(Ok(LlmStreamChunk::Done(response))) => return Ok(response),
+            Some(Ok(_delta)) => {
+                if let Some(tracker) = liveness {
+                    tracker.record_llm_delta();
+                }
+            }
+            Some(Err(err)) => return Err(err.into()),
+            None => {
+                return Err(anyhow::anyhow!(
+                    "[transient:network] synthesizer stream closed before Done"
+                ));
+            }
+        }
+    }
 }
 
 /// Calls the stateless Synthesizer with the exact frozen `static_system_prefix` + `tools` schema
@@ -268,13 +298,16 @@ pub(crate) async fn complete_synthesizer_with_repair(
     } else {
         ReasoningEffort::Low
     };
-    let resp = llm
-        .complete(build_req(
+    let resp = complete_via_stream(
+        llm,
+        build_req(
             vec![ChatMessage::user(params.synth_prompt.clone())],
             init_effort,
             0.1,
-        ))
-        .await?;
+        ),
+        params.liveness,
+    )
+    .await?;
     let mut usage = resp.usage;
 
     let (directive, final_raw) = match parse_synthesizer_directive_checked(&resp.content) {
@@ -300,7 +333,7 @@ pub(crate) async fn complete_synthesizer_with_repair(
                 ReasoningEffort::Low,
                 0.0,
             );
-            match llm.complete(repair_req).await {
+            match complete_via_stream(llm, repair_req, params.liveness).await {
                 Ok(repaired) => {
                     usage.accumulate(&repaired.usage);
                     match parse_synthesizer_directive_checked(&repaired.content) {
@@ -696,7 +729,7 @@ pub(crate) fn render_synthesizer_prompt_delta(
         }
     }
     lines.push(format!(
-        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `module::symbol`; NEVER put concrete payloads or commands into query values); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access_state\",\"input_execution\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")

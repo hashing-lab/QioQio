@@ -559,14 +559,32 @@ pub async fn recover_orphaned_in_progress_cells(
         }
         cell.state = if cell.tried_scopes.is_empty() {
             super::matrix::FrontierCellState::Uncovered
-        } else {
+        } else if let Some(reason) = cell.reopen_reason.clone() {
             super::matrix::FrontierCellState::ReopenCandidate {
-                reason: "recovered_orphaned_in_progress".to_owned(),
+                reason,
                 prior_scopes: cell
                     .tried_scopes
                     .iter()
                     .map(|r| r.scope_key.clone())
                     .collect(),
+            }
+        } else {
+            let scopes = cell
+                .tried_scopes
+                .iter()
+                .map(|r| r.scope_key.clone())
+                .collect();
+            let last_event_id = cell
+                .tried_scopes
+                .last()
+                .map(|r| r.evidence_event_id.clone())
+                .unwrap_or_default();
+            super::matrix::FrontierCellState::ScopedTried {
+                scopes,
+                tried_scopes: cell.tried_scopes.clone(),
+                expandable: true,
+                attempts: cell.tried_scopes.len() as u32,
+                last_event_id,
             }
         };
         cell.updated_at = now;

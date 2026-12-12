@@ -86,22 +86,25 @@ pub use m13_output_compressor::{
     dehydrate_command_output, detect_command_kind,
 };
 pub use m14_frontier_ledger::{
-    ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
-    ArtifactRecord, AssetLeaseKind, ClaimedPoolCell, DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS,
-    DetachedLeaseManager, DetachedLeaseSpec, EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord,
-    EvidenceWriteInput, EvidenceWriteOutcome, ExplorationDimension, FRONTIER_CELL_PREFIX,
-    FRONTIER_SINK_ENV_VAR, FrontierCell, FrontierCellState, FrontierCellUpdate,
-    FrontierLedgerConfig, FrontierLedgerPlugin, FrontierMatrix, FrontierSinkRecord,
-    FrontierSinkReport, FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult,
-    FrontierWavePhase, INVARIANT_KEY_PREFIX, InvariantPriority, InvariantScope, LeaseHealth,
-    M14FrontierSinkHandle, ObservedServiceEndpoint, ProbeDisposition, ProtocolInvariant,
-    ReopenScope, RetireCellsReport, ScopeDescriptor, ScopeDigest, ServiceFingerprint,
-    ServiceIdentityRecord, ServiceRebindReport, SinkIngestContext, SinkRecordKind,
-    TriedScopeRecord, WaitCondition,
+    ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, ArtifactCommitRequest,
+    ArtifactKind, ArtifactRecord, AssetLeaseKind, ClaimedPoolCell,
+    DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS, DetachedLeaseManager, DetachedLeaseSpec,
+    EVIDENCE_KEY_PREFIX, EndpointMutability, EvidenceKind, EvidenceRecord, EvidenceWriteInput,
+    EvidenceWriteOutcome, ExplorationDimension, FRONTIER_CELL_PREFIX, FRONTIER_SINK_ENV_VAR,
+    FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierLedgerConfig,
+    FrontierLedgerPlugin, FrontierMatrix, FrontierSinkRecord, FrontierSinkReport, FrontierSummary,
+    FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, FrontierWavePhase,
+    INVARIANT_KEY_PREFIX, InvariantPriority, InvariantScope, LeaseHealth, M14FrontierSinkHandle,
+    ObservedServiceEndpoint, ProbeDisposition, ProtocolInvariant, ReopenScope, RetireCellsReport,
+    ScopeDescriptor, ScopeDigest, ServiceFingerprint, ServiceIdentityRecord, ServiceRebindReport,
+    ShortToken, SinkIngestContext, SinkRecordKind, SinkServiceIdentityLine, TriedScopeRecord,
+    VolatileFenceReport, WaitCondition,
 };
 pub use state_bridge::{
     BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,
-    MAX_DIGEST_ANCHOR_CHARS, SpillRecord, SpillRegistry, StopDecision, StopGateProvider,
+    InFlightLlmGuard, InFlightToolGuard, LivenessObservingSession, LivenessSnapshot,
+    LivenessTracker, MAX_DIGEST_ANCHOR_CHARS, SpillRecord, SpillRegistry, StopDecision,
+    StopGateProvider,
 };
 pub use storage_quota::{
     DEFAULT_EVICTION_DENOMINATOR, DEFAULT_EVICTION_NUMERATOR, DEFAULT_SESSION_SPILLS_QUOTA_BYTES,

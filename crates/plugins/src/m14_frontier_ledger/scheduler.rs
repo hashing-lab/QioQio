@@ -6,18 +6,22 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::Utc;
 use qioqio_core::{AgentId, BlackboardStore, CoreResult};
 
+use super::coalesce::split_carrier_and_sub_anchor;
 use super::dimensions::{
-    ExplorationDimension, UPSTREAM_AUTH_BOOST_MIN_PRIORITY, WaitCondition, bump_ledger_version,
+    AnalysisAspect, UPSTREAM_AUTH_BOOST_MIN_PRIORITY, WaitCondition, bump_ledger_version,
     extract_target_host, hosts_match, is_compatible_surface_dimension, normalize_host_key,
     select_host_fair_top_k,
 };
 use super::governance::{AssetLeaseRecord, AssetStatus, load_prefix_damping_map};
 use super::lease_host::AssetLeaseKind;
 use super::ledger::{EvidenceKind, EvidenceRecord, ReopenScope};
-use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
+use super::matrix::{
+    DEFAULT_MAX_ENV_ERROR_RETRIES, FrontierCell, FrontierCellState, FrontierMatrix,
+    FrontierSummary, FrontierTrust,
+};
 use super::policy::{
-    FrontierWavePhase, is_mutating_frontier_cell, normalize_surface_identity,
-    rank_frontier_queue_with_options,
+    FrontierWavePhase, is_expandable_scoped_cell, is_mutating_frontier_cell,
+    normalize_surface_identity, phase1_dispatch_tier, rank_frontier_queue_with_options,
 };
 
 /// Result of claiming the next eligible cell for a continuous `JoinSet` worker slot.
@@ -117,8 +121,9 @@ pub async fn claim_next_pool_cell(
                 .get(&cell_host_lock_key(cb))
                 .copied()
                 .unwrap_or(0);
-            surf_busy_a
-                .cmp(&surf_busy_b)
+            phase1_dispatch_tier(ca)
+                .cmp(&phase1_dispatch_tier(cb))
+                .then_with(|| surf_busy_a.cmp(&surf_busy_b))
                 .then_with(|| load_a.cmp(&load_b))
                 .then_with(|| sb.total_cmp(sa))
                 .then_with(|| ca.surface_key.cmp(&cb.surface_key))
@@ -189,7 +194,7 @@ pub async fn boost_upstream_privilege_cells(
         }
         let dim = cell
             .canonical_dimension
-            .unwrap_or_else(|| ExplorationDimension::from_raw(&cell.dimension).0);
+            .unwrap_or_else(|| AnalysisAspect::from_raw(&cell.dimension).0);
         if !dim.is_privilege_upstream() {
             continue;
         }
@@ -254,6 +259,11 @@ pub async fn unlock_waiting_cells_on_evidence(
                             .is_some_and(|h| hosts_match(h, target_host))
                         || rec_host.is_none())
             }
+            WaitCondition::AwaitingRebind { target_host } => {
+                rec_host
+                    .as_deref()
+                    .is_some_and(|h| !target_host.trim().is_empty() && hosts_match(h, target_host))
+            }
         };
         if !should_unlock {
             continue;
@@ -310,6 +320,9 @@ pub async fn unlock_waiting_cells_on_lease(
                             .as_deref()
                             .is_some_and(|h| hosts_match(h, target_host)))
             }
+            // Volatile rebind fences are lifted strictly by live endpoint verification/rebinding,
+            // never by unrelated asset leases.
+            WaitCondition::AwaitingRebind { .. } => false,
         };
         if !matches {
             continue;
@@ -394,8 +407,9 @@ pub async fn link_evidence_to_matching_cells(
 }
 
 impl FrontierMatrix {
-    /// Upserts a cell using canonical 5-dimension convergence, preserving any granular sub-tag,
-    /// merging `linked_evidence_ids`, and rejecting structurally incompatible `(surface, dim)` pairs.
+    /// Upserts a cell using canonical 6-aspect convergence + intra-carrier sub-anchor coalescing,
+    /// preserving lossless [`ShortToken`] `intent_tags` and `sub_anchors`, merging
+    /// `linked_evidence_ids`, and rejecting structurally incompatible `(surface, aspect)` pairs.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_canonical_cell(
         store: &dyn BlackboardStore,
@@ -409,13 +423,14 @@ impl FrontierMatrix {
         wait_condition: WaitCondition,
         author: &AgentId,
     ) -> CoreResult<Option<(FrontierCell, bool)>> {
-        let (canon_dim, sub_tag) = ExplorationDimension::from_raw(raw_dimension);
-        if !is_compatible_surface_dimension(surface_key, canon_dim) {
+        let (carrier_surface, sub_anchor) = split_carrier_and_sub_anchor(surface_key);
+        let (canon_dim, intent_tag) = AnalysisAspect::from_raw(raw_dimension);
+        if !is_compatible_surface_dimension(&carrier_surface, canon_dim) {
             return Ok(None);
         }
         let (mut cell, created) = Self::upsert_cell_with_trust(
             store,
-            surface_key,
+            &carrier_surface,
             canon_dim.as_str(),
             base_priority,
             trust,
@@ -425,8 +440,13 @@ impl FrontierMatrix {
         )
         .await?;
         let mut dirty = false;
-        if let Some(tag) = sub_tag
-            && cell.sub_tags.insert(tag)
+        if let Some(tag) = intent_tag
+            && cell.intent_tags.insert(tag)
+        {
+            dirty = true;
+        }
+        if let Some(anchor) = sub_anchor
+            && cell.sub_anchors.insert(anchor)
         {
             dirty = true;
         }
@@ -537,4 +557,60 @@ impl FrontierMatrix {
 
         Ok(reopened)
     }
+}
+
+pub(super) async fn summarize_frontier_matrix(
+    store: &dyn BlackboardStore,
+) -> CoreResult<FrontierSummary> {
+    let cells = FrontierMatrix::load_all(store).await?;
+    let mut out = FrontierSummary {
+        total: cells.len(),
+        ..FrontierSummary::default()
+    };
+    for cell in &cells {
+        if cell.is_decoy_candidate {
+            out.decoy_candidates += 1;
+        }
+        if cell.circuit_broken {
+            out.circuit_broken += 1;
+        }
+        if cell.is_high_priority_remaining() {
+            out.high_priority_remaining += 1;
+        }
+        if cell.wait_condition.is_waiting() {
+            out.waiting_prerequisite += 1;
+        }
+        if is_expandable_scoped_cell(cell) && !cell.wait_condition.is_waiting() {
+            out.expandable_scoped_tried += 1;
+        }
+        match &cell.state {
+            FrontierCellState::Uncovered => {
+                out.uncovered += 1;
+                if cell.effective_trust() == FrontierTrust::Confirmed && !cell.circuit_broken {
+                    out.confirmed_uncovered += 1;
+                }
+            }
+            FrontierCellState::InProgress { .. } => out.in_progress += 1,
+            FrontierCellState::Verified { .. } => {
+                out.verified += 1;
+                out.covered += 1;
+            }
+            FrontierCellState::HardClosed { .. } => {
+                out.hard_closed += 1;
+                out.covered += 1;
+            }
+            FrontierCellState::ScopedTried { .. } => {
+                out.scoped_tried += 1;
+                out.covered += 1;
+            }
+            FrontierCellState::EnvError { retries, .. } => {
+                out.env_error += 1;
+                if *retries >= DEFAULT_MAX_ENV_ERROR_RETRIES {
+                    out.env_error_exhausted += 1;
+                }
+            }
+            FrontierCellState::ReopenCandidate { .. } => out.reopen_candidates += 1,
+        }
+    }
+    Ok(out)
 }

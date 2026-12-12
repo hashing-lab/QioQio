@@ -11,7 +11,7 @@
 //! appended bytes using a per-path byte cursor so mid-probe timeouts NEVER lose earlier steps'
 //! discoveries, credentials, artifacts, or leases.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -28,17 +28,22 @@ use serde_json::{Value, json};
 use crate::state_bridge::{BridgeSinkRecord, BridgeSinkReport, FrontierSinkHandle};
 
 use super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact};
-use super::dimensions::WaitCondition;
+use super::dimensions::{WaitCondition, normalize_host_key};
 use super::governance::{AssetLeaseRecord, AssetStatus, register_asset_lease};
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
 use super::ledger::{EvidenceKind, EvidenceWriteInput, ReopenScope, record_evidence};
 use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, INFERRED_PRIORITY,
 };
+use super::service_registry::{
+    EndpointMutability, ObservedServiceEndpoint, ServiceFingerprint, ServiceIdentityRecord,
+    load_service_identities, match_and_rebind_rotated_services, register_service_identity,
+    release_rebind_fence_for_host,
+};
 
 pub const FRONTIER_SINK_ENV_VAR: &str = crate::state_bridge::consts::ENV_FRONTIER_SINK;
 pub const MAX_SINK_RECORDS_PER_CALL: usize = 500;
-pub const DEFAULT_SINK_DIMENSIONS: &[&str] = &["access_state", "input_execution"];
+pub const DEFAULT_SINK_DIMENSIONS: &[&str] = &["state_and_identity", "dataflow_and_input"];
 
 fn default_sink_trust() -> FrontierTrust {
     FrontierTrust::Inferred
@@ -70,6 +75,8 @@ pub enum SinkRecordKind {
     Evidence,
     Artifact,
     Lease,
+    #[serde(alias = "observed_endpoint")]
+    ServiceIdentity,
 }
 
 /// Canonical JSONL surface record accepted by `$QIOQIO_FRONTIER_SINK`, `M01` indexers, and `frontier_upsert`.
@@ -140,6 +147,22 @@ pub struct SinkLeaseLine {
     pub local_listen_addr: Option<String>,
 }
 
+/// Typed real-time service fingerprint / endpoint observation line appended to
+/// `$QIOQIO_FRONTIER_SINK` for cross-round volatile endpoint rebinding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkServiceIdentityLine {
+    #[serde(default)]
+    pub service_id: Option<String>,
+    #[serde(alias = "host", alias = "addr")]
+    pub endpoint: String,
+    #[serde(default)]
+    pub open_ports: BTreeSet<u16>,
+    #[serde(default, alias = "banner", alias = "sig")]
+    pub banner_or_title_sig: Option<String>,
+    #[serde(default)]
+    pub mutability: Option<EndpointMutability>,
+}
+
 fn default_lease_kind_str() -> String {
     "other".to_owned()
 }
@@ -165,16 +188,23 @@ pub struct FrontierSinkReport {
     pub artifacts_committed: usize,
     #[serde(default)]
     pub leases_registered: usize,
+    #[serde(default)]
+    pub services_rebound: usize,
+    #[serde(default)]
+    pub fences_released: usize,
 }
 
 impl FrontierSinkReport {
     /// Returns the total count of objective new discoveries (new surfaces, primitives,
-    /// deliverables, or live leases) used by progress-driven probe budget auto-extension.
+    /// deliverables, live leases, verified artifacts, or service rebinds) used by
+    /// momentum-driven escalation.
     pub fn objective_gains(&self) -> usize {
         self.cells_created
             .saturating_add(self.primitives_recorded)
             .saturating_add(self.deliverables_recorded)
             .saturating_add(self.leases_registered)
+            .saturating_add(self.artifacts_committed)
+            .saturating_add(self.services_rebound)
     }
 }
 
@@ -408,6 +438,7 @@ pub async fn ingest_frontier_sink_delta_extended(
 
     let text = String::from_utf8_lossy(&raw_buf);
     let mut parsed_surfaces = Vec::new();
+    let mut parsed_services: Vec<SinkServiceIdentityLine> = Vec::new();
     let mut report = FrontierSinkReport::default();
     let ev_fallback = evidence_event_id
         .map(str::trim)
@@ -550,6 +581,67 @@ pub async fn ingest_frontier_sink_delta_extended(
                 }
                 _ => report.malformed_skipped += 1,
             },
+            SinkRecordKind::ServiceIdentity => {
+                match serde_json::from_value::<SinkServiceIdentityLine>(val) {
+                    Ok(svc_line) if !svc_line.endpoint.trim().is_empty() => {
+                        parsed_services.push(svc_line);
+                    }
+                    _ => report.malformed_skipped += 1,
+                }
+            }
+        }
+    }
+
+    if !parsed_services.is_empty() {
+        let observed: Vec<ObservedServiceEndpoint> = parsed_services
+            .iter()
+            .map(|s| ObservedServiceEndpoint {
+                endpoint: normalize_host_key(&s.endpoint),
+                fingerprint: ServiceFingerprint {
+                    open_ports: s.open_ports.clone(),
+                    banner_or_title_sig: s.banner_or_title_sig.clone(),
+                },
+            })
+            .collect();
+        if let Ok(rebound) = match_and_rebind_rotated_services(store, &observed, author).await {
+            report.services_rebound += rebound.len();
+        }
+        let existing_svcs = load_service_identities(store).await.unwrap_or_default();
+        for svc_line in &parsed_services {
+            let norm_ep = normalize_host_key(&svc_line.endpoint);
+            if norm_ep.is_empty() {
+                continue;
+            }
+            let already_tracked = existing_svcs
+                .iter()
+                .any(|s| normalize_host_key(&s.current_endpoint) == norm_ep);
+            if !already_tracked {
+                let svc_id = svc_line
+                    .service_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("svc-{norm_ep}"));
+                let _ = register_service_identity(
+                    store,
+                    ServiceIdentityRecord {
+                        service_id: svc_id,
+                        current_endpoint: norm_ep.clone(),
+                        previous_endpoints: Vec::new(),
+                        mutability: svc_line.mutability.unwrap_or(EndpointMutability::Volatile),
+                        fingerprint: ServiceFingerprint {
+                            open_ports: svc_line.open_ports.clone(),
+                            banner_or_title_sig: svc_line.banner_or_title_sig.clone(),
+                        },
+                        updated_at: Utc::now(),
+                    },
+                    author,
+                )
+                .await;
+            }
+            if let Ok(released) = release_rebind_fence_for_host(store, &norm_ep, author).await {
+                report.fences_released += released;
+            }
+            report.records_ingested += 1;
         }
     }
 

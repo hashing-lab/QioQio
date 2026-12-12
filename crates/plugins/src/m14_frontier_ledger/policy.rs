@@ -545,9 +545,44 @@ pub fn cell_tried_scope_keys(cell: &FrontierCell) -> Vec<String> {
     keys
 }
 
+/// Strict breadth-first dispatch tiers within Phase 1 (`BreadthFirst`):
+/// 1. `ConfirmedReopen`: evidence-unlocked `ReopenCandidate` cells.
+/// 2. `ConfirmedUncovered`: fresh confirmed `(surface, aspect)` cells not yet probed once.
+/// 3. `ActiveDifferentialOrDeferred`: already-probed `ScopedTried` cells with an active
+///    differential signal, retryable `EnvError` cells, or `Inferred` cells.
+/// 4. `LowPriority`: `IsolatedNoise` or residual low-trust entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase1DispatchTier {
+    ConfirmedReopen = 0,
+    ConfirmedUncovered = 1,
+    ActiveDifferentialOrDeferred = 2,
+    LowPriority = 3,
+}
+
+/// Classifies a cell into its strict Phase-1 scheduling tier so already-probed `ScopedTried`
+/// cells (even with an active differential signal) never starve fresh `Confirmed Uncovered`
+/// orthogonal cells due to score ties or alphabetical `surface_key` ordering.
+pub fn phase1_dispatch_tier(cell: &FrontierCell) -> Phase1DispatchTier {
+    let trust = cell.effective_trust();
+    if trust == FrontierTrust::IsolatedNoise {
+        return Phase1DispatchTier::LowPriority;
+    }
+    match &cell.state {
+        FrontierCellState::ReopenCandidate { .. } if trust == FrontierTrust::Confirmed => {
+            Phase1DispatchTier::ConfirmedReopen
+        }
+        FrontierCellState::Uncovered if trust == FrontierTrust::Confirmed => {
+            Phase1DispatchTier::ConfirmedUncovered
+        }
+        _ => Phase1DispatchTier::ActiveDifferentialOrDeferred,
+    }
+}
+
 fn sort_ranked_cells(items: &mut [(f64, FrontierCell)]) {
     items.sort_by(|(sa, ca), (sb, cb)| {
-        sb.total_cmp(sa)
+        phase1_dispatch_tier(ca)
+            .cmp(&phase1_dispatch_tier(cb))
+            .then_with(|| sb.total_cmp(sa))
             .then_with(|| ca.surface_key.cmp(&cb.surface_key))
             .then_with(|| ca.dimension.cmp(&cb.dimension))
     });
@@ -810,7 +845,8 @@ mod tests {
             tried_scopes: Vec::new(),
             reopen_reason: None,
             canonical_dimension: None,
-            sub_tags: std::collections::BTreeSet::new(),
+            intent_tags: std::collections::BTreeSet::new(),
+            sub_anchors: std::collections::BTreeSet::new(),
             linked_evidence_ids: std::collections::BTreeSet::new(),
             wait_condition: crate::m14_frontier_ledger::dimensions::WaitCondition::None,
             ledger_version: 0,
@@ -837,5 +873,76 @@ mod tests {
         assert_eq!(phase, FrontierWavePhase::BreadthFirst);
         assert_eq!(ranked[0].1.surface_key, "GET /fresh");
         assert_eq!(ranked[1].1.surface_key, "GET /slow");
+    }
+
+    #[test]
+    fn phase1_tier_orders_confirmed_reopen_then_uncovered_ahead_of_scoped_tried() {
+        let now = Utc::now();
+        let make = |surface: &str, trust: FrontierTrust, state: FrontierCellState| FrontierCell {
+            cell_key: format!("k:{surface}"),
+            surface_key: surface.to_owned(),
+            dimension: "computation_and_transform".to_owned(),
+            path_prefix: "/".to_owned(),
+            state,
+            base_priority: 1.0,
+            is_decoy_candidate: false,
+            trust,
+            consecutive_scoped_strikes: 0,
+            zero_gain_streak: 0,
+            circuit_broken: false,
+            circuit_break_reason: None,
+            last_fact_version: None,
+            evidence_event_id: None,
+            meta: None,
+            tried_scopes: Vec::new(),
+            reopen_reason: None,
+            canonical_dimension: None,
+            intent_tags: std::collections::BTreeSet::new(),
+            sub_anchors: std::collections::BTreeSet::new(),
+            linked_evidence_ids: std::collections::BTreeSet::new(),
+            wait_condition: crate::m14_frontier_ledger::dimensions::WaitCondition::None,
+            ledger_version: 0,
+            updated_at: now,
+        };
+        let mut probed_alpha = make(
+            "GET /alpha",
+            FrontierTrust::Confirmed,
+            FrontierCellState::ScopedTried {
+                scopes: std::collections::BTreeSet::from(["s1".to_owned()]),
+                tried_scopes: Vec::new(),
+                expandable: true,
+                attempts: 1,
+                last_event_id: "ev-1".to_owned(),
+            },
+        );
+        probed_alpha.tried_scopes.push(TriedScopeRecord {
+            scope_key: "s1".to_owned(),
+            evidence_event_id: "ev-1".to_owned(),
+            recorded_at: now,
+            differential_signal: true,
+        });
+        let fresh_z = make("z_carrier.bin", FrontierTrust::Confirmed, FrontierCellState::Uncovered);
+        let inferred_a = make("a_inferred", FrontierTrust::Inferred, FrontierCellState::Uncovered);
+        let reopen_m = make(
+            "m_reopened",
+            FrontierTrust::Confirmed,
+            FrontierCellState::ReopenCandidate {
+                reason: "evidence:key".to_owned(),
+                prior_scopes: std::collections::BTreeSet::from(["s0".to_owned()]),
+            },
+        );
+
+        let prefix_map = BTreeMap::new();
+        let (phase, ranked) = rank_frontier_queue(
+            vec![probed_alpha, inferred_a, fresh_z, reopen_m],
+            &prefix_map,
+        );
+        assert_eq!(phase, FrontierWavePhase::BreadthFirst);
+        let order: Vec<&str> = ranked.iter().map(|(_, c)| c.surface_key.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["m_reopened", "z_carrier.bin", "GET /alpha", "a_inferred"],
+            "Confirmed Reopen > Confirmed Uncovered > Confirmed ScopedTried(diff=true) > Inferred"
+        );
     }
 }

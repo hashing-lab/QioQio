@@ -542,7 +542,7 @@ async fn m13_lossless_valve_passthrough_and_200kb_minified_js_unified_spill() {
         "<=16KB printable HTML must pass through 100% byte-identical"
     );
     assert!(out_small.offloaded_path.is_none());
-    assert!(out_small.metadata.get("m13_compressed").is_none());
+    assert!(!out_small.metadata.contains_key("m13_compressed"));
     let bb_entries = pctx
         .blackboard
         .list(BlackboardQuery {

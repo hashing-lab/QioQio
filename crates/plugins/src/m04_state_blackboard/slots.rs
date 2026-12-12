@@ -107,9 +107,7 @@ pub struct SlotEntryRecord {
 pub fn slot_storage_key(slot: BlackboardSlotKind, key: &str) -> String {
     let trimmed = key.trim();
     let expected_prefix = format!("{SLOT_KEY_PREFIX}{}/", slot.as_str());
-    if trimmed.starts_with(&expected_prefix) {
-        trimmed.to_owned()
-    } else if trimmed.starts_with(SLOT_KEY_PREFIX) {
+    if trimmed.starts_with(&expected_prefix) || trimmed.starts_with(SLOT_KEY_PREFIX) {
         trimmed.to_owned()
     } else {
         format!("{expected_prefix}{trimmed}")

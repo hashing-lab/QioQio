@@ -274,6 +274,10 @@ impl SessionState for EventEnrichingSession {
         self.inner.event_log()
     }
 
+    fn observe_model_stream(&self, request_id: &EventId, update: qioqio_core::ModelStreamUpdate) {
+        self.inner.observe_model_stream(request_id, update);
+    }
+
     async fn status(&self) -> SessionStatus {
         self.inner.status().await
     }

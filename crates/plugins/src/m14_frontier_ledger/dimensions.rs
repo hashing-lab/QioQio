@@ -12,6 +12,7 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::coalesce::ShortToken;
 use super::matrix::FrontierCell;
 use super::policy::normalize_surface_identity;
 
@@ -26,100 +27,147 @@ pub const UPSTREAM_AUTH_BOOST_MIN_PRIORITY: f64 = 1.30;
 /// `JoinSet` writers never emit duplicate or regressing version numbers.
 static PROCESS_LEDGER_VERSION_FLOOR: AtomicU64 = AtomicU64::new(0);
 
-/// Five orthogonal, domain-agnostic exploration dimensions for `M14::FrontierMatrix`.
+/// Six orthogonal, domain-agnostic system analysis aspects for `M14::FrontierMatrix`.
 ///
-/// Lenient deserialization maps granular synonyms cleanly into these 5 canonical buckets
-/// without spawning redundant parallel cells for overlapping sub-labels.
+/// Covers software auditing, binary/runtime analysis, distributed systems, and security
+/// exploration without vertical-domain wordlists. Lenient deserialization preserves backward
+/// compatibility with legacy 5-dimension names while retaining granular [`ShortToken`] intent
+/// tags losslessly on each cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExplorationDimension {
-    Discovery,
-    AuthSession,
+pub enum AnalysisAspect {
     #[default]
-    AccessState,
-    InputExecution,
-    LateralTrust,
+    StructureAndSurface,
+    StateAndIdentity,
+    DataflowAndInput,
+    ComputationAndTransform,
+    RuntimeAndTrace,
+    DependencyAndPivot,
 }
 
-impl ExplorationDimension {
-    pub const ALL: [Self; 5] = [
-        Self::Discovery,
-        Self::AuthSession,
-        Self::AccessState,
-        Self::InputExecution,
-        Self::LateralTrust,
+/// Backward-compatible alias for [`AnalysisAspect`].
+pub type ExplorationDimension = AnalysisAspect;
+
+impl AnalysisAspect {
+    pub const ALL: [Self; 6] = [
+        Self::StructureAndSurface,
+        Self::StateAndIdentity,
+        Self::DataflowAndInput,
+        Self::ComputationAndTransform,
+        Self::RuntimeAndTrace,
+        Self::DependencyAndPivot,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Discovery => "discovery",
-            Self::AuthSession => "auth_session",
-            Self::AccessState => "access_state",
-            Self::InputExecution => "input_execution",
-            Self::LateralTrust => "lateral_trust",
+            Self::StructureAndSurface => "structure_and_surface",
+            Self::StateAndIdentity => "state_and_identity",
+            Self::DataflowAndInput => "dataflow_and_input",
+            Self::ComputationAndTransform => "computation_and_transform",
+            Self::RuntimeAndTrace => "runtime_and_trace",
+            Self::DependencyAndPivot => "dependency_and_pivot",
         }
     }
 
-    /// Maps an arbitrary raw dimension label into one of the 5 canonical buckets plus an
-    /// optional preserved granular sub-tag when `raw` carries narrower detail.
-    pub fn from_raw(raw: &str) -> (Self, Option<String>) {
+    /// Maps an arbitrary raw aspect/dimension label into one of the 6 universal system analysis
+    /// aspects plus an optional lossless [`ShortToken`] intent tag when `raw` carries narrower
+    /// detail (rejecting whitespace/prose sentences).
+    pub fn from_raw(raw: &str) -> (Self, Option<ShortToken>) {
         let trimmed = raw.trim();
         let low = trimmed.to_ascii_lowercase();
         let norm = low.replace(['-', ' '], "_");
-        let bucket = match norm.as_str() {
-            "discovery" | "discover" | "recon" | "reconnaissance" | "enum" | "enumeration"
-            | "fingerprint" | "surface" | "inventory" | "schema" | "service" | "banner"
-            | "port" | "ports" | "crawl" | "info" | "disclosure" | "read" => Self::Discovery,
+        let aspect = match norm.as_str() {
+            // 1. Structure & Surface (topology, symbols, interfaces, inventory)
+            "structure_and_surface" | "structure" | "surface" | "topology" | "inventory"
+            | "schema" | "symbol" | "symbols" | "interface" | "interfaces" | "discovery"
+            | "discover" | "enum" | "enumeration" | "fingerprint" | "service" | "banner"
+            | "port" | "ports" | "crawl" | "info" | "disclosure" | "read" | "static"
+            | "static_sweep" | "strings" | "sections" | "metadata" | "recon"
+            | "reconnaissance" => Self::StructureAndSurface,
 
-            "auth_session" | "auth" | "authn" | "authentication" | "session" | "sessions"
-            | "credential" | "credentials" | "token" | "tokens" | "cookie" | "cookies"
-            | "identity" | "oauth" | "oidc" | "sso" | "mfa" | "login" | "signin" | "signup"
-            | "register" | "reset" | "password" => Self::AuthSession,
-
-            "access_state" | "access" | "access_control" | "authz" | "authorization" | "rbac"
+            // 2. State & Identity (state machines, credentials, identity, access boundaries)
+            "state_and_identity" | "state" | "identity" | "auth_session" | "access_state"
+            | "auth" | "authn" | "authentication" | "session" | "sessions" | "credential"
+            | "credentials" | "token" | "tokens" | "cookie" | "cookies" | "oauth" | "oidc"
+            | "sso" | "mfa" | "login" | "signin" | "signup" | "register" | "reset"
+            | "password" | "access" | "access_control" | "authz" | "authorization" | "rbac"
             | "acl" | "privilege" | "privileges" | "role" | "roles" | "tenant" | "isolation"
-            | "state" | "workflow" | "logic" | "business_logic" | "race" | "concurrency"
-            | "write" | "mutate" | "mutation" | "delete" | "state_change" | "idor" | "bola"
-            | "bfla" => Self::AccessState,
+            | "workflow" | "concurrency" | "race" | "write" | "mutate" | "mutation"
+            | "delete" | "state_change" => Self::StateAndIdentity,
 
-            "input_execution" | "input" | "input_validation" | "execution" | "exec" | "inject"
-            | "injection" | "parse" | "parser" | "deserialize" | "deserialization" | "upload"
-            | "file_upload" | "traversal" | "path_traversal" | "fuzz" | "memory" | "overflow"
-            | "eval" | "template" | "query" | "command" | "format" | "sqli" | "xss" | "rce"
-            | "ssti" | "xxe" | "lfi" | "cmdi" => Self::InputExecution,
+            // 3. Dataflow & Input (input parsing, serialization, cross-layer dataflow)
+            "dataflow_and_input" | "dataflow" | "data_flow" | "input_execution" | "input"
+            | "input_validation" | "execution" | "exec" | "inject" | "injection" | "parse"
+            | "parser" | "deserialize" | "deserialization" | "serialize" | "serialization"
+            | "upload" | "file_upload" | "traversal" | "path_traversal" | "fuzz" | "memory"
+            | "overflow" | "eval" | "template" | "query" | "command" | "format" | "boundary"
+            | "sanitization" | "taint" => Self::DataflowAndInput,
 
-            "lateral_trust" | "lateral" | "trust" | "pivot" | "pivoting" | "proxy" | "tunnel"
-            | "relay" | "outbound" | "internal" | "federation" | "network" | "mesh"
-            | "webhook" | "redirect" | "ssrf" | "smuggling" | "upstream" | "metadata" => {
-                Self::LateralTrust
+            // 4. Computation & Transform (algorithms, encoding/decoding, opcodes, rules/logic)
+            "computation_and_transform" | "computation" | "compute" | "transform" | "algorithm"
+            | "encode" | "decode" | "encoding" | "decoding" | "cipher" | "hash" | "protocol"
+            | "opcode" | "opcodes" | "vm_opcodes" | "bytecode" | "control_flow" | "cfg"
+            | "logic" | "business_logic" | "rule" | "rules" | "math" | "solver"
+            | "constraint" | "constraints" | "decompile" | "disassembly" => {
+                Self::ComputationAndTransform
             }
 
+            // 5. Runtime & Trace (dynamic observation, emulation, patching, differential tests)
+            "runtime_and_trace" | "runtime" | "trace" | "runtime_trace" | "dynamic" | "emulate"
+            | "emulation" | "simulate" | "simulation" | "debug" | "debugger" | "patch"
+            | "bytecode_patch" | "profile" | "profiling" | "differential" | "diff"
+            | "harness" | "verify" | "verification" | "replay" | "sandbox" | "instrument"
+            | "instrumentation" => Self::RuntimeAndTrace,
+
+            // 6. Dependency & Pivot (cross-component dependencies, routing, relays, channels)
+            "dependency_and_pivot" | "dependency" | "dependencies" | "pivot" | "pivoting"
+            | "lateral_trust" | "lateral" | "trust" | "proxy" | "tunnel" | "relay"
+            | "outbound" | "internal" | "federation" | "network" | "mesh" | "webhook"
+            | "redirect" | "upstream" | "bridge" | "channel" | "routing" | "route"
+            | "forward" | "forwarding" => Self::DependencyAndPivot,
+
             other => {
-                if other.starts_with("auth:")
-                    || other.starts_with("authn:")
-                    || other.starts_with("session:")
-                    || other.contains("auth_session")
+                if other.starts_with("auth")
+                    || other.starts_with("session")
+                    || other.contains("identity")
                     || other.contains("credential")
+                    || other.contains("access")
+                    || other.contains("privilege")
                     || other.contains("login")
                     || other.contains("token")
                 {
-                    Self::AuthSession
-                } else if other.starts_with("disc")
-                    || other.starts_with("recon")
-                    || other.starts_with("enum")
-                    || other.contains("fingerprint")
+                    Self::StateAndIdentity
+                } else if other.contains("transform")
+                    || other.contains("decode")
+                    || other.contains("encode")
+                    || other.contains("opcode")
+                    || other.contains("bytecode")
+                    || other.contains("algorithm")
+                    || other.contains("control_flow")
+                    || other.contains("logic")
                 {
-                    Self::Discovery
+                    Self::ComputationAndTransform
+                } else if other.contains("runtime")
+                    || other.contains("trace")
+                    || other.contains("emulat")
+                    || other.contains("simulat")
+                    || other.contains("debug")
+                    || other.contains("patch")
+                    || other.contains("diff")
+                {
+                    Self::RuntimeAndTrace
                 } else if other.starts_with("lateral")
                     || other.contains("pivot")
                     || other.contains("tunnel")
                     || other.contains("proxy")
                     || other.contains("relay")
                     || other.contains("trust")
-                    || other.contains("ssrf")
+                    || other.contains("depend")
+                    || other.contains("route")
                 {
-                    Self::LateralTrust
+                    Self::DependencyAndPivot
                 } else if other.starts_with("input")
+                    || other.contains("dataflow")
                     || other.contains("inject")
                     || other.contains("exec")
                     || other.contains("parse")
@@ -127,32 +175,34 @@ impl ExplorationDimension {
                     || other.contains("traversal")
                     || other.contains("fuzz")
                 {
-                    Self::InputExecution
+                    Self::DataflowAndInput
                 } else {
-                    Self::AccessState
+                    // Never dump unknown granular labels into StateAndIdentity; route to neutral
+                    // StructureAndSurface while preserving the original ShortToken in intent_tags.
+                    Self::StructureAndSurface
                 }
             }
         };
 
-        let sub_tag = if !trimmed.is_empty() && norm != bucket.as_str() {
-            Some(trimmed.to_owned())
+        let intent_tag = if !trimmed.is_empty() && norm != aspect.as_str() {
+            ShortToken::from_trimmed(trimmed)
         } else {
             None
         };
-        (bucket, sub_tag)
+        (aspect, intent_tag)
     }
 
-    /// Returns `true` when this dimension is an upstream candidate for unlocking a surface
+    /// Returns `true` when this aspect is an upstream candidate for unlocking a surface
     /// waiting on higher privileges (`AwaitingHigherPrivilege`).
     pub fn is_privilege_upstream(self) -> bool {
         matches!(
             self,
-            Self::AuthSession | Self::InputExecution | Self::LateralTrust
+            Self::StateAndIdentity | Self::DataflowAndInput | Self::DependencyAndPivot
         )
     }
 }
 
-impl<'de> Deserialize<'de> for ExplorationDimension {
+impl<'de> Deserialize<'de> for AnalysisAspect {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -172,6 +222,9 @@ pub enum WaitCondition {
     AwaitingReachability { target_host: String },
     /// Reachable surface was probed unauthenticated/baseline and returned an explicit auth gate.
     AwaitingHigherPrivilege { target_host: String },
+    /// Surface is bound to a volatile endpoint persisted from a prior run; dispatch is fenced
+    /// until live service fingerprint rebinding confirms or updates the endpoint address.
+    AwaitingRebind { target_host: String },
 }
 
 impl WaitCondition {
@@ -183,7 +236,8 @@ impl WaitCondition {
         match self {
             Self::None => None,
             Self::AwaitingReachability { target_host }
-            | Self::AwaitingHigherPrivilege { target_host } => Some(target_host.as_str()),
+            | Self::AwaitingHigherPrivilege { target_host }
+            | Self::AwaitingRebind { target_host } => Some(target_host.as_str()),
         }
     }
 }
@@ -372,11 +426,12 @@ pub fn canonicalize_surface_key_structural(surface_key: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let (verb_prefix, body) = split_verb_and_body(trimmed);
-    let is_uri_like = body.starts_with('/') || body.contains("://");
+    let (verb_prefix, raw_body) = split_verb_and_body(trimmed);
+    let first_token = raw_body.split_whitespace().next().unwrap_or(raw_body);
+    let is_uri_like = first_token.starts_with('/') || first_token.contains("://");
     if !is_uri_like {
         // Normalize bare `Host:Port` case when strictly `host:port`, otherwise preserve verbatim.
-        if let Some((h, p)) = body.rsplit_once(':')
+        if let Some((h, p)) = raw_body.rsplit_once(':')
             && !h.is_empty()
             && !h.contains('/')
             && !h.contains("::")
@@ -386,8 +441,11 @@ pub fn canonicalize_surface_key_structural(surface_key: &str) -> String {
         {
             return format!("{}:{p}", h.to_ascii_lowercase());
         }
-        return body.to_owned();
+        return raw_body.to_owned();
     }
+    // RFC-3986 URIs cannot contain unencoded ASCII whitespace; truncate at the first whitespace
+    // boundary so trailing parenthetical notes or annotations never fork identical URI surfaces.
+    let body = first_token;
 
     let (base_raw, query_opt) = match body.split_once('?') {
         Some((base, qf)) if !base.chars().any(char::is_whitespace) => {
@@ -447,15 +505,18 @@ pub fn canonicalize_surface_key_structural(surface_key: &str) -> String {
 }
 
 /// Pure structural compatibility guard preventing combinatorial explosion of host-wide
-/// dimensions (`Discovery`, `LateralTrust`) on parameterized leaf query/resource endpoints.
-pub fn is_compatible_surface_dimension(surface_key: &str, dim: ExplorationDimension) -> bool {
-    if !matches!(dim, ExplorationDimension::Discovery | ExplorationDimension::LateralTrust) {
+/// aspects (`StructureAndSurface`, `DependencyAndPivot`) on parameterized leaf query/resource endpoints.
+pub fn is_compatible_surface_dimension(surface_key: &str, dim: AnalysisAspect) -> bool {
+    if !matches!(
+        dim,
+        AnalysisAspect::StructureAndSurface | AnalysisAspect::DependencyAndPivot
+    ) {
         return true;
     }
     let canon = canonicalize_surface_key_structural(surface_key);
     let (verb, body) = split_verb_and_body(&canon);
 
-    // Non-HTTP service endpoints (ssh://, tcp://, bare host:port, code symbols) allow all dimensions.
+    // Non-HTTP service endpoints (ssh://, tcp://, bare host:port, code symbols) allow all aspects.
     let is_http_like = verb.is_some()
         || body.starts_with("http://")
         || body.starts_with("https://")
@@ -464,7 +525,7 @@ pub fn is_compatible_surface_dimension(surface_key: &str, dim: ExplorationDimens
         return true;
     }
 
-    // Parameterized leaf query endpoints (`...?a&b`) are never host-wide Discovery/LateralTrust targets.
+    // Parameterized leaf query endpoints (`...?a&b`) are never host-wide Structure/Pivot targets.
     if body.contains('?') {
         return false;
     }
@@ -479,7 +540,7 @@ pub fn is_compatible_surface_dimension(surface_key: &str, dim: ExplorationDimens
     // Leaf entity paths containing `{id}` / `{uuid}` placeholders or deep (>=3) subpaths with a
     // concrete HTTP verb are endpoint-specific rather than host-wide discovery targets.
     let has_entity_placeholder = segs.iter().any(|s| *s == "{id}" || *s == "{uuid}");
-    if has_entity_placeholder && dim == ExplorationDimension::Discovery {
+    if has_entity_placeholder && dim == AnalysisAspect::StructureAndSurface {
         return false;
     }
     if verb.is_some() && segs.len() >= 3 && has_entity_placeholder {
@@ -524,8 +585,9 @@ pub fn select_host_fair_top_k(
                 let dup_b = usize::from(seen_surfaces.contains(surfb));
                 let load_a = host_load.get(ha).copied().unwrap_or(0);
                 let load_b = host_load.get(hb).copied().unwrap_or(0);
-                dup_a
-                    .cmp(&dup_b)
+                super::policy::phase1_dispatch_tier(ca)
+                    .cmp(&super::policy::phase1_dispatch_tier(cb))
+                    .then_with(|| dup_a.cmp(&dup_b))
                     .then_with(|| load_a.cmp(&load_b))
                     .then_with(|| sb.total_cmp(sa))
                     .then_with(|| ca.surface_key.cmp(&cb.surface_key))
@@ -576,26 +638,62 @@ mod tests {
     }
 
     #[test]
-    fn exploration_dimension_leniently_converges_synonyms_into_five_buckets() {
+    fn canonicalize_strips_rfc3986_trailing_whitespace_annotations_preserving_non_uris() {
         assert_eq!(
-            ExplorationDimension::from_raw("recon").0,
-            ExplorationDimension::Discovery
+            canonicalize_surface_key_structural("GET /download (validator binary artifact)"),
+            "GET /download"
         );
         assert_eq!(
-            ExplorationDimension::from_raw("auth:unauth").0,
-            ExplorationDimension::AuthSession
+            canonicalize_surface_key_structural("GET /download (alternate description)"),
+            "GET /download"
         );
         assert_eq!(
-            ExplorationDimension::from_raw("access_control").0,
-            ExplorationDimension::AccessState
+            canonicalize_surface_key_structural(
+                "POST http://10.0.0.2:8080/items/42?z=1&a=2 (checked endpoint)"
+            ),
+            "POST http://10.0.0.2:8080/items/{id}?a&z"
+        );
+        // Non-URI identifiers with spaces or embedded URLs after prose stay untouched.
+        assert_eq!(
+            canonicalize_surface_key_structural("note referencing http://10.0.0.2:8080"),
+            "note referencing http://10.0.0.2:8080"
         );
         assert_eq!(
-            ExplorationDimension::from_raw("input_validation").0,
-            ExplorationDimension::InputExecution
+            canonicalize_surface_key_structural("module::symbol"),
+            "module::symbol"
         );
+    }
+
+    #[test]
+    fn analysis_aspect_converges_into_six_domain_agnostic_buckets_preserving_intent_tags() {
+        let (a1, t1) = AnalysisAspect::from_raw("recon");
+        assert_eq!(a1, AnalysisAspect::StructureAndSurface);
+        assert_eq!(t1.as_ref().map(ShortToken::as_str), Some("recon"));
+
+        let (a2, t2) = AnalysisAspect::from_raw("auth:unauth");
+        assert_eq!(a2, AnalysisAspect::StateAndIdentity);
+        assert_eq!(t2.as_ref().map(ShortToken::as_str), Some("auth:unauth"));
+
+        let (a3, _) = AnalysisAspect::from_raw("input_validation");
+        assert_eq!(a3, AnalysisAspect::DataflowAndInput);
+
+        let (a4, t4) = AnalysisAspect::from_raw("vm_opcodes");
+        assert_eq!(a4, AnalysisAspect::ComputationAndTransform);
+        assert_eq!(t4.as_ref().map(ShortToken::as_str), Some("vm_opcodes"));
+
+        let (a5, t5) = AnalysisAspect::from_raw("emulation");
+        assert_eq!(a5, AnalysisAspect::RuntimeAndTrace);
+        assert_eq!(t5.as_ref().map(ShortToken::as_str), Some("emulation"));
+
+        let (a6, _) = AnalysisAspect::from_raw("pivot");
+        assert_eq!(a6, AnalysisAspect::DependencyAndPivot);
+
+        // Unrecognized granular labels never fall into StateAndIdentity.
+        let (a7, t7) = AnalysisAspect::from_raw("custom_probe_kind");
+        assert_eq!(a7, AnalysisAspect::StructureAndSurface);
         assert_eq!(
-            ExplorationDimension::from_raw("pivot").0,
-            ExplorationDimension::LateralTrust
+            t7.as_ref().map(ShortToken::as_str),
+            Some("custom_probe_kind")
         );
     }
 
@@ -603,23 +701,23 @@ mod tests {
     fn incompatible_leaf_query_with_host_discovery_is_rejected() {
         assert!(!is_compatible_surface_dimension(
             "GET http://172.18.0.2:8080/api/items/42?sort=asc",
-            ExplorationDimension::Discovery
+            AnalysisAspect::StructureAndSurface
         ));
         assert!(!is_compatible_surface_dimension(
             "GET http://172.18.0.2:8080/api/items/42?sort=asc",
-            ExplorationDimension::LateralTrust
+            AnalysisAspect::DependencyAndPivot
         ));
         assert!(is_compatible_surface_dimension(
             "GET http://172.18.0.2:8080/api/items/42?sort=asc",
-            ExplorationDimension::AccessState
+            AnalysisAspect::StateAndIdentity
         ));
         assert!(is_compatible_surface_dimension(
             "http://172.18.0.2:8080",
-            ExplorationDimension::Discovery
+            AnalysisAspect::StructureAndSurface
         ));
         assert!(is_compatible_surface_dimension(
             "ssh://172.18.0.2:22",
-            ExplorationDimension::LateralTrust
+            AnalysisAspect::DependencyAndPivot
         ));
     }
 }

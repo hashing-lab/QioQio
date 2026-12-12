@@ -28,7 +28,7 @@ use super::ledger::{
     InvariantScope, evidence_storage_key, invariant_storage_key, load_active_evidence,
     load_protocol_invariants,
 };
-use super::matrix::{FrontierMatrix, derive_path_prefix, frontier_cell_key};
+use super::matrix::{FrontierCellState, FrontierMatrix, derive_path_prefix, frontier_cell_key};
 
 pub const SERVICE_IDENTITY_KEY_PREFIX: &str = "frontier/service/";
 
@@ -78,6 +78,16 @@ impl ServiceFingerprint {
     }
 }
 
+/// Whether a logical service endpoint is statically addressed (mission entry point) or
+/// dynamically assigned across container/environment restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointMutability {
+    Static,
+    #[default]
+    Volatile,
+}
+
 /// Persisted logical service identity bound to its current `host:port` endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceIdentityRecord {
@@ -86,8 +96,18 @@ pub struct ServiceIdentityRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_endpoints: Vec<String>,
     #[serde(default)]
+    pub mutability: EndpointMutability,
+    #[serde(default)]
     pub fingerprint: ServiceFingerprint,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Summary of a resume-time volatile endpoint isolation fence pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolatileFenceReport {
+    pub cells_fenced: usize,
+    pub fenced_hosts: BTreeSet<String>,
+    pub leases_invalidated: usize,
 }
 
 /// Live endpoint fingerprint observed during startup/resume probing.
@@ -347,8 +367,14 @@ pub async fn rebind_service_endpoints_batch(
                         target_host: new_ep.clone(),
                     }
                 }
-                WaitCondition::None => WaitCondition::None,
+                // Rebinding directly satisfies the volatile rebind fence for this cell.
+                WaitCondition::AwaitingRebind { .. } | WaitCondition::None => WaitCondition::None,
             };
+            changed = true;
+        } else if matched_old.is_some()
+            && matches!(cell.wait_condition, WaitCondition::AwaitingRebind { .. })
+        {
+            cell.wait_condition = WaitCondition::None;
             changed = true;
         }
         if changed {
@@ -578,6 +604,7 @@ pub async fn match_and_rebind_rotated_services(
     let mut matched_services = BTreeSet::new();
     let mut matched_obs = BTreeSet::new();
     let mut pending_rebinds = Vec::new();
+    let mut verified_live_endpoints = BTreeSet::new();
 
     for (_score, s_idx, o_idx) in pairs {
         if !matched_services.insert(s_idx) {
@@ -589,10 +616,164 @@ pub async fn match_and_rebind_rotated_services(
         }
         let svc = &services[s_idx];
         let new_ep = normalize_host_key(&observed[o_idx].endpoint);
+        verified_live_endpoints.insert(new_ep.clone());
         if normalize_host_key(&svc.current_endpoint) != new_ep {
             pending_rebinds.push((svc.service_id.clone(), new_ep));
         }
     }
 
-    rebind_service_endpoints_batch(store, &pending_rebinds, author).await
+    let reports = rebind_service_endpoints_batch(store, &pending_rebinds, author).await?;
+    for live_ep in &verified_live_endpoints {
+        let _ = release_rebind_fence_for_host(store, live_ep, author).await?;
+    }
+    Ok(reports)
+}
+
+/// Applies a resume-time isolation fence (`WaitCondition::AwaitingRebind`) to persisted cells
+/// bound to [`EndpointMutability::Volatile`] endpoints so stale addresses from prior rounds are
+/// never dispatched before live fingerprint verification/rebinding completes.
+pub async fn apply_volatile_binding_fence(
+    store: &dyn BlackboardStore,
+    static_hosts: &BTreeSet<String>,
+    author: &AgentId,
+) -> CoreResult<VolatileFenceReport> {
+    let leases_invalidated = invalidate_ephemeral_leases_on_resume(store, author).await?;
+    let services = load_service_identities(store).await?;
+    let mut effective_static: BTreeSet<String> = static_hosts
+        .iter()
+        .map(|h| normalize_host_key(h))
+        .filter(|h| !h.is_empty())
+        .collect();
+    let mut explicit_volatile: BTreeSet<String> = BTreeSet::new();
+    for svc in &services {
+        let ep = normalize_host_key(&svc.current_endpoint);
+        if ep.is_empty() {
+            continue;
+        }
+        match svc.mutability {
+            EndpointMutability::Static => {
+                effective_static.insert(ep);
+            }
+            EndpointMutability::Volatile => {
+                explicit_volatile.insert(ep);
+            }
+        }
+    }
+
+    let cells = FrontierMatrix::load_all(store).await?;
+    let has_static_or_local_entry = cells.iter().any(|c| {
+        !c.circuit_broken
+            && !c.wait_condition.is_waiting()
+            && !matches!(
+                c.state,
+                FrontierCellState::Verified { .. } | FrontierCellState::HardClosed { .. }
+            )
+            && match extract_target_host(&c.surface_key) {
+                None => true,
+                Some(h) => effective_static.iter().any(|sh| hosts_match(sh, &h)),
+            }
+    });
+
+    let now = Utc::now();
+    let mut report = VolatileFenceReport {
+        leases_invalidated,
+        ..VolatileFenceReport::default()
+    };
+    for mut cell in cells {
+        if matches!(
+            cell.state,
+            FrontierCellState::Verified { .. } | FrontierCellState::HardClosed { .. }
+        ) || matches!(cell.wait_condition, WaitCondition::AwaitingRebind { .. })
+        {
+            continue;
+        }
+        let Some(host) = extract_target_host(&cell.surface_key) else {
+            continue;
+        };
+        if effective_static.iter().any(|sh| hosts_match(sh, &host)) {
+            continue;
+        }
+        let is_explicit_volatile = explicit_volatile.iter().any(|vh| hosts_match(vh, &host));
+        let infer_volatile = !effective_static.is_empty() && has_static_or_local_entry;
+        if !is_explicit_volatile && !infer_volatile {
+            continue;
+        }
+        cell.wait_condition = WaitCondition::AwaitingRebind {
+            target_host: host.clone(),
+        };
+        cell.ledger_version = bump_ledger_version(store, author).await?;
+        cell.updated_at = now;
+        FrontierMatrix::write_cell(store, &cell, author).await?;
+        report.cells_fenced += 1;
+        report.fenced_hosts.insert(host);
+    }
+    Ok(report)
+}
+
+/// Clears `WaitCondition::AwaitingRebind` on every cell whose target host matches `live_host`.
+pub async fn release_rebind_fence_for_host(
+    store: &dyn BlackboardStore,
+    live_host: &str,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    let norm = normalize_host_key(live_host);
+    if norm.is_empty() {
+        return Ok(0);
+    }
+    let cells = FrontierMatrix::load_all(store).await?;
+    let now = Utc::now();
+    let mut released = 0usize;
+    for mut cell in cells {
+        let matches = match &cell.wait_condition {
+            WaitCondition::AwaitingRebind { target_host } => {
+                hosts_match(target_host, &norm)
+                    || extract_target_host(&cell.surface_key)
+                        .as_deref()
+                        .is_some_and(|h| hosts_match(h, &norm))
+            }
+            _ => false,
+        };
+        if !matches {
+            continue;
+        }
+        cell.wait_condition = WaitCondition::None;
+        cell.ledger_version = bump_ledger_version(store, author).await?;
+        cell.updated_at = now;
+        FrontierMatrix::write_cell(store, &cell, author).await?;
+        released += 1;
+    }
+    Ok(released)
+}
+
+/// Archives (circuit-breaks & clears wait) remaining `AwaitingRebind` cells for a volatile host
+/// confirmed vanished after an environment restart.
+pub async fn archive_vanished_volatile_cells(
+    store: &dyn BlackboardStore,
+    vanished_host: &str,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    let norm = normalize_host_key(vanished_host);
+    if norm.is_empty() {
+        return Ok(0);
+    }
+    let cells = FrontierMatrix::load_all(store).await?;
+    let now = Utc::now();
+    let mut archived = 0usize;
+    for mut cell in cells {
+        let is_fenced_match = match &cell.wait_condition {
+            WaitCondition::AwaitingRebind { target_host } => hosts_match(target_host, &norm),
+            _ => false,
+        };
+        if !is_fenced_match {
+            continue;
+        }
+        cell.wait_condition = WaitCondition::None;
+        cell.circuit_broken = true;
+        cell.circuit_break_reason = Some(format!("volatile_endpoint_vanished:{norm}"));
+        cell.ledger_version = bump_ledger_version(store, author).await?;
+        cell.updated_at = now;
+        FrontierMatrix::write_cell(store, &cell, author).await?;
+        archived += 1;
+    }
+    Ok(archived)
 }

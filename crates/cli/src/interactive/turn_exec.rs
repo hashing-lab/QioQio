@@ -42,37 +42,65 @@ impl NativeStreamObserver {
         (Arc::new(ObservedSession::new(session, tx)), Self(rx))
     }
 
-    pub(crate) async fn forward_with_persisted(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_with_persisted_and_tick(
         mut self,
         mut finished: oneshot::Receiver<()>,
         redactor: &SecretRedactor,
         safety_redactor: &Redactor,
+        tick_interval: Option<std::time::Duration>,
         mut emit: impl FnMut(EventId, ModelStreamUpdate) -> Result<()>,
         mut on_persisted: impl FnMut(EventEnvelope) -> Result<()>,
+        mut on_tick: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut previews = StreamPreviews::default();
+        let mut ticker = tick_interval.map(|dur| {
+            let mut iv = tokio::time::interval(dur);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            iv
+        });
+        if let Some(iv) = &mut ticker {
+            // Consume the immediate first tick so the first heartbeat waits one full interval.
+            iv.tick().await;
+        }
         loop {
-            let observation = tokio::select! {
+            enum LoopEvent {
+                Observation(Option<Box<SessionObservation>>),
+                Tick,
+            }
+            let ev = tokio::select! {
                 biased;
                 _ = &mut finished, if !self.0.is_closed() => {
                     self.0.close();
                     continue;
                 }
-                observation = self.0.recv() => observation,
-            };
-            match observation {
-                Some(SessionObservation::ModelStream { request_id, update }) => {
-                    if let Some(update) = previews
-                        .redact(&request_id, update, redactor, Some(safety_redactor))
-                        .await
-                    {
-                        emit(request_id, update)?;
+                observation = self.0.recv() => LoopEvent::Observation(observation.map(Box::new)),
+                _ = async {
+                    if let Some(iv) = &mut ticker {
+                        iv.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
                     }
+                }, if ticker.is_some() && !self.0.is_closed() => LoopEvent::Tick,
+            };
+            match ev {
+                LoopEvent::Observation(Some(obs)) => match *obs {
+                    SessionObservation::ModelStream { request_id, update } => {
+                        if let Some(update) = previews
+                            .redact(&request_id, update, redactor, Some(safety_redactor))
+                            .await
+                        {
+                            emit(request_id, update)?;
+                        }
+                    }
+                    SessionObservation::Persisted(env) => {
+                        on_persisted(env)?;
+                    }
+                },
+                LoopEvent::Observation(None) => return Ok(()),
+                LoopEvent::Tick => {
+                    on_tick()?;
                 }
-                Some(SessionObservation::Persisted(env)) => {
-                    on_persisted(env)?;
-                }
-                None => return Ok(()),
             }
         }
     }

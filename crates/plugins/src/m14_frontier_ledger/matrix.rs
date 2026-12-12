@@ -22,8 +22,9 @@ use serde_json::Value;
 use crate::m04_state_blackboard::ledger::slugify;
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
+use super::coalesce::{ShortToken, deserialize_short_token_set, split_carrier_and_sub_anchor};
 use super::dimensions::{
-    ExplorationDimension, WaitCondition, bump_ledger_version, extract_target_host,
+    AnalysisAspect, WaitCondition, bump_ledger_version, extract_target_host,
     select_host_fair_top_k,
 };
 use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
@@ -176,9 +177,20 @@ pub struct FrontierCell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canonical_dimension: Option<ExplorationDimension>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub sub_tags: BTreeSet<String>,
+    pub canonical_dimension: Option<AnalysisAspect>,
+    #[serde(
+        default,
+        alias = "sub_tags",
+        deserialize_with = "deserialize_short_token_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub intent_tags: BTreeSet<ShortToken>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_short_token_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub sub_anchors: BTreeSet<ShortToken>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub linked_evidence_ids: BTreeSet<String>,
     #[serde(default)]
@@ -353,11 +365,20 @@ impl FrontierMatrix {
         if let Some(entry) = store.read(&key).await? {
             return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
         }
-        let (canon_dim, _) = ExplorationDimension::from_raw(dimension);
+        let (canon_dim, _) = AnalysisAspect::from_raw(dimension);
         if !dimension.trim().eq_ignore_ascii_case(canon_dim.as_str()) {
             let canon_key = frontier_cell_key(surface_key, canon_dim.as_str());
             if let Some(entry) = store.read(&canon_key).await? {
                 return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
+            }
+        }
+        let (carrier, sub_anchor) = split_carrier_and_sub_anchor(surface_key);
+        if sub_anchor.is_some() {
+            for dim_candidate in [dimension, canon_dim.as_str()] {
+                let carrier_key = frontier_cell_key(&carrier, dim_candidate);
+                if let Some(entry) = store.read(&carrier_key).await? {
+                    return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
+                }
             }
         }
         Ok(None)
@@ -437,7 +458,7 @@ impl FrontierMatrix {
             ));
         }
 
-        let (canon_dim, sub_tag) = ExplorationDimension::from_raw(dimension);
+        let (canon_dim, intent_tag) = AnalysisAspect::from_raw(dimension);
         let is_decoy_candidate = trust == FrontierTrust::IsolatedNoise;
         let cell_key = frontier_cell_key(surface_key, dimension);
         let effective_base = match trust {
@@ -478,8 +499,8 @@ impl FrontierMatrix {
                 existing.canonical_dimension = Some(canon_dim);
                 changed = true;
             }
-            if let Some(tag) = sub_tag
-                && existing.sub_tags.insert(tag)
+            if let Some(tag) = intent_tag
+                && existing.intent_tags.insert(tag)
             {
                 changed = true;
             }
@@ -495,9 +516,9 @@ impl FrontierMatrix {
             return Ok((existing, false));
         }
 
-        let mut sub_tags = BTreeSet::new();
-        if let Some(tag) = sub_tag {
-            sub_tags.insert(tag);
+        let mut intent_tags = BTreeSet::new();
+        if let Some(tag) = intent_tag {
+            intent_tags.insert(tag);
         }
         let ver = bump_ledger_version(store, author).await?;
         let cell = FrontierCell {
@@ -522,7 +543,8 @@ impl FrontierMatrix {
             tried_scopes: Vec::new(),
             reopen_reason: None,
             canonical_dimension: Some(canon_dim),
-            sub_tags,
+            intent_tags,
+            sub_anchors: BTreeSet::new(),
             linked_evidence_ids: BTreeSet::new(),
             wait_condition: WaitCondition::None,
             ledger_version: ver,
@@ -931,57 +953,7 @@ impl FrontierMatrix {
     }
 
     pub async fn summary(store: &dyn BlackboardStore) -> CoreResult<FrontierSummary> {
-        let cells = Self::load_all(store).await?;
-        let mut out = FrontierSummary {
-            total: cells.len(),
-            ..FrontierSummary::default()
-        };
-        for cell in &cells {
-            if cell.is_decoy_candidate {
-                out.decoy_candidates += 1;
-            }
-            if cell.circuit_broken {
-                out.circuit_broken += 1;
-            }
-            if cell.is_high_priority_remaining() {
-                out.high_priority_remaining += 1;
-            }
-            if cell.wait_condition.is_waiting() {
-                out.waiting_prerequisite += 1;
-            }
-            if is_expandable_scoped_cell(cell) && !cell.wait_condition.is_waiting() {
-                out.expandable_scoped_tried += 1;
-            }
-            match &cell.state {
-                FrontierCellState::Uncovered => {
-                    out.uncovered += 1;
-                    if cell.effective_trust() == FrontierTrust::Confirmed && !cell.circuit_broken {
-                        out.confirmed_uncovered += 1;
-                    }
-                }
-                FrontierCellState::InProgress { .. } => out.in_progress += 1,
-                FrontierCellState::Verified { .. } => {
-                    out.verified += 1;
-                    out.covered += 1;
-                }
-                FrontierCellState::HardClosed { .. } => {
-                    out.hard_closed += 1;
-                    out.covered += 1;
-                }
-                FrontierCellState::ScopedTried { .. } => {
-                    out.scoped_tried += 1;
-                    out.covered += 1;
-                }
-                FrontierCellState::EnvError { retries, .. } => {
-                    out.env_error += 1;
-                    if *retries >= DEFAULT_MAX_ENV_ERROR_RETRIES {
-                        out.env_error_exhausted += 1;
-                    }
-                }
-                FrontierCellState::ReopenCandidate { .. } => out.reopen_candidates += 1,
-            }
-        }
-        Ok(out)
+        super::scheduler::summarize_frontier_matrix(store).await
     }
 }
 

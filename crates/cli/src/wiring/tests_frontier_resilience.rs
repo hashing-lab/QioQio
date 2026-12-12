@@ -636,3 +636,279 @@ async fn cross_surface_reopen_never_mass_reopens_unrelated_hosts_or_unscoped_cel
         "unrelated host must stay ScopedTried instead of mass-reopening"
     );
 }
+
+struct StreamOnlySynthLlm {
+    complete_calls: AtomicU64,
+    stream_calls: AtomicU64,
+    seen_max_tokens: Mutex<Vec<Option<u32>>>,
+    reply: String,
+}
+
+#[async_trait]
+impl LlmProvider for StreamOnlySynthLlm {
+    fn provider_id(&self) -> &str {
+        "stream-only-synth-mock"
+    }
+
+    async fn complete(&self, _request: LlmRequest) -> CoreResult<LlmResponse> {
+        self.complete_calls.fetch_add(1, Ordering::SeqCst);
+        Err(qioqio_core::CoreError::Model(
+            "complete() must not be called; Synthesizer must use stream()".to_owned(),
+        ))
+    }
+
+    async fn stream(&self, request: LlmRequest) -> CoreResult<qioqio_core::LlmStream> {
+        self.stream_calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_max_tokens.lock().unwrap().push(request.max_tokens);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let reply = self.reply.clone();
+        let model = request.model;
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(qioqio_core::LlmStreamChunk::ReasoningDelta(
+                    "analyzing ledger...".to_owned(),
+                )))
+                .await;
+            let _ = tx
+                .send(Ok(qioqio_core::LlmStreamChunk::TextDelta(reply.clone())))
+                .await;
+            let _ = tx
+                .send(Ok(qioqio_core::LlmStreamChunk::Done(LlmResponse {
+                    model,
+                    content: reply,
+                    reasoning_content: Some("analyzing ledger...".to_owned()),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 45,
+                        ..Default::default()
+                    },
+                    finish_reason: FinishReason::Stop,
+                    opaque_state: None,
+                })))
+                .await;
+        });
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn synthesizer_uses_streaming_heartbeat_path_with_uncapped_max_tokens_and_zero_prefix_drift()
+{
+    use super::driver_frontier_helpers::{SynthCallParams, complete_synthesizer_with_repair};
+
+    let inner = Arc::new(StreamOnlySynthLlm {
+        complete_calls: AtomicU64::new(0),
+        stream_calls: AtomicU64::new(0),
+        seen_max_tokens: Mutex::new(Vec::new()),
+        reply: r#"{"new_slices":[{"uri":"GET http://10.0.0.2:8080/health","dims":["structure_and_surface"],"trust":"confirmed"}],"new_invariants":[],"retire_cells":[],"retire_invariants":[],"goal_complete":false,"final_summary":null}"#
+            .to_owned(),
+    });
+    let guarded = Arc::new(PrefixStabilityGuard::new(
+        Arc::clone(&inner) as Arc<dyn LlmProvider>
+    ));
+    let log = Arc::new(InMemoryEventLog::new());
+    let liveness = Arc::new(qioqio_plugins::LivenessTracker::new());
+    let session = DefaultSessionState::new(
+        SessionId::new(),
+        Arc::clone(&log) as Arc<dyn EventLog>,
+        BudgetLimits::default(),
+        Vec::new(),
+    );
+    let synth_agent = AgentId::from_string("frontier-synthesizer");
+
+    let (usage, directive, _raw) = complete_synthesizer_with_repair(
+        guarded.as_ref(),
+        &session,
+        &synth_agent,
+        SynthCallParams {
+            model: "mock-synth",
+            static_system_prefix: "FROZEN_PREFIX",
+            tools: Vec::new(),
+            synth_prompt: "<synthesizer_input>check</synthesizer_input>".to_owned(),
+            is_final: false,
+            timeout_ms: 15_000,
+            liveness: Some(&liveness),
+        },
+    )
+    .await
+    .expect("streaming synthesizer call must succeed");
+
+    assert_eq!(inner.complete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(inner.stream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*inner.seen_max_tokens.lock().unwrap(), vec![None]);
+    assert_eq!(guarded.epoch(), 0, "PrefixStabilityGuard must stay at epoch 0");
+    assert_eq!(usage.input_tokens, 120);
+    assert_eq!(directive.new_slices.len(), 1);
+    let snap = liveness.snapshot();
+    assert_eq!(snap.stream_deltas, 2, "must count both reasoning and text deltas");
+    assert_eq!(snap.in_flight_llm, 0, "in-flight guard must decrement on exit");
+    assert!(
+        log.head().await.unwrap().is_none(),
+        "transient liveness deltas must NEVER write into durable EventLog"
+    );
+}
+
+struct PromptCaptureLlm {
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl LlmProvider for PromptCaptureLlm {
+    fn provider_id(&self) -> &str {
+        "prompt-capture-mock"
+    }
+
+    async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+        let joined = request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.prompts.lock().unwrap().push(joined);
+        Ok(LlmResponse {
+            model: request.model,
+            content: r#"{"outcome":"no_variance","scope":{"axes":{"step":"ok"}},"new_surfaces":[],"facts":[],"invariants":[],"summary":"done"}"#
+                .to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::Stop,
+            opaque_state: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn probe_slice_filters_missing_artifacts_from_disk_and_keeps_live_files() {
+    use qioqio_core::ToolContext;
+    use qioqio_plugins::m11_multi_agent_orchestrator::FrontierWaveOptions;
+    use qioqio_plugins::m14_frontier_ledger::{
+        ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind, FrontierWavePhase,
+        commit_artifact,
+    };
+
+    let tmp = ResilienceTempDir::new("artifact-filter");
+    let artifacts_dir = tmp.path().join("artifacts");
+    std::fs::create_dir_all(&artifacts_dir).unwrap();
+    let live_src = tmp.path().join("live_helper.py");
+    let phantom_src = tmp.path().join("stale_helper.py");
+    std::fs::write(&live_src, "print('live')\n").unwrap();
+    std::fs::write(&phantom_src, "print('phantom')\n").unwrap();
+
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let author = AgentId::from_string("test");
+    let live_rec = commit_artifact(
+        bb.as_ref(),
+        None,
+        &artifacts_dir,
+        ArtifactCommitRequest {
+            kind: ArtifactKind::VerifiedScript,
+            source_path: live_src,
+            label: Some("live_helper.py".to_owned()),
+            target_host: Some("10.0.0.5:8080".to_owned()),
+            evidence_event_id: "ev-live".to_owned(),
+            tool_exit_code: Some(0),
+            author: author.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let phantom_rec = commit_artifact(
+        bb.as_ref(),
+        None,
+        &artifacts_dir,
+        ArtifactCommitRequest {
+            kind: ArtifactKind::VerifiedScript,
+            source_path: phantom_src,
+            label: Some("stale_helper.py".to_owned()),
+            target_host: Some("10.0.0.5:8080".to_owned()),
+            evidence_event_id: "ev-phantom".to_owned(),
+            tool_exit_code: Some(0),
+            author: author.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    // Simulate a stale/relocated artifact missing on disk in the active artifacts_dir.
+    std::fs::remove_file(artifacts_dir.join(&phantom_rec.rel_path)).unwrap();
+
+    FrontierMatrix::upsert_cell_with_trust(
+        bb.as_ref(),
+        "GET http://10.0.0.5:8080/status",
+        "structure_and_surface",
+        1.0,
+        FrontierTrust::Confirmed,
+        Some("ev-seed"),
+        None,
+        &author,
+    )
+    .await
+    .unwrap();
+    let cell = FrontierMatrix::get_cell(
+        bb.as_ref(),
+        "GET http://10.0.0.5:8080/status",
+        "structure_and_surface",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let capture_llm = Arc::new(PromptCaptureLlm {
+        prompts: Mutex::new(Vec::new()),
+    });
+    let llm: Arc<dyn LlmProvider> = capture_llm.clone();
+    let tools = Arc::new(RwLock::new(ToolRegistry::new()));
+    let ledger = Arc::new(FrontierLedgerPlugin::new(
+        FrontierLedgerConfig::default(),
+        Arc::clone(&bb),
+    ));
+    let pump_cfg = FrontierPumpConfig::default();
+    let opts = OrchestratorRuntimeOptions::default()
+        .with_max_concurrent_workers(1)
+        .with_frontier_pump_config(pump_cfg.clone())
+        .with_native_runtime(NativeSubagentRuntime::new(llm, tools))
+        .with_frontier_ledger(ledger);
+    let pump = FrontierPump::new(
+        MultiAgentOrchestratorConfig {
+            default_model: "mock".to_owned(),
+            default_static_prefix: "FROZEN".to_owned(),
+            ..MultiAgentOrchestratorConfig::default()
+        },
+        pump_cfg,
+        Arc::new(ExecutorRegistry::new()),
+        opts,
+    );
+
+    let mut tool_ctx = ToolContext::new(SessionId::new(), author, tmp.path().to_path_buf());
+    tool_ctx.workspace_root = tmp.path().to_path_buf();
+    tool_ctx.env.insert(
+        ARTIFACTS_DIR_ENV_VAR.to_owned(),
+        artifacts_dir.display().to_string(),
+    );
+
+    pump.execute_single_cell_probe(
+        cell,
+        FrontierWavePhase::BreadthFirst,
+        &[],
+        2,
+        &FrontierWaveOptions::default(),
+        bb,
+        &SessionId::new(),
+        &tool_ctx,
+    )
+    .await
+    .unwrap();
+
+    let prompts = capture_llm.prompts.lock().unwrap();
+    assert!(!prompts.is_empty());
+    assert!(
+        prompts[0].contains(&live_rec.rel_path),
+        "live on-disk artifact must be projected into slice prompt"
+    );
+    assert!(
+        !prompts[0].contains(&phantom_rec.rel_path),
+        "missing on-disk phantom artifact must be filtered out of slice prompt"
+    );
+}

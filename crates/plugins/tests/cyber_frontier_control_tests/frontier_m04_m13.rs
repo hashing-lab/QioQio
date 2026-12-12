@@ -498,7 +498,8 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         tried_scopes: Vec::new(),
         reopen_reason: None,
         canonical_dimension: None,
-        sub_tags: Default::default(),
+        intent_tags: Default::default(),
+        sub_anchors: Default::default(),
         linked_evidence_ids: Default::default(),
         wait_condition: Default::default(),
         ledger_version: 0,
@@ -729,7 +730,7 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
         )
         .await
         .unwrap();
-    assert!(out2.metadata.get("m14_frontier_sink_created").is_none());
+    assert!(!out2.metadata.contains_key("m14_frontier_sink_created"));
 
     // 3. M07::on_stop BLOCKS while Confirmed cell is uncovered.
     let m07 = DeterministicVerifierPlugin::new(DeterministicVerifierConfig {

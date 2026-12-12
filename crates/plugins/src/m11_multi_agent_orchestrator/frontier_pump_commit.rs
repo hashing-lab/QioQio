@@ -26,6 +26,7 @@ use crate::m14_frontier_ledger::matrix::{
 use crate::m14_frontier_ledger::policy::normalize_surface_identity;
 
 use super::frontier_pump::{FrontierPump, ProbeSliceOutcome};
+use super::frontier_pump_gear::SlotGear;
 use super::frontier_pump_slice::ProbeVerdict;
 
 pub(super) struct ProbeCommitContext<'a> {
@@ -47,6 +48,7 @@ pub(super) struct ProbeCommitContext<'a> {
     pub circuit_breaker_strikes: u32,
     pub used_steps: usize,
     pub extensions_granted: u8,
+    pub final_gear: SlotGear,
     pub usage: TokenUsage,
 }
 
@@ -72,6 +74,7 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         circuit_breaker_strikes,
         used_steps,
         extensions_granted,
+        final_gear,
         usage,
     } = ctx;
 
@@ -265,13 +268,14 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
             &AgentId::from_string(update_res.cell.cell_key.clone()),
             "m14_cell",
             format!(
-                "({}, {}) -> {} prio={:.3} facts=+{} inv=+{} ext={} | {}",
+                "({}, {}) -> {} prio={:.3} facts=+{} inv=+{} gear={} ext={} | {}",
                 cell.surface_key,
                 cell.dimension,
                 st_name,
                 effective_priority,
                 verified_facts_added,
                 invariants_added,
+                final_gear.as_str(),
                 extensions_granted,
                 summary_text.chars().take(160).collect::<String>()
             ),
@@ -297,6 +301,7 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         downgraded_to_env_error: update_res.downgraded_to_env_error,
         used_steps,
         extensions_granted,
+        final_gear,
         usage,
         summary: summary_text,
     })

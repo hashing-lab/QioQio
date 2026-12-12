@@ -11,9 +11,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use qioqio_core::{
     AgentId, AgentTask, BlackboardLayer, BlackboardStore, BudgetLimits, CoreError, CoreResult,
@@ -50,6 +49,10 @@ use crate::m14_frontier_ledger::{FrontierLedgerPlugin, PLUGIN_ID as M14_PLUGIN_I
 use super::delegate::SubagentScopePlugin;
 pub use super::frontier_pump_commit::PumpFrontierWaveTool;
 use super::frontier_pump_commit::{ProbeCommitContext, commit_probe_verdict};
+use super::frontier_pump_gear::{
+    FocusEscalationConfig, FrontierInferenceProfiles, SlotGear, SlotGearController,
+    wait_for_safe_probe_deadline,
+};
 pub use super::frontier_pump_slice::{
     MAX_PROBE_SLICE_CHARS, ProbeArtifactInput, ProbeExpectedJson, ProbeFactInput,
     ProbeInvariantInput, ProbeRuntimeGuardPlugin, ProbeVerdict, compute_soft_wrap_after_secs,
@@ -99,7 +102,7 @@ fn default_lease_health_timeout_ms() -> u64 {
     DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrontierPumpConfig {
     pub default_concurrency: usize,
     pub default_max_steps_per_probe: usize,
@@ -122,6 +125,10 @@ pub struct FrontierPumpConfig {
     pub evidence_clip_chars: usize,
     #[serde(default = "default_lease_health_timeout_ms")]
     pub lease_health_check_timeout_ms: u64,
+    #[serde(default)]
+    pub inference_profiles: FrontierInferenceProfiles,
+    #[serde(default)]
+    pub focus_escalation: FocusEscalationConfig,
 }
 
 impl Default for FrontierPumpConfig {
@@ -140,18 +147,22 @@ impl Default for FrontierPumpConfig {
             isolate_worker_cwd: true,
             evidence_clip_chars: DEFAULT_EVIDENCE_CLIP_CHARS,
             lease_health_check_timeout_ms: DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS,
+            inference_profiles: FrontierInferenceProfiles::default(),
+            focus_escalation: FocusEscalationConfig::default(),
         }
     }
 }
 
 /// Runtime options passed by `FrontierDriver` per wave (supporting annealing & escalation).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct FrontierWaveOptions {
     pub concurrency: Option<usize>,
     pub max_steps_per_probe: Option<usize>,
     pub freeze_inferred: bool,
     pub reasoning_effort_override: Option<ReasoningEffort>,
     pub model_override: Option<String>,
+    pub initial_gear: SlotGear,
+    pub focus_slot_limiter: Option<Arc<Semaphore>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,6 +190,8 @@ pub struct ProbeSliceOutcome {
     pub used_steps: usize,
     #[serde(default)]
     pub extensions_granted: u8,
+    #[serde(default)]
+    pub final_gear: SlotGear,
     #[serde(default)]
     pub usage: TokenUsage,
     pub summary: String,
@@ -247,6 +260,18 @@ impl FrontierPump {
         self.options.lease_manager.clone()
     }
 
+    pub fn with_liveness_tracker(
+        mut self,
+        tracker: Arc<crate::state_bridge::LivenessTracker>,
+    ) -> Self {
+        self.options.liveness_tracker = Some(tracker);
+        self
+    }
+
+    pub fn liveness_tracker(&self) -> Option<Arc<crate::state_bridge::LivenessTracker>> {
+        self.options.liveness_tracker.clone()
+    }
+
     /// Returns the dedicated cold-probe LLM provider (sharing its `PrefixStabilityGuard` across
     /// Wave 0 seed and Wave 1..N workers) when configured on the native subagent runtime.
     pub fn probe_llm(&self) -> Option<Arc<dyn qioqio_core::LlmProvider>> {
@@ -272,9 +297,7 @@ impl FrontierPump {
             FrontierWaveOptions {
                 concurrency,
                 max_steps_per_probe,
-                freeze_inferred: false,
-                reasoning_effort_override: None,
-                model_override: None,
+                ..FrontierWaveOptions::default()
             },
             iron_rules,
         )
@@ -519,6 +542,15 @@ impl FrontierPump {
         if let Some(dir) = &artifacts_dir {
             let _ = std::fs::create_dir_all(dir);
         }
+        // Only project artifacts whose backing file actually exists in the active `artifacts_dir`
+        // so stale ledger entries from pruned/relocated directories never mislead cold workers.
+        let artifacts: Vec<_> = match &artifacts_dir {
+            Some(dir) => artifacts
+                .into_iter()
+                .filter(|art| dir.join(&art.rel_path).is_file())
+                .collect(),
+            None => artifacts,
+        };
         let isolated_dir = if self.pump_config.isolate_worker_cwd && !tool_ctx.read_only {
             IsolatedWorkerDir::create(&tool_ctx.work_dir, probe_sid.as_str())
                 .unwrap_or_else(|_| IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone()))
@@ -576,39 +608,73 @@ impl FrontierPump {
         }
         let _probe_grant_cleanup = ProbeGrantCleanup(probe_sid.clone());
 
-        let base_wall_secs = self.pump_config.probe_timeout_secs.max(5);
+        let base_wall_secs = self.pump_config.probe_timeout_secs.max(1);
         let max_ext = self.pump_config.max_extensions;
-        let max_wall_ceiling = base_wall_secs.saturating_add(
-            self.pump_config
-                .extension_timeout_secs
-                .saturating_mul(u64::from(max_ext)),
-        );
-        let max_steps_ceiling = if max_steps == 0 {
+        let mut escalation_cfg = self.pump_config.focus_escalation.clone();
+        if max_ext == 0 && wave_opts.initial_gear == SlotGear::Probe {
+            escalation_cfg.enabled = false;
+        }
+        let progress_tracker = Arc::new(ProbeProgressTracker::new());
+        let gear_controller = Arc::new(SlotGearController::new(
+            wave_opts.initial_gear,
+            max_steps,
+            base_wall_secs,
+            self.pump_config.extension_steps,
+            self.pump_config.extension_timeout_secs,
+            max_ext,
+            escalation_cfg.clone(),
+            Arc::clone(&progress_tracker),
+            wave_opts.focus_slot_limiter.clone(),
+        ));
+        let hard_deadlock_secs = gear_controller.deadlock_safety_cap_secs();
+        let max_steps_ceiling = if max_steps == 0
+            || (escalation_cfg.enabled && escalation_cfg.focus_max_steps == 0)
+        {
             0
         } else {
-            max_steps
-                .saturating_add(
-                    self.pump_config
-                        .extension_steps
-                        .saturating_mul(usize::from(max_ext)),
-                )
-                .saturating_add(2)
+            let probe_ext_cap = max_steps.saturating_add(
+                self.pump_config
+                    .extension_steps
+                    .saturating_mul(usize::from(max_ext)),
+            );
+            let focus_cap = if escalation_cfg.enabled || wave_opts.initial_gear == SlotGear::Focus {
+                probe_ext_cap.max(escalation_cfg.focus_max_steps)
+            } else {
+                probe_ext_cap
+            };
+            // Headroom for wrap-up + 1 format-recovery turn so HarnessEngine never aborts before JSON wrap-up.
+            focus_cap.saturating_add(3)
         };
         let probe_budget = BudgetLimits {
             max_steps: max_steps_ceiling,
-            max_tokens: self.config.default_budget.max_tokens.clamp(4_000, 250_000),
-            max_wall_secs: max_wall_ceiling,
+            // Do not prematurely truncate long Focus slots at 250k cumulative tokens; M05 80% compaction
+            // and campaign-level budgets govern total token consumption.
+            max_tokens: 0,
+            max_wall_secs: hard_deadlock_secs,
         };
-        let probe_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        let raw_probe_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
             probe_sid.clone(),
             Arc::clone(&probe_log),
             probe_budget,
             iron_rules.to_vec(),
         ));
+        let probe_session: Arc<dyn SessionState> = match &self.options.liveness_tracker {
+            Some(tracker) => crate::state_bridge::LivenessObservingSession::wrap(
+                raw_probe_session,
+                Arc::clone(tracker),
+            ),
+            None => raw_probe_session,
+        };
 
+        let mut profiles = self.pump_config.inference_profiles.clone();
+        if self.pump_config.probe_reasoning_effort != ReasoningEffort::Low
+            && profiles.probe.reasoning_effort == ReasoningEffort::Low
+        {
+            profiles.probe.reasoning_effort = self.pump_config.probe_reasoning_effort;
+        }
         let effort = wave_opts
             .reasoning_effort_override
-            .unwrap_or(self.pump_config.probe_reasoning_effort);
+            .unwrap_or(profiles.probe.reasoning_effort);
         let mut task_meta = BTreeMap::new();
         task_meta.insert("stage".to_owned(), json!("execute"));
         task_meta.insert("tier".to_owned(), json!("fast"));
@@ -639,14 +705,6 @@ impl FrontierPump {
             metadata: task_meta,
         };
 
-        let progress_tracker = Arc::new(ProbeProgressTracker::new());
-        let extension_state = Arc::new(ProbeExtensionState::new(
-            base_wall_secs,
-            self.pump_config.extension_steps,
-            self.pump_config.extension_timeout_secs,
-            max_ext,
-            Arc::clone(&progress_tracker),
-        ));
         let sink_cursors: Arc<StdMutex<HashMap<PathBuf, u64>>> = frontier_ledger
             .map(FrontierLedgerPlugin::sink_cursors)
             .unwrap_or_else(|| Arc::new(StdMutex::new(HashMap::new())));
@@ -661,19 +719,6 @@ impl FrontierPump {
         let converge_dims = frontier_ledger
             .map(|m14| m14.config().enable_dimension_convergence)
             .unwrap_or(true);
-        let shared_deadline = Arc::clone(&extension_state.shared_deadline_secs);
-        let started_at = Instant::now();
-        let dynamic_deadline = async move {
-            loop {
-                let target_secs = shared_deadline.load(Ordering::SeqCst).max(1);
-                let target = Duration::from_secs(target_secs);
-                let elapsed = started_at.elapsed();
-                if elapsed >= target {
-                    break;
-                }
-                tokio::time::sleep((target - elapsed).min(Duration::from_millis(150))).await;
-            }
-        };
 
         let (final_output, used_steps, usage, head_event_str) =
             if let Some(rt) = &self.options.native_runtime {
@@ -701,13 +746,11 @@ impl FrontierPump {
                         "[FINAL WRAP-UP STEP] Tool step budget reached for ({}, {}). Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables. Output ONLY the required JSON object.",
                         cell.surface_key, cell.dimension
                     );
-                    let soft_wrap_secs = compute_soft_wrap_after_secs(base_wall_secs);
-                    let guard = ProbeRuntimeGuardPlugin::new(
+                    let mut guard = ProbeRuntimeGuardPlugin::new(
                         max_steps,
                         wrap_up,
                         self.options.parent_session.clone(),
                     )
-                    .with_soft_wrap_after(Duration::from_secs(soft_wrap_secs))
                     .with_expected_json(ProbeExpectedJson::ProbeVerdict)
                     .with_live_sink(ProbeLiveSinkHook {
                         blackboard: Arc::clone(&blackboard),
@@ -718,7 +761,11 @@ impl FrontierPump {
                         converge_dimensions: converge_dims,
                         progress: Arc::clone(&progress_tracker),
                     })
-                    .with_extension_state(Arc::clone(&extension_state));
+                    .with_gear_controller(Arc::clone(&gear_controller))
+                    .with_inference_profiles(profiles, wave_opts.reasoning_effort_override);
+                    if let Some(tracker) = &self.options.liveness_tracker {
+                        guard = guard.with_liveness_tracker(Arc::clone(tracker));
+                    }
                     pm.mount(Arc::new(guard), &mut scope_reg)?;
                 }
 
@@ -747,6 +794,11 @@ impl FrontierPump {
                     Arc::clone(&rt.tool_registry),
                 )
                 .with_config(rt.engine_config.clone());
+                let safe_deadline = wait_for_safe_probe_deadline(
+                    Arc::clone(&gear_controller),
+                    hard_deadlock_secs,
+                    true,
+                );
                 tokio::select! {
                     run_res = engine.run(task, &exec_ctx) => match run_res {
                         Ok(out) => (
@@ -757,10 +809,10 @@ impl FrontierPump {
                         ),
                         Err(err) => (format!("probe execution error: {err}"), 0, TokenUsage::default(), None),
                     },
-                    _ = dynamic_deadline => (
+                    _ = safe_deadline => (
                         format!(
                             "probe timed out after {}s",
-                            extension_state.shared_deadline_secs.load(Ordering::SeqCst)
+                            gear_controller.current_wall_budget_secs()
                         ),
                         0,
                         TokenUsage::default(),
@@ -792,6 +844,11 @@ impl FrontierPump {
                     env: probe_env.clone(),
                     cancel_rx: tool_ctx.cancel.clone(),
                 };
+                let safe_deadline = wait_for_safe_probe_deadline(
+                    Arc::clone(&gear_controller),
+                    hard_deadlock_secs,
+                    false,
+                );
                 tokio::select! {
                     run_res = exec.execute(task, &exec_ctx) => match run_res {
                         Ok(out) => (
@@ -802,10 +859,10 @@ impl FrontierPump {
                         ),
                         Err(err) => (format!("probe executor error: {err}"), 0, TokenUsage::default(), None),
                     },
-                    _ = dynamic_deadline => (
+                    _ = safe_deadline => (
                         format!(
                             "probe timed out after {}s",
-                            extension_state.shared_deadline_secs.load(Ordering::SeqCst)
+                            gear_controller.current_wall_budget_secs()
                         ),
                         0,
                         TokenUsage::default(),
@@ -890,7 +947,8 @@ impl FrontierPump {
             probe_agent,
             circuit_breaker_strikes: self.pump_config.circuit_breaker_strikes,
             used_steps,
-            extensions_granted: extension_state.granted_count(),
+            extensions_granted: gear_controller.extensions_granted(),
+            final_gear: gear_controller.gear(),
             usage,
         })
         .await;
