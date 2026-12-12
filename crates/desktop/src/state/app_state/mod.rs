@@ -627,6 +627,7 @@ pub struct DesktopStore {
     pub attachment_preview: Option<AttachmentPreviewTarget>,
     pub provider_search_query: String,
     pub workspace_files: Vec<String>,
+    pub workspace_files_source: Option<(ThreadId, PathBuf)>,
     pub file_tree_search: String,
     pub file_tree_search_mode: FileTreeSearchMode,
     pub file_tree_expanded_dirs: std::collections::HashSet<String>,

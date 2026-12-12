@@ -47,11 +47,14 @@ fn should_skip_path(path: &str) -> bool {
 }
 
 fn collect_workspace_paths(app_state: &AppState) -> Vec<String> {
-    let mut set: Vec<String> = app_state
-        .store
+    let store = &app_state.store;
+    let source_matches = store.workspace_files_source.as_ref().is_none_or(|(id, _)| {
+        store.active_thread_id.as_deref() == Some(id.as_str())
+    });
+    let mut set: Vec<String> = store
         .workspace_files
         .iter()
-        .filter(|p| !p.trim().is_empty() && !should_skip_path(p))
+        .filter(|p| source_matches && !p.trim().is_empty() && !should_skip_path(p))
         .cloned()
         .collect();
     if set.is_empty() {

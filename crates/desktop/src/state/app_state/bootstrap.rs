@@ -354,6 +354,7 @@ impl DesktopStore {
             attachment_preview: None,
             provider_search_query: String::new(),
             workspace_files: Vec::new(),
+            workspace_files_source: None,
             file_tree_search: String::new(),
             file_tree_search_mode: FileTreeSearchMode::Name,
             file_tree_expanded_dirs: std::collections::HashSet::new(),

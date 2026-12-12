@@ -30,6 +30,7 @@ use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_
 use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, style_floating_bubble};
 use crate::ui::motion::{self, SessionDotKind};
 
+mod overview;
 mod scenario_row;
 mod sections;
 mod todo_section;
@@ -518,6 +519,7 @@ fn render_summary_pill(
     } else {
         (None, false)
     };
+    let show_diff = sections.diff && overview::has_review(snap);
     let next_sched_chip = snap
         .next_schedule_ms
         .map(|ms| format_countdown_label(now_ms, ms, locale));
@@ -570,7 +572,7 @@ fn render_summary_pill(
     .when_some(
         render_pill_scenario_chip(&snap.scenario_id, locale, palette),
         |row, chip| {
-            let has_following = snap.branch_name.is_some() || sections.diff;
+            let has_following = snap.branch_name.is_some() || show_diff;
             row.child(chip).when(has_following, |r| {
                 r.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
             })
@@ -613,11 +615,11 @@ fn render_summary_pill(
                 )
                 .test_support(),
         )
-        .when(sections.diff, |r| {
+        .when(show_diff, |r| {
             r.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
         })
     })
-    .when(sections.diff, |row| {
+    .when(show_diff, |row| {
         row.child(
             h_flex()
                 .items_center()
@@ -704,9 +706,18 @@ fn render_summary_card(
         store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Milestone);
 
     // 仅渲染真正有数据（或正在内联新增）的分区，绝不显示无数据的空占位行
-    let show_diff = sections.diff;
+    let show_diff = sections.diff && overview::has_review(snap);
+    let overview = overview::SummaryOverview::collect(store);
     let show_task = sections.current_task && snap.current_task.is_some() && action.is_none();
-    let show_schedule = sections.schedule && !snap.schedules.is_empty();
+    let mut schedule_snapshot = None;
+    let background = if sections.schedule && !snap.schedules.is_empty() {
+        let copy = schedule_snapshot.insert(snap.clone());
+        overview::take_background_runs(copy)
+    } else {
+        Vec::new()
+    };
+    let schedule_snap = schedule_snapshot.as_ref().unwrap_or(snap);
+    let show_schedule = sections.schedule && !schedule_snap.schedules.is_empty();
     let hidden_active_task = !sections.current_task
         && snap
             .current_task
@@ -721,7 +732,10 @@ fn render_summary_card(
 
     let active_list_sections = usize::from(show_schedule)
         + usize::from(show_next)
-        + usize::from(show_milestones);
+        + usize::from(show_milestones)
+        + usize::from(!overview.subagents.is_empty())
+        + usize::from(!overview.artifacts.is_empty())
+        + usize::from(!background.is_empty());
     let budget = compute_row_budget(viewport_h, active_list_sections);
 
     let st_fold = app_state.clone();
@@ -921,7 +935,7 @@ fn render_summary_card(
                         )
                         .child(
                             crate::ui::controls::inline_label(
-                                tr(locale, "Changes", "变更"),
+                                tr(locale, "Review changes", "审阅变更"),
                                 palette.fonts.xs,
                                 palette,
                             )
@@ -958,6 +972,10 @@ fn render_summary_card(
         );
     }
 
+    if let Some(entries) = overview::render_entries(app_state, &overview, locale, palette) {
+        body = body.child(entries);
+    }
+
     if let Some(action) = action {
         body = body.child(bubble_divider(palette));
         let (label, icon) = action.kind.copy(locale);
@@ -985,10 +1003,34 @@ fn render_summary_card(
         ));
     }
 
+    if !overview.subagents.is_empty() {
+        body = body.child(bubble_divider(palette));
+        body = body.child(overview::render_records(
+            app_state, store.active_thread_id.as_deref().unwrap_or_default(), scroll, overview.subagents, overview::RecordKind::Subagent,
+            budget.preview_limit, locale, palette,
+        ));
+    }
+
     if show_schedule {
         body = body.child(bubble_divider(palette));
         body = body.child(render_schedule_section(
-            app_state, snap, budget, locale, palette, cx,
+            app_state, schedule_snap, budget, locale, palette, cx,
+        ));
+    }
+
+    if !background.is_empty() {
+        body = body.child(bubble_divider(palette));
+        body = body.child(overview::render_records(
+            app_state, store.active_thread_id.as_deref().unwrap_or_default(), scroll, background,
+            overview::RecordKind::Background, budget.preview_limit, locale, palette,
+        ));
+    }
+
+    if !overview.artifacts.is_empty() {
+        body = body.child(bubble_divider(palette));
+        body = body.child(overview::render_records(
+            app_state, store.active_thread_id.as_deref().unwrap_or_default(), scroll, overview.artifacts, overview::RecordKind::Artifact,
+            budget.preview_limit, locale, palette,
         ));
     }
 

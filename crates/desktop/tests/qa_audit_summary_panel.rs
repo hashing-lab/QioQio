@@ -27,8 +27,7 @@ use qioqio_desktop::state::{LiveTurnEvent, SummaryQuickAddTarget};
 use ui_harness::UiDriver;
 
 /// Empty new thread MUST show neither the expanded summary card nor the compact pill.
-/// Once a plain message exists without tasks/schedules/milestones, ONLY the Diff anchor row is
-/// shown — all empty sections are completely omitted.
+/// A plain message does not fabricate a change count, file list, or activity section.
 #[gpui_kit::test]
 fn ui_summary_panel_absent_on_empty_thread_and_hides_empty_sections(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_empty_thread(cx);
@@ -39,8 +38,7 @@ fn ui_summary_panel_absent_on_empty_thread_and_hides_empty_sections(cx: &mut Tes
     ui.assert_visible(cx, "cmp-workspace-shelf");
     ui.assert_visible(cx, "hdr-toggle-summary");
 
-    // Plain turn without tasks/schedules/milestones: hides Top Context Shelf, shows card +
-    // Branch/Worktree identity + Diff row, hides all 4 empty sections.
+    // A plain turn shows session identity but no empty review or activity sections.
     ui.seed_completed_turn(
         cx,
         "Audit the authentication middleware and add regression tests",
@@ -51,7 +49,12 @@ fn ui_summary_panel_absent_on_empty_thread_and_hides_empty_sections(cx: &mut Tes
     ui.assert_absent(cx, "cmp-workspace-shelf");
     ui.assert_visible(cx, "thread-summary-card");
     ui.assert_visible(cx, "summary-branch-row");
-    ui.assert_visible(cx, "summary-diff-row");
+    ui.assert_absent(cx, "summary-diff-row");
+    ui.assert_absent(cx, "summary-overview-files");
+    ui.assert_absent(cx, "summary-overview-terminal");
+    ui.assert_absent(cx, "summary-sec-artifacts");
+    ui.assert_absent(cx, "summary-sec-background");
+    ui.assert_absent(cx, "summary-sec-subagents");
     ui.assert_absent(cx, "summary-sec-task");
     ui.assert_absent(cx, "summary-sec-schedule");
     ui.assert_absent(cx, "summary-sec-next");
@@ -66,6 +69,74 @@ fn ui_summary_panel_absent_on_empty_thread_and_hides_empty_sections(cx: &mut Tes
         ui.store_read(cx, |s| s.summary_expand.quick_add_target),
         Some(SummaryQuickAddTarget::Task)
     );
+}
+
+#[gpui_kit::test]
+fn ui_summary_overview_uses_scoped_records_and_only_shows_more_when_needed(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{ToolKind, ToolStatus, WorkLogEntry};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.seed_completed_turn(cx, "Prepare release notes", "Draft is ready.");
+    ui.store_update(cx, |s| {
+        let owner = s.active_thread_id.clone().unwrap();
+        s.workspace_files_source = Some((owner.clone(), "/work/summary".into()));
+        s.workspace_files = vec!["docs/notes.md".into(), "docs/failed.md".into()];
+        let timeline = s.timelines.get_mut(&owner).unwrap();
+        let log = timeline.iter_mut().find_map(|item| match item {
+            TimelineItem::AssistantTurn { work_log, .. } => Some(work_log),
+            _ => None,
+        }).unwrap();
+        log.extend([
+            ("worker-1", ToolKind::SubAgent, ToolStatus::Success, "Check headings"),
+            ("worker-2", ToolKind::SubAgent, ToolStatus::Running, "Check links"),
+            ("worker-3", ToolKind::SubAgent, ToolStatus::Success, "Review wording"),
+            ("written", ToolKind::Write, ToolStatus::Success, "/work/summary/docs/notes.md"),
+            ("failed", ToolKind::Write, ToolStatus::Failed, "docs/failed.md"),
+            ("unknown", ToolKind::Write, ToolStatus::Success, "docs/missing.md"),
+        ].into_iter().map(|(id, kind, status, target)| WorkLogEntry {
+            id: id.into(), kind, status, target: target.into(), title: id.into(),
+            duration_ms: 0, summary: String::new(), detail_output: String::new(),
+            expanded: false, diff_stats: None, delegated_agent: None,
+        }));
+        s.upsert_local_schedule(ScheduledTask {
+            id: "summary-running-schedule".into(), project_id: String::new(),
+            project_root: None, thread_id: Some(owner), session_dir: None,
+            title: "Prepare memo".into(), prompt: "Prepare the memo".into(),
+            trigger: ScheduleTrigger::Once { run_at_ms: 10 }, work_mode: ScheduleWorkMode::Act,
+            enabled: true, tz_offset_secs: 0, next_run_at_ms: None, last_run_at_ms: Some(10),
+            active_run_id: Some("running-1".into()), last_status: ScheduleRunStatus::Running,
+            last_error: None, run_count: 1, max_runs: None, model: None, provider: None,
+            profile: None, executor: None, max_retries: 0, retry_count: 0,
+            retry_backoff_secs: None, webhook_url: None, created_at_ms: 1,
+            updated_at_ms: 10,
+        });
+    });
+    ui.assert_visible(cx, "summary-overview-files");
+    ui.assert_visible(cx, "summary-overview-plugins");
+    ui.assert_absent(cx, "summary-overview-terminal");
+    ui.assert_visible(cx, "summary-sec-subagents");
+    ui.assert_visible(cx, "summary-subagents-all");
+    ui.assert_visible(cx, "summary-sec-background");
+    ui.assert_visible(cx, "summary-background-summary-running-schedule");
+    ui.assert_absent(cx, "summary-sec-schedule");
+    ui.assert_visible(cx, "summary-sec-artifacts");
+    ui.assert_visible(cx, "summary-artifacts-docs/notes.md");
+    ui.assert_absent(cx, "summary-artifacts-docs/failed.md");
+    ui.assert_absent(cx, "summary-artifacts-docs/missing.md");
+    ui.assert_absent(cx, "summary-artifacts-all");
+
+    ui.click(cx, "summary-subagents-all");
+    ui.assert_visible(cx, "summary-subagents-list");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "summary-subagents-list");
+    ui.store_update(cx, |s| {
+        s.workspace_files_source.as_mut().unwrap().0 = "another-session".into();
+        s.scheduled_tasks[0].last_status = ScheduleRunStatus::Succeeded;
+    });
+    ui.assert_absent(cx, "summary-overview-files");
+    ui.assert_absent(cx, "summary-sec-artifacts");
+    ui.assert_absent(cx, "summary-sec-background");
+    ui.assert_visible(cx, "summary-sec-schedule");
 }
 
 /// Verifies 3-state transitions (`Expanded -> Pill -> Expanded -> Hidden -> Expanded`),
@@ -621,6 +692,7 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
         tz_offset_secs: 0,
         next_run_at_ms: Some(now_ms - 2_000),
         last_run_at_ms: None,
+        active_run_id: None,
         last_status: ScheduleRunStatus::Idle,
         last_error: None,
         run_count: 0,

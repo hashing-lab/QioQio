@@ -174,11 +174,11 @@ impl AppState {
             let branches = git_list_branches(&dir);
             let wt_probe_dir = repo_root_hint.as_deref().unwrap_or(&dir);
             let worktrees = git_list_worktrees(wt_probe_dir);
-            let _ = tx.send((snap, files, branches, worktrees));
+            let _ = tx.send((snap, files, branches, worktrees, dir));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok((snap, files, branches, worktrees)) = rx.await {
+            if let Ok((snap, files, branches, worktrees, dir)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     this.store.apply_git_snapshot(&tid, snap);
                     if let Some(main_branch) = worktrees
@@ -195,9 +195,14 @@ impl AppState {
                     {
                         proj.default_branch = main_branch;
                     }
-                    this.store.workspace_files = files;
-                    this.store.git_branches = branches;
-                    this.store.git_worktrees = worktrees;
+                    if this.store.active_thread_id.as_deref() == Some(tid.as_str())
+                        && this.store.active_workdir().as_deref() == Some(dir.as_path())
+                    {
+                        this.store.workspace_files = files;
+                        this.store.workspace_files_source = Some((tid, dir));
+                        this.store.git_branches = branches;
+                        this.store.git_worktrees = worktrees;
+                    }
                     cx.notify();
                 });
             }
