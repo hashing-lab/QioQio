@@ -5066,6 +5066,76 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "sb-add-proj-clone");
 }
 
+#[gpui_kit::test]
+fn ui_thread_batch_archive_and_delete_explicit_selection(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, PlatformInput};
+    use qioqio_desktop::domain::SessionStatus;
+
+    let ui = UiDriver::launch_with_size(cx, size(px(1280.0), px(900.0)));
+    let primary = "th-daemon-ws";
+    let secondary = "th-hitl-guard";
+    let untouched = "th-desktop-ui";
+    ui.store_update(cx, |s| {
+        s.apply_preset(PresetId::IdleWorkspace);
+        for thread in &mut s.threads {
+            if thread.id == primary || thread.id == secondary {
+                thread.status = SessionStatus::Idle;
+            }
+        }
+        s.clear_toasts();
+    });
+    let archive = "wb-archive-recent-th-daemon-ws";
+    let confirm = "thread-action-confirm";
+    let batch = "thread-action-batch";
+    let checkbox = "thread-action-select-th-hitl-guard";
+    let is_archived = |cx: &mut TestAppContext, id: &str| {
+        ui.store_read(cx, |s| s.threads.iter().find(|t| t.id == id).map(|t| t.archived))
+    };
+    ui.click(cx, archive);
+    ui.click(cx, batch);
+    ui.click(cx, checkbox);
+    assert_eq!(is_archived(cx, primary), Some(false));
+    assert_eq!(is_archived(cx, secondary), Some(false));
+    ui.click(cx, confirm);
+    assert_eq!(is_archived(cx, primary), Some(true));
+    assert_eq!(is_archived(cx, secondary), Some(true));
+    assert_eq!(is_archived(cx, untouched), Some(false));
+    assert_eq!(ui.store_read(cx, |s| s.toasts.len()), 1);
+
+    ui.click(cx, "sb-archived-toggle");
+    let row = "wb-card-archived-th-daemon-ws";
+    let right_click = |cx: &mut TestAppContext| {
+        let pos = ui.bounds(cx, row).center();
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Right,
+                position: pos,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }), cx);
+        }).expect("open sidebar right-click menu");
+        ui.render(cx);
+        ui.click(cx, "ctx-item-thread-delete");
+    };
+    right_click(cx);
+    ui.assert_visible(cx, "thread-action-dialog");
+    ui.press(cx, "enter");
+    assert_eq!(is_archived(cx, primary), Some(true));
+    ui.click(cx, "thread-action-cancel");
+    ui.assert_absent(cx, "thread-action-dialog");
+    assert_eq!(is_archived(cx, primary), Some(true));
+
+    right_click(cx);
+    ui.click(cx, batch);
+    ui.click(cx, checkbox);
+    assert_eq!(is_archived(cx, secondary), Some(true));
+    ui.click(cx, confirm);
+    assert_eq!(is_archived(cx, primary), None);
+    assert_eq!(is_archived(cx, secondary), None);
+    assert_eq!(is_archived(cx, untouched), Some(false));
+}
+
 /// Verifies non-destructive Thread Archiving end-to-end plus restored right-side Agent icons:
 /// - Quick Archive button on sidebar row stops running thread, hides it from active groups,
 ///   and reveals collapsible bottom `已归档` section
@@ -5092,6 +5162,13 @@ fn ui_thread_archive_restore_and_animated_agent_icon(cx: &mut TestAppContext) {
 
     // 2. Quick-archive the running thread `th-daemon-ws`
     ui.click(cx, "wb-archive-recent-th-daemon-ws");
+    ui.assert_visible(cx, "thread-action-dialog");
+    assert!(!ui.store_read(cx, |s| s.threads.iter().find(|t| t.id == "th-daemon-ws").unwrap().archived));
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "thread-action-dialog");
+    assert!(!ui.store_read(cx, |s| s.threads.iter().find(|t| t.id == "th-daemon-ws").unwrap().archived));
+    ui.click(cx, "wb-archive-recent-th-daemon-ws");
+    ui.click(cx, "thread-action-confirm");
     assert!(ui.store_read(cx, |s| {
         s.threads
             .iter()
@@ -5137,6 +5214,8 @@ fn ui_thread_archive_restore_and_animated_agent_icon(cx: &mut TestAppContext) {
     ui.click(cx, "wb-more-recent-th-ctrl-diff");
     ui.assert_visible(cx, "wb-act-archive-th-ctrl-diff");
     ui.click(cx, "wb-act-archive-th-ctrl-diff");
+    ui.assert_visible(cx, "thread-action-dialog");
+    ui.click(cx, "thread-action-confirm");
     assert!(ui.store_read(cx, |s| {
         s.threads
             .iter()
@@ -5152,6 +5231,10 @@ fn ui_thread_archive_restore_and_animated_agent_icon(cx: &mut TestAppContext) {
     ui.scroll(cx, "set-proj-add", -480.0);
     ui.assert_visible(cx, "set-archived-section");
     ui.assert_visible(cx, "set-arch-row-th-ctrl-diff");
+    ui.click(cx, "set-arch-del-th-ctrl-diff");
+    ui.assert_visible(cx, "thread-action-dialog");
+    assert!(ui.store_read(cx, |s| s.threads.iter().any(|t| t.id == "th-ctrl-diff" && t.archived)));
+    ui.click(cx, "thread-action-cancel");
     ui.click(cx, "set-arch-restore-th-ctrl-diff");
     assert!(ui.store_read(cx, |s| {
         s.threads

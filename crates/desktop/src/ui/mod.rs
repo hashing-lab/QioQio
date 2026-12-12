@@ -41,3 +41,5 @@ pub use shell::{
     QuitApp, ShowAllApps, ToggleCommandPalette, ToggleDevPanel, ToggleDiffPanel, ToggleSidebar,
     ToggleSummaryPanel, ToggleTerminalDrawer, ZoomWindow, bind_global_keys,
 };
+
+mod thread_confirmation;

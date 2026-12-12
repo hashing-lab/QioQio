@@ -1,3 +1,4 @@
+use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
 use super::super::*;
 
 pub(super) fn render_settings_git_worktrees_tab(
@@ -402,15 +403,15 @@ pub(super) fn render_settings_git_worktrees_tab(
                                     )
                                     .disabled(!can_remove_any)
                                     .on_click(move |_, _, cx| {
-                                        let id_rm = pid.clone();
                                         st_rm.update(cx, |s, cx| {
-                                            if let Err(err) = s.store.remove_project(&id_rm) {
-                                                s.store.push_toast(
-                                                    ToastLevel::Warning,
-                                                    err,
-                                                    None,
-                                                );
-                                            }
+                                            let Some(project) = s.store.projects.iter().find(|p| p.id == pid) else {
+                                                return;
+                                            };
+                                            s.store.delete_confirm_modal = Some(crate::state::DeleteConfirmTarget::Project {
+                                                id: pid.clone(),
+                                                name: project.name.clone(),
+                                                thread_count: s.store.threads.iter().filter(|t| t.project_id == pid).count(),
+                                            });
                                             cx.notify();
                                         });
                                     }),
@@ -492,6 +493,7 @@ pub(super) fn render_settings_git_worktrees_tab(
                         .children(archived_threads.into_iter().enumerate().map(|(idx, th)| {
                             let is_last = idx + 1 == archived_count;
                             let tid_restore = th.id.clone();
+                            let pal_delete = *palette;
                             let tid_delete = th.id.clone();
                             let st_restore = app_state.clone();
                             let st_delete = app_state.clone();
@@ -571,12 +573,8 @@ pub(super) fn render_settings_git_worktrees_tab(
                                                 ControlSize::Compact,
                                                 palette,
                                             )
-                                            .on_click(move |_, _, cx| {
-                                                let id = tid_delete.clone();
-                                                st_delete.update(cx, |s, cx| {
-                                                    s.store.delete_thread(&id);
-                                                    cx.notify();
-                                                });
+                                            .on_click(move |_, window, cx| {
+                                                request_thread_action(&st_delete, &tid_delete, ThreadAction::Delete, pal_delete, window, cx);
                                             }),
                                         ),
                                 )

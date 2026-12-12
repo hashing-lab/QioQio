@@ -1,3 +1,5 @@
+use crate::theme::DesktopPalette;
+use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::{App, ClipboardItem, Entity, Pixels, Point, Window};
 
@@ -146,6 +148,7 @@ pub(super) fn build_thread_context_menu(
     session_mod_overrides: usize,
     timeline_scroll_y: f32,
     locale: Locale,
+    palette: DesktopPalette,
     cx: &App,
 ) -> ContextMenuBuilder {
     let targets = app_state.read(cx).store.thread_copy_targets(&thread_id);
@@ -261,24 +264,23 @@ pub(super) fn build_thread_context_menu(
             } else {
                 LucideIcon::Archive
             }),
-            move |_, cx| {
-                let id = id_arch.clone();
-                st_arch.update(cx, |s, cx| {
-                    s.store.toggle_archive_thread(&id);
-                    cx.notify();
-                });
+            move |window, cx| {
+                if is_archived {
+                    st_arch.update(cx, |s, cx| {
+                        s.store.unarchive_thread(&id_arch);
+                        cx.notify();
+                    });
+                } else {
+                    request_thread_action(&st_arch, &id_arch, ThreadAction::Archive, palette, window, cx);
+                }
             },
         )
         .danger_item(
             "thread-delete",
             tr(locale, "Delete", "删除"),
             Some(LucideIcon::Trash),
-            move |_, cx| {
-                let id = id_del.clone();
-                st_del.update(cx, |s, cx| {
-                    s.store.delete_thread(&id);
-                    cx.notify();
-                });
+            move |window, cx| {
+                request_thread_action(&st_del, &id_del, ThreadAction::Delete, palette, window, cx);
             },
         )
 }

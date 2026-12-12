@@ -4,6 +4,7 @@ use gpui_kit::component::text::Text;
 
 use super::thread_context_menu::{build_thread_context_menu, open_thread_copy_menu};
 use super::*;
+use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
 
 const THREAD_DETAILS_HOVER_DELAY: Duration = Duration::from_millis(950);
 
@@ -403,11 +404,15 @@ pub(super) fn render_orca_thread_row(
                             .active(|s| s.bg(pal_more.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 let id = id_a.clone();
-                                st_a.update(cx, |s, cx| {
-                                    s.store.toggle_archive_thread(&id);
-                                    cx.notify();
-                                });
                                 pop_arch.update(cx, |p, cx| p.dismiss(window, cx));
+                                if is_archived {
+                                    st_a.update(cx, |s, cx| {
+                                        s.store.unarchive_thread(&id);
+                                        cx.notify();
+                                    });
+                                } else {
+                                    request_thread_action(&st_a, &id, ThreadAction::Archive, pal_more, window, cx);
+                                }
                             })
                             .child(
                                 Icon::new(if is_archived {
@@ -446,11 +451,8 @@ pub(super) fn render_orca_thread_row(
                             .active(|s| s.bg(pal_more.danger.opacity(0.20)))
                             .on_click(move |_, window, cx| {
                                 let id = id_d.clone();
-                                st_d.update(cx, |s, cx| {
-                                    s.store.delete_thread(&id);
-                                    cx.notify();
-                                });
                                 pop_del.update(cx, |p, cx| p.dismiss(window, cx));
+                                request_thread_action(&st_d, &id, ThreadAction::Delete, pal_more, window, cx);
                             })
                             .child(
                                 Icon::new(LucideIcon::Trash)
@@ -704,12 +706,15 @@ pub(super) fn render_orca_thread_row(
                                     } else {
                                         tr(locale, "Archive", "归档")
                                     })
-                                    .on_click(move |_, _, cx| {
-                                        let id = tid_archive_btn.clone();
-                                        st_archive_btn.update(cx, |s, cx| {
-                                            s.store.toggle_archive_thread(&id);
-                                            cx.notify();
-                                        });
+                                    .on_click(move |_, window, cx| {
+                                        if is_archived {
+                                            st_archive_btn.update(cx, |s, cx| {
+                                                s.store.unarchive_thread(&tid_archive_btn);
+                                                cx.notify();
+                                            });
+                                        } else {
+                                            request_thread_action(&st_archive_btn, &tid_archive_btn, ThreadAction::Archive, pal_more, window, cx);
+                                        }
                                     }),
                                 ),
                         )
@@ -728,6 +733,7 @@ pub(super) fn render_orca_thread_row(
                 session_mod_overrides,
                 timeline_scroll_y,
                 locale,
+                pal_more,
                 cx,
             );
             open_context_menu(&st_ctx, ev.position, menu, window, cx);

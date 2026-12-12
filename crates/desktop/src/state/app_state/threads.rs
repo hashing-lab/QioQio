@@ -573,6 +573,28 @@ impl DesktopStore {
     /// Archives a thread non-destructively (removing it from active sidebar groups while keeping
     /// full history restorable). Active streams are stopped safely before archiving.
     pub fn archive_thread(&mut self, thread_id: &str) {
+        self.archive_thread_with_feedback(thread_id, true);
+    }
+
+    pub(crate) fn archive_threads(&mut self, ids: &[ThreadId]) {
+        if let [id] = ids {
+            self.archive_thread(id);
+            return;
+        }
+        for id in ids {
+            self.archive_thread_with_feedback(id, false);
+        }
+        if !ids.is_empty() {
+            let count = ids.len();
+            let title = match self.active_locale() {
+                crate::i18n::Locale::EnUs => format!("Archived {count} conversations"),
+                crate::i18n::Locale::ZhCn => format!("已归档 {count} 条会话"),
+            };
+            self.push_toast(ToastLevel::Info, title, None);
+        }
+    }
+
+    fn archive_thread_with_feedback(&mut self, thread_id: &str, feedback: bool) {
         let Some((was_working, project_id, title)) = self
             .threads
             .iter()
@@ -612,6 +634,9 @@ impl DesktopStore {
             }
         }
         self.refresh_db_stats();
+        if !feedback {
+            return;
+        }
         let locale = self.active_locale();
         let toast_title = if was_working {
             match locale {
