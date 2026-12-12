@@ -72,22 +72,24 @@ fn to_genai_tool_call(call: &ToolCallSpec) -> ToolCall {
     }
 }
 
+fn to_genai_tool_response(msg: &ChatMessage) -> ToolResponse {
+    let call_id = msg
+        .tool_call_id
+        .as_ref()
+        .map(|id| id.as_str().to_owned())
+        .unwrap_or_default();
+    let mut response = ToolResponse::new(call_id, msg.content.clone());
+    if let Some(tool_name) = &msg.tool_name {
+        response = response.with_fn_name(tool_name.clone());
+    }
+    response
+}
+
 fn to_genai_message(msg: &ChatMessage) -> GenaiMessage {
     match msg.role {
         Role::System => GenaiMessage::system(msg.content.clone()),
         Role::User => GenaiMessage::user(msg.content.clone()),
-        Role::Tool => {
-            let call_id = msg
-                .tool_call_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned())
-                .unwrap_or_default();
-            let mut response = ToolResponse::new(call_id, msg.content.clone());
-            if let Some(tool_name) = &msg.tool_name {
-                response = response.with_fn_name(tool_name.clone());
-            }
-            GenaiMessage::from(response)
-        }
+        Role::Tool => GenaiMessage::from(to_genai_tool_response(msg)),
         Role::Assistant => {
             if let Some(opaque) = &msg.opaque_state
                 && opaque.get("genai_v").and_then(Value::as_u64) == Some(OPAQUE_STATE_VERSION)
@@ -134,8 +136,101 @@ fn to_genai_message(msg: &ChatMessage) -> GenaiMessage {
     }
 }
 
-pub(super) fn to_genai_request(req: &LlmRequest, use_previous_response_id: bool) -> ChatRequest {
-    let messages: Vec<GenaiMessage> = req.messages.iter().map(to_genai_message).collect();
+/// Coalesces consecutive `Role::Tool` and `Role::User` messages into a single `GenaiMessage`
+/// for Anthropic Messages API compliance.
+///
+/// Anthropic strictly requires:
+/// 1. Every `tool_use` in an `assistant` turn to be matched by its `tool_result` in the single
+///    immediately following `user` turn (so parallel tool results cannot be split across multiple
+///    consecutive `user` messages), and
+/// 2. `tool_result` blocks to precede any trailing `text` blocks inside that same `user` turn.
+///
+/// `genai`'s Anthropic adapter already serializes `ChatRole::Tool` with multiple `ToolResponse`
+/// and `Text` parts into one `{"role": "user", "content": [tool_result..., text...]}` message.
+struct PendingAnthropicUserTurn {
+    tool_responses: Vec<ContentPart>,
+    text_parts: Vec<String>,
+}
+
+impl PendingAnthropicUserTurn {
+    fn new() -> Self {
+        Self {
+            tool_responses: Vec::new(),
+            text_parts: Vec::new(),
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<GenaiMessage>) {
+        if self.tool_responses.is_empty() && self.text_parts.is_empty() {
+            return;
+        }
+        if !self.tool_responses.is_empty() {
+            let mut parts = std::mem::take(&mut self.tool_responses);
+            for text in self.text_parts.drain(..) {
+                if !text.is_empty() {
+                    parts.push(ContentPart::Text(text));
+                }
+            }
+            out.push(GenaiMessage::tool(MessageContent::from_parts(parts)));
+            return;
+        }
+        if self.text_parts.len() == 1 {
+            let text = self.text_parts.remove(0);
+            out.push(GenaiMessage::user(text));
+            return;
+        }
+        let non_empty: Vec<ContentPart> = self
+            .text_parts
+            .drain(..)
+            .filter(|t| !t.is_empty())
+            .map(ContentPart::Text)
+            .collect();
+        if non_empty.is_empty() {
+            out.push(GenaiMessage::user(""));
+        } else {
+            out.push(GenaiMessage::user(MessageContent::from_parts(non_empty)));
+        }
+    }
+}
+
+fn map_messages_for_anthropic(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending = PendingAnthropicUserTurn::new();
+    for msg in messages {
+        match msg.role {
+            Role::System => {
+                // `genai` hoists all System messages out of Anthropic's `messages[]` array into
+                // top-level `system`, so do not split an adjacent user/tool turn across them.
+                out.push(to_genai_message(msg));
+            }
+            Role::Assistant => {
+                pending.flush(&mut out);
+                out.push(to_genai_message(msg));
+            }
+            Role::Tool => {
+                pending
+                    .tool_responses
+                    .push(ContentPart::ToolResponse(to_genai_tool_response(msg)));
+            }
+            Role::User => {
+                pending.text_parts.push(msg.content.clone());
+            }
+        }
+    }
+    pending.flush(&mut out);
+    out
+}
+
+pub(super) fn to_genai_request(
+    req: &LlmRequest,
+    use_previous_response_id: bool,
+    coalesce_anthropic_user_turns: bool,
+) -> ChatRequest {
+    let messages: Vec<GenaiMessage> = if coalesce_anthropic_user_turns {
+        map_messages_for_anthropic(&req.messages)
+    } else {
+        req.messages.iter().map(to_genai_message).collect()
+    };
     let mut chat_req = ChatRequest::new(messages);
 
     if !req.static_system_prefix.is_empty() {

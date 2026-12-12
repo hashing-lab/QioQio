@@ -1,13 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use qioqio_core::{CoreError, LlmProvider, LlmStreamChunk};
+use qioqio_core::{ChatMessage, CoreError, LlmProvider, LlmStreamChunk, ToolCallId, ToolCallSpec};
 use qioqio_llm::{
     EndpointOverride, FailoverConfig, FailoverProviderPool, GenaiLlmProvider,
     GenaiProviderConfig, MockLlmProvider,
 };
+use serde_json::json;
 
-use crate::helpers::{base_request, build_http_json_response, spawn_raw_http_server};
+use crate::helpers::{
+    base_request, build_http_json_response, spawn_mock_http_server, spawn_raw_http_server,
+};
 
 #[tokio::test]
 async fn genai_stream_direct_errors_on_http_503_429_timeout_and_premature_eof() {
@@ -209,4 +212,117 @@ async fn failover_pool_stream_fails_over_on_genai_http_503_429_timeout_and_peek_
     assert!(empty_stream.recv().await.is_none());
 
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_coalesces_parallel_tool_results_and_trailing_user_into_single_user_turn() {
+    let anthropic_ok = json!({
+        "id": "msg_01",
+        "type": "message",
+        "role": "assistant",
+        "model": "custom-anthropic-model",
+        "content": [{"type": "text", "text": "done"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 4}
+    })
+    .to_string();
+    let openai_ok = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "model": "gpt-4o",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "done"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+    })
+    .to_string();
+
+    let (base_url, captured, server) = spawn_mock_http_server(vec![
+        ("application/json", anthropic_ok),
+        ("application/json", openai_ok),
+    ])
+    .await;
+
+    let build_parallel_req = |model: &str| {
+        let mut req = base_request(model);
+        req.messages = vec![
+            ChatMessage::user("start task"),
+            ChatMessage::user("extra constraint"),
+            ChatMessage::assistant_tool_calls(
+                "running two tools",
+                vec![
+                    ToolCallSpec::new(ToolCallId::from("call_00"), "bash_pty", json!({"cmd": "ls"})),
+                    ToolCallSpec::new(ToolCallId::from("call_01"), "read", json!({"path": "a"})),
+                ],
+            ),
+            ChatMessage::tool_result(ToolCallId::from("call_00"), "bash_pty", "out-0"),
+            ChatMessage::tool_result(ToolCallId::from("call_01"), "read", "out-1"),
+            ChatMessage::user("[Slice Budget: step 1/12]"),
+        ];
+        req
+    };
+
+    let ant_provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("ant-wire").with_endpoint(
+            EndpointOverride::new()
+                .with_base_url(&base_url)
+                .with_api_key("test-key")
+                .with_adapter_kind("anthropic"),
+        ),
+    )
+    .unwrap();
+    ant_provider
+        .complete(build_parallel_req("custom-anthropic-model"))
+        .await
+        .expect("anthropic request succeeds");
+
+    let oai_provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("oai-wire").with_endpoint(
+            EndpointOverride::new()
+                .with_base_url(&base_url)
+                .with_api_key("test-key")
+                .with_adapter_kind("openai"),
+        ),
+    )
+    .unwrap();
+    oai_provider
+        .complete(build_parallel_req("gpt-4o"))
+        .await
+        .expect("openai request succeeds");
+
+    server.await.unwrap();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+
+    // 1. Anthropic wire payload: strictly 3 alternating messages (user -> assistant -> user),
+    //    with both tool_result blocks FIRST followed by the trailing user text in messages[2].
+    let ant_msgs = reqs[0].body["messages"].as_array().unwrap();
+    assert_eq!(
+        ant_msgs.len(),
+        3,
+        "Anthropic must coalesce consecutive user and tool+user turns: {ant_msgs:?}"
+    );
+    assert_eq!(ant_msgs[0]["role"], "user");
+    assert_eq!(ant_msgs[1]["role"], "assistant");
+    assert_eq!(ant_msgs[2]["role"], "user");
+    let turn2_blocks = ant_msgs[2]["content"].as_array().unwrap();
+    assert_eq!(turn2_blocks.len(), 3);
+    assert_eq!(turn2_blocks[0]["type"], "tool_result");
+    assert_eq!(turn2_blocks[0]["tool_use_id"], "call_00");
+    assert_eq!(turn2_blocks[1]["type"], "tool_result");
+    assert_eq!(turn2_blocks[1]["tool_use_id"], "call_01");
+    assert_eq!(turn2_blocks[2]["type"], "text");
+    assert_eq!(turn2_blocks[2]["text"], "[Slice Budget: step 1/12]");
+
+    // 2. OpenAI wire payload: keeps distinct tool messages per tool_call_id.
+    let oai_msgs = reqs[1].body["messages"].as_array().unwrap();
+    let tool_roles: Vec<&str> = oai_msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(tool_roles, vec!["call_00", "call_01"]);
 }

@@ -80,7 +80,13 @@ impl GenaiLlmProvider {
         timeout_ms: Option<u64>,
     ) -> Result<StreamHandshake, AttemptError> {
         let model = request.model.clone();
-        let chat_req = to_genai_request(request, self.config.use_previous_response_id);
+        let coalesce_anthropic = attempt.endpoint.adapter_kind == "anthropic"
+            || self.config.uses_anthropic_adapter(&request.model);
+        let chat_req = to_genai_request(
+            request,
+            self.config.use_previous_response_id,
+            coalesce_anthropic,
+        );
         let options = to_genai_options(request, &self.config, true, attempt.max_tokens);
 
         let fut = self
