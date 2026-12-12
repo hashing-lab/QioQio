@@ -77,7 +77,7 @@ pub fn is_local_cohesive_carrier(cell: &FrontierCell) -> bool {
     if let Some((verb, rest)) = raw.split_once(' ')
         && !verb.is_empty()
         && verb.bytes().all(|b| b.is_ascii_uppercase())
-        && !rest.trim().is_empty()
+        && rest.trim_start().starts_with('/')
     {
         return false;
     }
@@ -834,5 +834,12 @@ mod tests {
             *multi_hosts.entry(claimed.host_key).or_insert(0) += 1;
             multi_surfs.insert(normalize_surface_identity(&claimed.cell.surface_key));
         }
+
+        // Verify local command-style carriers bundle while method-qualified HTTP routes do not.
+        let mut local_cmd = first.cell.clone();
+        local_cmd.surface_key = "RUN ./sample_binary <arg>".to_owned();
+        assert!(is_local_cohesive_carrier(&local_cmd));
+        local_cmd.surface_key = "GET /svc?q".to_owned();
+        assert!(!is_local_cohesive_carrier(&local_cmd));
     }
 }

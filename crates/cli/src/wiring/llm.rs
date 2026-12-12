@@ -692,7 +692,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let mut captured = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let mut headers = Vec::new();
@@ -751,29 +751,34 @@ mod tests {
             }
         }
 
-        let mut floored_stream = floored_pool
-            .stream(LlmRequest {
-                model: "custom-reasoning-v5".to_owned(),
-                static_system_prefix: String::new(),
-                messages: vec![ChatMessage::user("ping")],
-                tools: Vec::new(),
-                visible_tool_mask: None,
-                reasoning_effort: Some(qioqio_core::ReasoningEffort::Low),
-                cache_hint: None,
-                temperature: None,
-                max_tokens: None,
-                timeout_ms: Some(5_000),
-            })
-            .await
-            .unwrap();
-        while let Some(chunk) = floored_stream.recv().await {
-            if matches!(chunk.unwrap(), LlmStreamChunk::Done(_)) {
-                break;
+        for effort in [
+            qioqio_core::ReasoningEffort::Low,
+            qioqio_core::ReasoningEffort::Minimal,
+        ] {
+            let mut floored_stream = floored_pool
+                .stream(LlmRequest {
+                    model: "custom-reasoning-v5".to_owned(),
+                    static_system_prefix: String::new(),
+                    messages: vec![ChatMessage::user("ping")],
+                    tools: Vec::new(),
+                    visible_tool_mask: None,
+                    reasoning_effort: Some(effort),
+                    cache_hint: None,
+                    temperature: None,
+                    max_tokens: None,
+                    timeout_ms: Some(5_000),
+                })
+                .await
+                .unwrap();
+            while let Some(chunk) = floored_stream.recv().await {
+                if matches!(chunk.unwrap(), LlmStreamChunk::Done(_)) {
+                    break;
+                }
             }
         }
 
         let bodies = server.await.unwrap();
-        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies.len(), 4);
         for body in &bodies[..2] {
             assert_eq!(
                 body["output_config"]["effort"], "low",
@@ -788,6 +793,10 @@ mod tests {
         assert_eq!(
             bodies[2]["output_config"]["effort"], "high",
             "QIOQIO_MIN_REASONING_EFFORT=high must clamp low effort up to high on the wire"
+        );
+        assert_eq!(
+            bodies[3]["output_config"]["effort"], "low",
+            "urgent salvage Minimal effort must bypass min_reasoning_effort floor and emit low"
         );
     }
 }

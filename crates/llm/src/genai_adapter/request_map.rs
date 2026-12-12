@@ -183,6 +183,11 @@ fn clamp_min_effort(
     effort: ReasoningEffort,
     floor: Option<ReasoningEffort>,
 ) -> ReasoningEffort {
+    // `Minimal` is reserved for urgent salvage retries that must stay at low deliberation
+    // even when a provider-level `min_reasoning_effort` floor is active for normal turns.
+    if effort == ReasoningEffort::Minimal {
+        return effort;
+    }
     match floor {
         Some(min_eff) if effort_rank(effort) < effort_rank(min_eff) => min_eff,
         _ => effort,

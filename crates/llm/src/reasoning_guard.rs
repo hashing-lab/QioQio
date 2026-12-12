@@ -232,15 +232,16 @@ pub fn classify_request_tier(req: &LlmRequest) -> ReasoningGuardTier {
 }
 
 /// Constructs a single salvage retry request preserving `static_system_prefix` and `tools`
-/// byte-identically (`PrefixStabilityGuard` epoch 0) and setting `ReasoningEffort::Low`
-/// (compatible with mandatory-thinking endpoints).
+/// byte-identically (`PrefixStabilityGuard` epoch 0) and setting `ReasoningEffort::Minimal`
+/// (relayed as `"low"` on Anthropic-compatible gateways, bypassing provider `min_reasoning_effort`
+/// floors while staying compatible with mandatory-thinking endpoints).
 fn build_salvage_request(
     original: &LlmRequest,
     tier: ReasoningGuardTier,
     excerpt: &str,
 ) -> LlmRequest {
     let mut req = original.clone();
-    req.reasoning_effort = Some(ReasoningEffort::Low);
+    req.reasoning_effort = Some(ReasoningEffort::Minimal);
     let action_directive = if tier == ReasoningGuardTier::WrapUp
         || original.effective_tools().is_empty()
     {
@@ -595,7 +596,7 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].static_system_prefix, calls[1].static_system_prefix);
         assert_eq!(calls[0].tools, calls[1].tools);
-        assert_eq!(calls[1].reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(calls[1].reasoning_effort, Some(ReasoningEffort::Minimal));
         let trailing = calls[1].messages.last().unwrap().content.as_str();
         assert!(trailing.contains("HEAD_ANCHOR"));
         assert!(trailing.contains("[REASONING BUDGET GUARD]"));
