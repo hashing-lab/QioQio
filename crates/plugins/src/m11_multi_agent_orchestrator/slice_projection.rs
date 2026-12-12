@@ -19,6 +19,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 use qioqio_core::BlackboardStore;
 
 use crate::m14_frontier_ledger::artifacts::ArtifactRecord;
+use crate::m14_frontier_ledger::carrier::{ArtifactAliasIndex, same_carrier_surface};
+use crate::m14_frontier_ledger::curation::{
+    DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, cell_merged_aliases,
+    format_curation_summary,
+};
 use crate::m14_frontier_ledger::dimensions::{AnalysisAspect, extract_target_host, hosts_match};
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
@@ -86,6 +91,7 @@ pub struct SliceProjectionInput<'a> {
     pub artifacts: &'a [ArtifactRecord],
     pub prior_invocations: &'a [PriorInvocationRecord],
     pub evidence: &'a [EvidenceRecord],
+    pub curations: &'a [LedgerCurationRecord],
     pub fallback_core_facts: &'a [String],
     pub iron_rules: &'a [String],
     pub max_steps: usize,
@@ -159,9 +165,11 @@ fn select_scoped_invariants<'a>(
 fn rank_evidence_for_cell<'a>(
     cell: &FrontierCell,
     cell_host: Option<&str>,
+    artifacts: &[ArtifactRecord],
     evidence: &'a [EvidenceRecord],
     limit: usize,
 ) -> Vec<&'a EvidenceRecord> {
+    let aliases = ArtifactAliasIndex::from_records(artifacts);
     let cell_surf_norm = normalize_surface_identity(&cell.surface_key);
     let mut tier1_linked = Vec::new();
     let mut tier2_same_surface = Vec::new();
@@ -182,10 +190,10 @@ fn rank_evidence_for_cell<'a>(
             (Some(ch), Some(rh)) => hosts_match(ch, rh),
             _ => false,
         };
-        let same_surface = rec
-            .target_surface
-            .as_deref()
-            .is_some_and(|t| normalize_surface_identity(t) == cell_surf_norm);
+        let same_surface = rec.target_surface.as_deref().is_some_and(|t| {
+            normalize_surface_identity(t) == cell_surf_norm
+                || same_carrier_surface(t, &cell.surface_key, &aliases)
+        });
 
         if cell.linked_evidence_ids.contains(&rec.id)
             || cell.linked_evidence_ids.contains(&rec.key)
@@ -341,6 +349,20 @@ pub fn render_probe_slice_structured_bundled(
             .collect();
         header_lines.push(format!("sub_anchors: {}", anchors.join(", ")));
     }
+    let mut merged_aliases = cell_merged_aliases(input.cell);
+    for sib in bundled_cells {
+        for alias in cell_merged_aliases(sib) {
+            if !merged_aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
+                merged_aliases.push(alias);
+            }
+        }
+    }
+    if !merged_aliases.is_empty() {
+        header_lines.push(format!(
+            "merged_aliases: {} [by:synthesizer — use canonical surface_key above]",
+            merged_aliases.join(", ")
+        ));
+    }
     header_lines.push(format!("wave_phase: {}", input.phase.as_str()));
     if input.max_steps == 0 {
         header_lines.push("max_steps: unlimited (bounded by wall-clock soft wrap-up)".to_owned());
@@ -484,6 +506,20 @@ pub fn render_probe_slice_structured_bundled(
         &rule_lines,
     );
 
+    // 2c. Honest attribution of recent Synthesizer ledger curations relevant to this target.
+    let curation_lines: Vec<String> = input
+        .curations
+        .iter()
+        .take(DEFAULT_SLICE_CURATION_LIMIT)
+        .map(|c| format!("  - {}", format_curation_summary(c)))
+        .collect();
+    push_section_within_budget(
+        &mut middle_sections,
+        &mut remaining_bytes,
+        "ledger_curations (synthesizer — revisable by live tool evidence):",
+        &curation_lines,
+    );
+
     // 3. Live health-checked AssetLeases (preferring same-host / hostless first).
     let mut sorted_assets: Vec<&AssetLeaseRecord> = input.active_assets.iter().collect();
     sorted_assets.sort_by(|a, b| {
@@ -595,6 +631,7 @@ pub fn render_probe_slice_structured_bundled(
     let ranked_ev = rank_evidence_for_cell(
         cell,
         cell_host.as_deref(),
+        input.artifacts,
         input.evidence,
         input.config.max_evidence_items,
     );
@@ -684,6 +721,7 @@ pub struct ProbeLiveSinkHook {
     pub lease_manager: Option<Arc<DetachedLeaseManager>>,
     pub converge_dimensions: bool,
     pub wave_phase: FrontierWavePhase,
+    pub default_target_host: Option<String>,
     pub progress: Arc<ProbeProgressTracker>,
 }
 

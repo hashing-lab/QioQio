@@ -6,7 +6,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::Utc;
 use qioqio_core::{AgentId, BlackboardStore, CoreResult};
 
-use super::coalesce::split_carrier_and_sub_anchor;
+use super::artifacts::load_artifacts;
+use super::carrier::{
+    ArtifactAliasIndex, CarrierKind, CellCarrierBinding, count_active_carriers_with_provenance,
+    resolve_carrier_root, resolve_cell_carrier, same_carrier_surface, sole_known_remote_host_from,
+    strip_local_locator_scheme,
+};
+pub use super::carrier::{DEFAULT_ORIGIN_HOST_KEY, is_relative_service_route};
 use super::dimensions::{
     AnalysisAspect, UPSTREAM_AUTH_BOOST_MIN_PRIORITY, WaitCondition, bump_ledger_version,
     extract_target_host, hosts_match, is_compatible_surface_dimension, normalize_host_key,
@@ -26,9 +32,6 @@ use super::policy::{
 
 /// Host lock key assigned to hostless local cohesive carriers (e.g., local files/artifacts).
 pub const LOCAL_CARRIER_HOST_KEY: &str = "__local__";
-/// Shared origin lock key assigned to hostless relative service routes (e.g. `GET /`, `/api`)
-/// so they never collide with local file/artifact carriers or fragment into N separate carriers.
-pub const DEFAULT_ORIGIN_HOST_KEY: &str = "__default_origin__";
 /// Hard concurrency cap for a single local cohesive carrier so multiple aspects of the same
 /// local file/artifact never spawn duplicate zero-history cold workers in parallel.
 pub const MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER: usize = 1;
@@ -42,6 +45,10 @@ pub struct ClaimedPoolCell {
     /// into this single continuous `Focus` slot.
     pub bundled_cells: Vec<FrontierCell>,
     pub host_key: String,
+    /// Provenance-aware carrier key used for queue competition & concurrency accounting.
+    pub carrier_key: String,
+    /// Canonical normalized carrier surface identity.
+    pub canonical_surface: String,
     pub is_mutating: bool,
 }
 
@@ -63,34 +70,6 @@ impl ClaimedPoolCell {
     }
 }
 
-/// Returns `true` when `surface_key` is a hostless relative service route (e.g. `GET /`,
-/// `POST /items`, `/health`, `/search?q=1`) rather than an explicit-host URI or a local cohesive
-/// file/artifact carrier (`artifacts/module.bin`, `src/lib.rs`, `file://...`).
-pub fn is_relative_service_route(surface_key: &str) -> bool {
-    let raw = surface_key.trim();
-    if raw.is_empty()
-        || raw.to_ascii_lowercase().starts_with("file://")
-        || extract_target_host(raw).is_some()
-    {
-        return false;
-    }
-    if let Some((verb, rest)) = raw.split_once(' ')
-        && !verb.is_empty()
-        && verb.bytes().all(|b| b.is_ascii_uppercase())
-        && rest.trim_start().starts_with('/')
-    {
-        return true;
-    }
-    if raw.contains('?') {
-        return true;
-    }
-    if raw.starts_with('/') {
-        let last_seg = raw.rsplit('/').next().unwrap_or("");
-        return !last_seg.contains('.');
-    }
-    false
-}
-
 /// Returns `true` when `cell` represents a hostless local cohesive file/artifact carrier
 /// (e.g. `artifacts/module.bin`, `src/lib.rs`, `/path/to/file.ext`, `file://...`) rather than
 /// a network host, URI endpoint, or method/root-relative service route (`GET /svc?q`, `/login`).
@@ -99,7 +78,8 @@ pub fn is_local_cohesive_carrier(cell: &FrontierCell) -> bool {
     if raw.is_empty() {
         return false;
     }
-    if raw.to_ascii_lowercase().starts_with("file://") {
+    let (_, had_local_scheme) = strip_local_locator_scheme(raw);
+    if had_local_scheme {
         return true;
     }
     extract_target_host(raw).is_none() && !is_relative_service_route(raw)
@@ -123,73 +103,25 @@ pub fn cell_host_lock_key(cell: &FrontierCell) -> String {
 
 /// Returns the independent carrier identifier for queue-competition accounting:
 /// remote origins group by normalized host, hostless relative routes share one default origin,
-/// and hostless local cohesive artifacts group by normalized surface identity.
+/// and hostless local cohesive artifacts group by normalized surface identity (or provenance host).
 pub fn cell_carrier_key(cell: &FrontierCell) -> String {
-    if let Some(host) = extract_target_host(&cell.surface_key) {
-        format!("host:{host}")
-    } else if is_relative_service_route(&cell.surface_key) {
-        format!("origin:{DEFAULT_ORIGIN_HOST_KEY}")
-    } else {
-        format!("local:{}", normalize_surface_identity(&cell.surface_key))
-    }
+    resolve_cell_carrier(cell, &ArtifactAliasIndex::default(), None).carrier_key
 }
 
 /// Pure cell-slice calculation of active competing carrier cardinality for `phase`.
-///
-/// Folds hostless relative service routes into the sole explicit remote host when unambiguous
-/// (`explicit_hosts.len() == 1`), or counts all hostless relative routes together as a single
-/// default origin so relative routes (`GET /`, `POST /`, `GET /download`) never fragment into
-/// artificial competing carriers.
 pub fn count_active_carriers_for_phase(cells: &[FrontierCell], phase: FrontierWavePhase) -> usize {
-    let mut explicit_hosts: BTreeSet<String> = BTreeSet::new();
-    let mut local_carriers: BTreeSet<String> = BTreeSet::new();
-    let mut has_relative_route = false;
-
-    for cell in cells {
-        if cell.circuit_broken
-            || cell.wait_condition.is_waiting()
-            || cell.effective_trust() == FrontierTrust::IsolatedNoise
-        {
-            continue;
-        }
-        let active = match &cell.state {
-            FrontierCellState::InProgress { .. }
-            | FrontierCellState::Uncovered
-            | FrontierCellState::ReopenCandidate { .. } => true,
-            FrontierCellState::EnvError { retries, .. } => {
-                *retries < DEFAULT_MAX_ENV_ERROR_RETRIES
-            }
-            FrontierCellState::ScopedTried { .. } => {
-                phase != FrontierWavePhase::BreadthFirst && is_expandable_scoped_cell(cell)
-            }
-            FrontierCellState::Verified { .. } | FrontierCellState::HardClosed { .. } => false,
-        };
-        if !active {
-            continue;
-        }
-        if let Some(host) = extract_target_host(&cell.surface_key) {
-            explicit_hosts.insert(host);
-        } else if is_relative_service_route(&cell.surface_key) {
-            has_relative_route = true;
-        } else {
-            local_carriers.insert(normalize_surface_identity(&cell.surface_key));
-        }
-    }
-
-    let mut total = explicit_hosts.len() + local_carriers.len();
-    if has_relative_route && explicit_hosts.len() != 1 {
-        total += 1;
-    }
-    total
+    count_active_carriers_with_provenance(cells, &[], phase)
 }
 
-/// Counts distinct active/competing independent carriers currently present in `M14` for `phase`.
+/// Counts distinct active/competing independent carriers currently present in `M14` for `phase`,
+/// folding provenance-linked artifacts (via `ArtifactRecord` or cell metadata) into their origin.
 pub async fn count_active_carriers(
     store: &dyn BlackboardStore,
     phase: FrontierWavePhase,
 ) -> CoreResult<usize> {
     let cells = FrontierMatrix::load_all(store).await?;
-    Ok(count_active_carriers_for_phase(&cells, phase))
+    let artifacts = load_artifacts(store).await?;
+    Ok(count_active_carriers_with_provenance(&cells, &artifacts, phase))
 }
 
 /// Claims up to `k` cells applying host fairness and read-only concurrency vs serial mutating
@@ -235,7 +167,37 @@ pub async fn claim_next_pool_cell(
     in_flight_surfaces: &HashSet<String>,
     block_phase2: bool,
 ) -> CoreResult<Option<ClaimedPoolCell>> {
+    let empty_carriers = HashMap::new();
+    claim_next_pool_cell_with_carriers(
+        store,
+        owner,
+        freeze_inferred,
+        locked_mutating_hosts,
+        in_flight_host_counts,
+        &empty_carriers,
+        in_flight_surfaces,
+        block_phase2,
+    )
+    .await
+}
+
+/// Provenance- and carrier-aware variant of [`claim_next_pool_cell`] enforcing per-carrier load
+/// balancing and canonical-surface local bundling across alias forms.
+#[allow(clippy::too_many_arguments)]
+pub async fn claim_next_pool_cell_with_carriers(
+    store: &dyn BlackboardStore,
+    owner: &AgentId,
+    freeze_inferred: bool,
+    locked_mutating_hosts: &HashSet<String>,
+    in_flight_host_counts: &HashMap<String, usize>,
+    in_flight_carrier_counts: &HashMap<String, usize>,
+    in_flight_surfaces: &HashSet<String>,
+    block_phase2: bool,
+) -> CoreResult<Option<ClaimedPoolCell>> {
     let cells = FrontierMatrix::load_all(store).await?;
+    let artifacts = load_artifacts(store).await?;
+    let aliases = ArtifactAliasIndex::from_records(&artifacts);
+    let sole_host = sole_known_remote_host_from(&cells, &artifacts);
     let prefix_map = load_prefix_damping_map(store).await?;
     let (phase, ranked) = rank_frontier_queue_with_options(cells, &prefix_map, freeze_inferred);
     if ranked.is_empty() {
@@ -245,21 +207,21 @@ pub async fn claim_next_pool_cell(
         return Ok(None);
     }
 
-    let eligible: Vec<(f64, FrontierCell)> = ranked
+    let eligible: Vec<(f64, FrontierCell, CellCarrierBinding)> = ranked
         .into_iter()
-        .filter(|(_, cell)| {
-            let is_mut = is_mutating_frontier_cell(cell);
-            let host_key = cell_host_lock_key(cell);
-            if is_mut && locked_mutating_hosts.contains(&host_key) {
-                return false;
+        .filter_map(|(score, cell)| {
+            let binding = resolve_cell_carrier(&cell, &aliases, sole_host.as_deref());
+            let is_mut = is_mutating_frontier_cell(&cell);
+            if is_mut && locked_mutating_hosts.contains(&binding.host_lock_key) {
+                return None;
             }
-            if is_local_cohesive_carrier(cell)
+            if binding.kind == CarrierKind::LocalArtifact
                 && MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER <= 1
-                && in_flight_surfaces.contains(&normalize_surface_identity(&cell.surface_key))
+                && in_flight_surfaces.contains(&binding.canonical_surface)
             {
-                return false;
+                return None;
             }
-            true
+            Some((score, cell, binding))
         })
         .collect();
 
@@ -267,27 +229,32 @@ pub async fn claim_next_pool_cell(
         return Ok(None);
     }
 
-    // Prefer cells whose normalized surface is not already in-flight, then lowest host load,
-    // then highest effective priority.
     let pick_idx = eligible
         .iter()
         .enumerate()
-        .min_by(|(_, (sa, ca)), (_, (sb, cb))| {
-            let surf_busy_a =
-                usize::from(in_flight_surfaces.contains(&normalize_surface_identity(&ca.surface_key)));
-            let surf_busy_b =
-                usize::from(in_flight_surfaces.contains(&normalize_surface_identity(&cb.surface_key)));
+        .min_by(|(_, (sa, ca, ba)), (_, (sb, cb, bb))| {
+            let surf_busy_a = usize::from(in_flight_surfaces.contains(&ba.canonical_surface));
+            let surf_busy_b = usize::from(in_flight_surfaces.contains(&bb.canonical_surface));
+            let carrier_load_a = in_flight_carrier_counts
+                .get(&ba.carrier_key)
+                .copied()
+                .unwrap_or(0);
+            let carrier_load_b = in_flight_carrier_counts
+                .get(&bb.carrier_key)
+                .copied()
+                .unwrap_or(0);
             let load_a = in_flight_host_counts
-                .get(&cell_host_lock_key(ca))
+                .get(&ba.host_lock_key)
                 .copied()
                 .unwrap_or(0);
             let load_b = in_flight_host_counts
-                .get(&cell_host_lock_key(cb))
+                .get(&bb.host_lock_key)
                 .copied()
                 .unwrap_or(0);
             phase1_dispatch_tier(ca)
                 .cmp(&phase1_dispatch_tier(cb))
                 .then_with(|| surf_busy_a.cmp(&surf_busy_b))
+                .then_with(|| carrier_load_a.cmp(&carrier_load_b))
                 .then_with(|| load_a.cmp(&load_b))
                 .then_with(|| sb.total_cmp(sa))
                 .then_with(|| ca.surface_key.cmp(&cb.surface_key))
@@ -298,20 +265,20 @@ pub async fn claim_next_pool_cell(
     let Some(pick_idx) = pick_idx else {
         return Ok(None);
     };
-    let mut eligible_cells: Vec<FrontierCell> = eligible.into_iter().map(|(_, c)| c).collect();
-    let pick = eligible_cells.swap_remove(pick_idx);
+    let mut eligible_items: Vec<(FrontierCell, CellCarrierBinding)> =
+        eligible.into_iter().map(|(_, c, b)| (c, b)).collect();
+    let (pick, pick_binding) = eligible_items.swap_remove(pick_idx);
 
     // Bundle sibling ready aspects of the same local cohesive carrier into one continuous
     // Focus slot so zero-history cold workers never duplicate full evidence ingestion.
     let mut to_claim = vec![pick];
-    if is_local_cohesive_carrier(&to_claim[0]) {
-        let pick_surf_norm = normalize_surface_identity(&to_claim[0].surface_key);
+    if pick_binding.kind == CarrierKind::LocalArtifact {
         let pick_key = to_claim[0].cell_key.clone();
-        let mut siblings: Vec<FrontierCell> = eligible_cells
+        let mut siblings: Vec<FrontierCell> = eligible_items
             .into_iter()
-            .filter(|c| {
-                c.cell_key != pick_key
-                    && normalize_surface_identity(&c.surface_key) == pick_surf_norm
+            .filter_map(|(c, b)| {
+                (c.cell_key != pick_key && b.canonical_surface == pick_binding.canonical_surface)
+                    .then_some(c)
             })
             .collect();
         siblings.sort_by(|a, b| {
@@ -322,7 +289,6 @@ pub async fn claim_next_pool_cell(
         to_claim.extend(siblings);
     }
 
-    let host_key = cell_host_lock_key(&to_claim[0]);
     let is_mutating = to_claim.iter().any(is_mutating_frontier_cell);
     let mut claimed = claim_cells(store, to_claim, owner).await?;
     if claimed.is_empty() {
@@ -333,7 +299,9 @@ pub async fn claim_next_pool_cell(
         phase,
         cell,
         bundled_cells: claimed,
-        host_key,
+        host_key: pick_binding.host_lock_key,
+        carrier_key: pick_binding.carrier_key,
+        canonical_surface: pick_binding.canonical_surface,
         is_mutating,
     }))
 }
@@ -577,14 +545,14 @@ pub async fn link_evidence_to_matching_cells(
     evidence_id: &str,
     author: &AgentId,
 ) -> CoreResult<usize> {
-    let target_norm = normalize_surface_identity(target_surface);
-    if target_norm.is_empty() || evidence_id.trim().is_empty() {
+    if target_surface.trim().is_empty() || evidence_id.trim().is_empty() {
         return Ok(0);
     }
+    let aliases = ArtifactAliasIndex::load(store).await?;
     let cells = FrontierMatrix::load_all(store).await?;
     let mut updated = 0usize;
     for mut cell in cells {
-        if normalize_surface_identity(&cell.surface_key) == target_norm
+        if same_carrier_surface(&cell.surface_key, target_surface, &aliases)
             && cell.linked_evidence_ids.insert(evidence_id.to_owned())
         {
             cell.ledger_version = bump_ledger_version(store, author).await?;
@@ -597,9 +565,11 @@ pub async fn link_evidence_to_matching_cells(
 }
 
 impl FrontierMatrix {
-    /// Upserts a cell using canonical 6-aspect convergence + intra-carrier sub-anchor coalescing,
-    /// preserving lossless [`ShortToken`] `intent_tags` and `sub_anchors`, merging
-    /// `linked_evidence_ids`, and rejecting structurally incompatible `(surface, aspect)` pairs.
+    /// Upserts a cell using canonical 6-aspect convergence + unified carrier-root resolution
+    /// (scheme stripping, lexical path normalization, artifact alias resolution, and sub-anchor
+    /// coalescing), preserving lossless [`ShortToken`] `intent_tags` and `sub_anchors`, reopening
+    /// decayed `ScopedTried` cells on newly discovered sub-anchors, and rejecting structurally
+    /// incompatible `(surface, aspect)` pairs.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_canonical_cell(
         store: &dyn BlackboardStore,
@@ -608,12 +578,35 @@ impl FrontierMatrix {
         base_priority: f64,
         trust: FrontierTrust,
         evidence_event_id: Option<&str>,
-        meta: Option<serde_json::Value>,
+        mut meta: Option<serde_json::Value>,
         linked_evidence_ids: &[String],
         wait_condition: WaitCondition,
         author: &AgentId,
     ) -> CoreResult<Option<(FrontierCell, bool)>> {
-        let (carrier_surface, sub_anchor) = split_carrier_and_sub_anchor(surface_key);
+        let aliases = if extract_target_host(surface_key).is_none()
+            && !is_relative_service_route(surface_key)
+        {
+            ArtifactAliasIndex::load(store).await?
+        } else {
+            ArtifactAliasIndex::default()
+        };
+        let root = resolve_carrier_root(surface_key, &aliases);
+        let carrier_surface = root.canonical_surface;
+        let sub_anchor = root.sub_anchor;
+        if let Some(ref host) = root.matched_artifact_host {
+            let needs_host = meta
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .is_none_or(|m| !m.contains_key("target_host") && !m.contains_key("origin_host"));
+            if needs_host {
+                let obj = meta
+                    .get_or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut();
+                if let Some(map) = obj {
+                    map.insert("origin_host".to_owned(), serde_json::json!(host));
+                }
+            }
+        }
         let (canon_dim, intent_tag) = AnalysisAspect::from_raw(raw_dimension);
         if !is_compatible_surface_dimension(&carrier_surface, canon_dim) {
             return Ok(None);
@@ -635,10 +628,29 @@ impl FrontierMatrix {
         {
             dirty = true;
         }
-        if let Some(anchor) = sub_anchor
-            && cell.sub_anchors.insert(anchor)
-        {
-            dirty = true;
+        if let Some(anchor) = sub_anchor {
+            let anchor_str = anchor.as_str().to_owned();
+            if cell.sub_anchors.insert(anchor) {
+                dirty = true;
+                if cell.effective_trust() != FrontierTrust::IsolatedNoise
+                    && let FrontierCellState::ScopedTried { scopes, .. } = &cell.state
+                {
+                    let mut prior_scopes = scopes.clone();
+                    for rec in &cell.tried_scopes {
+                        prior_scopes.insert(rec.scope_key.clone());
+                    }
+                    let reason = format!("new_sub_anchor:{anchor_str}");
+                    cell.state = FrontierCellState::ReopenCandidate {
+                        reason: reason.clone(),
+                        prior_scopes,
+                    };
+                    cell.reopen_reason = Some(reason);
+                    cell.zero_gain_streak = 0;
+                    cell.consecutive_scoped_strikes = 0;
+                    cell.circuit_broken = false;
+                    cell.circuit_break_reason = None;
+                }
+            }
         }
         for ev_id in linked_evidence_ids {
             let trimmed = ev_id.trim();

@@ -588,6 +588,7 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
         artifacts_dir: None,
         invariants: &[],
         evidence: &[],
+        curations: &[],
         active_assets: &[],
         artifacts: &[],
         prior_invocations: &[],

@@ -26,6 +26,7 @@ use serde_json::Value;
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 use crate::state_bridge::consts::INVOCATIONS_SUBDIR;
 
+use super::carrier::{ArtifactAliasIndex, resolve_carrier_root};
 use super::governance::is_entry_stale;
 use super::policy::normalize_surface_identity;
 
@@ -215,8 +216,17 @@ pub fn snapshot_existing_files(dir: &Path) -> BTreeSet<PathBuf> {
     out
 }
 
+fn canonical_provenance_surface(surface_key: &str) -> String {
+    let root = resolve_carrier_root(surface_key, &ArtifactAliasIndex::default());
+    if root.canonical_surface.is_empty() {
+        normalize_surface_identity(surface_key)
+    } else {
+        normalize_surface_identity(&root.canonical_surface)
+    }
+}
+
 fn surface_invocation_prefix(surface_key: &str) -> String {
-    let norm = normalize_surface_identity(surface_key);
+    let norm = canonical_provenance_surface(surface_key);
     let surface_hash = fnv1a_hex(norm.as_bytes());
     format!("{INVOCATION_KEY_PREFIX}{surface_hash}/")
 }
@@ -523,7 +533,7 @@ pub async fn capture_probe_invocations(
                         continue;
                     }
                     let rec = PriorInvocationRecord {
-                        surface_key: normalize_surface_identity(surface_key),
+                        surface_key: canonical_provenance_surface(surface_key),
                         tool_name: call_tool.clone(),
                         payload_sha256: sha.clone(),
                         payload_artifact_path: rel_path,

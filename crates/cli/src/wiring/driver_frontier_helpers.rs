@@ -14,8 +14,9 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierSinkRecord,
-    FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, ProtocolInvariant,
-    emit_m14_ledger_log, extract_target_host,
+    FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, MergeCellSpec,
+    ProtocolInvariant, SupersedeEvidenceSpec, emit_m14_ledger_log, extract_target_host,
+    hosts_match,
 };
 use serde::Deserialize;
 
@@ -90,6 +91,10 @@ pub(crate) struct SynthesizerDirective {
     pub retire_cells: Vec<RetireCellDirective>,
     #[serde(default)]
     pub retire_invariants: Vec<String>,
+    #[serde(default)]
+    pub merge_cells: Vec<MergeCellSpec>,
+    #[serde(default)]
+    pub supersede_evidence: Vec<SupersedeEvidenceSpec>,
     #[serde(default)]
     pub goal_complete: bool,
     #[serde(default)]
@@ -231,7 +236,7 @@ pub(crate) fn clip_diagnostic_preview(raw: &str) -> String {
 
 pub(crate) fn render_synthesizer_repair_prompt(parse_err: &str) -> String {
     format!(
-        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     )
 }
 
@@ -448,18 +453,20 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
 pub(crate) fn parse_synthesizer_directive_checked(
     raw: &str,
 ) -> Result<SynthesizerDirective, String> {
+    const KNOWN_KEYS: &[&str] = &[
+        "new_slices",
+        "new_invariants",
+        "retire_cells",
+        "retire_invariants",
+        "merge_cells",
+        "supersede_evidence",
+        "goal_complete",
+        "final_summary",
+    ];
     let slice = extract_json_slice(raw).ok_or_else(|| "no JSON object found in reply".to_owned())?;
     if let Ok(parsed) = serde_json::from_str::<SynthesizerDirective>(slice) {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(slice)
         {
-            const KNOWN_KEYS: &[&str] = &[
-                "new_slices",
-                "new_invariants",
-                "retire_cells",
-                "retire_invariants",
-                "goal_complete",
-                "final_summary",
-            ];
             if KNOWN_KEYS.iter().any(|k| map.contains_key(*k)) {
                 return Ok(parsed);
             }
@@ -472,14 +479,6 @@ pub(crate) fn parse_synthesizer_directive_checked(
     let Some(map) = val.as_object() else {
         return Err("top-level JSON value is not an object".to_owned());
     };
-    const KNOWN_KEYS: &[&str] = &[
-        "new_slices",
-        "new_invariants",
-        "retire_cells",
-        "retire_invariants",
-        "goal_complete",
-        "final_summary",
-    ];
     if !KNOWN_KEYS.iter().any(|k| map.contains_key(*k)) {
         return Err("JSON object contains none of the SynthesizerDirective keys".to_owned());
     }
@@ -499,6 +498,24 @@ pub(crate) fn parse_synthesizer_directive_checked(
         retire_invariants: map
             .get("retire_invariants")
             .map(parse_retire_invariants_value)
+            .unwrap_or_default(),
+        merge_cells: map
+            .get("merge_cells")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<MergeCellSpec>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        supersede_evidence: map
+            .get("supersede_evidence")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<SupersedeEvidenceSpec>(v.clone()).ok())
+                    .collect()
+            })
             .unwrap_or_default(),
         goal_complete: map
             .get("goal_complete")
@@ -562,6 +579,34 @@ pub(crate) fn resolve_single_goal_origin(goal_prompt: &str) -> Option<String> {
         }
     }
     (hosts.len() == 1).then_some(chosen_origin).flatten()
+}
+
+/// Returns the sole unambiguous normalized remote host (`host[:port]`) across `goal_prompt` and
+/// discovered `surfaces`, or `None` when zero or multiple independent remote hosts are present.
+pub(crate) fn resolve_single_seed_host(
+    goal_prompt: &str,
+    surfaces: &[FrontierSinkRecord],
+) -> Option<String> {
+    let mut hosts: BTreeSet<String> = BTreeSet::new();
+    let mut push_host = |h: String| {
+        if hosts.iter().any(|existing| hosts_match(existing, &h)) {
+            if h.contains(':') {
+                hosts.retain(|existing| !hosts_match(existing, &h) || existing.contains(':'));
+                hosts.insert(h);
+            }
+            return;
+        }
+        hosts.insert(h);
+    };
+    for ep in extract_goal_endpoints(goal_prompt) {
+        if let Some(h) = extract_target_host(&ep) {
+            push_host(h);
+        }
+    }
+    for rec in surfaces {
+        if let Some(h) = extract_target_host(&rec.uri) { push_host(h); }
+    }
+    (hosts.len() == 1).then(|| hosts.into_iter().next()).flatten()
 }
 
 /// Resolves a hostless relative service route (`METHOD /path` or `/path`) against `single_origin`
@@ -708,8 +753,14 @@ pub(crate) fn render_synthesizer_prompt_delta(
             existing_cells.len()
         ));
         for cell in selected {
+            let anchors = if cell.sub_anchors.is_empty() {
+                String::new()
+            } else {
+                let joined: Vec<&str> = cell.sub_anchors.iter().map(qioqio_plugins::ShortToken::as_str).collect();
+                format!(" sub_anchors=[{}]", joined.join(","))
+            };
             lines.push(format!(
-                "  - ({}, {}) [{}]",
+                "  - ({}, {}) [{}]{anchors}",
                 cell.surface_key,
                 cell.dimension,
                 cell_state_tag(&cell.state)
@@ -802,7 +853,7 @@ pub(crate) fn render_synthesizer_prompt_delta(
         }
     }
     lines.push(format!(
-        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Epistemic guardrails: (1) No unverified format priors — unless exact casing, fixed prefix, or encoding format is verbatim proven in verified_evidence, NEVER require case-sensitive literal prefix constraints; (2) Profile before complex speculation — when static code/structure is stripped, pruned, or partially opaque, prioritize slices that measure empirical data distributions and test low-depth compositions of locally observed constants before sweeping speculative external algorithms. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Epistemic guardrails: (1) No unverified format priors — unless exact casing, fixed prefix, or encoding format is verbatim proven in verified_evidence, NEVER require case-sensitive literal prefix constraints; (2) Profile before complex speculation — when static code/structure is stripped, pruned, or partially opaque, prioritize slices that measure empirical data distributions and test low-depth compositions of locally observed constants before sweeping speculative external algorithms. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `merge_cells` to collapse semantically equivalent duplicate/alias cells (migrating anchors & scopes cleanly), `supersede_evidence` to archive contradicted or duplicate non-deliverable facts (`deliverable` records are immutable and cannot be superseded), `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")

@@ -10,19 +10,19 @@
 //!    and zero-free-text `FrontierCellUpdate`s back to `M14`, then destroys worker context.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use qioqio_core::{
-    AgentId, AgentTask, BlackboardLayer, BlackboardStore, BudgetLimits, CoreError, CoreResult,
-    DefaultSessionState, EventLog, EventPayload, ExecutionContext, ExecutorKindTag,
+    AgentId, AgentTask, BlackboardStore, BudgetLimits, CoreError, CoreResult,
+    DefaultSessionState, EventLog, ExecutionContext, ExecutorKindTag,
     ExecutorRegistry, HarnessEngine, InMemoryEventLog, PluginManager, ReasoningEffort, SessionId,
     SessionState, TaskId, TokenUsage, ToolContext,
 };
 use qioqio_tools::SubagentStrategy;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -40,15 +40,18 @@ use crate::m14_frontier_ledger::matrix::{
     DEFAULT_CIRCUIT_BREAKER_STRIKES, FrontierCell, FrontierCellState, FrontierMatrix,
 };
 use crate::m14_frontier_ledger::policy::FrontierWavePhase;
-use crate::m14_frontier_ledger::sink::{
-    DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, SinkIngestContext,
-    ingest_frontier_sink_delta_extended,
+use crate::m14_frontier_ledger::curation::{
+    DEFAULT_SLICE_CURATION_LIMIT, load_curations_for_target,
 };
+use crate::m14_frontier_ledger::sink::DEFAULT_SINK_DIMENSIONS;
 use crate::m14_frontier_ledger::{FrontierLedgerPlugin, PLUGIN_ID as M14_PLUGIN_ID};
 
 use super::delegate::SubagentScopePlugin;
 pub use super::frontier_pump_commit::PumpFrontierWaveTool;
-use super::frontier_pump_commit::{ProbeCommitContext, commit_probe_verdict};
+use super::frontier_pump_commit::{
+    ProbeCommitContext, commit_probe_verdict, flush_probe_sink_before_cleanup,
+    load_fallback_core_facts, probe_log_has_zero_exit,
+};
 use super::frontier_pump_gear::{
     FocusEscalationConfig, FrontierInferenceProfiles, SlotGear, SlotGearController,
     wait_for_safe_probe_deadline,
@@ -509,33 +512,23 @@ impl FrontierPump {
             load_live_verified_assets(blackboard.as_ref(), health_timeout, &probe_agent).await?;
         let invariants = load_protocol_invariants(blackboard.as_ref()).await?;
         let evidence_items = load_active_evidence(blackboard.as_ref()).await?;
-        let cell_host = extract_target_host(&cell.surface_key);
-        let artifacts = load_artifacts_for_host(blackboard.as_ref(), cell_host.as_deref()).await?;
+        let raw_cell_host = extract_target_host(&cell.surface_key);
+        let artifacts =
+            load_artifacts_for_host(blackboard.as_ref(), raw_cell_host.as_deref()).await?;
+        let aliases = crate::m14_frontier_ledger::ArtifactAliasIndex::from_records(&artifacts);
+        let cell_host = raw_cell_host.or_else(|| {
+            crate::m14_frontier_ledger::resolve_cell_carrier(&cell, &aliases, None).provenance_host
+        });
+        let curations = load_curations_for_target(
+            blackboard.as_ref(),
+            &cell.surface_key,
+            cell_host.as_deref(),
+            DEFAULT_SLICE_CURATION_LIMIT,
+        )
+        .await
+        .unwrap_or_default();
         let fallback_core_facts: Vec<String> = if evidence_items.is_empty() {
-            blackboard
-                .list(qioqio_core::BlackboardQuery {
-                    layer: Some(BlackboardLayer::Core),
-                    kind: None,
-                    prefix: None,
-                    top_k: 12,
-                })
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|e| {
-                    !e.key.starts_with(crate::m14_frontier_ledger::ASSET_LEASE_KEY_PREFIX)
-                        && !e.key.starts_with(crate::m14_frontier_ledger::INVARIANT_KEY_PREFIX)
-                        && !e.key.starts_with(crate::m14_frontier_ledger::ARTIFACT_KEY_PREFIX)
-                        && !e.key.starts_with(crate::m14_frontier_ledger::INVOCATION_KEY_PREFIX)
-                        && !e.key.starts_with(crate::m14_frontier_ledger::SERVICE_IDENTITY_KEY_PREFIX)
-                })
-                .take(8)
-                .map(|e| {
-                    let raw = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
-                    let clipped: String = raw.chars().take(240).collect();
-                    format!("{}: {}", e.key, clipped)
-                })
-                .collect()
+            load_fallback_core_facts(blackboard.as_ref()).await
         } else {
             Vec::new()
         };
@@ -620,6 +613,7 @@ impl FrontierPump {
                 artifacts: &artifacts,
                 prior_invocations: &prior_invocations,
                 evidence: &evidence_items,
+                curations: &curations,
                 fallback_core_facts: &fallback_core_facts,
                 iron_rules,
                 max_steps: effective_max_steps,
@@ -795,6 +789,7 @@ impl FrontierPump {
                         lease_manager: self.options.lease_manager.clone(),
                         converge_dimensions: converge_dims,
                         wave_phase: phase,
+                        default_target_host: cell_host.clone(),
                         progress: Arc::clone(&progress_tracker),
                     })
                     .with_gear_controller(Arc::clone(&gear_controller))
@@ -920,50 +915,26 @@ impl FrontierPump {
         )
         .await;
 
-        let probe_has_zero_exit = probe_log
-            .all_events()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .any(|ev| match &ev.payload {
-                EventPayload::ToolResult { output, .. } => {
-                    !output.is_error
-                        && output
-                            .metadata
-                            .get("exit_code")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0)
-                            == 0
-                }
-                _ => false,
-            });
+        let probe_has_zero_exit = probe_log_has_zero_exit(probe_log.as_ref()).await;
 
         // Flush any remaining $QIOQIO_FRONTIER_SINK bytes before ephemeral $PWD cleanup.
-        let mut sink_discovered = progress_tracker.surfaces_discovered() > 0;
-        if let Some(sink_path) = probe_env.get(FRONTIER_SINK_ENV_VAR) {
-            let dim_refs: Vec<&str> = default_sink_dims.iter().map(String::as_str).collect();
-            if let Ok(rep) = ingest_frontier_sink_delta_extended(
+        let sink_discovered = progress_tracker.surfaces_discovered() > 0
+            || flush_probe_sink_before_cleanup(
                 blackboard.as_ref(),
-                Path::new(sink_path),
+                &probe_env,
                 &sink_cursors,
-                &dim_refs,
-                Some(evidence_event_id.as_str()),
+                &default_sink_dims,
+                evidence_event_id.as_str(),
                 &probe_agent,
-                SinkIngestContext {
-                    event_log: Some(probe_log.as_ref()),
-                    artifacts_dir: artifacts_dir.as_deref(),
-                    work_dir: Some(&worker_cwd),
-                    tool_exit_code: probe_has_zero_exit.then_some(0),
-                    lease_manager: self.options.lease_manager.as_deref(),
-                    converge_dimensions: converge_dims,
-                },
+                probe_log.as_ref(),
+                artifacts_dir.as_deref(),
+                &worker_cwd,
+                probe_has_zero_exit,
+                self.options.lease_manager.as_deref(),
+                converge_dims,
+                cell_host.as_deref(),
             )
-            .await
-                && rep.cells_created > 0
-            {
-                sink_discovered = true;
-            }
-        }
+            .await;
 
         let delta_call_ids = progress_tracker.snapshot_delta_call_ids();
         let outcome = commit_probe_verdict(ProbeCommitContext {

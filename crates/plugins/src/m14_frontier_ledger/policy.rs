@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::m04_state_blackboard::ledger::verify_evidence_event;
 
+use super::carrier::{normalize_local_carrier_path, strip_local_locator_scheme};
 use super::dimensions::canonicalize_surface_key_structural;
 use super::governance::PrefixDampingRecord;
 use super::matrix::{
@@ -132,11 +133,22 @@ pub fn normalize_surface_identity(surface_key: &str) -> String {
     } else {
         trimmed
     };
+    let (local_body, had_local_scheme) = strip_local_locator_scheme(stripped);
+    if had_local_scheme {
+        let before_frag = local_body.split(['?', '#']).next().unwrap_or(local_body);
+        return normalize_local_carrier_path(before_frag).to_ascii_lowercase();
+    }
     let mut s = stripped.to_ascii_lowercase();
     if let Some(after_scheme) = s.split("://").nth(1) {
         s = after_scheme.to_owned();
     }
     let path_only = s.split(['?', '#']).next().unwrap_or(&s);
+    if !stripped.contains("://") && !stripped.contains("::") {
+        let norm = normalize_local_carrier_path(path_only);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
     let no_trail = path_only.trim_end_matches('/');
     if no_trail.is_empty() && path_only.starts_with('/') {
         "/".to_owned()

@@ -515,6 +515,7 @@ async fn static_skill_baking_injects_worker_prefix_isolates_synthesizer_and_enfo
         artifacts: &[],
         prior_invocations: &[],
         evidence: &filler_evidence,
+        curations: &[],
         fallback_core_facts: &[],
         iron_rules: &iron_rules,
         max_steps: 12,

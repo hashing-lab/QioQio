@@ -16,11 +16,12 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
-    FrontierMatrix, FrontierWavePhase, claim_next_pool_cell, count_active_carriers,
-    count_interesting_primitives, current_ledger_version, emit_m14_ledger_log,
-    ingest_frontier_records, load_active_evidence, load_protocol_invariants,
-    normalize_surface_identity, register_protocol_invariant_scoped,
-    retire_frontier_cells_versioned, retire_protocol_invariant,
+    CurationKind, FrontierMatrix, FrontierWavePhase, claim_next_pool_cell_with_carriers,
+    count_active_carriers, count_interesting_primitives, current_ledger_version,
+    emit_m14_curation_event, emit_m14_ledger_log, extract_target_host, ingest_frontier_records,
+    load_active_evidence, load_protocol_invariants, merge_frontier_cells_versioned,
+    record_retirement_curation, register_protocol_invariant_scoped,
+    retire_frontier_cells_versioned, retire_protocol_invariant, supersede_evidence_versioned,
 };
 use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
@@ -30,12 +31,15 @@ use super::driver_frontier_helpers::{
     SynthCallParams, SynthesizerDirective, SynthesizerPromptLimits,
     complete_synthesizer_with_repair, normalize_relative_records_for_goal,
     render_synthesizer_prompt_delta, resolve_relative_surface_uri, resolve_single_goal_origin,
+    resolve_single_seed_host,
 };
+use super::driver_frontier_seed::stamp_local_surface_origin_host;
 use super::timeout_scale::effective_synth_timeout_ms;
 
 struct CompletedWorkerSlot {
     phase: FrontierWavePhase,
     host_key: String,
+    carrier_key: String,
     surface_norm: String,
     is_mutating: bool,
     annealing: bool,
@@ -99,6 +103,7 @@ pub(super) async fn run_continuous_frontier_pool(
     let mut in_flight: JoinSet<Result<CompletedWorkerSlot>> = JoinSet::new();
     let mut locked_mutating_hosts: HashSet<String> = HashSet::new();
     let mut in_flight_host_counts: HashMap<String, usize> = HashMap::new();
+    let mut in_flight_carrier_counts: HashMap<String, usize> = HashMap::new();
     let mut in_flight_surfaces: HashSet<String> = HashSet::new();
     let mut in_flight_phase1: usize = 0;
     // Reserve at least 1 breadth-probe lane when concurrency > 1 so escalating Focus slots
@@ -202,12 +207,13 @@ pub(super) async fn run_continuous_frontier_pool(
             single_carrier_focus_enabled,
         );
         while in_flight.len() < effective_capacity && dispatches_total < max_dispatches {
-            let claimed = claim_next_pool_cell(
+            let claimed = claim_next_pool_cell_with_carriers(
                 base_ctx.blackboard.as_ref(),
                 &tool_ctx.agent_id,
                 annealing,
                 &locked_mutating_hosts,
                 &in_flight_host_counts,
+                &in_flight_carrier_counts,
                 &in_flight_surfaces,
                 in_flight_phase1 > 0,
             )
@@ -217,11 +223,15 @@ pub(super) async fn run_continuous_frontier_pool(
             };
             dispatches_total += 1;
             let host_key = slot.host_key;
-            let surface_norm = normalize_surface_identity(&slot.cell.surface_key);
+            let carrier_key = slot.carrier_key;
+            let surface_norm = slot.canonical_surface;
             if slot.is_mutating {
                 locked_mutating_hosts.insert(host_key.clone());
             }
             *in_flight_host_counts.entry(host_key.clone()).or_insert(0) += 1;
+            *in_flight_carrier_counts
+                .entry(carrier_key.clone())
+                .or_insert(0) += 1;
             in_flight_surfaces.insert(surface_norm.clone());
             if slot.phase == FrontierWavePhase::BreadthFirst {
                 in_flight_phase1 += 1;
@@ -297,6 +307,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 Ok(CompletedWorkerSlot {
                     phase,
                     host_key,
+                    carrier_key,
                     surface_norm,
                     is_mutating,
                     annealing,
@@ -422,6 +433,12 @@ pub(super) async fn run_continuous_frontier_pool(
                     *cnt = cnt.saturating_sub(1);
                     if *cnt == 0 {
                         in_flight_host_counts.remove(&done.host_key);
+                    }
+                }
+                if let Some(cnt) = in_flight_carrier_counts.get_mut(&done.carrier_key) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        in_flight_carrier_counts.remove(&done.carrier_key);
                     }
                 }
                 in_flight_surfaces.remove(&done.surface_norm);
@@ -688,11 +705,13 @@ async fn handle_synth_output(
                 verifier: "frontier_synthesizer".to_owned(),
                 passed: true,
                 summary: format!(
-                    "trigger={} v{} +{} slices +{} inv -{} retire_cells -{} retire_inv | {synth_summary}",
+                    "trigger={} v{} +{} slices +{} inv ~{} merge -{} sup -{} retire_cells -{} retire_inv | {synth_summary}",
                     synth_out.trigger_reason,
                     synth_out.snapshot_version,
                     directive.new_slices.len(),
                     directive.new_invariants.len(),
+                    directive.merge_cells.len(),
+                    directive.supersede_evidence.len(),
                     directive.retire_cells.len(),
                     directive.retire_invariants.len()
                 ),
@@ -710,6 +729,24 @@ async fn handle_synth_output(
     for key in &directive.retire_invariants {
         if let Ok(true) = retire_protocol_invariant(base_ctx.blackboard.as_ref(), key, &synth_agent).await
         {
+            let applied_v = current_ledger_version(base_ctx.blackboard.as_ref())
+                .await
+                .unwrap_or(synth_out.snapshot_version);
+            if let Ok(cur_rec) = record_retirement_curation(
+                base_ctx.blackboard.as_ref(),
+                CurationKind::RetireInvariant,
+                synth_out.snapshot_version,
+                applied_v,
+                key,
+                None,
+                None,
+                "synthesizer_retired_invariant",
+                &synth_agent,
+            )
+            .await
+            {
+                emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, &cur_rec).await;
+            }
             emit_m14_ledger_log(
                 base_ctx.session.as_ref(),
                 &synth_agent,
@@ -718,6 +755,42 @@ async fn handle_synth_output(
                 Vec::new(),
             )
             .await;
+        }
+    }
+
+    // Async semantic curation (merge duplicate alias cells + supersede contradicted facts),
+    // strictly guarded by `snapshot_version` and hard safety redlines (Deliverables immutable).
+    if !directive.merge_cells.is_empty()
+        && let Ok(merge_rep) = merge_frontier_cells_versioned(
+            base_ctx.blackboard.as_ref(),
+            &directive.merge_cells,
+            synth_out.snapshot_version,
+            &synth_agent,
+        )
+        .await
+    {
+        telemetry.stale_retirements_skipped = telemetry
+            .stale_retirements_skipped
+            .saturating_add(merge_rep.skipped_stale);
+        for rec in &merge_rep.records {
+            emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
+        }
+    }
+
+    if !directive.supersede_evidence.is_empty()
+        && let Ok(sup_rep) = supersede_evidence_versioned(
+            base_ctx.blackboard.as_ref(),
+            &directive.supersede_evidence,
+            synth_out.snapshot_version,
+            &synth_agent,
+        )
+        .await
+    {
+        telemetry.stale_retirements_skipped = telemetry
+            .stale_retirements_skipped
+            .saturating_add(sup_rep.skipped_stale);
+        for rec in &sup_rep.records {
+            emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
         }
     }
 
@@ -747,6 +820,25 @@ async fn handle_synth_output(
                     .saturating_add(rep.skipped_stale_version);
                 if rep.retired > 0 {
                     let note = rc.reason.as_deref().unwrap_or("synthesizer_retired");
+                    let applied_v = current_ledger_version(base_ctx.blackboard.as_ref())
+                        .await
+                        .unwrap_or(synth_out.snapshot_version);
+                    if let Ok(cur_rec) = record_retirement_curation(
+                        base_ctx.blackboard.as_ref(),
+                        CurationKind::RetireCells,
+                        synth_out.snapshot_version,
+                        applied_v,
+                        &surf_sel,
+                        Some(surf_sel.clone()),
+                        extract_target_host(&surf_sel),
+                        note,
+                        &synth_agent,
+                    )
+                    .await
+                    {
+                        emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, &cur_rec)
+                            .await;
+                    }
                     emit_m14_ledger_log(
                         base_ctx.session.as_ref(),
                         &synth_agent,
@@ -762,6 +854,8 @@ async fn handle_synth_output(
 
     if !directive.new_slices.is_empty() {
         normalize_relative_records_for_goal(&mut directive.new_slices, goal_prompt);
+        let synth_seed_host = resolve_single_seed_host(goal_prompt, &directive.new_slices);
+        stamp_local_surface_origin_host(&mut directive.new_slices, synth_seed_host.as_deref());
         let dim_refs: Vec<&str> = driver
             .config()
             .default_sink_dimensions

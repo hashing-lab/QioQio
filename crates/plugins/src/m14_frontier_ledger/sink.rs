@@ -28,7 +28,8 @@ use serde_json::{Value, json};
 use crate::state_bridge::{BridgeSinkRecord, BridgeSinkReport, FrontierSinkHandle};
 
 use super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact};
-use super::dimensions::{WaitCondition, normalize_host_key};
+use super::carrier::{is_relative_service_route};
+use super::dimensions::{WaitCondition, extract_target_host, normalize_host_key};
 use super::governance::{AssetLeaseRecord, AssetStatus, register_asset_lease};
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
 use super::ledger::{EvidenceKind, EvidenceWriteInput, ReopenScope, record_evidence};
@@ -219,6 +220,9 @@ pub struct SinkIngestContext<'a> {
     pub tool_exit_code: Option<i32>,
     pub lease_manager: Option<&'a DetachedLeaseManager>,
     pub converge_dimensions: bool,
+    /// Optional provenance remote host inherited by hostless local artifacts/surfaces discovered
+    /// during a probe targeting that single remote origin.
+    pub default_target_host: Option<&'a str>,
 }
 
 impl Default for SinkIngestContext<'_> {
@@ -230,6 +234,7 @@ impl Default for SinkIngestContext<'_> {
             tool_exit_code: None,
             lease_manager: None,
             converge_dimensions: true,
+            default_target_host: None,
         }
     }
 }
@@ -462,8 +467,32 @@ pub async fn ingest_frontier_sink_delta_extended(
 
         match kind {
             SinkRecordKind::Surface => match serde_json::from_value::<FrontierSinkRecord>(val) {
-                Ok(rec) if !rec.uri.trim().is_empty() => {
+                Ok(mut rec) if !rec.uri.trim().is_empty() => {
                     if parsed_surfaces.len() < MAX_SINK_RECORDS_PER_CALL {
+                        if let Some(default_host) = ingest_ctx
+                            .default_target_host
+                            .map(normalize_host_key)
+                            .filter(|h| !h.is_empty())
+                            && extract_target_host(&rec.uri).is_none()
+                            && !is_relative_service_route(&rec.uri)
+                        {
+                            let needs_host = rec
+                                .meta
+                                .as_ref()
+                                .and_then(Value::as_object)
+                                .is_none_or(|m| {
+                                    !m.contains_key("target_host") && !m.contains_key("origin_host")
+                                });
+                            if needs_host {
+                                let obj = rec
+                                    .meta
+                                    .get_or_insert_with(|| json!({}))
+                                    .as_object_mut();
+                                if let Some(map) = obj {
+                                    map.insert("origin_host".to_owned(), json!(default_host));
+                                }
+                            }
+                        }
                         parsed_surfaces.push(rec);
                     } else {
                         report.truncated_over_cap += 1;
@@ -523,7 +552,9 @@ pub async fn ingest_frontier_sink_delta_extended(
                             ArtifactCommitRequest {
                                 kind: art.artifact_kind,
                                 source_path: resolved,
-                                target_host: art.target_host,
+                                target_host: art.target_host.or_else(|| {
+                                    ingest_ctx.default_target_host.map(str::to_owned)
+                                }),
                                 label: art.label,
                                 evidence_event_id: ev_fallback.to_owned(),
                                 tool_exit_code: ingest_ctx.tool_exit_code,

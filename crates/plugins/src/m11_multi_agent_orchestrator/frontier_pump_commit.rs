@@ -1,34 +1,137 @@
 //! Post-probe verdict commit pipeline (artifact persistence, scoped invariant registration,
 //! evidence recording, and cell state update) + `pump_frontier_wave` tool for `M11`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardStore, CoreResult,
-    EventLog, SessionId, SessionState, TokenUsage, Tool, ToolContext, ToolOutput, ToolSpec,
+    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
+    BlackboardStore, CoreResult, EventLog, EventPayload, SessionId, SessionState, TokenUsage, Tool,
+    ToolContext, ToolOutput, ToolSpec,
 };
 use serde_json::{Value, json};
 
 use crate::m04_state_blackboard::StateBlackboardPlugin;
 use crate::m14_frontier_ledger::FrontierLedgerPlugin;
-use crate::m14_frontier_ledger::artifacts::{ArtifactCommitRequest, commit_artifact};
-use crate::m14_frontier_ledger::governance::load_prefix_damping_map;
+use crate::m14_frontier_ledger::artifacts::{ARTIFACT_KEY_PREFIX, ArtifactCommitRequest, commit_artifact};
+use crate::m14_frontier_ledger::curation::CURATION_KEY_PREFIX;
+use crate::m14_frontier_ledger::governance::{ASSET_LEASE_KEY_PREFIX, load_prefix_damping_map};
+use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
 use crate::m14_frontier_ledger::ledger::{
-    EvidenceKind, EvidenceWriteInput, MAX_PROTOCOL_INVARIANTS, ReopenScope, emit_m14_ledger_log,
-    format_evidence_log_line, record_evidence, register_protocol_invariant_scoped,
+    EvidenceKind, EvidenceWriteInput, INVARIANT_KEY_PREFIX, MAX_PROTOCOL_INVARIANTS, ReopenScope,
+    emit_m14_ledger_log, format_evidence_log_line, record_evidence,
+    register_protocol_invariant_scoped,
 };
 use crate::m14_frontier_ledger::matrix::{
     FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind,
 };
 use crate::m14_frontier_ledger::policy::normalize_surface_identity;
-use crate::m14_frontier_ledger::provenance::{ProvenanceConfig, capture_probe_invocations};
+use crate::m14_frontier_ledger::provenance::{
+    INVOCATION_KEY_PREFIX, ProvenanceConfig, capture_probe_invocations,
+};
+use crate::m14_frontier_ledger::service_registry::SERVICE_IDENTITY_KEY_PREFIX;
+use crate::m14_frontier_ledger::sink::{
+    FRONTIER_SINK_ENV_VAR, SinkIngestContext, ingest_frontier_sink_delta_extended,
+};
 
 use super::frontier_pump::{FrontierPump, ProbeSliceOutcome};
 use super::frontier_pump_gear::SlotGear;
 use super::frontier_pump_slice::ProbeVerdict;
+
+/// Loads legacy Core blackboard facts when no structured `M14` `EvidenceRecord`s exist yet.
+pub(super) async fn load_fallback_core_facts(blackboard: &dyn BlackboardStore) -> Vec<String> {
+    blackboard
+        .list(BlackboardQuery {
+            layer: Some(BlackboardLayer::Core),
+            kind: None,
+            prefix: None,
+            top_k: 12,
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| {
+            !e.key.starts_with(ASSET_LEASE_KEY_PREFIX)
+                && !e.key.starts_with(INVARIANT_KEY_PREFIX)
+                && !e.key.starts_with(ARTIFACT_KEY_PREFIX)
+                && !e.key.starts_with(INVOCATION_KEY_PREFIX)
+                && !e.key.starts_with(SERVICE_IDENTITY_KEY_PREFIX)
+                && !e.key.starts_with(CURATION_KEY_PREFIX)
+        })
+        .take(8)
+        .map(|e| {
+            let raw = serde_json::to_string(&e.value).unwrap_or_else(|_| "null".to_owned());
+            let clipped: String = raw.chars().take(240).collect();
+            format!("{}: {}", e.key, clipped)
+        })
+        .collect()
+}
+
+/// Returns `true` if `probe_log` contains at least one non-error `ToolResult` with exit code 0.
+pub(super) async fn probe_log_has_zero_exit(probe_log: &dyn EventLog) -> bool {
+    probe_log
+        .all_events()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|ev| match &ev.payload {
+            EventPayload::ToolResult { output, .. } => {
+                !output.is_error
+                    && output
+                        .metadata
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        == 0
+            }
+            _ => false,
+        })
+}
+
+/// Flushes any trailing `$QIOQIO_FRONTIER_SINK` bytes before ephemeral `$PWD` cleanup and returns
+/// `true` if new cells were created during this flush.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn flush_probe_sink_before_cleanup(
+    blackboard: &dyn BlackboardStore,
+    probe_env: &BTreeMap<String, String>,
+    sink_cursors: &StdMutex<HashMap<PathBuf, u64>>,
+    default_sink_dims: &[String],
+    evidence_event_id: &str,
+    probe_agent: &AgentId,
+    probe_log: &dyn EventLog,
+    artifacts_dir: Option<&Path>,
+    worker_cwd: &Path,
+    probe_has_zero_exit: bool,
+    lease_manager: Option<&DetachedLeaseManager>,
+    converge_dims: bool,
+    default_target_host: Option<&str>,
+) -> bool {
+    let Some(sink_path) = probe_env.get(FRONTIER_SINK_ENV_VAR) else {
+        return false;
+    };
+    let dim_refs: Vec<&str> = default_sink_dims.iter().map(String::as_str).collect();
+    ingest_frontier_sink_delta_extended(
+        blackboard,
+        Path::new(sink_path),
+        sink_cursors,
+        &dim_refs,
+        Some(evidence_event_id),
+        probe_agent,
+        SinkIngestContext {
+            event_log: Some(probe_log),
+            artifacts_dir,
+            work_dir: Some(worker_cwd),
+            tool_exit_code: probe_has_zero_exit.then_some(0),
+            lease_manager,
+            converge_dimensions: converge_dims,
+            default_target_host,
+        },
+    )
+    .await
+    .is_ok_and(|rep| rep.cells_created > 0)
+}
 
 pub(super) struct ProbeCommitContext<'a> {
     pub cell: FrontierCell,

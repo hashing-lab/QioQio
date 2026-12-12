@@ -22,6 +22,10 @@ use serde_json::Value;
 use crate::m04_state_blackboard::ledger::slugify;
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
+use super::carrier::{
+    ArtifactAliasIndex, is_relative_service_route, normalize_local_carrier_path,
+    resolve_carrier_root, strip_local_locator_scheme,
+};
 use super::coalesce::{ShortToken, deserialize_short_token_set, split_carrier_and_sub_anchor};
 use super::dimensions::{
     AnalysisAspect, WaitCondition, bump_ledger_version, extract_target_host,
@@ -381,6 +385,19 @@ impl FrontierMatrix {
                 }
             }
         }
+        // Fallback: resolve local scheme/path/artifact aliases onto the canonical carrier root.
+        if extract_target_host(&carrier).is_none() && !is_relative_service_route(&carrier) {
+            let aliases = ArtifactAliasIndex::load(store).await?;
+            let root = resolve_carrier_root(surface_key, &aliases);
+            if !root.canonical_surface.is_empty() && root.canonical_surface != surface_key {
+                for dim_candidate in [dimension, canon_dim.as_str()] {
+                    let alias_key = frontier_cell_key(&root.canonical_surface, dim_candidate);
+                    if let Some(entry) = store.read(&alias_key).await? {
+                        return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
+                    }
+                }
+            }
+        }
         Ok(None)
     }
 
@@ -449,7 +466,23 @@ impl FrontierMatrix {
         meta: Option<Value>,
         author: &AgentId,
     ) -> CoreResult<(FrontierCell, bool)> {
-        let canonical = canonicalize_surface_key(surface_key);
+        let mut canonical = canonicalize_surface_key(surface_key);
+        let (local_body, had_local_scheme) = strip_local_locator_scheme(&canonical);
+        if had_local_scheme {
+            let norm = normalize_local_carrier_path(local_body);
+            if !norm.is_empty() {
+                canonical = norm;
+            }
+        } else if extract_target_host(&canonical).is_none()
+            && !is_relative_service_route(&canonical)
+            && !canonical.contains("::")
+            && !canonical.chars().any(char::is_whitespace)
+        {
+            let norm = normalize_local_carrier_path(&canonical);
+            if !norm.is_empty() {
+                canonical = norm;
+            }
+        }
         let surface_key = canonical.as_str();
         let dimension = dimension.trim();
         if surface_key.is_empty() || dimension.is_empty() {

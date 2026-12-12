@@ -12,7 +12,9 @@
 //! - Implements `state_bridge::{StopGateProvider, DigestAnchorProvider, FrontierSinkHandle}`.
 
 pub mod artifacts;
+pub mod carrier;
 pub mod coalesce;
+pub mod curation;
 pub mod dimensions;
 pub mod governance;
 pub mod lease_host;
@@ -47,10 +49,23 @@ use crate::state_bridge::{
 
 pub use artifacts::{
     ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
-    ArtifactRecord, artifact_storage_key, commit_artifact, ensure_artifacts_dir, load_artifacts,
-    load_artifacts_for_host, resolve_persistent_artifacts_dir,
+    ArtifactRecord, artifact_display_name, artifact_storage_key, commit_artifact,
+    ensure_artifacts_dir, load_artifacts, load_artifacts_for_host, resolve_persistent_artifacts_dir,
+};
+pub use carrier::{
+    ArtifactAliasIndex, CarrierKind, CarrierRoot, CellCarrierBinding, LOCAL_LOCATOR_SCHEMES,
+    count_active_carriers_with_provenance, is_ephemeral_or_artifact_dir, is_local_locator_scheme,
+    normalize_local_carrier_path, resolve_carrier_root, resolve_cell_carrier, same_carrier_surface,
+    sole_known_remote_host_from, strip_local_locator_scheme,
 };
 pub use coalesce::{DEFAULT_MAX_SHORT_TOKEN_LEN, ShortToken, split_carrier_and_sub_anchor};
+pub use curation::{
+    CURATION_KEY_PREFIX, CurationActor, CurationApplyReport, CurationKind,
+    DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,
+    MAX_MERGED_ALIASES_PER_CELL, MergeCellSpec, SupersedeEvidenceSpec, cell_merged_aliases,
+    emit_m14_curation_event, format_curation_summary, load_curations, load_curations_for_target,
+    merge_frontier_cells_versioned, record_retirement_curation, supersede_evidence_versioned,
+};
 pub use dimensions::{
     AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY,
     WaitCondition, bump_ledger_version, canonicalize_surface_key_structural,
@@ -107,10 +122,10 @@ pub use provenance::{
 pub use scheduler::{
     ClaimedPoolCell, DEFAULT_ORIGIN_HOST_KEY, LOCAL_CARRIER_HOST_KEY,
     MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER, boost_upstream_privilege_cells, cell_carrier_key,
-    cell_host_lock_key, claim_next_pool_cell, count_active_carriers,
-    count_active_carriers_for_phase, is_local_cohesive_carrier, is_relative_service_route,
-    link_evidence_to_matching_cells, pop_fair_wave_batch, unlock_waiting_cells_on_evidence,
-    unlock_waiting_cells_on_lease,
+    cell_host_lock_key, claim_next_pool_cell, claim_next_pool_cell_with_carriers,
+    count_active_carriers, count_active_carriers_for_phase, is_local_cohesive_carrier,
+    is_relative_service_route, link_evidence_to_matching_cells, pop_fair_wave_batch,
+    unlock_waiting_cells_on_evidence, unlock_waiting_cells_on_lease,
 };
 pub use service_registry::{
     EndpointMutability, ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,
@@ -718,6 +733,7 @@ impl HarnessPlugin for FrontierLedgerPlugin {
                                 tool_exit_code: exit_code,
                                 lease_manager: None,
                                 converge_dimensions: self.config.enable_dimension_convergence,
+                                default_target_host: None,
                             },
                         )
                         .await?;

@@ -250,6 +250,7 @@ pub fn render_probe_slice_prompt_with_workdir(
         artifacts: &[],
         prior_invocations: &[],
         evidence: &[],
+        curations: &[],
         fallback_core_facts: core_facts,
         iron_rules,
         max_steps,
@@ -832,6 +833,7 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                     tool_exit_code: exit_code,
                     lease_manager: hook.lease_manager.as_deref(),
                     converge_dimensions: hook.converge_dimensions,
+                    default_target_host: hook.default_target_host.as_deref(),
                 },
             )
             .await

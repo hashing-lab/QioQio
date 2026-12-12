@@ -12,6 +12,7 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::carrier::is_local_locator_scheme;
 use super::coalesce::ShortToken;
 use super::matrix::FrontierCell;
 use super::policy::normalize_surface_identity;
@@ -293,7 +294,10 @@ pub fn extract_target_host(surface_or_uri: &str) -> Option<String> {
     if body.is_empty() || body.starts_with('/') || body.contains("::") {
         return None;
     }
-    if let Some((_, after_scheme)) = body.split_once("://") {
+    if let Some((scheme, after_scheme)) = body.split_once("://") {
+        if is_local_locator_scheme(scheme) {
+            return None;
+        }
         let authority = after_scheme
             .split(['/', '?', '#'])
             .next()
@@ -564,8 +568,7 @@ pub fn select_host_fair_top_k(
         .into_iter()
         .filter(|(_, cell)| !skip_mutating || !super::policy::is_mutating_frontier_cell(cell))
         .map(|(score, cell)| {
-            let host = extract_target_host(&cell.surface_key)
-                .unwrap_or_else(|| "__local__".to_owned());
+            let host = super::scheduler::cell_host_lock_key(&cell);
             let surf = normalize_surface_identity(&cell.surface_key);
             (score, host, surf, cell)
         })

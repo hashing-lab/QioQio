@@ -16,6 +16,7 @@ pub mod debate;
 pub mod driver_frontier;
 pub(crate) mod driver_frontier_helpers;
 pub(crate) mod driver_frontier_pool;
+pub(crate) mod driver_frontier_seed;
 pub mod driver_session;
 pub mod eval_cmd;
 pub mod exec_run;
@@ -42,6 +43,8 @@ mod tests_acp_hardening;
 mod tests_acp_it6;
 #[cfg(test)]
 mod tests_frontier_adaptive;
+#[cfg(test)]
+mod tests_frontier_carrier;
 #[cfg(test)]
 mod tests_frontier_driver;
 #[cfg(test)]

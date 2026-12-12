@@ -459,6 +459,7 @@ pub async fn retire_frontier_cells_versioned(
     let canon_sel = super::policy::canonicalize_surface_key(raw_sel);
     let norm_sel = super::policy::normalize_surface_identity(raw_sel);
     let allow_prefix = raw_sel.len() >= 4 && norm_sel != "/";
+    let aliases = super::carrier::ArtifactAliasIndex::load(store).await?;
 
     let cells = super::matrix::FrontierMatrix::load_all(store).await?;
     let mut report = RetireCellsReport::default();
@@ -484,7 +485,8 @@ pub async fn retire_frontier_cells_versioned(
         let cell_norm = super::policy::normalize_surface_identity(&cell.surface_key);
         let exact = cell.surface_key == raw_sel
             || cell.surface_key == canon_sel
-            || cell_norm == norm_sel;
+            || cell_norm == norm_sel
+            || super::carrier::same_carrier_surface(&cell.surface_key, raw_sel, &aliases);
         let prefix = allow_prefix
             && (cell.surface_key.starts_with(raw_sel)
                 || cell.surface_key.starts_with(&canon_sel)

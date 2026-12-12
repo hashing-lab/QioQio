@@ -71,6 +71,13 @@ pub struct ArtifactRecord {
     pub target_host: Option<String>,
     /// Path relative to `$QIOQIO_ARTIFACTS_DIR`.
     pub rel_path: String,
+    /// Original human-meaningful filename or label (e.g. `validator.dat`), used for carrier
+    /// alias resolution without guessing file extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    /// Original source path provided at commit time (e.g. `/tmp/v.dat` or `src/a/mod.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_path: Option<String>,
     pub byte_len: u64,
     pub content_hash: String,
     pub evidence_event_id: String,
@@ -287,11 +294,20 @@ pub async fn commit_artifact(
         .map(normalize_host_key)
         .filter(|h| !h.is_empty());
 
+    let origin_path = req
+        .source_path
+        .to_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let record = ArtifactRecord {
         artifact_id: artifact_id.clone(),
         kind: req.kind,
         target_host,
         rel_path,
+        source_name: Some(safe_name),
+        origin_path,
         byte_len: bytes.len() as u64,
         content_hash,
         evidence_event_id: ev_id.to_owned(),
@@ -308,6 +324,29 @@ pub async fn commit_artifact(
     );
     store.write(entry).await?;
     Ok(record)
+}
+
+/// Returns the canonical display filename for an [`ArtifactRecord`], preferring explicit
+/// `source_name` and falling back to stripping the `<8hex>_` hash prefix from `rel_path`.
+pub fn artifact_display_name(rec: &ArtifactRecord) -> String {
+    if let Some(name) = rec
+        .source_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    if let Some(base) = rec.rel_path.rsplit('/').next().filter(|s| !s.is_empty()) {
+        if base.len() > 9
+            && base.as_bytes()[8] == b'_'
+            && base[..8].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return base[9..].to_owned();
+        }
+        return base.to_owned();
+    }
+    rec.artifact_id.clone()
 }
 
 /// Loads all active [`ArtifactRecord`] entries sorted newest-first.

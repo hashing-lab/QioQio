@@ -8,7 +8,10 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use qioqio_core::fnv1a_hex;
 use serde::{Deserialize, Deserializer, Serialize};
+
+use super::carrier::{is_ephemeral_or_artifact_dir, is_local_locator_scheme};
 
 /// Maximum ASCII graphic byte length for a structured [`ShortToken`].
 pub const DEFAULT_MAX_SHORT_TOKEN_LEN: usize = 64;
@@ -46,6 +49,23 @@ impl ShortToken {
     /// Any internal whitespace (multi-word prose sentence) is strictly rejected (`None`).
     pub fn from_trimmed(raw: &str) -> Option<Self> {
         Self::new(raw.trim()).ok()
+    }
+
+    /// Trims leading/trailing whitespace and builds a [`ShortToken`], deterministically compacting
+    /// purely ASCII-graphic symbols exceeding [`DEFAULT_MAX_SHORT_TOKEN_LEN`] into
+    /// `<55-char-prefix>_<8-hex-hash>` so long mangled symbol anchors never bypass carrier
+    /// coalescing. Whitespace or non-ASCII-graphic prose is still strictly rejected (`None`).
+    pub fn from_trimmed_compacted(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+            return None;
+        }
+        if trimmed.len() <= DEFAULT_MAX_SHORT_TOKEN_LEN {
+            return Some(Self(trimmed.to_owned()));
+        }
+        let hash = fnv1a_hex(trimmed.as_bytes());
+        let compact = format!("{}_{}", &trimmed[..55], &hash[..8]);
+        Self::new(compact).ok()
     }
 
     pub fn as_str(&self) -> &str {
@@ -90,15 +110,15 @@ where
         .collect())
 }
 
-/// Returns `true` when `surface_key` denotes a network/URI path surface rather than an internal
-/// single-carrier symbol reference.
-fn is_uri_or_path_surface(surface_key: &str) -> bool {
+/// Returns `true` when `surface_key` denotes a remote network URI or relative service route
+/// whose `#fragment` must NOT be split as an intra-carrier local sub-anchor.
+/// Local locator schemes (`file://`, `artifact://`, `local://`, `file:`, `artifact:`, `local:`)
+/// and local filesystem paths (`/tmp/item.dat#sec`, `src/auth.rs#verify`) return `false` so
+/// their `#anchor` coalesces cleanly onto the carrier.
+fn is_remote_or_route_for_fragment(surface_key: &str) -> bool {
     let trimmed = surface_key.trim();
     if trimmed.is_empty() {
         return false;
-    }
-    if trimmed.starts_with('/') || trimmed.contains("://") {
-        return true;
     }
     if let Some((head, rest)) = trimmed.split_once(' ') {
         let rest_t = rest.trim();
@@ -108,6 +128,20 @@ fn is_uri_or_path_surface(surface_key: &str) -> bool {
         {
             return true;
         }
+    }
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        return !is_local_locator_scheme(scheme);
+    }
+    if trimmed.starts_with('/') {
+        let before_hash = trimmed.split('#').next().unwrap_or(trimmed);
+        if before_hash.contains('?') {
+            return true;
+        }
+        if is_ephemeral_or_artifact_dir(before_hash) {
+            return false;
+        }
+        let last_seg = before_hash.rsplit('/').next().unwrap_or("");
+        return !last_seg.contains('.');
     }
     false
 }
@@ -133,20 +167,20 @@ pub fn split_carrier_and_sub_anchor(surface_key: &str) -> (String, Option<ShortT
             && !carrier_t.contains('[')
             && !anchor_t.contains('/')
             && !anchor_t.contains(']')
-            && let Some(anchor) = ShortToken::from_trimmed(anchor_t)
+            && let Some(anchor) = ShortToken::from_trimmed_compacted(anchor_t)
         {
             return (carrier_t.to_owned(), Some(anchor));
         }
     }
 
-    if is_uri_or_path_surface(trimmed) {
+    if is_remote_or_route_for_fragment(trimmed) {
         return (trimmed.to_owned(), None);
     }
 
     if let Some((carrier, anchor_raw)) = trimmed.split_once('#') {
         let carrier_t = carrier.trim();
         if !carrier_t.is_empty()
-            && let Some(anchor) = ShortToken::from_trimmed(anchor_raw)
+            && let Some(anchor) = ShortToken::from_trimmed_compacted(anchor_raw)
         {
             return (carrier_t.to_owned(), Some(anchor));
         }
@@ -200,5 +234,30 @@ mod tests {
         let (c4, a4) = split_carrier_and_sub_anchor("pkg::module.bin::symbol@0x4040");
         assert_eq!(c4, "pkg::module.bin");
         assert_eq!(a4.as_ref().map(ShortToken::as_str), Some("symbol@0x4040"));
+
+        // Local locator schemes and local file paths coalesce `#anchor`; relative routes do not.
+        let (c5, a5) = split_carrier_and_sub_anchor("file:///tmp/sample.dat#section_a");
+        assert_eq!(c5, "file:///tmp/sample.dat");
+        assert_eq!(a5.as_ref().map(ShortToken::as_str), Some("section_a"));
+
+        let (c6, a6) = split_carrier_and_sub_anchor("artifact://sample.dat#section_b");
+        assert_eq!(c6, "artifact://sample.dat");
+        assert_eq!(a6.as_ref().map(ShortToken::as_str), Some("section_b"));
+
+        let (c7, a7) = split_carrier_and_sub_anchor("/tmp/sample.dat#section_c");
+        assert_eq!(c7, "/tmp/sample.dat");
+        assert_eq!(a7.as_ref().map(ShortToken::as_str), Some("section_c"));
+
+        let (r1, ra1) = split_carrier_and_sub_anchor("/api/v1#frag");
+        assert_eq!(r1, "/api/v1#frag");
+        assert!(ra1.is_none());
+
+        // Overlong ASCII-graphic sub-anchors deterministically compact into 64-char ShortToken.
+        let long_sym = format!("sample.dat::{}", "x".repeat(80));
+        let (c8, a8) = split_carrier_and_sub_anchor(&long_sym);
+        assert_eq!(c8, "sample.dat");
+        let a8_s = a8.expect("compacted anchor").as_str().to_owned();
+        assert_eq!(a8_s.len(), DEFAULT_MAX_SHORT_TOKEN_LEN);
+        assert!(a8_s.starts_with(&"x".repeat(55)));
     }
 }
