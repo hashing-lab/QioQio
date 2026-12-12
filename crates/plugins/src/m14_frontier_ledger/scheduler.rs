@@ -24,18 +24,76 @@ use super::policy::{
     normalize_surface_identity, phase1_dispatch_tier, rank_frontier_queue_with_options,
 };
 
+/// Host lock key assigned to hostless local cohesive carriers (e.g., local files/artifacts).
+pub const LOCAL_CARRIER_HOST_KEY: &str = "__local__";
+/// Hard concurrency cap for a single local cohesive carrier so multiple aspects of the same
+/// local file/artifact never spawn duplicate zero-history cold workers in parallel.
+pub const MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER: usize = 1;
+
 /// Result of claiming the next eligible cell for a continuous `JoinSet` worker slot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaimedPoolCell {
     pub phase: FrontierWavePhase,
     pub cell: FrontierCell,
+    /// Sibling ready cells on the same local cohesive carrier atomically claimed and bundled
+    /// into this single continuous `Focus` slot.
+    pub bundled_cells: Vec<FrontierCell>,
     pub host_key: String,
     pub is_mutating: bool,
 }
 
-/// Returns the normalized host lock key for a frontier cell (`"__local__"` when hostless).
+impl ClaimedPoolCell {
+    /// Returns all canonical [`AnalysisAspect`]s covered by this claimed slot (primary + bundled).
+    pub fn bundled_aspects(&self) -> BTreeSet<AnalysisAspect> {
+        let mut aspects = BTreeSet::new();
+        for c in std::iter::once(&self.cell).chain(self.bundled_cells.iter()) {
+            let aspect = c
+                .canonical_dimension
+                .unwrap_or_else(|| AnalysisAspect::from_raw(&c.dimension).0);
+            aspects.insert(aspect);
+        }
+        aspects
+    }
+
+    pub fn is_bundled(&self) -> bool {
+        !self.bundled_cells.is_empty()
+    }
+}
+
+/// Returns `true` when `cell` represents a hostless local cohesive file/artifact carrier
+/// (e.g. `artifacts/module.bin`, `src/lib.rs`, `/path/to/file.ext`, `file://...`) rather than
+/// a network host, URI endpoint, or method/root-relative service route (`GET /svc?q`, `/login`).
+pub fn is_local_cohesive_carrier(cell: &FrontierCell) -> bool {
+    let raw = cell.surface_key.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.to_ascii_lowercase().starts_with("file://") {
+        return true;
+    }
+    if extract_target_host(raw).is_some() {
+        return false;
+    }
+    if let Some((verb, rest)) = raw.split_once(' ')
+        && !verb.is_empty()
+        && verb.bytes().all(|b| b.is_ascii_uppercase())
+        && !rest.trim().is_empty()
+    {
+        return false;
+    }
+    if raw.contains('?') {
+        return false;
+    }
+    if raw.starts_with('/') {
+        let last_seg = raw.rsplit('/').next().unwrap_or("");
+        return last_seg.contains('.');
+    }
+    true
+}
+
+/// Returns the normalized host lock key for a frontier cell (`LOCAL_CARRIER_HOST_KEY` when hostless).
 pub fn cell_host_lock_key(cell: &FrontierCell) -> String {
-    extract_target_host(&cell.surface_key).unwrap_or_else(|| "__local__".to_owned())
+    extract_target_host(&cell.surface_key).unwrap_or_else(|| LOCAL_CARRIER_HOST_KEY.to_owned())
 }
 
 /// Claims up to `k` cells applying host fairness and read-only concurrency vs serial mutating
@@ -96,7 +154,16 @@ pub async fn claim_next_pool_cell(
         .filter(|(_, cell)| {
             let is_mut = is_mutating_frontier_cell(cell);
             let host_key = cell_host_lock_key(cell);
-            !(is_mut && locked_mutating_hosts.contains(&host_key))
+            if is_mut && locked_mutating_hosts.contains(&host_key) {
+                return false;
+            }
+            if is_local_cohesive_carrier(cell)
+                && MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER <= 1
+                && in_flight_surfaces.contains(&normalize_surface_identity(&cell.surface_key))
+            {
+                return false;
+            }
+            true
         })
         .collect();
 
@@ -106,9 +173,10 @@ pub async fn claim_next_pool_cell(
 
     // Prefer cells whose normalized surface is not already in-flight, then lowest host load,
     // then highest effective priority.
-    let pick = eligible
-        .into_iter()
-        .min_by(|(sa, ca), (sb, cb)| {
+    let pick_idx = eligible
+        .iter()
+        .enumerate()
+        .min_by(|(_, (sa, ca)), (_, (sb, cb))| {
             let surf_busy_a =
                 usize::from(in_flight_surfaces.contains(&normalize_surface_identity(&ca.surface_key)));
             let surf_busy_b =
@@ -129,20 +197,46 @@ pub async fn claim_next_pool_cell(
                 .then_with(|| ca.surface_key.cmp(&cb.surface_key))
                 .then_with(|| ca.dimension.cmp(&cb.dimension))
         })
-        .map(|(_, cell)| cell);
+        .map(|(idx, _)| idx);
 
-    let Some(cell) = pick else {
+    let Some(pick_idx) = pick_idx else {
         return Ok(None);
     };
-    let host_key = cell_host_lock_key(&cell);
-    let is_mutating = is_mutating_frontier_cell(&cell);
-    let mut claimed = claim_cells(store, vec![cell], owner).await?;
-    let Some(cell) = claimed.pop() else {
+    let mut eligible_cells: Vec<FrontierCell> = eligible.into_iter().map(|(_, c)| c).collect();
+    let pick = eligible_cells.swap_remove(pick_idx);
+
+    // Bundle sibling ready aspects of the same local cohesive carrier into one continuous
+    // Focus slot so zero-history cold workers never duplicate full evidence ingestion.
+    let mut to_claim = vec![pick];
+    if is_local_cohesive_carrier(&to_claim[0]) {
+        let pick_surf_norm = normalize_surface_identity(&to_claim[0].surface_key);
+        let pick_key = to_claim[0].cell_key.clone();
+        let mut siblings: Vec<FrontierCell> = eligible_cells
+            .into_iter()
+            .filter(|c| {
+                c.cell_key != pick_key
+                    && normalize_surface_identity(&c.surface_key) == pick_surf_norm
+            })
+            .collect();
+        siblings.sort_by(|a, b| {
+            a.dimension
+                .cmp(&b.dimension)
+                .then_with(|| a.cell_key.cmp(&b.cell_key))
+        });
+        to_claim.extend(siblings);
+    }
+
+    let host_key = cell_host_lock_key(&to_claim[0]);
+    let is_mutating = to_claim.iter().any(is_mutating_frontier_cell);
+    let mut claimed = claim_cells(store, to_claim, owner).await?;
+    if claimed.is_empty() {
         return Ok(None);
-    };
+    }
+    let cell = claimed.remove(0);
     Ok(Some(ClaimedPoolCell {
         phase,
         cell,
+        bundled_cells: claimed,
         host_key,
         is_mutating,
     }))
@@ -613,4 +707,132 @@ pub(super) async fn summarize_frontier_matrix(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::m14_frontier_ledger::sink::{FrontierSinkRecord, ingest_frontier_records};
+    use qioqio_core::InMemoryBlackboardStore;
+
+    #[tokio::test]
+    async fn local_cohesive_carrier_bundles_ready_aspects_and_multi_host_stays_concurrent() {
+        let store = InMemoryBlackboardStore::new();
+        let owner = AgentId::from_string("scheduler-test");
+        ingest_frontier_records(
+            &store,
+            &[FrontierSinkRecord {
+                uri: "artifacts/sample_module.bin".to_owned(),
+                dims: vec![
+                    "structure_and_surface".to_owned(),
+                    "computation_and_transform".to_owned(),
+                    "runtime_and_trace".to_owned(),
+                ],
+                trust: FrontierTrust::Confirmed,
+                priority: None,
+                meta: None,
+            }],
+            &[],
+            None,
+            &owner,
+        )
+        .await
+        .unwrap();
+
+        let locked = HashSet::new();
+        let mut host_counts = HashMap::new();
+        let mut in_flight_surfaces = HashSet::new();
+
+        let first = claim_next_pool_cell(
+            &store,
+            &owner,
+            false,
+            &locked,
+            &host_counts,
+            &in_flight_surfaces,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("single local carrier must be claimed");
+        assert!(first.is_bundled());
+        assert_eq!(first.bundled_cells.len(), 2);
+        assert_eq!(
+            first.bundled_aspects(),
+            BTreeSet::from([
+                AnalysisAspect::StructureAndSurface,
+                AnalysisAspect::ComputationAndTransform,
+                AnalysisAspect::RuntimeAndTrace,
+            ])
+        );
+        in_flight_surfaces.insert(normalize_surface_identity(&first.cell.surface_key));
+        *host_counts.entry(first.host_key.clone()).or_insert(0) += 1;
+
+        // No second slot may claim the same local carrier while in-flight.
+        let second = claim_next_pool_cell(
+            &store,
+            &owner,
+            false,
+            &locked,
+            &host_counts,
+            &in_flight_surfaces,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(second.is_none());
+
+        // Independent remote hosts remain fully concurrent (K=3).
+        let multi_store = InMemoryBlackboardStore::new();
+        ingest_frontier_records(
+            &multi_store,
+            &[
+                FrontierSinkRecord {
+                    uri: "http://10.0.0.1/status".to_owned(),
+                    dims: vec!["structure_and_surface".to_owned()],
+                    trust: FrontierTrust::Confirmed,
+                    priority: None,
+                    meta: None,
+                },
+                FrontierSinkRecord {
+                    uri: "http://10.0.0.2/status".to_owned(),
+                    dims: vec!["structure_and_surface".to_owned()],
+                    trust: FrontierTrust::Confirmed,
+                    priority: None,
+                    meta: None,
+                },
+                FrontierSinkRecord {
+                    uri: "http://10.0.0.3/status".to_owned(),
+                    dims: vec!["structure_and_surface".to_owned()],
+                    trust: FrontierTrust::Confirmed,
+                    priority: None,
+                    meta: None,
+                },
+            ],
+            &[],
+            None,
+            &owner,
+        )
+        .await
+        .unwrap();
+        let mut multi_hosts = HashMap::new();
+        let mut multi_surfs = HashSet::new();
+        for _ in 0..3 {
+            let claimed = claim_next_pool_cell(
+                &multi_store,
+                &owner,
+                false,
+                &locked,
+                &multi_hosts,
+                &multi_surfs,
+                false,
+            )
+            .await
+            .unwrap()
+            .expect("all 3 distinct remote hosts must dispatch concurrently");
+            assert!(!claimed.is_bundled());
+            *multi_hosts.entry(claimed.host_key).or_insert(0) += 1;
+            multi_surfs.insert(normalize_surface_identity(&claimed.cell.surface_key));
+        }
+    }
 }

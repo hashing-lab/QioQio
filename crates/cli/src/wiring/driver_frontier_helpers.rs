@@ -9,7 +9,9 @@ use qioqio_core::{
     LlmStreamChunk, ReasoningEffort, SessionState, TokenUsage, ToolSpec,
 };
 use qioqio_plugins::LivenessTracker;
-use qioqio_plugins::m11_multi_agent_orchestrator::{ProbeFactInput, ProbeInvariantInput};
+use qioqio_plugins::m11_multi_agent_orchestrator::{
+    ProbeArtifactInput, ProbeFactInput, ProbeInvariantInput,
+};
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierSinkRecord,
     FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, ProtocolInvariant,
@@ -57,6 +59,8 @@ pub(crate) struct SeedProbePayload {
     pub invariants: Vec<ProbeInvariantInput>,
     #[serde(default)]
     pub evidence: Vec<ProbeFactInput>,
+    #[serde(default, alias = "artifacts")]
+    pub new_artifacts: Vec<ProbeArtifactInput>,
     #[serde(default)]
     pub goal_complete: bool,
     #[serde(default)]
@@ -402,6 +406,16 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
                     .collect()
             })
             .unwrap_or_default();
+        let new_artifacts = map
+            .get("new_artifacts")
+            .or_else(|| map.get("artifacts"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|it| serde_json::from_value::<ProbeArtifactInput>(it.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         let goal_complete = map
             .get("goal_complete")
             .and_then(serde_json::Value::as_bool)
@@ -415,6 +429,7 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
             surfaces,
             invariants,
             evidence,
+            new_artifacts,
             goal_complete,
             summary,
         };
@@ -729,7 +744,7 @@ pub(crate) fn render_synthesizer_prompt_delta(
         }
     }
     lines.push(format!(
-        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Epistemic guardrails: (1) No unverified format priors — unless exact casing, fixed prefix, or encoding format is verbatim proven in verified_evidence, NEVER require case-sensitive literal prefix constraints; (2) Profile before complex speculation — when static code/structure is stripped, pruned, or partially opaque, prioritize slices that measure empirical data distributions and test low-depth compositions of locally observed constants before sweeping speculative external algorithms. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")

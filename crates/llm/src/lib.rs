@@ -11,6 +11,7 @@ pub mod output_ceiling;
 pub mod policy_filter;
 pub mod prefix_guard;
 pub mod reasoning;
+pub mod reasoning_guard;
 
 pub use qioqio_core::LlmProvider;
 
@@ -20,7 +21,9 @@ pub use failover::{
     is_tier_rejection_error, is_transient_error,
 };
 pub use error::{POLICY_ERROR_TAG, TIER_REJECTION_TAG_PREFIX};
-pub use genai_adapter::{EndpointOverride, GenaiLlmProvider, GenaiProviderConfig};
+pub use genai_adapter::{
+    AnthropicEffortRelayMode, EndpointOverride, GenaiLlmProvider, GenaiProviderConfig,
+};
 pub use mock::MockLlmProvider;
 pub use policy_filter::ContentPolicyFilterProvider;
 pub use output_ceiling::{
@@ -32,4 +35,12 @@ pub use output_ceiling::{
 pub use prefix_guard::{PrefixStabilityGuard, PrefixValidator};
 pub use reasoning::{
     ExecutionPhase, ReasoningSandwich, ReasoningSandwichConfig, ReasoningSandwichProvider,
+};
+pub use reasoning_guard::{
+    DEFAULT_FOCUS_MAX_REASONING_CHARS, DEFAULT_FOCUS_MAX_REASONING_SECS,
+    DEFAULT_PROBE_MAX_REASONING_CHARS, DEFAULT_PROBE_MAX_REASONING_SECS,
+    DEFAULT_SALVAGE_HEAD_CHARS, DEFAULT_SALVAGE_TAIL_CHARS, DEFAULT_WRAPUP_MAX_REASONING_CHARS,
+    DEFAULT_WRAPUP_MAX_REASONING_SECS, ReasoningGuardTier, ReasoningPhaseGuardConfig,
+    ReasoningPhaseGuardMetrics, ReasoningPhaseGuardProvider, ReasoningPhaseLimits,
+    StreamOutputPhase, classify_request_tier,
 };

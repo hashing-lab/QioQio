@@ -125,7 +125,8 @@ pub fn split_carrier_and_sub_anchor(surface_key: &str) -> (String, Option<ShortT
 
     // `::` denotes an intra-carrier symbol separator (even on scheme-prefixed local carriers like
     // `exec://artifact.bin::sym`), excluding IPv6 bracket literals (`http://[::1]:8080/api`).
-    if let Some((carrier, anchor_raw)) = trimmed.split_once("::") {
+    // Use `rsplit_once` so multi-segment identifiers (`pkg::mod::sym`) keep the full carrier.
+    if let Some((carrier, anchor_raw)) = trimmed.rsplit_once("::") {
         let carrier_t = carrier.trim();
         let anchor_t = anchor_raw.trim();
         if !carrier_t.is_empty()
@@ -194,5 +195,10 @@ mod tests {
         let (ipv6, ipv6_a) = split_carrier_and_sub_anchor("http://[::1]:8080/api");
         assert_eq!(ipv6, "http://[::1]:8080/api");
         assert!(ipv6_a.is_none());
+
+        // Multi-segment `::` keeps the full carrier and peels only the trailing symbol anchor.
+        let (c4, a4) = split_carrier_and_sub_anchor("pkg::module.bin::symbol@0x4040");
+        assert_eq!(c4, "pkg::module.bin");
+        assert_eq!(a4.as_ref().map(ShortToken::as_str), Some("symbol@0x4040"));
     }
 }

@@ -640,8 +640,13 @@ pub(crate) fn build_m11_runtime_options(
             mock_script,
             Some(rate_limit_tracker),
         ) {
+            let guarded_probe: Arc<dyn qioqio_core::LlmProvider> =
+                Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
+                    probe_llm,
+                    super::timeout_scale::effective_reasoning_phase_guard_config(),
+                ));
             let traced_probe = crate::policy::TracingLlmProvider::wrap_optional(
-                probe_llm,
+                guarded_probe,
                 "frontier-probe",
                 llm_trace,
             );

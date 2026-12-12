@@ -35,13 +35,14 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     build_cold_probe_scope_plugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    ARTIFACTS_DIR_ENV_VAR, DetachedLeaseManager, EvidenceKind, EvidenceRecord, EvidenceWriteInput,
-    FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin, FrontierMatrix, FrontierSummary,
-    FrontierWavePhase, InvariantPriority, InvariantScope, M14FrontierSinkHandle,
-    MAX_PROTOCOL_INVARIANTS, ObservedServiceEndpoint, ReopenScope, ServiceRebindReport,
-    apply_volatile_binding_fence, count_externally_verified_deliverables,
-    count_verified_deliverables, emit_m14_ledger_log, ensure_artifacts_dir, extract_target_host,
-    format_evidence_log_line, ingest_frontier_records, invalidate_ephemeral_leases_on_resume,
+    ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, DetachedLeaseManager, EvidenceKind,
+    EvidenceRecord, EvidenceWriteInput, FRONTIER_SINK_ENV_VAR, FrontierLedgerPlugin,
+    FrontierMatrix, FrontierSummary, FrontierWavePhase, InvariantPriority, InvariantScope,
+    M14FrontierSinkHandle, MAX_PROTOCOL_INVARIANTS, ObservedServiceEndpoint, ReopenScope,
+    ServiceRebindReport, SinkIngestContext, apply_volatile_binding_fence, commit_artifact,
+    count_externally_verified_deliverables, count_verified_deliverables, emit_m14_ledger_log,
+    ensure_artifacts_dir, extract_target_host, format_evidence_log_line, ingest_frontier_records,
+    ingest_frontier_sink_delta_extended, invalidate_ephemeral_leases_on_resume,
     load_active_evidence, match_and_rebind_rotated_services, normalize_host_key, record_evidence,
     recover_orphaned_in_progress_cells, register_protocol_invariant_scoped,
     resolve_persistent_artifacts_dir,
@@ -708,7 +709,7 @@ impl FrontierDriver {
             }
         }
         let wrap_up_msg = format!(
-            "[FINAL WRAP-UP STEP] Wave 0 discovery tool budget ({seed_tool_steps}) reached. Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables (use \"verified_fact\" for observations/saved files). Reply immediately with ONLY this JSON object summarizing EVERY concrete surface/endpoint, verified protocol invariant, and evidence discovered above: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}."
+            "[FINAL WRAP-UP STEP] Wave 0 discovery tool budget ({seed_tool_steps}) reached. Do NOT call any more tools. Reserve kind=\"deliverable\" strictly for final mission deliverables (use \"verified_fact\" for observations/saved files). Reply immediately with ONLY this JSON object summarizing EVERY concrete surface/endpoint, verified protocol invariant, evidence, and downloaded files/artifacts discovered above: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"new_artifacts\":[{{\"kind\":\"source_dump|raw_spill|verified_script|binary_sample|structured_data\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}."
         );
         {
             let mut tmp = ToolRegistry::new();
@@ -734,7 +735,7 @@ impl FrontierDriver {
             seed_tool_steps.to_string()
         };
         let prompt = format!(
-            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_steps_label}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial discovery to map concrete target surfaces, observed technical protocol invariants, and initial evidence. Append discovered surfaces to $QIOQIO_FRONTIER_SINK as JSONL (or call frontier_upsert / frontier_register_invariant) as you go. Record ONLY observed target technical mechanics in invariants (NEVER restate scope or safety policies). OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for high-value leads, and reserve kind=\"deliverable\" STRICTLY for verified final mission deliverables.\n</frontier_seed_probe>"
+            "<mission_context>\n{goal_prompt}\n</mission_context>\n\n<frontier_seed_probe>\nwave: 0\ntool_step_budget: {seed_steps_label}\nwork_dir: {work_dir_display} (use this exact cwd for bash_pty/mux_session; do not invent /workspace)\ninstructions: Perform fast initial discovery to map concrete target surfaces, observed technical protocol invariants, initial evidence, and downloaded samples/source files. Stream discoveries/artifacts to $QIOQIO_FRONTIER_SINK as JSONL as you go (e.g. {{\"record_kind\":\"artifact\",\"artifact_kind\":\"binary_sample|source_dump\",\"source_path\":\"...\"}} so later cold workers reuse them via $QIOQIO_ARTIFACTS_DIR). Record ONLY observed target technical mechanics in invariants (NEVER restate scope or safety policies). OVERRIDE any outer output format for this Wave 0 turn — when ready (or on final wrap-up), return ONLY JSON: {{\"surfaces\":[{{\"uri\":\"METHOD /path\",\"dims\":[\"access\",\"input\"],\"trust\":\"confirmed\"}}],\"invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\"}}],\"evidence\":[{{\"key\":\"...\",\"kind\":\"verified_fact|interesting_primitive|deliverable\",\"target\":\"...\",\"value\":{{}}}}],\"new_artifacts\":[{{\"kind\":\"source_dump|raw_spill|verified_script|binary_sample|structured_data\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"goal_complete\":false,\"summary\":\"<concise>\"}}. Use kind=\"verified_fact\" for normal findings/saved files, \"interesting_primitive\" for high-value leads, and reserve kind=\"deliverable\" STRICTLY for verified final mission deliverables.\n</frontier_seed_probe>"
         );
         let task = AgentTask {
             task_id: TaskId::new(),
@@ -776,20 +777,91 @@ impl FrontierDriver {
             .map(|id| id.to_string())
             .unwrap_or_else(|| "wave0-seed".to_owned());
 
+        let artifacts_dir: Option<std::path::PathBuf> = base_ctx
+            .env
+            .get(ARTIFACTS_DIR_ENV_VAR)
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                base_ctx
+                    .blackboard_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| {
+                        resolve_persistent_artifacts_dir(None, base_ctx.blackboard_path.as_deref(), p)
+                    })
+            });
+        if let Some(dir) = &artifacts_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
         if let Some(sink_path) = base_ctx.env.get(FRONTIER_SINK_ENV_VAR)
             && let Some(m14) = &self.frontier_ledger
         {
-            let _ = m14
-                .ingest_sink_path(
-                    base_ctx.blackboard.as_ref(),
-                    Path::new(sink_path),
-                    Some(ev_id.as_str()),
-                    &seed_agent,
-                )
-                .await;
+            let dim_refs: Vec<&str> = self
+                .config
+                .default_sink_dimensions
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let _ = ingest_frontier_sink_delta_extended(
+                base_ctx.blackboard.as_ref(),
+                Path::new(sink_path),
+                &m14.sink_cursors(),
+                &dim_refs,
+                Some(ev_id.as_str()),
+                &seed_agent,
+                SinkIngestContext {
+                    event_log: Some(seed_log.as_ref()),
+                    artifacts_dir: artifacts_dir.as_deref(),
+                    work_dir: Some(&base_ctx.work_dir),
+                    tool_exit_code: Some(0),
+                    lease_manager: self.pump.lease_manager().as_deref(),
+                    converge_dimensions: m14.config().enable_dimension_convergence,
+                },
+            )
+            .await;
         }
 
         let payload = parse_seed_payload(&outcome.final_output);
+        if let Some(art_dir) = &artifacts_dir {
+            for art in &payload.new_artifacts {
+                if art.source_path.trim().is_empty() {
+                    continue;
+                }
+                let raw_p = std::path::PathBuf::from(art.source_path.trim());
+                let resolved = if raw_p.is_relative() {
+                    base_ctx.work_dir.join(&raw_p)
+                } else {
+                    raw_p
+                };
+                if let Ok(saved) = commit_artifact(
+                    base_ctx.blackboard.as_ref(),
+                    Some(seed_log.as_ref()),
+                    art_dir,
+                    ArtifactCommitRequest {
+                        kind: art.kind,
+                        source_path: resolved,
+                        target_host: art.target_host.clone(),
+                        label: art.label.clone(),
+                        evidence_event_id: ev_id.clone(),
+                        tool_exit_code: Some(0),
+                        author: seed_agent.clone(),
+                    },
+                )
+                .await
+                {
+                    emit_m14_ledger_log(
+                        base_ctx.session.as_ref(),
+                        &seed_agent,
+                        "m14_artifact",
+                        format!("wave0 committed shared artifact {}", saved.rel_path),
+                        Vec::new(),
+                    )
+                    .await;
+                }
+            }
+        }
         if !payload.surfaces.is_empty() {
             let dim_refs: Vec<&str> = self.config.default_sink_dimensions.iter().map(String::as_str).collect();
             if let Ok(rep) = ingest_frontier_records(base_ctx.blackboard.as_ref(), &payload.surfaces, &dim_refs, Some(ev_id.as_str()), &seed_agent).await {

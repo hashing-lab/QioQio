@@ -66,7 +66,7 @@ pub use super::slice_projection::{
     DEFAULT_EVIDENCE_CLIP_CHARS, DEFAULT_MAX_PROBE_SLICE_BYTES, DEFAULT_PROBE_EXTENSION_STEPS,
     DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, IsolatedWorkerDir,
     ProbeExtensionState, ProbeLiveSinkHook, ProbeProgressTracker, SliceProjectionConfig,
-    SliceProjectionInput, render_probe_slice_structured,
+    SliceProjectionInput, render_probe_slice_structured, render_probe_slice_structured_bundled,
 };
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 
@@ -163,6 +163,8 @@ pub struct FrontierWaveOptions {
     pub model_override: Option<String>,
     pub initial_gear: SlotGear,
     pub focus_slot_limiter: Option<Arc<Semaphore>>,
+    /// Sibling ready cells on the same local cohesive carrier bundled into this Focus slot.
+    pub bundled_cells: Vec<FrontierCell>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -566,24 +568,27 @@ impl FrontierPump {
             );
         }
 
-        let prompt = render_probe_slice_structured(SliceProjectionInput {
-            cell: &cell,
-            phase,
-            invariants: &invariants,
-            active_assets: &active_assets,
-            artifacts: &artifacts,
-            evidence: &evidence_items,
-            fallback_core_facts: &fallback_core_facts,
-            iron_rules,
-            max_steps,
-            work_dir: Some(&worker_cwd),
-            artifacts_dir: artifacts_dir.as_deref(),
-            config: SliceProjectionConfig {
-                max_slice_bytes: self.pump_config.max_probe_slice_chars.max(512),
-                evidence_clip_chars: self.pump_config.evidence_clip_chars.max(120),
-                ..SliceProjectionConfig::default()
+        let prompt = render_probe_slice_structured_bundled(
+            SliceProjectionInput {
+                cell: &cell,
+                phase,
+                invariants: &invariants,
+                active_assets: &active_assets,
+                artifacts: &artifacts,
+                evidence: &evidence_items,
+                fallback_core_facts: &fallback_core_facts,
+                iron_rules,
+                max_steps,
+                work_dir: Some(&worker_cwd),
+                artifacts_dir: artifacts_dir.as_deref(),
+                config: SliceProjectionConfig {
+                    max_slice_bytes: self.pump_config.max_probe_slice_chars.max(512),
+                    evidence_clip_chars: self.pump_config.evidence_clip_chars.max(120),
+                    ..SliceProjectionConfig::default()
+                },
             },
-        });
+            &wave_opts.bundled_cells,
+        );
 
         let mut parent_reads =
             qioqio_tools::explicit_read_grants::list_session_read_grants(parent_session_id);
@@ -931,6 +936,7 @@ impl FrontierPump {
 
         let outcome = commit_probe_verdict(ProbeCommitContext {
             cell,
+            bundled_cells: &wave_opts.bundled_cells,
             cell_host,
             verdict,
             evidence_event_id,

@@ -17,6 +17,16 @@ pub const SYNTH_TIMEOUT_SECS_ENV: &str = "QIOQIO_SYNTH_TIMEOUT_SECS";
 pub const LLM_TIMEOUT_MS_ENV: &str = "QIOQIO_LLM_TIMEOUT_MS";
 /// Optional exact override for overall session wall-clock budget in seconds.
 pub const WALL_SECS_ENV: &str = "QIOQIO_WALL_SECS";
+/// Toggle for `ReasoningPhaseGuardProvider` (`0|false|off|no` disables; default enabled).
+pub const REASONING_PHASE_GUARD_ENV: &str = "QIOQIO_REASONING_PHASE_GUARD";
+/// Optional exact override for probe-tier `PureReasoning` char soft cap (`0` = unbounded).
+pub const PROBE_MAX_REASONING_CHARS_ENV: &str = "QIOQIO_PROBE_MAX_REASONING_CHARS";
+/// Optional exact override for probe-tier `PureReasoning` elapsed-secs soft cap (`0` = unbounded).
+pub const PROBE_MAX_REASONING_SECS_ENV: &str = "QIOQIO_PROBE_MAX_REASONING_SECS";
+/// Optional exact override for focus-tier `PureReasoning` char soft cap (`0` = unbounded).
+pub const FOCUS_MAX_REASONING_CHARS_ENV: &str = "QIOQIO_FOCUS_MAX_REASONING_CHARS";
+/// Optional exact override for focus-tier `PureReasoning` elapsed-secs soft cap (`0` = unbounded).
+pub const FOCUS_MAX_REASONING_SECS_ENV: &str = "QIOQIO_FOCUS_MAX_REASONING_SECS";
 
 fn parse_scale(raw: Option<&str>) -> f64 {
     raw.and_then(|s| s.trim().parse::<f64>().ok())
@@ -90,6 +100,40 @@ pub(crate) fn effective_llm_timeout_ms(base_ms: u64) -> u64 {
 
 pub(crate) fn effective_wall_secs_override() -> Option<u64> {
     env_u64(WALL_SECS_ENV)
+}
+
+fn env_u64_allow_zero(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+/// Resolves runtime `ReasoningPhaseGuardConfig` with `QIOQIO_TIMEOUT_SCALE` applied to
+/// elapsed-second limits and optional per-knob environment overrides.
+pub(crate) fn effective_reasoning_phase_guard_config() -> qioqio_llm::ReasoningPhaseGuardConfig {
+    let mut cfg = qioqio_llm::ReasoningPhaseGuardConfig::default();
+    if let Ok(raw) = std::env::var(REASONING_PHASE_GUARD_ENV)
+        && matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    {
+        cfg.enabled = false;
+        return cfg;
+    }
+    let scale = timeout_scale();
+    cfg.probe.max_reasoning_secs = env_u64_allow_zero(PROBE_MAX_REASONING_SECS_ENV)
+        .unwrap_or_else(|| scale_u64(cfg.probe.max_reasoning_secs, scale, 15));
+    cfg.focus.max_reasoning_secs = env_u64_allow_zero(FOCUS_MAX_REASONING_SECS_ENV)
+        .unwrap_or_else(|| scale_u64(cfg.focus.max_reasoning_secs, scale, 30));
+    cfg.wrapup.max_reasoning_secs = scale_u64(cfg.wrapup.max_reasoning_secs, scale, 15);
+    if let Some(chars) = env_usize_allow_zero(PROBE_MAX_REASONING_CHARS_ENV) {
+        cfg.probe.max_reasoning_chars = chars;
+    }
+    if let Some(chars) = env_usize_allow_zero(FOCUS_MAX_REASONING_CHARS_ENV) {
+        cfg.focus.max_reasoning_chars = chars;
+    }
+    cfg
 }
 
 #[cfg(test)]

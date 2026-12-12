@@ -11,7 +11,7 @@ use qioqio_core::{
     canonicalize_json_value,
 };
 
-use super::config::GenaiProviderConfig;
+use super::config::{AnthropicEffortRelayMode, GenaiProviderConfig};
 use super::OPAQUE_STATE_VERSION;
 
 fn canonical_tool_schema(spec: &ToolSpec) -> Value {
@@ -168,6 +168,15 @@ pub(super) fn to_genai_request(req: &LlmRequest, use_previous_response_id: bool)
     chat_req
 }
 
+fn anthropic_effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Zero | ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Max => "max",
+    }
+}
+
 fn map_reasoning_effort(effort: ReasoningEffort) -> GenaiReasoningEffort {
     match effort {
         ReasoningEffort::Zero => GenaiReasoningEffort::Zero,
@@ -225,7 +234,27 @@ pub(super) fn to_genai_options(
         opts = opts.with_max_tokens(max_tokens);
     }
     if let Some(effort) = req.reasoning_effort {
-        opts = opts.with_reasoning_effort(map_reasoning_effort(effort));
+        let relay_anthropic_effort = config.anthropic_effort_relay
+            == AnthropicEffortRelayMode::OutputConfigEffort
+            && config.uses_anthropic_adapter(&req.model);
+        if relay_anthropic_effort {
+            // Avoid emitting `thinking: {"type": "disabled"}` (which mandatory-thinking
+            // Anthropic-compatible endpoints reject with HTTP 400) while always relaying standard
+            // `output_config.effort` on the wire.
+            let mapped = match effort {
+                ReasoningEffort::Zero => GenaiReasoningEffort::Low,
+                other => map_reasoning_effort(other),
+            };
+            opts = opts
+                .with_reasoning_effort(mapped)
+                .with_extra_body(json!({
+                    "output_config": {
+                        "effort": anthropic_effort_label(effort),
+                    }
+                }));
+        } else {
+            opts = opts.with_reasoning_effort(map_reasoning_effort(effort));
+        }
     }
     if let Some(cache_hint) = req.cache_hint.as_ref().or(config.default_cache_hint.as_ref()) {
         if let Some(cc) = map_cache_mode(cache_hint.mode) {

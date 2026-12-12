@@ -18,7 +18,7 @@ mod response_map;
 mod stream;
 mod stream_exec;
 
-pub use config::{EndpointOverride, GenaiProviderConfig};
+pub use config::{AnthropicEffortRelayMode, EndpointOverride, GenaiProviderConfig};
 use config::{apply_endpoint_override, longest_prefix_override};
 use request_map::{to_genai_options, to_genai_request};
 use response_map::from_genai_response;

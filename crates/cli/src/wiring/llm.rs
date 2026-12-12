@@ -4,9 +4,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use qioqio_core::LlmProvider;
 use qioqio_llm::{
-    ContentPolicyFilterProvider, EndpointOverride, FailoverConfig, FailoverProviderPool,
-    FailoverTarget, GenaiLlmProvider, GenaiProviderConfig, OutputCeiling, OutputCeilingPolicy,
-    PrefixStabilityGuard, RateLimitTracker,
+    AnthropicEffortRelayMode, ContentPolicyFilterProvider, EndpointOverride, FailoverConfig,
+    FailoverProviderPool, FailoverTarget, GenaiLlmProvider, GenaiProviderConfig, OutputCeiling,
+    OutputCeilingPolicy, PrefixStabilityGuard, RateLimitTracker,
 };
 use qioqio_profiles::{ProfileConfig, QioqioHome};
 
@@ -140,10 +140,14 @@ fn genai_config_for_provider(
         let mut ep = EndpointOverride::new()
             .with_adapter_kind("anthropic")
             .with_api_key(api_key);
+        let has_custom_base = raw_base_url.is_some();
         if let Some(raw_url) = raw_base_url {
             ep = ep.with_base_url(normalize_v1_base_url(&raw_url));
         }
         cfg = cfg.with_endpoint(ep);
+        if has_custom_base {
+            cfg = cfg.with_anthropic_effort_relay(AnthropicEffortRelayMode::OutputConfigEffort);
+        }
     } else if matches!(provider_lower.as_str(), "openai" | "codex")
         && (get_env("OPENAI_BASE_URL").is_some_and(|v| !v.trim().is_empty())
             || (!has_env_key && has_stored_key)
@@ -200,6 +204,8 @@ fn genai_config_for_provider(
                     "openai".to_owned()
                 }
             });
+        let is_custom_anthropic =
+            adapter.eq_ignore_ascii_case("anthropic") && auth.base_url.is_some();
         let mut ep = EndpointOverride::new().with_adapter_kind(adapter);
         if let Some(burl) = auth.base_url {
             ep = ep.with_base_url(normalize_v1_base_url(&burl));
@@ -208,6 +214,9 @@ fn genai_config_for_provider(
             ep = ep.with_api_key(key);
         }
         cfg = cfg.with_endpoint(ep);
+        if is_custom_anthropic {
+            cfg = cfg.with_anthropic_effort_relay(AnthropicEffortRelayMode::OutputConfigEffort);
+        }
     }
 
     let persist = !cfg!(test);
@@ -625,5 +634,116 @@ mod tests {
         })
         .await
         .expect("both loopback endpoints complete");
+    }
+
+    #[tokio::test]
+    async fn custom_anthropic_endpoint_relays_output_config_effort_without_disabling_thinking() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let mut profile = ProfileConfig::default();
+        profile.model.provider = "anthropic".to_owned();
+        let (pool, _) = build_live_pool(
+            &profile,
+            None,
+            false,
+            |name| match name {
+                "ANTHROPIC_API_KEY" => Some("anth-test-key".to_owned()),
+                "ANTHROPIC_BASE_URL" => Some(base_url.clone()),
+                _ => None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"custom-reasoning-v5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push(line);
+                }
+                let length: usize = headers
+                    .iter()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut req_bytes = vec![0; length];
+                socket.read_exact(&mut req_bytes).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                captured.push(serde_json::from_slice::<Value>(&req_bytes).unwrap());
+            }
+            captured
+        });
+
+        for effort in [
+            qioqio_core::ReasoningEffort::Low,
+            qioqio_core::ReasoningEffort::Zero,
+        ] {
+            let mut stream = pool
+                .stream(LlmRequest {
+                    model: "custom-reasoning-v5".to_owned(),
+                    static_system_prefix: String::new(),
+                    messages: vec![ChatMessage::user("ping")],
+                    tools: Vec::new(),
+                    visible_tool_mask: None,
+                    reasoning_effort: Some(effort),
+                    cache_hint: None,
+                    temperature: None,
+                    max_tokens: None,
+                    timeout_ms: Some(5_000),
+                })
+                .await
+                .unwrap();
+            while let Some(chunk) = stream.recv().await {
+                if matches!(chunk.unwrap(), LlmStreamChunk::Done(_)) {
+                    break;
+                }
+            }
+        }
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            assert_eq!(
+                body["output_config"]["effort"], "low",
+                "custom Anthropic endpoint must always relay output_config.effort"
+            );
+            assert_ne!(
+                body.pointer("/thinking/type").and_then(Value::as_str),
+                Some("disabled"),
+                "must never emit thinking.type=disabled on mandatory-thinking compatible gateways"
+            );
+        }
     }
 }

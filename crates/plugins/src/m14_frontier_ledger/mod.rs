@@ -98,9 +98,10 @@ pub use policy::{
     rank_frontier_queue_with_options,
 };
 pub use scheduler::{
-    ClaimedPoolCell, boost_upstream_privilege_cells, cell_host_lock_key, claim_next_pool_cell,
-    link_evidence_to_matching_cells, pop_fair_wave_batch, unlock_waiting_cells_on_evidence,
-    unlock_waiting_cells_on_lease,
+    ClaimedPoolCell, LOCAL_CARRIER_HOST_KEY, MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER,
+    boost_upstream_privilege_cells, cell_host_lock_key, claim_next_pool_cell,
+    is_local_cohesive_carrier, link_evidence_to_matching_cells, pop_fair_wave_batch,
+    unlock_waiting_cells_on_evidence, unlock_waiting_cells_on_lease,
 };
 pub use service_registry::{
     EndpointMutability, ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,

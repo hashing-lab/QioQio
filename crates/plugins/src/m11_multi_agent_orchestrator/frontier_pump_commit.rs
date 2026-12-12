@@ -31,6 +31,7 @@ use super::frontier_pump_slice::ProbeVerdict;
 
 pub(super) struct ProbeCommitContext<'a> {
     pub cell: FrontierCell,
+    pub bundled_cells: &'a [FrontierCell],
     pub cell_host: Option<String>,
     pub verdict: ProbeVerdict,
     pub evidence_event_id: String,
@@ -57,6 +58,7 @@ pub(super) struct ProbeCommitContext<'a> {
 pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreResult<ProbeSliceOutcome> {
     let ProbeCommitContext {
         cell,
+        bundled_cells,
         cell_host,
         verdict,
         evidence_event_id,
@@ -214,14 +216,15 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         }
     }
 
-    // 4. Record structured cell outcome in FrontierMatrix.
+    // 4. Record structured cell outcome in FrontierMatrix (primary + any bundled sibling cells).
+    let raw_scope = verdict.scope.filter(|s| !s.trim().is_empty());
     let effective_scope = match verdict.outcome {
-        FrontierUpdateKind::ScopedTried => verdict
-            .scope
-            .filter(|s| !s.trim().is_empty())
+        FrontierUpdateKind::ScopedTried => raw_scope
+            .clone()
             .or_else(|| Some(cell.dimension.clone())),
-        _ => verdict.scope.filter(|s| !s.trim().is_empty()),
+        _ => raw_scope.clone(),
     };
+    let discovered_any = verdict.discovered_new_surfaces || sink_discovered;
     let update_res = FrontierMatrix::record_cell_result(
         blackboard.as_ref(),
         Some(probe_log.as_ref()),
@@ -230,18 +233,47 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
             dimension: cell.dimension.clone(),
             outcome: verdict.outcome,
             scope: effective_scope,
-            scope_descriptor: verdict.scope_descriptor,
+            scope_descriptor: verdict.scope_descriptor.clone(),
             disposition: verdict.disposition,
             evidence_event_id: evidence_event_id.clone(),
-            linked_new_facts: new_fact_keys,
+            linked_new_facts: new_fact_keys.clone(),
             differential_signal: verdict.differential_signal,
-            discovered_new_surfaces: verdict.discovered_new_surfaces || sink_discovered,
+            discovered_new_surfaces: discovered_any,
             expandable: verdict.expandable,
-            author: probe_agent,
+            author: probe_agent.clone(),
         },
         circuit_breaker_strikes,
     )
     .await?;
+
+    for sib in bundled_cells {
+        let sib_scope = match verdict.outcome {
+            FrontierUpdateKind::ScopedTried => raw_scope
+                .clone()
+                .or_else(|| Some(sib.dimension.clone())),
+            _ => raw_scope.clone(),
+        };
+        let _ = FrontierMatrix::record_cell_result(
+            blackboard.as_ref(),
+            Some(probe_log.as_ref()),
+            FrontierCellUpdate {
+                surface_key: sib.surface_key.clone(),
+                dimension: sib.dimension.clone(),
+                outcome: verdict.outcome,
+                scope: sib_scope,
+                scope_descriptor: verdict.scope_descriptor.clone(),
+                disposition: verdict.disposition,
+                evidence_event_id: evidence_event_id.clone(),
+                linked_new_facts: new_fact_keys.clone(),
+                differential_signal: verdict.differential_signal,
+                discovered_new_surfaces: discovered_any,
+                expandable: verdict.expandable,
+                author: probe_agent.clone(),
+            },
+            circuit_breaker_strikes,
+        )
+        .await;
+    }
 
     let prefix_map = load_prefix_damping_map(blackboard.as_ref())
         .await

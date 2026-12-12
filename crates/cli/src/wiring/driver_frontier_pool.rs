@@ -193,7 +193,8 @@ pub(super) async fn run_continuous_frontier_pool(
             let tctx = tool_ctx.clone();
             let rules = iron_rules.to_vec();
             let max_steps = driver.config().max_steps_per_probe;
-            let auto_focus = slot.cell.sub_anchors.len() >= 2
+            let auto_focus = !slot.bundled_cells.is_empty()
+                || slot.cell.sub_anchors.len() >= 2
                 || (!slot.cell.sub_anchors.is_empty() && pre_total_cells <= 2);
             let initial_gear = if auto_focus {
                 SlotGear::Focus
@@ -208,6 +209,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 model_override: annealing.then(|| driver.config().synthesizer_model.clone()),
                 initial_gear,
                 focus_slot_limiter: (!auto_focus).then(|| Arc::clone(&focus_limiter)),
+                bundled_cells: slot.bundled_cells,
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use qioqio_core::BlackboardStore;
 
 use crate::m14_frontier_ledger::artifacts::{ArtifactKind, ArtifactRecord};
-use crate::m14_frontier_ledger::dimensions::{extract_target_host, hosts_match};
+use crate::m14_frontier_ledger::dimensions::{AnalysisAspect, extract_target_host, hosts_match};
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
 use crate::m14_frontier_ledger::ledger::{
@@ -265,13 +265,57 @@ fn push_section_within_budget(
 /// Renders a strictly budget-reserved `<frontier_probe_slice>` prompt whose target header and
 /// trailing JSON output schema contract are NEVER truncated.
 pub fn render_probe_slice_structured(input: SliceProjectionInput<'_>) -> String {
-    let cell = input.cell;
+    render_probe_slice_structured_bundled(input, &[])
+}
+
+/// Variant of [`render_probe_slice_structured`] that merges sibling ready `bundled_cells` on the
+/// same local cohesive carrier into a unified Focus slice header (`bundled_aspects`, merged
+/// `intent_tags`, `sub_anchors`, `linked_evidence_ids`, and `tried_scopes`).
+pub fn render_probe_slice_structured_bundled(
+    input: SliceProjectionInput<'_>,
+    bundled_cells: &[FrontierCell],
+) -> String {
+    let merged_owned: Option<FrontierCell> = if bundled_cells.is_empty() {
+        None
+    } else {
+        let mut merged = input.cell.clone();
+        let mut seen_scopes: BTreeSet<String> = merged
+            .tried_scopes
+            .iter()
+            .map(|r| r.scope_key.clone())
+            .collect();
+        for sib in bundled_cells {
+            merged.intent_tags.extend(sib.intent_tags.iter().cloned());
+            merged.sub_anchors.extend(sib.sub_anchors.iter().cloned());
+            merged
+                .linked_evidence_ids
+                .extend(sib.linked_evidence_ids.iter().cloned());
+            for rec in &sib.tried_scopes {
+                if seen_scopes.insert(rec.scope_key.clone()) {
+                    merged.tried_scopes.push(rec.clone());
+                }
+            }
+        }
+        Some(merged)
+    };
+    let cell = merged_owned.as_ref().unwrap_or(input.cell);
     let cell_host = extract_target_host(&cell.surface_key);
     let mut header_lines = vec![
         "<frontier_probe_slice>".to_owned(),
         format!("surface_key: {}", cell.surface_key),
         format!("aspect: {}", cell.dimension),
     ];
+    if !bundled_cells.is_empty() {
+        let mut aspects: BTreeSet<AnalysisAspect> = BTreeSet::new();
+        for c in std::iter::once(input.cell).chain(bundled_cells.iter()) {
+            let aspect = c
+                .canonical_dimension
+                .unwrap_or_else(|| AnalysisAspect::from_raw(&c.dimension).0);
+            aspects.insert(aspect);
+        }
+        let labels: Vec<&str> = aspects.into_iter().map(AnalysisAspect::as_str).collect();
+        header_lines.push(format!("bundled_aspects: {}", labels.join(", ")));
+    }
     if !cell.intent_tags.is_empty() {
         let tags: Vec<&str> = cell
             .intent_tags

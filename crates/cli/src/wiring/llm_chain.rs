@@ -11,8 +11,9 @@ use std::time::Duration;
 use anyhow::Result;
 use qioqio_core::LlmProvider;
 use qioqio_llm::{
-    ContentPolicyFilterProvider, EndpointOverride, FailoverConfig, FailoverProviderPool,
-    FailoverTarget, GenaiLlmProvider, GenaiProviderConfig, PrefixStabilityGuard, RateLimitTracker,
+    AnthropicEffortRelayMode, ContentPolicyFilterProvider, EndpointOverride, FailoverConfig,
+    FailoverProviderPool, FailoverTarget, GenaiLlmProvider, GenaiProviderConfig,
+    PrefixStabilityGuard, RateLimitTracker,
 };
 use qioqio_profiles::ProfileConfig;
 
@@ -249,6 +250,9 @@ fn build_fresh_env_pool(
             .with_handshake_timeout_ms(handshake_ms)
             .with_stream_idle_timeout_ms(idle_ms)
             .with_output_ceiling(output_ceiling_for(profile, persist));
+        if tier.protocol == EnvLlmProtocol::Anthropic {
+            cfg = cfg.with_anthropic_effort_relay(AnthropicEffortRelayMode::OutputConfigEffort);
+        }
         if let Some(hint) = cache_hint.clone() {
             cfg = cfg.with_default_cache_hint(hint);
         }

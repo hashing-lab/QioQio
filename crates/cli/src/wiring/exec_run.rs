@@ -598,8 +598,14 @@ pub(super) async fn exec_run_inner(
         } else {
             effective_default_role.as_str()
         };
+        let raw_synth_llm = build_llm_for_role(&profile, synth_role, mock_script.as_ref())?;
+        let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> =
+            Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
+                raw_synth_llm,
+                super::timeout_scale::effective_reasoning_phase_guard_config(),
+            ));
         let synth_llm = TracingLlmProvider::wrap(
-            build_llm_for_role(&profile, synth_role, mock_script.as_ref())?,
+            guarded_synth_llm,
             format!("frontier-synth-{synth_role}"),
             Arc::clone(&llm_trace),
         );

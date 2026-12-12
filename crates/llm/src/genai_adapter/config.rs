@@ -59,6 +59,21 @@ impl EndpointOverride {
     }
 }
 
+/// Controls how `LlmRequest::reasoning_effort` is relayed on Anthropic-adapter endpoints whose
+/// model IDs are not covered by `genai`'s built-in Claude capability whitelist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnthropicEffortRelayMode {
+    /// Defer purely to `genai`'s built-in model capability table.
+    #[default]
+    AdapterDefault,
+    /// Always emit standard Anthropic `output_config.effort` via `extra_body` (mapping
+    /// `Zero | Minimal | Low` -> `"low"`, `Medium` -> `"medium"`, `High` -> `"high"`,
+    /// `Max` -> `"max"`) and never emit `thinking.type = "disabled"` so mandatory-thinking
+    /// Anthropic-compatible endpoints never reject with HTTP 400.
+    OutputConfigEffort,
+}
+
 /// Configuration for [`GenaiLlmProvider`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenaiProviderConfig {
@@ -77,6 +92,9 @@ pub struct GenaiProviderConfig {
     /// Optional idle timeout between consecutive streaming chunks.
     #[serde(default)]
     pub stream_idle_timeout_ms: Option<u64>,
+    /// Controls standard `output_config.effort` relaying on custom Anthropic-compatible endpoints.
+    #[serde(default)]
+    pub anthropic_effort_relay: AnthropicEffortRelayMode,
     /// Adaptive output-ceiling manager consulted before every request. Defaults to the
     /// process-wide handle; every provider built from this config shares it.
     #[serde(skip)]
@@ -95,6 +113,7 @@ impl Default for GenaiProviderConfig {
             use_previous_response_id: false,
             handshake_timeout_ms: None,
             stream_idle_timeout_ms: None,
+            anthropic_effort_relay: AnthropicEffortRelayMode::AdapterDefault,
             output_ceiling: OutputCeiling::default(),
         }
     }
@@ -155,6 +174,27 @@ impl GenaiProviderConfig {
     pub fn with_stream_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.stream_idle_timeout_ms = (timeout_ms > 0).then_some(timeout_ms);
         self
+    }
+
+    pub fn with_anthropic_effort_relay(mut self, mode: AnthropicEffortRelayMode) -> Self {
+        self.anthropic_effort_relay = mode;
+        self
+    }
+
+    /// Returns `true` when `model` resolves to the Anthropic wire adapter.
+    pub(super) fn uses_anthropic_adapter(&self, model: &str) -> bool {
+        let ep = longest_prefix_override(
+            model,
+            self.per_prefix_overrides.iter().map(|(k, v)| (k.as_str(), v)),
+        )
+        .or(self.default_endpoint.as_ref());
+        if let Some(kind) = ep.and_then(|e| e.adapter_kind.as_deref()) {
+            return kind.trim().eq_ignore_ascii_case("anthropic");
+        }
+        if let Some((ns, _)) = model.split_once("::") {
+            return ns.trim().eq_ignore_ascii_case("anthropic");
+        }
+        self.provider_id.trim().eq_ignore_ascii_case("anthropic")
     }
 
     /// Custom `base_url` that applies to `model` (longest model prefix wins), if any.

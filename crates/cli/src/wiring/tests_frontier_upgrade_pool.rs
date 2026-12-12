@@ -786,3 +786,176 @@ async fn t5_service_ip_rotation_swap_auto_rebind_and_resume_lease_invalidation()
     assert_eq!(api_inv.scope, InvariantScope::ServiceHost("172.18.0.2:80".to_owned()));
     assert!(api_inv.rule.contains("172.18.0.2:80"));
 }
+
+#[tokio::test]
+async fn t6_local_carrier_bundles_three_aspects_into_single_focus_slot_with_zero_cold_duplication()
+{
+    struct BundledFocusInspectLlm {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        worker_calls: AtomicUsize,
+        recorded: std::sync::Mutex<Vec<(Option<qioqio_core::ReasoningEffort>, String)>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for BundledFocusInspectLlm {
+        fn provider_id(&self) -> &str {
+            "bundled-focus-inspect"
+        }
+
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            let prompt = request
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if prompt.contains("<frontier_synthesizer_slice>") {
+                return Ok(LlmResponse {
+                    content: r#"{"new_slices":[],"goal_complete":true,"final_summary":"done"}"#
+                        .to_owned(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    model: request.model,
+                    finish_reason: FinishReason::Stop,
+                    opaque_state: None,
+                });
+            }
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            self.worker_calls.fetch_add(1, Ordering::SeqCst);
+            self.recorded
+                .lock()
+                .unwrap()
+                .push((request.reasoning_effort, prompt));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(LlmResponse {
+                content: r#"{"outcome":"verified","disposition":"target_evaluated","scope":"bundled_full_pass","new_facts":[{"key":"sample/verified","kind":"verified_fact","value":{"ok":true}}],"summary":"verified all bundled aspects"}"#.to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cached_tokens: 80,
+                    ..TokenUsage::default()
+                },
+                model: request.model,
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let tmp = PoolTempDir::new("local-bundle");
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let (_, _, ctx) = make_ctx(tmp.path(), Arc::clone(&bb), Arc::clone(&log));
+    let author = AgentId::from_string("seed");
+
+    ingest_frontier_records(
+        bb.as_ref(),
+        &[FrontierSinkRecord {
+            uri: "artifacts/core_module.bin".to_owned(),
+            dims: vec![
+                "structure_and_surface".to_owned(),
+                "computation_and_transform".to_owned(),
+                "runtime_and_trace".to_owned(),
+            ],
+            trust: FrontierTrust::Confirmed,
+            priority: None,
+            meta: None,
+        }],
+        &[],
+        None,
+        &author,
+    )
+    .await
+    .unwrap();
+
+    let raw_llm = Arc::new(BundledFocusInspectLlm {
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        worker_calls: AtomicUsize::new(0),
+        recorded: std::sync::Mutex::new(Vec::new()),
+    });
+    let prefix_guard = Arc::new(PrefixStabilityGuard::new(
+        Arc::clone(&raw_llm) as Arc<dyn LlmProvider>
+    ));
+    let tool_reg = Arc::new(RwLock::new(ToolRegistry::new()));
+    let m14 = Arc::new(FrontierLedgerPlugin::new(
+        FrontierLedgerConfig::default(),
+        Arc::clone(&bb),
+    ));
+
+    let pump = FrontierPump::new(
+        MultiAgentOrchestratorConfig {
+            default_model: "worker".to_owned(),
+            default_static_prefix: "FROZEN_PREFIX".to_owned(),
+            ..MultiAgentOrchestratorConfig::default()
+        },
+        FrontierPumpConfig {
+            default_concurrency: 3,
+            default_max_steps_per_probe: 4,
+            ..FrontierPumpConfig::default()
+        },
+        Arc::new(ExecutorRegistry::new()),
+        OrchestratorRuntimeOptions::default()
+            .with_max_concurrent_workers(3)
+            .with_frontier_ledger(Arc::clone(&m14))
+            .with_native_runtime(NativeSubagentRuntime::new(
+                Arc::clone(&prefix_guard) as Arc<dyn LlmProvider>,
+                Arc::clone(&tool_reg),
+            )),
+    );
+    let cfg = FrontierDriverConfig {
+        concurrency: 3,
+        max_steps_per_probe: 4,
+        max_waves: 4,
+        static_system_prefix: "FROZEN_PREFIX".to_owned(),
+        async_synthesizer: false,
+        ..FrontierDriverConfig::default()
+    };
+    let driver = FrontierDriver::new(
+        cfg,
+        pump,
+        Arc::clone(&prefix_guard) as Arc<dyn LlmProvider>,
+        tool_reg,
+        Some(m14),
+    );
+    let _ = driver
+        .run_with_telemetry("Inspect artifacts/core_module.bin", &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(raw_llm.peak.load(Ordering::SeqCst), 1, "single local carrier must never fan out to K=3 cold workers");
+    assert_eq!(raw_llm.worker_calls.load(Ordering::SeqCst), 1, "all 3 aspects must bundle into 1 Focus worker");
+    assert_eq!(prefix_guard.epoch(), 0, "PrefixStabilityGuard must see zero drift");
+
+    {
+        let recorded = raw_llm.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].0,
+            Some(qioqio_core::ReasoningEffort::Medium),
+            "bundled local carrier must start in Focus gear"
+        );
+        assert!(
+            recorded[0]
+                .1
+                .contains("bundled_aspects: structure_and_surface, computation_and_transform, runtime_and_trace"),
+            "rendered slice must list all bundled aspects; got: {}",
+            recorded[0].1
+        );
+    }
+
+    let cells = FrontierMatrix::load_all(bb.as_ref()).await.unwrap();
+    assert_eq!(cells.len(), 3);
+    assert!(
+        cells
+            .iter()
+            .all(|c| matches!(c.state, FrontierCellState::Verified { .. })),
+        "all 3 bundled cells must settle cleanly out of InProgress: {cells:?}"
+    );
+}

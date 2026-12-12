@@ -65,7 +65,7 @@ pub use frontier_pump::{
     ProbeLiveSinkHook, ProbeProgressTracker, ProbeSliceOutcome, ProbeVerdict, PumpFrontierWaveTool,
     SliceProjectionConfig, SliceProjectionInput, parse_probe_verdict, render_probe_slice_prompt,
     render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_invariants,
-    render_probe_slice_structured,
+    render_probe_slice_structured, render_probe_slice_structured_bundled,
 };
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
