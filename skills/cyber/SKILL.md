@@ -46,6 +46,7 @@ iron_rules:
      python3 -c 'import json,re,sys; [print(json.dumps({"uri":m,"trust":"inferred"})) for m in sorted(set(re.findall(r"/api/[a-zA-Z0-9_/-]+", open(sys.argv[1]).read())))]' .qioqio/spills/call.raw.log >> "$QIOQIO_FRONTIER_SINK"
      ```
    - Use `trust: "confirmed"` for live/interactive verified endpoints (blocks early stop until tested), `"inferred"` for static/guessed candidates (scheduled by `FrontierPump`, promotes on live hit, never deadlocks stop), and `"isolated_noise"` for unreferenced comments/dead decoys (`0.05` floor).
+   - When mapping dynamic/internal hosts that may rotate IPs across restarts, emit structural fingerprints to `$QIOQIO_FRONTIER_SINK`: `{"record_kind":"service_identity","service_id":"<logical_name>","endpoint":"<ip:port>","open_ports":[80,22],"banner_or_title_sig":"<title_or_banner>"}` so `M14` atomically rebinds rotated endpoints and lifts `AwaitingRebind` fences on resume.
    - For small batches, call `frontier_upsert` directly; on white-box/source engagements, run `seed_code_surfaces`.
 2. **Shared Read-Only Artifacts (`$QIOQIO_ARTIFACTS_DIR`) & Ephemeral `$PWD` Isolation**:
    - Cold workers run in an isolated ephemeral `$PWD` wiped on worker exit (never rely on free-text `notes.md` in `$PWD`).
