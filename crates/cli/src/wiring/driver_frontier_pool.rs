@@ -55,6 +55,23 @@ pub(super) struct PoolExecutionSummary {
     pub last_synth_summary: Option<String>,
 }
 
+/// Computes effective pool concurrency: caps at `1` active Focus slot when `single_carrier_focus`
+/// is enabled and `active_carriers <= 1` (preventing parallel cold slots from contending over a
+/// single carrier/endpoint), restoring full `base_capacity` as soon as `>= 2` independent carriers
+/// exist.
+pub(crate) fn effective_pool_concurrency(
+    base_capacity: usize,
+    active_carriers: usize,
+    single_carrier_focus: bool,
+) -> usize {
+    let base = base_capacity.max(1);
+    if single_carrier_focus && active_carriers <= 1 {
+        1
+    } else {
+        base
+    }
+}
+
 /// Runs the continuous `JoinSet` work-stealing pool + non-blocking single-flight background
 /// `Synthesizer` loop for [`FrontierDriver`].
 #[allow(clippy::too_many_arguments)]
@@ -147,8 +164,42 @@ pub(super) async fn run_continuous_frontier_pool(
             telemetry.annealing_activated = true;
         }
 
-        // Refill free worker slots immediately up to `K` without waiting for slow siblings.
-        while in_flight.len() < capacity && dispatches_total < max_dispatches {
+        // Refill free worker slots immediately up to `effective_capacity` (converging to 1
+        // dedicated Focus slot when `active_carriers <= 1` so parallel cold workers never contend
+        // on the same single carrier, and restoring full `K` once >= 2 independent carriers exist).
+        let single_carrier_focus_enabled = driver
+            .pump()
+            .pump_config()
+            .focus_escalation
+            .single_carrier_auto_focus;
+        let active_carriers_for_cap = if in_flight_phase1 > 0 {
+            count_active_carriers(base_ctx.blackboard.as_ref(), FrontierWavePhase::BreadthFirst)
+                .await
+                .unwrap_or(1)
+        } else {
+            let p1 = count_active_carriers(
+                base_ctx.blackboard.as_ref(),
+                FrontierWavePhase::BreadthFirst,
+            )
+            .await
+            .unwrap_or(0);
+            if p1 > 0 {
+                p1
+            } else {
+                count_active_carriers(
+                    base_ctx.blackboard.as_ref(),
+                    FrontierWavePhase::DeepeningRecall,
+                )
+                .await
+                .unwrap_or(1)
+            }
+        };
+        let effective_capacity = effective_pool_concurrency(
+            capacity,
+            active_carriers_for_cap,
+            single_carrier_focus_enabled,
+        );
+        while in_flight.len() < effective_capacity && dispatches_total < max_dispatches {
             let claimed = claim_next_pool_cell(
                 base_ctx.blackboard.as_ref(),
                 &tool_ctx.agent_id,

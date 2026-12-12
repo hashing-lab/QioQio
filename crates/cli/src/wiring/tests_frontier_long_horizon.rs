@@ -982,4 +982,10 @@ async fn test_5_relative_route_carrier_folding_and_local_lock_isolation() {
     let mut multi = vec![confirmed_rec("GET /status", "structure_and_surface")];
     normalize_relative_records_for_goal(&mut multi, "Targets: 10.0.0.1:80 and 10.0.0.2:80");
     assert_eq!(multi[0].uri, "GET /status");
+
+    // Single-carrier focus converges effective pool concurrency to 1; multi-carrier restores K.
+    assert_eq!(super::driver_frontier_pool::effective_pool_concurrency(3, 1, true), 1);
+    assert_eq!(super::driver_frontier_pool::effective_pool_concurrency(3, 2, true), 3);
+    assert_eq!(super::driver_frontier_pool::effective_pool_concurrency(3, 1, false), 3);
+    assert_eq!(super::llm_chain::DEFAULT_TIER_TIMEOUT_MS, 120_000);
 }

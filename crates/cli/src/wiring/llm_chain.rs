@@ -20,7 +20,7 @@ use qioqio_profiles::ProfileConfig;
 use super::llm::{RoleLlmWithGuard, output_ceiling_for};
 use super::profile::normalize_v1_base_url;
 
-pub const DEFAULT_TIER_TIMEOUT_MS: u64 = 45_000;
+pub const DEFAULT_TIER_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_STREAM_IDLE_MS: u64 = 120_000;
 pub const DEFAULT_BREAKER_THRESHOLD: u32 = 3;
 pub const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 30_000;
