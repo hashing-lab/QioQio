@@ -220,11 +220,7 @@ pub(super) fn render_trace_header(
                                 "trace-toggle-search",
                                 LucideIcon::Search,
                                 search_open,
-                                tr(
-                                    locale,
-                                    "Search trace (Ctrl/Cmd+F)",
-                                    "搜索调用轨迹内容 (Ctrl/Cmd+F)",
-                                ),
+                                tr(locale, "Search trace", "搜索调用轨迹内容"),
                                 pal,
                             )
                             .on_click(move |_, window, cx| {
@@ -676,11 +672,7 @@ fn render_inline_search_bar(
                 ControlSize::Compact,
                 pal,
             )
-            .tooltip(tr(
-                locale,
-                "Previous match (Shift+Enter)",
-                "上一个命中 (Shift+Enter)",
-            ))
+            .tooltip(tr(locale, "Previous match", "上一个命中"))
             .on_click(move |_, _, cx| {
                 st_prev.update(cx, |s, cx| {
                     s.store.step_call_trace_search_hit(-1);
@@ -695,7 +687,7 @@ fn render_inline_search_bar(
                 ControlSize::Compact,
                 pal,
             )
-            .tooltip(tr(locale, "Next match (Enter)", "下一个命中 (Enter)"))
+            .tooltip(tr(locale, "Next match", "下一个命中"))
             .on_click(move |_, _, cx| {
                 st_next.update(cx, |s, cx| {
                     s.store.step_call_trace_search_hit(1);

@@ -339,12 +339,15 @@ impl DesktopShell {
             subscribe_composer(&app_state, &composer_input, &mut subs, window, cx);
 
         let st_pal = app_state.clone();
+        let palette_scroll = ScrollHandle::new();
+        let palette_scroll_on_query = palette_scroll.clone();
         subs.push(cx.subscribe_in(
             &palette_input,
             window,
             move |_, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let q = input.read(cx).value().to_string();
+                    palette_scroll_on_query.set_offset(Default::default());
                     st_pal.update(cx, |s, cx| {
                         s.store.command_palette_query = q;
                         s.store.command_palette_selected = 0;
@@ -502,6 +505,7 @@ impl DesktopShell {
             composer_input,
             composer_thread_id,
             palette_input,
+            palette_scroll,
             commit_input,
             provider_name_input,
             provider_url_input,

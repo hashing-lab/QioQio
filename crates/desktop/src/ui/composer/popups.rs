@@ -156,6 +156,7 @@ fn render_popup_row(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     palette: &DesktopPalette,
+    hints: crate::ui::shortcut_hints::ShortcutHints,
 ) -> AnyElement {
     let st_hover = app_state.clone();
     let st_click = app_state.clone();
@@ -343,7 +344,19 @@ fn render_popup_row(
                 }),
         )
         // Optional trailing shortcut or skill-source micro pill
-        .when_some(item.badge, |row, badge| {
+        .when_some(item.badge.and_then(|badge| {
+            if kind != ComposerPopupKind::SlashCommand {
+                return Some(badge);
+            }
+            if badge == "Shift+Tab" {
+                return hints.shift().then_some(badge);
+            }
+            hints.primary().then(|| match badge.as_str() {
+                "Ctrl+D" => crate::ui::shortcut_hints::ShortcutHints::primary_label("D"),
+                "Ctrl+J" => crate::ui::shortcut_hints::ShortcutHints::primary_label("J"),
+                _ => badge,
+            })
+        }), |row, badge| {
             row.child(
                 div()
                     .flex_shrink_0()
@@ -369,6 +382,7 @@ pub(super) fn render_composer_popup(
     popup_scroll: &ScrollHandle,
     kind: ComposerPopupKind,
     palette: &DesktopPalette,
+    hints: crate::ui::shortcut_hints::ShortcutHints,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -495,6 +509,7 @@ pub(super) fn render_composer_popup(
                     app_state,
                     composer_input,
                     palette,
+                    hints,
                 )
             })
             .collect();
@@ -521,6 +536,8 @@ pub(super) fn render_composer_popup(
     };
 
     let footer = h_flex()
+        .id("composer-shortcut-hints")
+        .test_support()
         .flex_shrink_0()
         .w_full()
         .px_3()
@@ -575,7 +592,7 @@ pub(super) fn render_composer_popup(
             .overflow_hidden()
             .child(header)
             .child(body)
-            .child(footer),
+            .when(hints.any(), |popup| popup.child(footer)),
         palette,
     )
     .test_support();

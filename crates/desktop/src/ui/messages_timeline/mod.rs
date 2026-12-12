@@ -34,6 +34,7 @@ use crate::ui::summary_panel::{
 
 mod cards;
 pub(crate) mod code_block;
+mod message_time;
 mod turns;
 mod work_log;
 use cards::*;
@@ -633,6 +634,8 @@ pub fn render_messages_timeline(
                 .min_h_0()
                 .overflow_hidden()
                 .child({
+                    let mut timestamps = message_time::MessageTimelineClock::default();
+                    let now = chrono::Local::now();
                     let scroll_col = v_flex()
                         .id("messages-timeline-scroll")
                         .flex_1()
@@ -669,7 +672,24 @@ pub fn render_messages_timeline(
                         .pb_12()
                         .gap_5()
                         .children(items.into_iter().map(|item| {
-                            div()
+                            let divider = match &item {
+                                TimelineItem::UserMessage { id, timestamp, .. } => timestamps
+                                    .observe(timestamp)
+                                    .map(|when| (id.clone(), message_time::divider_label(when, now, locale))),
+                                _ => None,
+                            };
+                            v_flex()
+                                .when_some(divider, |row, (id, label)| row.child(
+                                    h_flex()
+                                        .id(ElementId::Name(format!("message-date-{id}").into()))
+                                        .w_full()
+                                        .justify_center()
+                                        .pb_4()
+                                        .text_size(palette.fonts.xs)
+                                        .text_color(palette.text_muted)
+                                        .child(label)
+                                        .test_support(),
+                                ))
                                 .flex_shrink_0()
                                 .w_full()
                                 .max_w(px(CHAT_MAX_WIDTH))
@@ -855,75 +875,7 @@ pub fn render_empty_hero_header(
     )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EmptyThreadStep {
-    ConnectModel,
-    SetUpAgent,
-    Ready,
-}
-
-fn empty_thread_step(store: &crate::state::DesktopStore) -> EmptyThreadStep {
-    if store.dev_mock_mode || DesktopConfig::dev_mock_enabled() {
-        return EmptyThreadStep::Ready;
-    }
-    let backend = store.active_agent_backend;
-    if backend != AgentBackend::Native {
-        // A successful handshake can still use the agent's default model even when
-        // the agent does not expose a list of model choices.
-        return if store.acp_config_options.contains_key(&backend)
-            && !store.acp_probe_errors.contains_key(&backend)
-        {
-            EmptyThreadStep::Ready
-        } else {
-            EmptyThreadStep::SetUpAgent
-        };
-    }
-
-    let model = store.active_thread().map_or(
-        store.config.default_model_id.as_str(),
-        |thread| thread.model_id.as_str(),
-    );
-    let (direct_provider, _) = store.resolve_native_provider_and_model(model);
-    // These are actual direct credentials, not the availability of the background daemon.
-    let direct_key_names: &[&str] = match direct_provider.as_deref() {
-        Some("anthropic") => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
-        Some("openai") => &["OPENAI_API_KEY"],
-        Some("openrouter") => &["OPENROUTER_API_KEY"],
-        Some("deepseek") => &["DEEPSEEK_API_KEY"],
-        Some("gemini") => &["GEMINI_API_KEY"],
-        Some("zhipu") => &["ZHIPU_API_KEY"],
-        Some("minimax") => &["MINIMAX_API_KEY"],
-        Some("moonshot") => &["MOONSHOT_API_KEY"],
-        // Native leaves the untouched default unspecified when no Gateway matches.
-        // A direct Anthropic key can still serve this default without qioqiod.
-        None if model == "claude-sonnet-4-5" => {
-            &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
-        }
-        _ => &[],
-    };
-    let direct_ready = direct_key_names.iter().any(|key| {
-        store
-            .live_turn_env_overrides
-            .iter()
-            .find(|(name, _)| name == *key)
-            .map_or_else(
-                || std::env::var(key).is_ok_and(|value| !value.trim().is_empty()),
-                |(_, value)| !value.trim().is_empty(),
-            )
-    });
-    let gateway_model_ready = store.http_client.gateway_config().is_some()
-        && store.live_providers_error.is_none()
-        && (store.has_gateway_pool_model(model)
-            || !store.resolve_native_harness_route(model).extra_env.is_empty());
-    if direct_ready || gateway_model_ready {
-        EmptyThreadStep::Ready
-    } else {
-        EmptyThreadStep::ConnectModel
-    }
-}
-
-/// Optional contextual action below an empty thread (shown only when model/agent setup is
-/// incomplete or dev mock mode is enabled; ready threads stay clean and distraction-free).
+/// Optional setup shortcut for external agents and developer-only preview chips.
 pub fn render_empty_quick_actions(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
@@ -931,20 +883,15 @@ pub fn render_empty_quick_actions(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let step = empty_thread_step(store);
-    let primary_cta = match step {
-        EmptyThreadStep::ConnectModel => Some((
-            LucideIcon::Cpu,
-            tr(locale, "Connect a model", "连接模型"),
-        )),
-        EmptyThreadStep::SetUpAgent => Some((
-            LucideIcon::SquareTerminal,
-            tr(locale, "Set up this Agent", "设置当前 Agent"),
-        )),
-        EmptyThreadStep::Ready => None,
-    };
-    let primary_state = app_state.clone();
     let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
+    let backend = store.active_agent_backend;
+    // A successful handshake can use the external agent's default model even when
+    // the agent does not expose a list of model choices.
+    let needs_agent_setup = !dev_mock
+        && backend != AgentBackend::Native
+        && (!store.acp_config_options.contains_key(&backend)
+            || store.acp_probe_errors.contains_key(&backend));
+    let primary_state = app_state.clone();
 
     let quick_chips = [
         (tr(locale, "Streaming", "流式输出"), PresetId::ActiveStreamingTurn),
@@ -954,7 +901,7 @@ pub fn render_empty_quick_actions(
         (tr(locale, "Multi-Diff", "多文件变更"), PresetId::MultiFileDiffAndCheckpoints),
     ];
 
-    if primary_cta.is_none() && !dev_mock {
+    if !needs_agent_setup && !dev_mock {
         return div().into_any_element();
     }
 
@@ -965,7 +912,7 @@ pub fn render_empty_quick_actions(
         .items_center()
         .pt_4()
         .gap_3()
-        .when_some(primary_cta, |col, (icon, label)| {
+        .when(needs_agent_setup, |col| {
             col.child(
                 h_flex()
                     .flex_wrap()
@@ -975,41 +922,20 @@ pub fn render_empty_quick_actions(
                     .child(
                         action_button(
                             "empty-starter-0",
-                            label,
+                            tr(locale, "Set up this Agent", "设置当前 Agent"),
                             ControlTone::Primary,
                             ControlSize::Default,
                             palette,
                         )
-                        .icon(Icon::new(icon))
+                        .icon(Icon::new(LucideIcon::SquareTerminal))
                         .on_click(move |_, _, cx| {
-                            primary_state.update(cx, |s, cx| match step {
-                                EmptyThreadStep::ConnectModel => {
-                                    s.store.resources_tab = ResourcesTab::Providers;
-                                    s.store.navigate_to_settings_tab(
-                                        crate::state::SettingsTab::ModelProviders,
-                                        0.0,
-                                        false,
-                                    );
-                                    s.scan_local_credentials(cx);
-                                    if s.store.http_client.gateway_config().is_some() {
-                                        s.refresh_gateway_providers(cx);
-                                    }
-                                    cx.notify();
+                            primary_state.update(cx, |s, cx| {
+                                s.store.integrations_tab = crate::state::IntegrationsTab::Agents;
+                                s.store.navigate_to_settings_tab(SettingsTab::Extensions, 0.0, false);
+                                if s.store.http_client.gateway_config().is_some() {
+                                    s.refresh_gateway_integrations(cx);
                                 }
-                                EmptyThreadStep::SetUpAgent => {
-                                    s.store.integrations_tab =
-                                        crate::state::IntegrationsTab::Agents;
-                                    s.store.navigate_to_settings_tab(
-                                        crate::state::SettingsTab::Extensions,
-                                        0.0,
-                                        false,
-                                    );
-                                    if s.store.http_client.gateway_config().is_some() {
-                                        s.refresh_gateway_integrations(cx);
-                                    }
-                                    cx.notify();
-                                }
-                                EmptyThreadStep::Ready => {}
+                                cx.notify();
                             });
                         }),
                     ),

@@ -476,13 +476,7 @@ pub(super) fn render_orca_thread_row(
         .py(px(4.0))
         .gap_1p5()
         .items_center()
-        .rounded(px(7.0))
-        .border_1()
-        .border_color(if is_active {
-            palette.border_subtle
-        } else {
-            gpui_kit::transparent_black()
-        })
+        .rounded(palette.controls.radius_md)
         .bg(if is_active {
             palette.bg_row_active
         } else {

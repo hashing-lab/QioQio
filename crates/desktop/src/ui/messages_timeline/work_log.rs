@@ -512,6 +512,17 @@ pub(super) fn render_tool_group(
         is_running = false;
         summary_label = tr(locale, "Work log", "执行记录").to_owned();
     }
+    let completed = !entries.is_empty()
+        && entries.iter().all(|entry| entry.status == ToolStatus::Success);
+    if collapsed && is_primary_group && completed {
+        summary_label = tr(locale, "Completed", "已完成").to_owned();
+    } else if !is_running && !has_error {
+        if entries.iter().any(|entry| entry.status == ToolStatus::Unconfirmed) {
+            summary_label = tr(locale, "Unconfirmed steps", "有步骤未确认").to_owned();
+        } else if entries.iter().any(|entry| entry.status == ToolStatus::Cancelled) {
+            summary_label = tr(locale, "Execution stopped", "执行已中止").to_owned();
+        }
+    }
     let group_icon = group_header_icon(&entries);
     let hdr_id: SharedString = if is_primary_group {
         format!("wl-hdr-{turn_id}").into()
@@ -536,7 +547,7 @@ pub(super) fn render_tool_group(
                 .px_1()
                 .py_0p5()
                 .rounded_md()
-                .text_size(palette.fs(11.5))
+                .text_size(palette.fonts.body)
                 .text_color(if is_running {
                     palette.text_secondary
                 } else {
@@ -568,7 +579,7 @@ pub(super) fn render_tool_group(
                         1100,
                     ))
                 })
-                .when(!is_running, |row| {
+                .when(!is_running && !completed, |row| {
                     row.child(
                         Icon::new(if has_error {
                             LucideIcon::CircleAlert
@@ -584,7 +595,7 @@ pub(super) fn render_tool_group(
                     )
                 })
                 .child(
-                    inline_label(summary_label, palette.fs(11.5), palette)
+                    inline_label(summary_label, palette.fonts.body, palette)
                         .min_w_0()
                         .truncate(),
                 )
@@ -602,7 +613,7 @@ pub(super) fn render_tool_group(
         .when(!collapsed, |col| {
             col.child(motion::animate_expand_reveal(
                 v_flex()
-                    // Centered cleanly beneath the 13px header icon (`px_1` = 4px + 6.5px half-icon).
+                    // Align the rail with the expanded process, not the message body.
                     .ml(px(10.0))
                     .pl_3()
                     .py_0p5()
@@ -672,7 +683,7 @@ fn render_tool_step_row(
                 .px_1p5()
                 .py(px(3.0))
                 .rounded_md()
-                .text_size(palette.fs(11.5))
+                .text_size(palette.fonts.body)
                 .text_color(if is_failed {
                     palette.danger
                 } else {
@@ -730,7 +741,7 @@ fn render_tool_step_row(
                     )))
                 })
                 .child(
-                    inline_label(parts.verb, palette.fs(11.5), palette)
+                    inline_label(parts.verb, palette.fonts.body, palette)
                         .flex_shrink_0(),
                 )
                 .when_some(parts.modified_file_path, |row, file_path| {
@@ -741,7 +752,7 @@ fn render_tool_step_row(
                     ))
                 })
                 .child(
-                    inline_label(parts.target, palette.fs(11.5), palette)
+                    inline_label(parts.target, palette.fonts.body, palette)
                         .min_w_0()
                         .truncate()
                         .text_color(target_color),
@@ -752,7 +763,7 @@ fn render_tool_step_row(
                             .flex_shrink_0()
                             .gap_1()
                             .font_family(palette.mono_font_family)
-                            .text_size(palette.fonts.micro)
+                            .text_size(palette.fonts.body)
                             .child(
                                 div()
                                     .text_color(palette.diff_add_fg)
@@ -831,7 +842,7 @@ fn render_tool_step_row(
                                                 div()
                                                     .flex_shrink_0()
                                                     .font_family(palette.mono_font_family)
-                                                    .text_size(palette.fonts.micro)
+                                                    .text_size(palette.fonts.body)
                                                     .line_height(gpui_kit::relative(1.5))
                                                     .text_color(palette.text_muted)
                                                     .child("$"),
@@ -851,7 +862,7 @@ fn render_tool_step_row(
                                             if is_bash { "bash" } else { "" },
                                             &entry.target,
                                             palette.text_primary,
-                                            palette.fonts.micro,
+                                            palette.fonts.body,
                                             false,
                                             palette,
                                         )),
@@ -883,7 +894,7 @@ fn render_tool_step_row(
                                     "",
                                     &preview,
                                     output_fg,
-                                    palette.fonts.micro,
+                                    palette.fonts.body,
                                     false,
                                     palette,
                                 ))

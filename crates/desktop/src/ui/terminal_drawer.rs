@@ -100,11 +100,7 @@ pub fn render_terminal_drawer(
     let scroll_wheel = terminal_scroll.clone();
     let scroll_jump = terminal_scroll.clone();
 
-    let hide_tip = if cfg!(target_os = "macos") {
-        tr(locale, "Hide Terminal (⌘J)", "隐藏终端 (⌘J)")
-    } else {
-        tr(locale, "Hide Terminal (Ctrl+J)", "隐藏终端 (Ctrl+J)")
-    };
+    let hide_tip = tr(locale, "Hide Terminal", "隐藏终端");
 
     let mono_font_px = palette.fs(12.0);
     let row_min_h = px((f32::from(mono_font_px) * 1.42).round().max(15.0));

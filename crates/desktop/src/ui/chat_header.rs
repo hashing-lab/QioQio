@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{RightDockTab, SummaryPanelMode};
-use crate::i18n::{Locale, UiText, t, tr};
+use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_brand_wordmark;
@@ -52,23 +52,12 @@ pub fn render_chat_header(
         114.0
     };
     let approx_bar_w = (content_w - left_chrome_w - window_controls_reserve).max(260.0);
-    let mod_key = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl+"
-    };
     let sb_toggle_tip = if sidebar_open {
-        match locale {
-            Locale::EnUs => format!("Hide Sidebar ({mod_key}B)"),
-            Locale::ZhCn => format!("隐藏侧边栏 ({mod_key}B)"),
-        }
+        tr(locale, "Hide Sidebar", "隐藏侧边栏")
     } else {
-        match locale {
-            Locale::EnUs => format!("Show Sidebar ({mod_key}B)"),
-            Locale::ZhCn => format!("显示侧边栏 ({mod_key}B)"),
-        }
+        tr(locale, "Show Sidebar", "显示侧边栏")
     };
-    let term_tip = format!("{} ({mod_key}J)", t(locale, UiText::HeaderTerminal));
+    let term_tip = t(locale, UiText::HeaderTerminal);
 
     let right_dock_open = store.right_dock_open;
     let right_dock_tip = if right_dock_open {
@@ -84,10 +73,7 @@ pub fn render_chat_header(
         .active_thread()
         .is_some_and(|t| t.status.is_active_work())
         || store.scheduled_tasks.iter().any(|s| s.enabled);
-    let summary_tip = match locale {
-        Locale::EnUs => format!("Summary Panel ({mod_key}⇧S · right-click for modes)"),
-        Locale::ZhCn => format!("摘要面板 ({mod_key}⇧S · 右键切换模式)"),
-    };
+    let summary_tip = tr(locale, "Summary Panel · right-click for modes", "摘要面板 · 右键切换模式");
     let pending_approvals = store.pending_approvals_count();
     let approvals_open = store.approvals_drawer_open;
     let in_settings_shell = matches!(
@@ -148,7 +134,7 @@ pub fn render_chat_header(
     let st_back = app_state.clone();
     let st_fwd = app_state.clone();
     let st_new_in_proj = app_state.clone();
-    let new_thread_tip = format!("{} ({mod_key}N)", t(locale, UiText::HeaderNewThread));
+    let new_thread_tip = t(locale, UiText::HeaderNewThread);
     let st_appr = app_state.clone();
     let st_summary = app_state.clone();
     let st_summary_ctx = app_state.clone();
@@ -322,7 +308,7 @@ pub fn render_chat_header(
                                         ControlSize::Compact,
                                         palette,
                                     )
-                                    .tooltip(sb_toggle_tip.clone())
+                                    .tooltip(sb_toggle_tip)
                                     .on_click(move |_, _, cx| {
                                         st_sb_open.update(cx, |s, cx| {
                                             s.store.sidebar_open = true;
@@ -336,11 +322,7 @@ pub fn render_chat_header(
                             has_page_back && !(in_settings_shell && sidebar_open),
                             |this| {
                             let st_pb = st_page_back.clone();
-                            let back_tip = if cfg!(target_os = "macos") {
-                                tr(locale, "Back (⌘[ / Alt+←)", "返回上一页 (⌘[ / Alt+←)")
-                            } else {
-                                tr(locale, "Back (Alt+←)", "返回上一页 (Alt+←)")
-                            };
+                            let back_tip = t(locale, UiText::ActionBack);
                             this.child(
                                 action_button(
                                     "hdr-page-back",
@@ -520,7 +502,7 @@ pub fn render_chat_header(
                                     })
                                     .hover(|s| s.bg(palette.bg_row_hover))
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(summary_tip.clone()).build(window, cx)
+                                        Tooltip::new(summary_tip).build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
@@ -586,7 +568,7 @@ pub fn render_chat_header(
                                     })
                                     .hover(|s| s.bg(palette.bg_row_hover))
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(term_tip.clone()).build(window, cx)
+                                        Tooltip::new(term_tip).build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();

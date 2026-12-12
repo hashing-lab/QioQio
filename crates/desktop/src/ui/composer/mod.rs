@@ -61,7 +61,7 @@ pub const FAVORITES_PROVIDER_KEY: &str = "__favorites__";
 /// - Recessed outer tray (`rounded-[19px]`) pairing the Antigravity × Codex Top Context Shelf
 ///   (`This Computer / Worktree`, `Project`, unified `Branch & Worktree Switcher`, `···` Git modal)
 ///   seamlessly above the `rounded-2xl` elevated `cmp-card` (`max-w-[800px]`, aligned with timeline)
-/// - Inside bottom-left: `+` file attach, inline Agent Runtime switcher, `|` hairline divider,
+/// - Inside bottom-left: `+` file attach, inline Agent Runtime switcher,
 ///   Permission Mode switcher
 /// - Inside bottom-right: 2-column Model Switch, conditional independent Thinking Effort switcher,
 ///   circular `ProgressCircle` context ring, single circular Send / Stop action button
@@ -80,6 +80,7 @@ pub fn render_composer(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let composer_focused = composer_input.read(cx).focus_handle(cx).is_focused(window);
     let chips = store.composer_chips.clone();
     let project_root = store.active_project().map(|p| p.root_path.clone());
     let queued = store.active_queued().to_vec();
@@ -400,6 +401,7 @@ pub fn render_composer(
                                 popup_scroll,
                                 kind,
                                 palette,
+                                crate::ui::shortcut_hints::ShortcutHints::for_window(window),
                                 cx,
                             )),
                     )
@@ -420,13 +422,8 @@ pub fn render_composer(
                         .rounded_2xl()
                         .bg(palette.bg_surface)
                         .border_1()
-                        .border_color(if palette.is_dark {
-                            palette.border_subtle
-                        } else {
-                            palette.border.opacity(0.65)
-                        })
-                        .when(!palette.is_dark, gpui_kit::Styled::shadow_xs)
-                        .hover(|s| s.border_color(palette.border))
+                        .border_color(if composer_focused { palette.border_focus } else { palette.border_subtle })
+                        .when(!composer_focused, |card| card.hover(|s| s.border_color(palette.border)))
                         .drag_over::<ExternalPaths>(move |style, _, _, _| {
                             style
                                 .border_2()
@@ -736,7 +733,6 @@ pub fn render_composer(
                                                 }),
                                         )
                                         .child(backend_popover)
-                                        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.border_subtle))
                                         .child(mode_popover),
                                 )
                                 .child(

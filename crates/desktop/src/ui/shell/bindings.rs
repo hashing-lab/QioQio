@@ -376,12 +376,12 @@ pub(super) fn with_shell_actions(
                         return;
                     }
                     "up" if unmodified => {
-                        move_quick_search_selection(&this.app_state, -1, cx);
+                        move_quick_search_selection(&this.app_state, &this.palette_scroll, -1, cx);
                         cx.stop_propagation();
                         return;
                     }
                     "down" if unmodified => {
-                        move_quick_search_selection(&this.app_state, 1, cx);
+                        move_quick_search_selection(&this.app_state, &this.palette_scroll, 1, cx);
                         cx.stop_propagation();
                         return;
                     }

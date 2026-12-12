@@ -113,7 +113,11 @@ fn qa_timeline_completed_turn_renders_cards(cx: &mut gpui_kit::TestAppContext) {
          automation anchors on interactive descendants only",
         0,
     );
-    let bubble_anchor = format!("usr-copy-btn-{tid}");
+    let bubble_anchor = format!("usr-bubble-{uid}");
+    let footer = eid(format!("turn-meta-{tid}"));
+    ensure_visible(&ui, cx, footer.clone(), &bubble_anchor, "model footer");
+    assert!(!ui.find(cx, eid(format!("copy-turn-{tid}"))).visible());
+    ui.hover(cx, footer);
     ensure_visible(&ui, cx, eid(format!("copy-turn-{tid}")), &bubble_anchor, "turn copy action");
     ensure_visible(&ui, cx, eid(format!("fork-turn-{tid}")), &bubble_anchor, "turn fork action");
     assert!(ui.exists(cx, eid(format!("usr-copy-btn-{uid}"))));
@@ -174,7 +178,7 @@ fn qa_timeline_markdown_stress_renders_stable(cx: &mut gpui_kit::TestAppContext)
 
     let (_uid, tid) = ui.seed_completed_turn(cx, "Markdown stress", &md);
     ui.assert_visible(cx, "global-status-bar");
-    ui.assert_visible(cx, eid(format!("copy-turn-{tid}")));
+    ui.assert_visible(cx, eid(format!("turn-meta-{tid}")));
     for _ in 0..3 {
         ui.render(cx);
     }
@@ -189,7 +193,8 @@ fn qa_timeline_user_revert_opens_undo_modal(cx: &mut gpui_kit::TestAppContext) {
     let (uid, _tid) = ui.seed_completed_turn(cx, "Revert me", "Reply kept for the audit.");
 
     ui.assert_absent(cx, "undo-confirm-modal");
-    ensure_visible(&ui, cx, eid(format!("usr-revert-btn-{uid}")), &format!("usr-copy-btn-{uid}"), "revert button");
+    ui.hover(cx, eid(format!("usr-bubble-{uid}")));
+    ui.assert_visible(cx, eid(format!("usr-revert-btn-{uid}")));
     ui.click(cx, eid(format!("usr-revert-btn-{uid}")));
 
     assert!(
@@ -229,7 +234,8 @@ fn qa_timeline_copy_and_fork_actions_present(cx: &mut gpui_kit::TestAppContext) 
 
     assert!(ui.exists(cx, eid(format!("usr-copy-btn-{uid}"))));
     assert!(ui.exists(cx, eid(format!("copy-turn-{tid}"))));
-    ensure_visible(&ui, cx, eid(format!("fork-turn-{tid}")), &format!("usr-copy-btn-{tid}"), "fork action");
+    ui.hover(cx, eid(format!("turn-meta-{tid}")));
+    ui.assert_visible(cx, eid(format!("fork-turn-{tid}")));
     ui.click(cx, eid(format!("fork-turn-{tid}")));
 
     // Verified behavior: fork_thread_at_item branches the thread up to the item and switches
@@ -521,7 +527,7 @@ fn qa_timeline_scroll_up_and_new_message_pill(cx: &mut gpui_kit::TestAppContext)
 
     // Display condition (verified in messages_timeline/mod.rs): the pill shows when
     // `max_y > 40 && (max_y + offset_y) > 48` (scrolled up) OR `store.timeline_scrolled_up`.
-    ui.scroll(cx, eid(format!("usr-revert-btn-{last_uid}")), 800.0);
+    ui.scroll(cx, eid(format!("usr-bubble-{last_uid}")), 800.0);
     assert!(
         ui.exists(cx, "tl-scroll-bottom"),
         "scrolling up a tall timeline must reveal the scroll-to-bottom pill"
@@ -579,4 +585,30 @@ fn qa_timeline_60_turns_render_performance(cx: &mut gpui_kit::TestAppContext) {
     );
     ui.assert_visible(cx, "global-status-bar");
     qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_timeline_long_gap_shows_date_without_guessing_legacy_history(cx: &mut gpui_kit::TestAppContext) {
+    let ui = launch_en_empty(cx);
+    let (legacy_id, _) = ui.seed_completed_turn(cx, "Legacy", "Saved before dates");
+    let (recent_id, _) = ui.seed_completed_turn(cx, "First task", "Ready");
+    let (next_id, next_turn) = ui.seed_completed_turn(cx, "Next task", "Done");
+    ui.store_update(cx, |store| {
+        let tid = store.active_thread_id.clone().unwrap();
+        for item in store.timelines.get_mut(&tid).unwrap() {
+            if let TimelineItem::UserMessage { id, timestamp, .. } = item {
+                if *id == legacy_id {
+                    *timestamp = "09:00".to_owned();
+                } else if *id == recent_id {
+                    *timestamp = "2026-12-11T12:00:00Z".to_owned();
+                } else if *id == next_id {
+                    *timestamp = "2026-12-11T12:20:00Z".to_owned();
+                }
+            }
+        }
+    });
+    ui.assert_absent(cx, eid(format!("message-date-{legacy_id}")));
+    ui.assert_absent(cx, eid(format!("message-date-{recent_id}")));
+    assert!(ui.exists(cx, eid(format!("message-date-{next_id}"))));
+    assert!(ui.exists(cx, eid(format!("turn-meta-{next_turn}"))));
 }

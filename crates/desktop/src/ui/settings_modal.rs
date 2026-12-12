@@ -20,7 +20,7 @@ use crate::ui::controls::{
 pub fn render_settings_modal(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -177,7 +177,7 @@ pub fn render_settings_modal(
                                 .overflow_y_scrollbar()
                                 .id("settings-content-scroll")
                                 .child(render_settings_tab_body(
-                                    app_state, active_tab, palette, cx,
+                                    app_state, active_tab, palette, window, cx,
                                 )),
                         ),
                 ),
@@ -189,6 +189,7 @@ fn render_settings_tab_body(
     app_state: &Entity<AppState>,
     tab: SettingsTab,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -244,24 +245,27 @@ fn render_settings_tab_body(
                             });
                         }),
                 )
-                .child(
-                    v_flex()
-                        .pt_2()
-                        .gap_1()
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.text_muted)
-                        .child(tr(locale, "Keyboard Shortcuts:", "快捷键："))
-                        .child(tr(
-                            locale,
-                            "Ctrl+B Sidebar · Ctrl+D Diff · Ctrl+J Terminal · Ctrl+K Palette",
-                            "Ctrl+B 侧边栏 · Ctrl+D 变更 · Ctrl+J 终端 · Ctrl+K 命令面板",
-                        ))
-                        .child(tr(
-                            locale,
-                            "Ctrl+Shift+D Dev Panel · Ctrl+N New Thread · Shift+Tab Mode",
-                            "Ctrl+Shift+D 开发者面板 · Ctrl+N 新建对话 · Shift+Tab 切换模式",
-                        )),
-                )
+                .when(crate::ui::shortcut_hints::ShortcutHints::for_window(window).primary(), |body| {
+                    use crate::ui::shortcut_hints::ShortcutHints;
+                    let bindings = [
+                        ("B", tr(locale, "Sidebar", "侧边栏")),
+                        ("D", tr(locale, "Diff", "变更")),
+                        ("J", tr(locale, "Terminal", "终端")),
+                        ("K", tr(locale, "Palette", "命令面板")),
+                        ("N", tr(locale, "New Thread", "新建对话")),
+                    ];
+                    body.child(
+                        v_flex()
+                            .pt_2()
+                            .gap_1()
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_muted)
+                            .child(tr(locale, "Keyboard Shortcuts:", "快捷键："))
+                            .children(bindings.into_iter().map(|(key, label)| {
+                                format!("{} {label}", ShortcutHints::primary_label(key))
+                            })),
+                    )
+                })
                 .into_any_element()
         }
         SettingsTab::Appearance => {

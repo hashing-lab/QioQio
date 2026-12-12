@@ -1,4 +1,45 @@
 use super::*;
+use std::rc::Rc;
+
+/// Secondary actions keep their geometry and remain reachable by Tab/Enter.
+fn turn_action(
+    id: String,
+    group: SharedString,
+    icon: LucideIcon,
+    label: &'static str,
+    palette: &DesktopPalette,
+    activate: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    let activate = Rc::new(activate);
+    let mouse = Rc::clone(&activate);
+    div()
+        .id(ElementId::Name(id.into()))
+        .flex()
+        .size(palette.controls.compact_h)
+        .items_center()
+        .justify_center()
+        .rounded(palette.controls.radius_sm)
+        .opacity(0.0)
+        .group_hover(group, |s| s.opacity(1.0))
+        .role(gpui_kit::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .focus(|s| s.opacity(1.0))
+        .focus_visible(|s| s.opacity(1.0).bg(palette.bg_row_active))
+        .hover(|s| s.bg(palette.bg_row_hover))
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .on_click(move |_, _, cx| mouse(cx))
+        .on_key_down(move |event, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                activate(cx);
+            }
+        })
+        .child(Icon::new(icon).size(palette.controls.icon_sm).text_color(palette.text_muted))
+        .test_support()
+}
+
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_user_message(
@@ -18,9 +59,13 @@ pub(super) fn render_user_message(
     let st_copy = app_state.clone();
     let st_copy_btn = app_state.clone();
     let st_revert = app_state.clone();
+    let st_revert_menu = app_state.clone();
+    let revert_menu_id = id.to_owned();
+    let group: SharedString = format!("usr-actions-{id}").into();
 
     v_flex()
         .id(ElementId::Name(format!("usr-{id}").into()))
+        .group(group.clone())
         .w_full()
         .items_end()
         .gap_1()
@@ -42,8 +87,7 @@ pub(super) fn render_user_message(
                         .rounded_2xl()
                         .bg(palette.bg_message_user)
                         .border_1()
-                        .border_color(palette.border_subtle.opacity(0.85))
-                        .shadow_xs()
+                        .border_color(palette.border_subtle)
                 .when(!chips.is_empty(), |this| {
                     this.child(h_flex().flex_wrap().items_center().gap_1p5().children(chips.iter().map(|chip| {
                         let resolved = crate::ui::composer::attachments::resolve_attachment_path(
@@ -211,80 +255,69 @@ pub(super) fn render_user_message(
                             });
                         },
                     );
+                    let st = st_revert_menu.clone();
+                    let id = revert_menu_id.clone();
+                    let menu = menu.item(
+                        "user-revert-msg",
+                        tr(locale, "Undo to this point", "回退到此处"),
+                        Some(LucideIcon::Undo2),
+                        move |_, cx| {
+                            st.update(cx, |s, cx| {
+                                s.store.request_undo_to_user_message(&id);
+                                cx.notify();
+                            });
+                        },
+                    );
                     open_context_menu(&st_copy, ev.position, menu, window, cx);
                 })
                 .test_support(),
                 ),
         )
-        // Right-aligned user action bar: `[time] [Copy] [Revert]`
+        // Secondary metadata is available without competing with message content.
         .child(
             h_flex()
                 .pr_1()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     div()
-                        .text_size(palette.fonts.micro)
+                        .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
-                        .child(timestamp.to_string()),
+                        .opacity(0.0)
+                        .group_hover(group.clone(), |s| s.opacity(1.0))
+                        .child(message_time::clock_label(timestamp)),
                 )
-                .child(
-                    h_flex()
-                        .id(ElementId::Name(format!("usr-copy-btn-{id}").into()))
-                        .cursor_pointer()
-                        .size(px(24.0))
-                        .rounded_md()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(tr(locale, "Copy prompt", "复制提示词")).build(window, cx)
-                        })
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_btn_text.clone()));
-                            st_copy_btn.update(cx, |s, cx| {
-                                s.store.push_toast(
-                                    ToastLevel::Info,
-                                    tr(locale, "Copied message", "已复制消息"),
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Copy)
-                                .size(palette.icon(13.5))
-                                .text_color(palette.text_muted),
-                        )
-                        .test_support(),
-                )
-                .child(
-                    h_flex()
-                        .id(ElementId::Name(format!("usr-revert-btn-{id}").into()))
-                        .cursor_pointer()
-                        .size(px(24.0))
-                        .rounded_md()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(palette.bg_row_hover))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(tr(locale, "Undo to this point", "回退到此处"))
-                                .build(window, cx)
-                        })
-                        .on_click(move |_, _, cx| {
-                            let mid = revert_msg_id.clone();
-                            st_revert.update(cx, |s, cx| {
-                                s.store.request_undo_to_user_message(&mid);
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Undo2)
-                                .size(palette.icon(13.5))
-                                .text_color(palette.text_muted),
-                        )
-                        .test_support(),
-                ),
+                .child(turn_action(
+                    format!("usr-copy-btn-{id}"),
+                    group.clone(),
+                    LucideIcon::Copy,
+                    tr(locale, "Copy prompt", "复制提示词"),
+                    palette,
+                    move |cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_btn_text.clone()));
+                        st_copy_btn.update(cx, |s, cx| {
+                            s.store.push_toast(
+                                ToastLevel::Info,
+                                tr(locale, "Copied message", "已复制消息"),
+                                None,
+                            );
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(turn_action(
+                    format!("usr-revert-btn-{id}"),
+                    group,
+                    LucideIcon::Undo2,
+                    tr(locale, "Undo to this point", "回退到此处"),
+                    palette,
+                    move |cx| {
+                        st_revert.update(cx, |s, cx| {
+                            s.store.request_undo_to_user_message(&revert_msg_id);
+                            cx.notify();
+                        });
+                    },
+                )),
         )
 }
 
@@ -592,21 +625,9 @@ fn render_thinking_disclosure(
     locale: Locale,
 ) -> impl IntoElement {
     let think_label = if tb.is_active {
-        if tb.duration_ms >= 1_000 {
-            match locale {
-                Locale::ZhCn => format!("思考中 · {:.0}s", tb.duration_ms as f64 / 1000.0),
-                Locale::EnUs => format!("Thinking · {:.0}s", tb.duration_ms as f64 / 1000.0),
-            }
-        } else {
-            tr(locale, "Thinking", "思考中").to_owned()
-        }
-    } else if tb.duration_ms >= 100 {
-        match locale {
-            Locale::ZhCn => format!("思考 {:.1}s", tb.duration_ms as f64 / 1000.0),
-            Locale::EnUs => format!("Thought for {:.1}s", tb.duration_ms as f64 / 1000.0),
-        }
+        tr(locale, "Thinking", "思考中")
     } else {
-        tr(locale, "Reasoning", "思考过程").to_owned()
+        tr(locale, "Reasoning", "思考过程")
     };
     let hdr_id: SharedString = if is_primary {
         format!("think-hdr-{turn_id}").into()
@@ -637,12 +658,7 @@ fn render_thinking_disclosure(
                         .px_1()
                         .py_0p5()
                         .rounded_md()
-                        .bg(if tb.is_active {
-                            palette.accent_soft.opacity(0.45)
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .text_size(palette.fs(11.5))
+                        .text_size(palette.fonts.body)
                         .font_weight(if tb.is_active {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
@@ -668,11 +684,10 @@ fn render_thinking_disclosure(
                                 cx.notify();
                             });
                         })
-                        .child(render_thinking_indicator(
-                            palette,
-                            tb.is_active.then_some(ElementId::Name(anim_id)),
-                        ))
-                        .child(inline_label(think_label, palette.fs(11.5), palette))
+                        .when(tb.is_active, |row| {
+                            row.child(render_thinking_indicator(palette, Some(ElementId::Name(anim_id))))
+                        })
+                        .child(inline_label(think_label, palette.fonts.body, palette))
                         .when(!tb.is_active, |row| {
                             row.child(
                                 Icon::new(if tb.expanded {
@@ -704,7 +719,7 @@ fn render_thinking_disclosure(
                             .inline_code_style(markdown_inline_code_refinement(palette))
                             .blockquote_style(markdown_blockquote_refinement(palette))
                             .line_height(gpui_kit::relative(1.6))
-                            .text_size(palette.fs(11.5))
+                            .text_size(palette.fonts.body)
                             .text_color(palette.text_secondary),
                     ),
                 ElementId::Name(body_anim_id),
@@ -794,6 +809,7 @@ pub(super) fn render_assistant_turn(
     let ctx_turn_id = id.to_string();
     let ctx_has_work_log = !work_log.is_empty();
     let st_ctx = app_state.clone();
+    let action_group: SharedString = format!("asst-actions-{id}").into();
 
     let cleaned_thinking: Option<(ThinkingBlock, String)> = thinking.and_then(|tb| {
         let clean = crate::state::sanitize_thinking_text(&tb.text).to_owned();
@@ -830,6 +846,7 @@ pub(super) fn render_assistant_turn(
 
     v_flex()
         .id(ElementId::Name(format!("asst-{id}").into()))
+        .group(action_group.clone())
         .w_full()
         .gap_1p5()
         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
@@ -889,7 +906,7 @@ pub(super) fn render_assistant_turn(
                     .child(
                         inline_label(
                             tr(locale, "Thinking", "思考中"),
-                            palette.fonts.xs,
+                            palette.fonts.body,
                             palette,
                         )
                         .text_color(palette.text_muted),
@@ -1062,87 +1079,14 @@ pub(super) fn render_assistant_turn(
                     .overflow_hidden()
                     .child(
                         h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .id(ElementId::Name(format!("copy-turn-{id}").into()))
-                                    .cursor_pointer()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(t(locale, UiText::ActionCopy))
-                                            .build(window, cx)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_text.clone(),
-                                        ));
-                                        st_cp.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(locale, "Copied response", "已复制回复"),
-                                                None,
-                                            );
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::Copy)
-                                            .size(palette.icon(13.5))
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .test_support(),
-                            )
-                            .child(
-                                h_flex()
-                                    .id(ElementId::Name(format!("fork-turn-{id}").into()))
-                                    .cursor_pointer()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(t(locale, UiText::ActionFork))
-                                            .build(window, cx)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        let tid = fork_turn_id.clone();
-                                        st_fork.update(cx, |s, cx| {
-                                            s.store.fork_thread_at_item(&tid);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::GitFork)
-                                            .size(palette.icon(13.5))
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .test_support(),
-                            )
-                            .when_some(elapsed_label, |row, elapsed| {
-                                row.child(
-                                    inline_label(elapsed, palette.fonts.micro, palette)
-                                        .pl_1()
-                                        .text_color(palette.text_muted),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
                             .id(ElementId::Name(format!("turn-meta-{id}").into()))
                             .flex_1()
                             .min_w_0()
-                            .justify_end()
+                            .justify_start()
                             .overflow_hidden()
                             .items_center()
                             .gap_1p5()
-                            .text_size(palette.fonts.micro)
+                            .text_size(palette.fonts.xs)
                             .text_color(palette.text_muted)
                             .tooltip(move |window, cx| {
                                 Tooltip::new(meta_tooltip.clone()).build(window, cx)
@@ -1164,11 +1108,53 @@ pub(super) fn render_assistant_turn(
                                     .into_any_element()
                             })
                             .child(
-                                inline_label(model_display, palette.fonts.micro, palette)
+                                inline_label(model_display, palette.fonts.xs, palette)
                                     .min_w_0()
                                     .truncate(),
                             )
                             .test_support(),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .when_some(elapsed_label, |row, elapsed| {
+                                row.child(
+                                    div()
+                                        .opacity(0.0)
+                                        .group_hover(action_group.clone(), |s| s.opacity(1.0))
+                                        .child(inline_label(elapsed, palette.fonts.xs, palette)
+                                            .text_color(palette.text_muted)),
+                                )
+                            })
+                            .child(turn_action(
+                                format!("copy-turn-{id}"),
+                                action_group.clone(),
+                                LucideIcon::Copy,
+                                t(locale, UiText::ActionCopy),
+                                palette,
+                                move |cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                    st_cp.update(cx, |s, cx| {
+                                        s.store.push_toast(ToastLevel::Info, tr(locale, "Copied response", "已复制回复"), None);
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(turn_action(
+                                format!("fork-turn-{id}"),
+                                action_group,
+                                LucideIcon::GitFork,
+                                t(locale, UiText::ActionFork),
+                                palette,
+                                move |cx| {
+                                    st_fork.update(cx, |s, cx| {
+                                        s.store.fork_thread_at_item(&fork_turn_id);
+                                        cx.notify();
+                                    });
+                                },
+                            )),
                     ),
             )
         })

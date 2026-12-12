@@ -260,8 +260,8 @@ pub fn render_status_bar(
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tr(
                                     locale,
-                                    "Toggle Developer Mock & Inspector Drawer (Ctrl+Shift+D)",
-                                    "切换开发者调试与检查抽屉 (Ctrl+Shift+D)",
+                                    "Toggle Developer Mock & Inspector Drawer",
+                                    "切换开发者调试与检查抽屉",
                                 ))
                                 .build(window, cx)
                             })

@@ -207,6 +207,7 @@ fn render_submenu_bubble(
     generation: u64,
     entries: &[ContextMenuEntry],
     submenu_selected_index: Option<usize>,
+    show_shortcuts: bool,
     pal: DesktopPalette,
 ) -> AnyElement {
     let has_icons = entries_have_icon_column(entries);
@@ -242,7 +243,7 @@ fn render_submenu_bubble(
                     id,
                     label,
                     *icon,
-                    shortcut.as_ref(),
+                    shortcut.as_ref().filter(|_| show_shortcuts),
                     *tone,
                     *disabled,
                     *checked,
@@ -294,6 +295,7 @@ pub fn render_active_context_menu_overlay(
     let submenu_selected_index = menu.submenu_selected_index;
     let focus_handle = menu.focus_handle.clone();
     let has_icon_column = entries_have_icon_column(&menu.entries);
+    let show_shortcuts = crate::ui::shortcut_hints::ShortcutHints::for_window(window).any();
     let win_size = window.viewport_size();
     let flip_submenu_left = f32::from(position.x) + 440.0 > f32::from(win_size.width);
 
@@ -335,7 +337,7 @@ pub fn render_active_context_menu_overlay(
                     id,
                     label,
                     *icon,
-                    shortcut.as_ref(),
+                    shortcut.as_ref().filter(|_| show_shortcuts),
                     *tone,
                     *disabled,
                     *checked,
@@ -380,6 +382,7 @@ pub fn render_active_context_menu_overlay(
                         generation,
                         entries,
                         submenu_selected_index,
+                        show_shortcuts,
                         pal,
                     );
                     if flip_submenu_left {

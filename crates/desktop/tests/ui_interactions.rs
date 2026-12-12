@@ -315,6 +315,7 @@ fn ui_message_actions_fork_and_revert_restore_composer(cx: &mut TestAppContext) 
 
     // 1. Click Fork on the first assistant turn
     let fork_id = ElementId::Name(format!("fork-turn-{t1}").into());
+    ui.hover(cx, ElementId::Name(format!("turn-meta-{t1}").into()));
     ui.assert_visible(cx, fork_id.clone());
     ui.click(cx, fork_id);
 
@@ -325,6 +326,7 @@ fn ui_message_actions_fork_and_revert_restore_composer(cx: &mut TestAppContext) 
     // 2. Return to original thread and click Undo on second user message -> opens Confirm Undo modal
     ui.store_update(cx, |s| s.select_thread(&orig_tid));
     let revert_id = ElementId::Name(format!("usr-revert-btn-{u2}").into());
+    ui.hover(cx, ElementId::Name(format!("usr-bubble-{u2}").into()));
     ui.assert_visible(cx, revert_id.clone());
     ui.click(cx, revert_id.clone());
     ui.assert_visible(cx, "undo-confirm-modal");
@@ -337,6 +339,7 @@ fn ui_message_actions_fork_and_revert_restore_composer(cx: &mut TestAppContext) 
     assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 5);
 
     // 4. Re-open, toggle Revert file changes checkbox twice (leave unchecked), then confirm
+    ui.hover(cx, ElementId::Name(format!("usr-bubble-{u2}").into()));
     ui.click(cx, revert_id);
     ui.assert_visible(cx, "undo-confirm-modal");
     ui.click(cx, "undo-revert-files-checkbox");
@@ -660,6 +663,78 @@ fn ui_sidebar_view_switcher_and_new_thread_flow(cx: &mut TestAppContext) {
     ui.click(cx, "sb-new-thread");
     let next_tid = ui.store_read(cx, |s| s.active_thread_id.clone());
     assert_ne!(next_tid, prev_tid, "New Thread button must switch to a fresh draft thread");
+}
+
+#[gpui_kit::test]
+fn ui_shortcut_hints_follow_modifier_press_release_and_focus(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, Capslock, Modifiers, ModifiersChangedEvent, PlatformInput};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    cx.update_window(ui.handle.into(), |_, window, _| window.activate_window())
+        .expect("activate workspace");
+    cx.run_until_parked();
+    ui.focus_composer(cx);
+
+    let held = if cfg!(target_os = "macos") {
+        Modifiers { platform: true, ..Modifiers::default() }
+    } else {
+        Modifiers { control: true, ..Modifiers::default() }
+    };
+    let set_modifiers = |cx: &mut TestAppContext, modifiers| {
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            assert!(window.is_window_active());
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, capslock: Capslock { on: false } }),
+                cx,
+            );
+        })
+        .expect("dispatch physical modifier transition");
+        cx.update_window(ui.handle.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("paint the invalidated frame");
+    };
+
+    ui.assert_absent(cx, "sb-shortcut-new-thread");
+    ui.assert_absent(cx, "sb-shortcut-settings");
+    ui.hover(cx, "sb-new-thread");
+    ui.assert_absent(cx, "sb-shortcut-new-thread");
+
+    set_modifiers(cx, Modifiers { shift: true, ..Modifiers::default() });
+    ui.assert_absent(cx, "sb-shortcut-new-thread");
+    set_modifiers(cx, held);
+    ui.assert_visible(cx, "sb-shortcut-new-thread");
+    ui.assert_visible(cx, "sb-shortcut-settings");
+    set_modifiers(cx, Modifiers::default());
+    ui.assert_absent(cx, "sb-shortcut-new-thread");
+    ui.assert_absent(cx, "sb-shortcut-settings");
+
+    ui.click(cx, "sb-search-toggle");
+    ui.assert_absent(cx, "quick-search-shortcut-0");
+    set_modifiers(cx, held);
+    ui.assert_visible(cx, "quick-search-shortcut-0");
+    set_modifiers(cx, Modifiers::default());
+    ui.assert_absent(cx, "quick-search-shortcut-0");
+    ui.press(cx, "escape");
+
+    ui.focus_composer(cx);
+    ui.input(cx, "/");
+    ui.assert_visible(cx, "composer-autocomplete-popup");
+    ui.assert_absent(cx, "composer-shortcut-hints");
+    set_modifiers(cx, held);
+    ui.assert_visible(cx, "composer-shortcut-hints");
+    set_modifiers(cx, Modifiers::default());
+    ui.assert_absent(cx, "composer-shortcut-hints");
+
+    set_modifiers(cx, held);
+    let other = UiDriver::launch_empty_thread(cx);
+    cx.update_window(other.handle.into(), |_, window, _| window.activate_window())
+        .expect("switch away from workspace");
+    cx.run_until_parked();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        assert!(!window.is_window_active());
+        window.draw(cx).clear(cx);
+    })
+    .expect("paint inactive window");
+    ui.assert_absent(cx, "sb-shortcut-new-thread");
 }
 
 #[gpui_kit::test]
@@ -1214,6 +1289,20 @@ fn ui_acp_model_picker_shows_only_live_acp_models_never_static_catalog(cx: &mut 
     ui.close_model_picker(cx);
 }
 
+#[gpui_kit::test]
+fn ui_empty_thread_retains_external_agent_setup_shortcut(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.open_agent_picker(cx);
+    ui.click(cx, "pop-backend-AcpCodex");
+
+    ui.assert_visible(cx, "empty-starter-0");
+    ui.click(cx, "empty-starter-0");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::Extensions)
+    );
+}
+
 /// Verifies Phase 2 hybrid Markdown rendering & Empty Hero quick mock chips:
 /// - Mixed prose + Tree-sitter Rust code block + hairline GFM table renders `copy-code-*`
 ///   and clicking `copy-code-*` copies snippet and triggers toast
@@ -1222,8 +1311,12 @@ fn ui_acp_model_picker_shows_only_live_acp_models_never_static_catalog(cx: &mut 
 fn ui_hybrid_markdown_treesitter_code_copy_and_empty_hero_chips(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_empty_thread(cx);
 
-    // 1. Empty Hero: default starter visible, mock chips hidden unless dev_mock_mode
-    ui.assert_visible(cx, "empty-starter-0");
+    // Native empty threads have no setup shortcut. Mock chips remain dev-only.
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_agent_backend),
+        AgentBackend::Native
+    );
+    ui.assert_absent(cx, "empty-starter-0");
     ui.assert_absent(cx, "empty-chip-ActiveStreamingTurn");
 
     ui.store_update(cx, |s| s.dev_mock_mode = true);
@@ -1779,12 +1872,14 @@ fn ui_composer_keyboard_up_down_history_and_undo_enter_escape(cx: &mut TestAppCo
 
     // 3. Escape cancels Confirm Undo modal; Enter confirms it and restores text + attachment
     let revert_id = ElementId::Name(format!("usr-revert-btn-{u2}").into());
+    ui.hover(cx, ElementId::Name(format!("usr-bubble-{u2}").into()));
     ui.click(cx, revert_id.clone());
     ui.assert_visible(cx, "undo-confirm-modal");
     ui.press(cx, "escape");
     ui.assert_absent(cx, "undo-confirm-modal");
     assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), 4);
 
+    ui.hover(cx, ElementId::Name(format!("usr-bubble-{u2}").into()));
     ui.click(cx, revert_id);
     ui.assert_visible(cx, "undo-confirm-modal");
     ui.press(cx, "enter");
@@ -3331,6 +3426,31 @@ fn ui_antigravity_chip_a11y_disabled_redline(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn ui_settings_sidebar_search_results_can_be_opened_with_keyboard(cx: &mut TestAppContext) {
+    for (language, label, query) in [
+        (LanguagePreference::EnUs, "subnav-Settings-About", "version"),
+        (LanguagePreference::ZhCn, "subnav-设置-关于", "版本"),
+    ] {
+        let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+        ui.store_update(cx, |s| s.set_language(language));
+        ui.click(cx, "rail-mode-Settings");
+        ui.click(cx, "settings-nav-search");
+        ui.input(cx, query);
+        assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), query);
+        ui.assert_visible(cx, label);
+
+        ui.press(cx, "tab");
+        ui.press(cx, "enter");
+        assert_eq!(
+            ui.store_read(cx, |s| s.settings_tab),
+            SettingsTab::About,
+            "the filtered sidebar result must be a native keyboard target ({query})"
+        );
+        ui.assert_visible(cx, "set-about-version");
+    }
+}
+
+#[gpui_kit::test]
 fn ui_settings_about_tab_displays_version_and_sidebar_omits_it(cx: &mut TestAppContext) {
     use qioqio_desktop::i18n::LanguagePreference;
 
@@ -4081,6 +4201,7 @@ fn ui_simplified_timeline_streaming_thinking_and_clean_footer(cx: &mut gpui_kit:
     });
 
     ui.assert_absent(cx, "think-hdr-t-done-1");
+    ui.hover(cx, "turn-meta-t-done-1");
     ui.assert_visible(cx, "copy-turn-t-done-1");
     ui.assert_visible(cx, "fork-turn-t-done-1");
     ui.assert_visible(cx, "turn-meta-t-done-1");
@@ -4701,7 +4822,10 @@ fn ui_quick_search_modal_keyboard_and_filtering(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "act-new-thread");
     ui.assert_visible(cx, "src-local");
     ui.assert_visible(cx, "cp-th-th-daemon-ws");
-    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+    assert!(
+        ui.exists(cx, "cp-th-th-acme-stripe"),
+        "later results exist even when below the initial viewport"
+    );
 
     // 2. Typing filters dynamically (matches thread by title/project name, hides non-matching items)
     ui.input(cx, "acme");
@@ -4730,6 +4854,53 @@ fn ui_quick_search_modal_keyboard_and_filtering(cx: &mut TestAppContext) {
     assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 1);
     ui.press(cx, "escape");
     ui.assert_absent(cx, "cmd-palette-card");
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_reveals_keyboard_selection_in_compact_window(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(480.0), px(440.0)));
+    ui.store_update(cx, |s| {
+        s.apply_preset(PresetId::IdleWorkspace);
+        s.set_language(LanguagePreference::ZhCn);
+        for thread in &mut s.threads {
+            if thread.id == "th-acme-stripe" {
+                thread.last_activity_ms = 1;
+            } else {
+                thread.last_activity_ms = 2;
+            }
+        }
+    });
+
+    ui.click(cx, "sb-search-toggle");
+    let card = ui.bounds(cx, "cmd-palette-card");
+    assert!(card.left() >= px(0.0) && card.right() <= px(480.0), "{card:?}");
+    assert!(card.top() >= px(0.0) && card.bottom() <= px(440.0), "{card:?}");
+    assert!(!ui.find(cx, "cp-th-th-acme-stripe").visible());
+
+    // Up wraps from the first action to the final result, below the initial fold.
+    ui.press(cx, "up");
+    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+    let result = ui.bounds(cx, "cp-th-th-acme-stripe");
+    let list = ui.bounds(cx, "cmd-pal-scroll");
+    assert!(result.top() >= list.top() - px(1.0), "{result:?} above {list:?}");
+    assert!(result.bottom() <= list.bottom() + px(1.0), "{result:?} below {list:?}");
+
+    // Down wraps back to the first action, scrolling back rather than leaving it hidden.
+    ui.press(cx, "down");
+    ui.assert_visible(cx, "act-new-thread");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 0);
+
+    // A query after scrolling resets both selection and scroll position.
+    ui.press(cx, "up");
+    ui.input(cx, "acme");
+    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 0);
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
+        Some("th-acme-stripe")
+    );
 }
 
 /// Verifies All Projects sidebar grouping, collapsible project folders, per-project `Show more`

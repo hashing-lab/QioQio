@@ -125,6 +125,7 @@ impl DesktopShell {
             }
         }
         if command_palette_open && !self.last_command_palette_open {
+            self.palette_scroll.set_offset(Default::default());
             if command_palette_query_empty && !self.palette_input.read(cx).value().is_empty() {
                 self.palette_input
                     .update(cx, |i, cx| i.set_value("", window, cx));

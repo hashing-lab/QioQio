@@ -169,26 +169,12 @@ pub fn render_sidebar(
     let total_thread_count = store.threads.iter().filter(|t| !t.archived).count();
 
     let unified_top = use_unified_top_titlebar();
-    let search_tooltip = if cfg!(target_os = "macos") {
-        tr(locale, "Search QioQio (⌘K)", "搜索 QioQio (⌘K)")
-    } else {
-        tr(locale, "Search QioQio (Ctrl+K)", "搜索 QioQio (Ctrl+K)")
-    };
-    let collapse_tooltip = if cfg!(target_os = "macos") {
-        tr(locale, "Hide Sidebar (⌘B)", "隐藏侧边栏 (⌘B)")
-    } else {
-        tr(locale, "Hide Sidebar (Ctrl+B)", "隐藏侧边栏 (Ctrl+B)")
-    };
-    let new_shortcut = if cfg!(target_os = "macos") {
-        "⌘N"
-    } else {
-        "Ctrl+N"
-    };
-    let settings_shortcut = if cfg!(target_os = "macos") {
-        "⌘,"
-    } else {
-        "Ctrl+,"
-    };
+    let hints = crate::ui::shortcut_hints::ShortcutHints::for_window(window);
+    let show_shortcuts = hints.primary();
+    let search_tooltip = tr(locale, "Search QioQio", "搜索 QioQio");
+    let collapse_tooltip = tr(locale, "Hide Sidebar", "隐藏侧边栏");
+    let new_shortcut = crate::ui::shortcut_hints::ShortcutHints::primary_label("N");
+    let settings_shortcut = crate::ui::shortcut_hints::ShortcutHints::primary_label(",");
 
     v_flex()
         .flex_1()
@@ -313,11 +299,7 @@ pub fn render_sidebar(
                 .pb_2p5()
                 .gap_1p5()
                 .when(unified_top, |nav| {
-                    let search_shortcut = if cfg!(target_os = "macos") {
-                        "⌘K"
-                    } else {
-                        "Ctrl+K"
-                    };
+                    let search_shortcut = crate::ui::shortcut_hints::ShortcutHints::primary_label("K");
                     nav.child(
                         h_flex()
                             .id("sb-search-toggle")
@@ -353,10 +335,14 @@ pub fn render_sidebar(
                                         .text_color(palette.text_secondary),
                                     ),
                             )
-                            .child(
-                                inline_label(search_shortcut, palette.fonts.micro, palette)
-                                    .text_color(palette.text_muted),
-                            )
+                            .when(show_shortcuts, |row| {
+                                row.child(
+                                    inline_label(search_shortcut, palette.fonts.micro, palette)
+                                        .id("sb-shortcut-search")
+                                        .text_color(palette.text_muted)
+                                        .test_support(),
+                                )
+                            })
                             .test_support(),
                     )
                 })
@@ -404,17 +390,21 @@ pub fn render_sidebar(
                                     .text_color(palette.text_primary),
                                 ),
                         )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(px(5.0))
-                                .bg(palette.bg_sidebar)
-                                .child(
-                                    inline_label(new_shortcut, palette.fonts.micro, palette)
-                                        .text_color(palette.text_muted),
-                                ),
-                        )
+                        .when(show_shortcuts, |row| {
+                            row.child(
+                                div()
+                                    .id("sb-shortcut-new-thread")
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.bg_sidebar)
+                                    .child(
+                                        inline_label(new_shortcut, palette.fonts.micro, palette)
+                                            .text_color(palette.text_muted),
+                                    )
+                                    .test_support(),
+                            )
+                        })
                         .test_support(),
                 ),
         )
@@ -702,10 +692,14 @@ pub fn render_sidebar(
                                     }),
                                 ),
                         )
-                        .child(
-                            inline_label(settings_shortcut, palette.fonts.micro, palette)
-                                .text_color(palette.text_muted),
-                        )
+                        .when(show_shortcuts, |row| {
+                            row.child(
+                                inline_label(settings_shortcut, palette.fonts.micro, palette)
+                                    .id("sb-shortcut-settings")
+                                    .text_color(palette.text_muted)
+                                    .test_support(),
+                            )
+                        })
                         .test_support(),
                 ),
         )

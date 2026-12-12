@@ -154,6 +154,7 @@ fn ui_live_openrouter_free_full_chat_fork_and_handoff_e2e(cx: &mut TestAppContex
     // 5. Verify real Assistant Copy & Fork buttons rendered and Fork works on the live reply
     let copy_btn = ElementId::Name(format!("copy-turn-{turn_id}").into());
     let fork_btn = ElementId::Name(format!("fork-turn-{turn_id}").into());
+    ui.hover(cx, ElementId::Name(format!("turn-meta-{turn_id}").into()));
     ui.assert_visible(cx, copy_btn);
     ui.assert_visible(cx, fork_btn.clone());
 

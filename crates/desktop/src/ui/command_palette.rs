@@ -6,7 +6,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    PathPromptOptions, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
     rgba,
 };
 
@@ -73,7 +73,7 @@ enum QuickSearchAction {
     ApplyPreset(PresetId),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum QuickSearchSection {
     Actions,
     Chats,
@@ -566,6 +566,9 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         }
     }
 
+    // Keep visual order identical to the order used by Up/Down and Enter,
+    // including optional developer actions appended after the project matches.
+    entries.sort_by_key(|entry| entry.section);
     entries
 }
 
@@ -798,8 +801,14 @@ fn execute_quick_search_action(
 }
 
 /// Moves the keyboard selection inside the open Quick Search modal by `delta` (`-1` or `+1`).
-pub fn move_quick_search_selection(app_state: &Entity<AppState>, delta: isize, cx: &mut App) {
-    let count = build_quick_search_entries(&app_state.read(cx).store).len();
+pub fn move_quick_search_selection(
+    app_state: &Entity<AppState>,
+    scroll: &ScrollHandle,
+    delta: isize,
+    cx: &mut App,
+) {
+    let entries = build_quick_search_entries(&app_state.read(cx).store);
+    let count = entries.len();
     if count == 0 {
         return;
     }
@@ -807,6 +816,12 @@ pub fn move_quick_search_selection(app_state: &Entity<AppState>, delta: isize, c
         let cur = s.store.command_palette_selected.min(count - 1) as isize;
         let next = (cur + delta).rem_euclid(count as isize) as usize;
         s.store.command_palette_selected = next;
+        // The results container's direct children are rows and section headers.
+        let headers = 1 + entries[..=next]
+            .windows(2)
+            .filter(|pair| pair[0].section != pair[1].section)
+            .count();
+        scroll.scroll_to_item(next + headers);
         cx.notify();
     });
 }
@@ -831,8 +846,9 @@ pub fn activate_selected_quick_search_item(app_state: &Entity<AppState>, cx: &mu
 pub fn render_command_palette(
     app_state: &Entity<AppState>,
     palette_input: &Entity<InputState>,
+    scroll: &ScrollHandle,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -847,22 +863,32 @@ pub fn render_command_palette(
     let st_close_bg = app_state.clone();
     let st_close_btn = app_state.clone();
 
-    let mut action_rows: Vec<AnyElement> = Vec::new();
-    let mut chat_rows: Vec<AnyElement> = Vec::new();
-    let mut project_rows: Vec<AnyElement> = Vec::new();
-
+    let mut results = Vec::with_capacity(entries.len() + 3);
+    let mut section = None;
+    let show_shortcuts = crate::ui::shortcut_hints::ShortcutHints::for_window(window).primary();
     for (idx, entry) in entries.into_iter().enumerate() {
-        let is_selected = idx == selected_idx;
-        let section = entry.section;
-        let row = render_quick_search_row(app_state, entry, idx, is_selected, palette);
-        match section {
-            QuickSearchSection::Actions => action_rows.push(row),
-            QuickSearchSection::Chats => chat_rows.push(row),
-            QuickSearchSection::Projects => project_rows.push(row),
+        if section != Some(entry.section) {
+            let title = match entry.section {
+                QuickSearchSection::Actions => tr(locale, "Quick actions", "快捷操作"),
+                QuickSearchSection::Chats => tr(locale, "Chats", "对话"),
+                QuickSearchSection::Projects => tr(locale, "Projects", "项目"),
+            };
+            results.push(render_section_heading(title, section.is_some(), palette).into_any_element());
+            section = Some(entry.section);
         }
+        results.push(render_quick_search_row(
+            app_state, entry, idx, idx == selected_idx, show_shortcuts, palette,
+        ));
     }
-
-    let is_empty = action_rows.is_empty() && chat_rows.is_empty() && project_rows.is_empty();
+    let is_empty = results.is_empty();
+    let viewport = window.viewport_size();
+    let width = (viewport.width - px(32.0)).min(px(560.0)).max(px(1.0));
+    let top = (viewport.height / 8.0).min(px(92.0));
+    let bottom = px(16.0);
+    let max_height = (viewport.height - top - bottom).min(px(500.0)).max(px(1.0));
+    let header_height = (palette.controls.compact_h + window.rem_size() * 1.5)
+        .min((max_height - px(1.0)).max(px(1.0)));
+    let results_height = (max_height - header_height - px(2.0)).max(px(1.0));
 
     div()
         .id("cmd-palette-backdrop")
@@ -876,7 +902,8 @@ pub fn render_command_palette(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(92.0))
+        .px_4()
+        .pt(top)
         .on_click(move |_, _, cx| {
             st_close_bg.update(cx, |s, cx| {
                 s.store.close_quick_search();
@@ -887,15 +914,16 @@ pub fn render_command_palette(
             style_floating_bubble(
                 v_flex()
                     .id("cmd-palette-card")
-                    .w(px(560.0))
-                    .max_h(px(500.0))
+                    .w(width)
+                    .max_h(max_height)
                     .overflow_hidden()
                     .on_click(|_, _, _| {})
                     // Top borderless search input bar (ChatGPT / Codex style)
                     .child(
                         h_flex()
+                            .flex_shrink_0()
+                            .h(header_height)
                             .px_4()
-                            .py_3()
                             .gap_2()
                             .items_center()
                             .border_b_1()
@@ -921,7 +949,7 @@ pub fn render_command_palette(
                                     ControlSize::Compact,
                                     palette,
                                 )
-                                .tooltip(tr(locale, "Close (Esc)", "关闭 (Esc)"))
+                                .tooltip(tr(locale, "Close", "关闭"))
                                 .on_click(move |_, _, cx| {
                                     st_close_btn.update(cx, |s, cx| {
                                         s.store.close_quick_search();
@@ -932,50 +960,35 @@ pub fn render_command_palette(
                     )
                     // Scrollable unified results list
                     .child(
-                        v_flex()
-                            .id("cmd-pal-scroll")
-                            .flex_1()
-                            .min_h_0()
+                        div()
+                            .relative()
+                            .max_h(results_height)
                             .w_full()
-                            .p_2()
-                            .gap_2()
-                            .overflow_y_scrollbar()
-                            .when(is_empty, |col| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .py_10()
-                                        .text_center()
-                                        .text_size(palette.fonts.sm)
-                                        .text_color(palette.text_muted)
-                                        .child(tr(
-                                            locale,
-                                            "No matching chats or actions",
-                                            "未找到匹配的对话或操作",
-                                        )),
-                                )
-                            })
-                            .when(!action_rows.is_empty(), |col| {
-                                col.child(render_section(
-                                    tr(locale, "Quick actions", "快捷操作"),
-                                    action_rows,
-                                    palette,
-                                ))
-                            })
-                            .when(!chat_rows.is_empty(), |col| {
-                                col.child(render_section(
-                                    tr(locale, "Chats", "对话"),
-                                    chat_rows,
-                                    palette,
-                                ))
-                            })
-                            .when(!project_rows.is_empty(), |col| {
-                                col.child(render_section(
-                                    tr(locale, "Projects", "项目"),
-                                    project_rows,
-                                    palette,
-                                ))
-                            }),
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .id("cmd-pal-scroll")
+                                    .w_full()
+                                    .max_h(results_height)
+                                    .p_2()
+                                    .gap_0p5()
+                                    .overflow_y_scroll()
+                                    .track_scroll(scroll)
+                                    .when(is_empty, |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .py_10()
+                                                .text_center()
+                                                .text_size(palette.fonts.sm)
+                                                .text_color(palette.text_muted)
+                                                .child(tr(locale, "No matching results", "没有匹配的结果")),
+                                        )
+                                    })
+                                    .children(results)
+                                    .test_support(),
+                            )
+                            .vertical_scrollbar(scroll),
                     )
                     .test_support(),
                 palette,
@@ -985,24 +998,21 @@ pub fn render_command_palette(
         ))
 }
 
-fn render_section(
+fn render_section_heading(
     title: &str,
-    rows: Vec<AnyElement>,
+    has_previous: bool,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
-    v_flex()
-        .w_full()
-        .gap(px(2.0))
-        .child(
-            div()
-                .px_2p5()
-                .py_1()
-                .text_size(palette.fonts.micro)
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(palette.text_muted)
-                .child(title.to_owned()),
-        )
-        .children(rows)
+    div()
+        .flex_shrink_0()
+        .px_2p5()
+        .pt_1()
+        .when(has_previous, gpui_kit::Styled::pt_3)
+        .pb_1()
+        .text_size(palette.fonts.micro)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(palette.text_muted)
+        .child(title.to_owned())
 }
 
 fn render_quick_search_row(
@@ -1010,6 +1020,7 @@ fn render_quick_search_row(
     entry: QuickSearchEntry,
     idx: usize,
     selected: bool,
+    show_shortcuts: bool,
     palette: &DesktopPalette,
 ) -> AnyElement {
     let st_click = app_state.clone();
@@ -1056,13 +1067,14 @@ fn render_quick_search_row(
         .w_full()
         .min_w_0()
         .min_h(px(36.0))
+        .flex_shrink_0()
         .when(project.is_some(), gpui_kit::Styled::py_1)
         .px_2p5()
         .gap_2p5()
         .items_center()
         .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
         .bg(if selected {
-            palette.bg_row_hover
+            palette.bg_row_active
         } else {
             gpui_kit::transparent_black()
         })
@@ -1115,11 +1127,20 @@ fn render_quick_search_row(
                     )
                 }),
         )
-        .when_some(entry.trailing, |row, meta| {
+        .when_some(entry.trailing.filter(|_| !entry.trailing_is_shortcut || show_shortcuts), |row, meta| {
             row.child(
                 div()
                     .flex_shrink_0()
                     .max_w(px(150.0))
+                    .id(ElementId::Name(
+                        if entry.trailing_is_shortcut {
+                            format!("quick-search-shortcut-{idx}")
+                        } else {
+                            format!("quick-search-meta-{idx}")
+                        }
+                        .into(),
+                    ))
+                    .test_support()
                     .truncate()
                     .text_size(if is_chat || entry.trailing_is_shortcut {
                         palette.fonts.micro

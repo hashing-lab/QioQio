@@ -94,6 +94,7 @@ pub struct DesktopShell {
     composer_input: Entity<TextareaState>,
     composer_thread_id: Option<String>,
     palette_input: Entity<InputState>,
+    palette_scroll: ScrollHandle,
     commit_input: Entity<InputState>,
     provider_name_input: Entity<InputState>,
     provider_url_input: Entity<InputState>,
@@ -652,6 +653,7 @@ impl Render for DesktopShell {
             .bg(palette.bg_canvas)
             .text_color(palette.text_primary)
             .track_focus(&self.focus_handle)
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .key_context("DesktopShell");
         let root_shell = with_shell_actions(root_shell, dock_review_expanded, cx)
             .when(unified_top, |this| {

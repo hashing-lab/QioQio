@@ -62,7 +62,7 @@ pub fn render_settings_view(
         .min_w_0()
         .min_h_0()
         .h_full()
-        .px_10()
+        .px(px(if f32::from(window.viewport_size().width) < 1050.0 { 24.0 } else { 40.0 }))
         .py_8()
         .overflow_y_scrollbar()
         .id("settings-main-scroll")

@@ -1,12 +1,13 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Styled as _, Window, div, px,
 };
 
 use crate::i18n::{Locale, UiText, t, tr};
@@ -150,11 +151,7 @@ pub(super) fn render_settings_sidebar(
     let radii = window_corner_radii(window, cx);
     let unified_top = use_unified_top_titlebar();
 
-    let collapse_tooltip = if cfg!(target_os = "macos") {
-        tr(locale, "Hide Sidebar (⌘B)", "隐藏侧边栏 (⌘B)")
-    } else {
-        tr(locale, "Hide Sidebar (Ctrl+B)", "隐藏侧边栏 (Ctrl+B)")
-    };
+    let collapse_tooltip = tr(locale, "Hide Sidebar", "隐藏侧边栏");
 
     let st_back = app_state.clone();
     let st_collapse = app_state.clone();
@@ -187,11 +184,7 @@ pub(super) fn render_settings_sidebar(
         }
     }
 
-    let back_tip = if cfg!(target_os = "macos") {
-        tr(locale, "Back (⌘[ / Alt+←)", "返回上一页 (⌘[ / Alt+←)")
-    } else {
-        tr(locale, "Back (Alt+←)", "返回上一页 (Alt+←)")
-    };
+    let back_tip = t(locale, UiText::ActionBack);
 
     let header_left = action_button(
         "rail-mode-Workspace",
@@ -381,31 +374,18 @@ pub(super) fn render_settings_sidebar(
                                 _ => None,
                             };
 
-                            h_flex()
-                                .id(ElementId::Name(
-                                    format!("subnav-{settings_mode_title}-{label}").into(),
-                                ))
-                                .cursor_pointer()
+                            Button::new(ElementId::Name(
+                                format!("subnav-{settings_mode_title}-{label}").into(),
+                            ))
+                                .ghost()
+                                .selected(selected)
+                                .accessibility_label(label)
+                                .rounded(ButtonRounded::Size(palette.controls.radius_md))
                                 .w_full()
                                 .min_w_0()
-                                .h(px(34.0))
+                                .h(px(34.0).max(palette.controls.default_h))
                                 .px_2p5()
-                                .gap_2()
-                                .rounded_lg()
-                                .items_center()
-                                .justify_between()
-                                .bg(if selected {
-                                    palette.bg_row_active
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .hover(|s| {
-                                    if selected {
-                                        s
-                                    } else {
-                                        s.bg(palette.bg_row_hover)
-                                    }
-                                })
+                                .when(selected, |button| button.bg(palette.bg_row_active))
                                 .on_click(move |_, _, cx| {
                                     st_tab.update(cx, |s, cx| {
                                         s.store.primary_mode = PrimaryMode::Settings;
@@ -482,7 +462,6 @@ pub(super) fn render_settings_sidebar(
                                         ),
                                 )
                                 .when_some(trailing_badge, gpui_kit::ParentElement::child)
-                                .test_support()
                         }))
                 })),
         )

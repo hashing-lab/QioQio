@@ -208,7 +208,7 @@ impl DesktopStore {
             id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
             text: text.to_string(),
             chips,
-            timestamp: local_hhmm_now(),
+            timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         });
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),
@@ -287,7 +287,7 @@ impl DesktopStore {
             id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
             text: text.to_owned(),
             chips: Vec::new(),
-            timestamp: local_hhmm_now(),
+            timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         });
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),

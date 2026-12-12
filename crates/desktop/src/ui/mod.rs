@@ -25,6 +25,7 @@ pub mod remote_ssh_modal;
 pub mod schedule_modal;
 pub mod settings_modal;
 pub mod shell;
+mod shortcut_hints;
 pub mod sidebar;
 pub mod status_bar;
 pub mod summary_panel;

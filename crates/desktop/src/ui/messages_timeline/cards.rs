@@ -19,37 +19,45 @@ pub(super) fn render_checkpoint_marker(
     let st_diff = app_state.clone();
     let st_restore = app_state.clone();
     let git_ref_owned = git_ref.to_string();
+    // A shared text rhythm keeps the CJK label, Latin summary, and counts
+    // on equal footing. Use color, not bold, to distinguish the checkpoint.
+    let metadata_size = palette.fonts.xs;
+    let metadata_line_height = gpui_kit::relative(1.4);
 
     h_flex()
         .w_full()
-        .items_center()
-        .gap_2()
+        .min_w_0()
+        .justify_center()
         .py_1()
-        .child(div().flex_1().h(px(1.0)).bg(palette.border_subtle))
         .child(
             h_flex()
+                .min_w_0()
+                .max_w(gpui_kit::relative(1.0))
+                .flex_wrap()
                 .items_center()
-                .gap_2()
-                .px_3()
+                .gap_x_2()
+                .gap_y_0p5()
+                .px_2()
                 .py_1()
-                .rounded_full()
+                .rounded(palette.controls.radius_md)
                 .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border)
                 .child(
                     inline_label(
                         match locale {
                             Locale::EnUs => format!("Checkpoint #{turn_index}"),
                             Locale::ZhCn => format!("检查点 #{turn_index}"),
                         },
-                        palette.fs(11.0),
+                        metadata_size,
                         palette,
                     )
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .font_weight(gpui_kit::FontWeight::NORMAL)
+                    .line_height(metadata_line_height)
                     .text_color(palette.text_secondary),
                 )
                 .child(
                     h_flex()
+                        .min_w_0()
+                        .max_w(gpui_kit::relative(1.0))
                         .items_center()
                         .gap_1()
                         .child(
@@ -73,16 +81,22 @@ pub(super) fn render_checkpoint_marker(
                                         format!("{files_lbl} · {clean_sum}")
                                     }
                                 },
-                                palette.fonts.micro,
+                                metadata_size,
                                 palette,
                             )
+                            .font_weight(gpui_kit::FontWeight::NORMAL)
+                            .line_height(metadata_line_height)
+                            .min_w_0()
+                            .truncate()
                             .text_color(palette.text_muted),
                         ),
                 )
                 .child(
                     h_flex()
                         .gap_1()
-                        .text_size(palette.fs(11.0))
+                        .text_size(metadata_size)
+                        .font_weight(gpui_kit::FontWeight::NORMAL)
+                        .line_height(metadata_line_height)
                         .child(
                             div()
                                 .text_color(palette.diff_add_fg)
@@ -127,7 +141,6 @@ pub(super) fn render_checkpoint_marker(
                     }),
                 ),
         )
-        .child(div().flex_1().h(px(1.0)).bg(palette.border_subtle))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1219,6 +1219,24 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("settings_code_theme.png"));
     }
 
+    if should_run(&filter, "quick_search_compact") {
+        let mut h = HeadlessHarness::launch(
+            size(px(480.0), px(440.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+        });
+        h.click("sb-search-toggle");
+        h.capture_png(&out_dir.join("quick_search_compact_cream.png"));
+        h.update_store(|s| s.set_theme_mode(ThemePreference::QioQioMidnight));
+        h.cx.update_window(h.handle, |_, window, cx| window.press("up", cx))
+            .expect("select the last search result");
+        h.capture_png(&out_dir.join("quick_search_compact_midnight_last.png"));
+    }
+
     if should_run(&filter, "narrow_920") {
         let mut h = HeadlessHarness::launch(
             size(px(920.0), px(760.0)),
@@ -1227,6 +1245,32 @@ fn capture_headless_showcase_screenshots() {
         );
         h.update_store(DesktopStore::clear_toasts);
         h.capture_png(&out_dir.join("narrow_920.png"));
+    }
+
+    if should_run(&filter, "settings_keyboard_focus") {
+        for (language, theme, file, query) in [
+            (LanguagePreference::EnUs, ThemePreference::QioQioCream, "cream_en", "version"),
+            (LanguagePreference::ZhCn, ThemePreference::QioQioMidnight, "midnight_zh", "版本"),
+        ] {
+            let mut h = HeadlessHarness::launch(
+                size(px(1024.0), px(680.0)), theme, PresetId::IdleWorkspace,
+            );
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(language);
+                s.primary_mode = PrimaryMode::Settings;
+                s.settings_tab = SettingsTab::General;
+            });
+            h.click("settings-nav-search");
+            h.cx.update_window(h.handle, |_, window, cx| {
+                window.input(query, cx);
+                window.render_frame(cx);
+            }).expect("filter settings navigation");
+            h.settle_frames();
+            h.cx.update_window(h.handle, |_, window, cx| window.press("tab", cx))
+                .expect("focus the first filtered setting");
+            h.capture_png(&out_dir.join(format!("settings_keyboard_focus_{file}.png")));
+        }
     }
 
     if should_run(&filter, "settings_en_20px") {
@@ -1839,7 +1883,7 @@ fn capture_headless_showcase_screenshots() {
                 }
             }
         });
-        h.scroll("copy-turn-msg-a1", 460.0);
+        h.scroll("turn-meta-msg-a1", 460.0);
         h.capture_png(&out_dir.join("timeline_craft_light.png"));
 
         h.update_store(|s| {
