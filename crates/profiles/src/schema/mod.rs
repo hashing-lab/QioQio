@@ -3,12 +3,17 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub mod evolution;
+pub mod inference_override;
 pub mod model_roles;
 pub mod plugins;
 pub mod safety_sandbox;
 pub mod validate;
 
 pub use evolution::{CurateMode, EvolutionConfig, MIN_CURATE_COOLDOWN_HOURS};
+pub use inference_override::{
+    GatewayThinkingMode, ModelInferenceOverride, ReasoningGuardOverride,
+    ReasoningGuardTierOverride, RoleEffortOverrides, model_pattern_matches, select_model_override,
+};
 pub use model_roles::{
     AcpTemplate, DriverKind, FailoverConfig, ModelDefaultsConfig, ReasoningSandwichConfig,
     RoleBinding, ScenarioMetaConfig,

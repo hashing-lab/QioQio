@@ -1,7 +1,7 @@
 //! Post-probe verdict commit pipeline (artifact persistence, scoped invariant registration,
 //! evidence recording, and cell state update) + `pump_frontier_wave` tool for `M11`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ use crate::m14_frontier_ledger::matrix::{
     FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind,
 };
 use crate::m14_frontier_ledger::policy::normalize_surface_identity;
+use crate::m14_frontier_ledger::provenance::{ProvenanceConfig, capture_probe_invocations};
 
 use super::frontier_pump::{FrontierPump, ProbeSliceOutcome};
 use super::frontier_pump_gear::SlotGear;
@@ -39,6 +40,8 @@ pub(super) struct ProbeCommitContext<'a> {
     pub sink_discovered: bool,
     pub artifacts_dir: Option<&'a Path>,
     pub worker_cwd: &'a Path,
+    pub preexisting_cwd_files: &'a BTreeSet<PathBuf>,
+    pub delta_call_ids: &'a HashSet<String>,
     pub probe_log: &'a Arc<dyn EventLog>,
     pub blackboard: &'a Arc<dyn BlackboardStore>,
     pub bb_plugin: Option<&'a StateBlackboardPlugin>,
@@ -66,6 +69,8 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         sink_discovered,
         artifacts_dir,
         worker_cwd,
+        preexisting_cwd_files,
+        delta_call_ids,
         probe_log,
         blackboard,
         bb_plugin,
@@ -80,8 +85,20 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         usage,
     } = ctx;
 
-    // 1. Commit any verified verdict artifacts before ephemeral `$PWD` cleanup.
+    // 1. Commit any verified verdict artifacts and executed invocation payloads before `$PWD` cleanup.
     if let Some(art_dir) = artifacts_dir {
+        let _ = capture_probe_invocations(
+            blackboard.as_ref(),
+            probe_log.as_ref(),
+            art_dir,
+            worker_cwd,
+            preexisting_cwd_files,
+            &cell.surface_key,
+            delta_call_ids,
+            &probe_agent,
+            ProvenanceConfig::default(),
+        )
+        .await;
         for art in &verdict.new_artifacts {
             if art.source_path.trim().is_empty() {
                 continue;

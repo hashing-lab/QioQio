@@ -85,11 +85,11 @@ fn genai_config_for_provider(
         None
     };
 
-    let mut cfg = GenaiProviderConfig::new(provider).with_min_reasoning_effort(
-        super::timeout_scale::parse_min_reasoning_effort(
+    let mut cfg = GenaiProviderConfig::new(provider)
+        .with_min_reasoning_effort(super::timeout_scale::parse_min_reasoning_effort(
             get_env(super::timeout_scale::MIN_REASONING_EFFORT_ENV).as_deref(),
-        ),
-    );
+        ))
+        .with_model_wire_overrides(super::model_override::build_model_wire_overrides(profile));
     if let Some(timeout_ms) = profile.model.timeout_ms.filter(|&ms| ms > 0) {
         let scaled_ms = super::timeout_scale::effective_llm_timeout_ms(timeout_ms);
         cfg = cfg

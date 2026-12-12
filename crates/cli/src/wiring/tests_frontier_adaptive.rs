@@ -589,6 +589,7 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
         evidence: &[],
         active_assets: &[],
         artifacts: &[],
+        prior_invocations: &[],
         fallback_core_facts: &[],
         iron_rules: &[],
         config: SliceProjectionConfig::default(),
@@ -653,7 +654,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
                 enabled: true,
                 focus_max_steps: 20,
                 focus_wall_secs: 300,
-                stagnation_step_limit: 2,
+                stagnation_step_limit: Some(2),
+                focus_min_grace_steps: 0,
                 ..FocusEscalationConfig::default()
             },
             ..FrontierPumpConfig::default()

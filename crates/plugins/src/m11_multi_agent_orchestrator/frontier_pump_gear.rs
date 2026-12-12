@@ -22,6 +22,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::slice_projection::ProbeProgressTracker;
+use super::step_activity::{
+    DEFAULT_ACTIVITY_WINDOW_SIZE, DEFAULT_COMPETITIVE_YIELD_STEPS, DEFAULT_FOCUS_MIN_GRACE_STEPS,
+    DEFAULT_HARD_LOOP_STALL_LIMIT, DEFAULT_UNCONTESTED_FOCUS_MAX_STEPS,
+    DEFAULT_UNCONTESTED_FOCUS_WALL_SECS, QueueCompetitionMode, StepActivityKind,
+    StepActivityMonitor, StepActivitySnapshot, ToolStepObservation,
+};
 
 pub const DEFAULT_FOCUS_MAX_STEPS: usize = 36;
 pub const DEFAULT_FOCUS_WALL_SECS: u64 = 600;
@@ -139,8 +145,28 @@ fn default_focus_wall_secs() -> u64 {
     DEFAULT_FOCUS_WALL_SECS
 }
 
-fn default_stagnation_step_limit() -> usize {
-    DEFAULT_STAGNATION_STEP_LIMIT
+fn default_focus_min_grace_steps() -> usize {
+    DEFAULT_FOCUS_MIN_GRACE_STEPS
+}
+
+fn default_hard_loop_stall_limit() -> Option<usize> {
+    Some(DEFAULT_HARD_LOOP_STALL_LIMIT)
+}
+
+fn default_activity_window_size() -> usize {
+    DEFAULT_ACTIVITY_WINDOW_SIZE
+}
+
+fn default_competitive_yield_steps() -> Option<usize> {
+    Some(DEFAULT_COMPETITIVE_YIELD_STEPS)
+}
+
+fn default_uncontested_focus_max_steps() -> usize {
+    DEFAULT_UNCONTESTED_FOCUS_MAX_STEPS
+}
+
+fn default_uncontested_focus_wall_secs() -> u64 {
+    DEFAULT_UNCONTESTED_FOCUS_WALL_SECS
 }
 
 fn default_deadlock_safety_cap_secs() -> u64 {
@@ -151,8 +177,9 @@ fn default_tool_exec_timeout_secs() -> u64 {
     DEFAULT_TOOL_EXEC_TIMEOUT_SECS
 }
 
-/// Configuration for momentum-driven in-place escalation (`Probe` -> `Focus`), stagnation
-/// shutdown, per-tool execution timeouts, and outer deadlock safety bounds.
+/// Configuration for momentum-driven in-place escalation (`Probe` -> `Focus`), invocation
+/// diversity loop detection, queue-competition-aware Focus lifetime, per-tool execution timeouts,
+/// and outer deadlock safety bounds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusEscalationConfig {
     #[serde(default = "default_true")]
@@ -161,8 +188,31 @@ pub struct FocusEscalationConfig {
     pub focus_max_steps: usize,
     #[serde(default = "default_focus_wall_secs")]
     pub focus_wall_secs: u64,
-    #[serde(default = "default_stagnation_step_limit")]
-    pub stagnation_step_limit: usize,
+    /// Optional legacy zero-ledger-delta stagnation cap (`None` disables forced exit on active
+    /// `DistinctAction` steps, delegating lifecycle control to `hard_loop_stall_limit` and
+    /// `competitive_yield_steps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stagnation_step_limit: Option<usize>,
+    /// Minimum guaranteed `Focus` steps (`>= DEFAULT_PROBE_MAX_STEPS`) before non-loop yield
+    /// rules can fire.
+    #[serde(default = "default_focus_min_grace_steps")]
+    pub focus_min_grace_steps: usize,
+    /// Consecutive `RepeatedOrFailing` steps before immediate forced wrap-up (`None` disables).
+    #[serde(default = "default_hard_loop_stall_limit")]
+    pub hard_loop_stall_limit: Option<usize>,
+    /// Sliding window size for duplicate `(tool_name, canonical_args_digest)` detection.
+    #[serde(default = "default_activity_window_size")]
+    pub activity_window_size: usize,
+    /// Consecutive `DistinctAction` steps without `LedgerDelta` before yielding a `Focus` slot
+    /// when independent competing carriers are waiting (`None` disables).
+    #[serde(default = "default_competitive_yield_steps")]
+    pub competitive_yield_steps: Option<usize>,
+    /// Relaxed step ceiling for an uncontested single-carrier `Focus` slot (`active_carriers <= 1`).
+    #[serde(default = "default_uncontested_focus_max_steps")]
+    pub uncontested_focus_max_steps: usize,
+    /// Relaxed wall-clock ceiling (seconds) for an uncontested single-carrier `Focus` slot.
+    #[serde(default = "default_uncontested_focus_wall_secs")]
+    pub uncontested_focus_wall_secs: u64,
     #[serde(default = "default_deadlock_safety_cap_secs")]
     pub deadlock_safety_cap_secs: u64,
     #[serde(default = "default_tool_exec_timeout_secs")]
@@ -177,7 +227,13 @@ impl Default for FocusEscalationConfig {
             enabled: true,
             focus_max_steps: DEFAULT_FOCUS_MAX_STEPS,
             focus_wall_secs: DEFAULT_FOCUS_WALL_SECS,
-            stagnation_step_limit: DEFAULT_STAGNATION_STEP_LIMIT,
+            stagnation_step_limit: None,
+            focus_min_grace_steps: DEFAULT_FOCUS_MIN_GRACE_STEPS,
+            hard_loop_stall_limit: Some(DEFAULT_HARD_LOOP_STALL_LIMIT),
+            activity_window_size: DEFAULT_ACTIVITY_WINDOW_SIZE,
+            competitive_yield_steps: Some(DEFAULT_COMPETITIVE_YIELD_STEPS),
+            uncontested_focus_max_steps: DEFAULT_UNCONTESTED_FOCUS_MAX_STEPS,
+            uncontested_focus_wall_secs: DEFAULT_UNCONTESTED_FOCUS_WALL_SECS,
             deadlock_safety_cap_secs: DEFAULT_DEADLOCK_SAFETY_CAP_SECS,
             tool_exec_timeout_secs: DEFAULT_TOOL_EXEC_TIMEOUT_SECS,
             single_carrier_auto_focus: true,
@@ -198,12 +254,16 @@ pub enum StepBudgetDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SliceBudgetSnapshot {
     pub gear: SlotGear,
+    pub competition_mode: QueueCompetitionMode,
     pub step: usize,
     pub step_budget: usize,
     pub elapsed_secs: u64,
     pub target_wall_secs: u64,
     pub stagnant_steps: usize,
-    pub stagnation_limit: usize,
+    pub stagnation_limit: Option<usize>,
+    pub distinct_since_delta: usize,
+    pub loop_stall_steps: usize,
+    pub hard_loop_stall_limit: Option<usize>,
     pub in_wrapup: bool,
 }
 
@@ -234,7 +294,11 @@ pub struct SlotGearController {
     tool_call_active: Arc<AtomicBool>,
     started_at: Instant,
     step_budget: AtomicUsize,
+    base_focus_step_budget: AtomicUsize,
     wall_budget_secs: Arc<AtomicU64>,
+    base_focus_wall_secs: AtomicU64,
+    active_carriers: Arc<AtomicUsize>,
+    focus_entered_step: AtomicUsize,
     extension_steps: usize,
     extension_timeout_secs: u64,
     max_extensions: u8,
@@ -242,6 +306,7 @@ pub struct SlotGearController {
     last_observed_gains: AtomicUsize,
     stagnant_steps: AtomicUsize,
     last_evaluated_step: AtomicUsize,
+    activity: std::sync::Mutex<StepActivityMonitor>,
     escalation: FocusEscalationConfig,
     progress: Arc<ProbeProgressTracker>,
     focus_limiter: Option<Arc<Semaphore>>,
@@ -271,20 +336,27 @@ impl SlotGearController {
                 Err(_) => effective_gear = SlotGear::Probe,
             }
         }
+        let base_focus_steps = if escalation.focus_max_steps == 0 || initial_step_budget == 0 {
+            0
+        } else {
+            initial_step_budget.max(escalation.focus_max_steps)
+        };
+        let base_focus_wall = initial_wall_secs.max(escalation.focus_wall_secs).max(1);
         let step_budget = if effective_gear == SlotGear::Focus {
-            if escalation.focus_max_steps == 0 || initial_step_budget == 0 {
+            if base_focus_steps == 0 || escalation.uncontested_focus_max_steps == 0 {
                 0
             } else {
-                initial_step_budget.max(escalation.focus_max_steps)
+                base_focus_steps.max(escalation.uncontested_focus_max_steps)
             }
         } else {
             initial_step_budget
         };
         let wall_secs = if effective_gear == SlotGear::Focus {
-            initial_wall_secs.max(escalation.focus_wall_secs)
+            base_focus_wall.max(escalation.uncontested_focus_wall_secs)
         } else {
             initial_wall_secs
         };
+        let window_size = escalation.activity_window_size;
         Self {
             gear: AtomicU8::new(effective_gear.to_u8()),
             in_wrapup: AtomicBool::new(false),
@@ -292,7 +364,11 @@ impl SlotGearController {
             tool_call_active: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
             step_budget: AtomicUsize::new(step_budget),
+            base_focus_step_budget: AtomicUsize::new(base_focus_steps),
             wall_budget_secs: Arc::new(AtomicU64::new(wall_secs.max(1))),
+            base_focus_wall_secs: AtomicU64::new(base_focus_wall),
+            active_carriers: Arc::new(AtomicUsize::new(1)),
+            focus_entered_step: AtomicUsize::new(0),
             extension_steps,
             extension_timeout_secs,
             max_extensions,
@@ -300,11 +376,83 @@ impl SlotGearController {
             last_observed_gains: AtomicUsize::new(0),
             stagnant_steps: AtomicUsize::new(0),
             last_evaluated_step: AtomicUsize::new(usize::MAX),
+            activity: std::sync::Mutex::new(StepActivityMonitor::new(window_size)),
             escalation,
             progress,
             focus_limiter,
             focus_permit: std::sync::Mutex::new(held_permit),
         }
+    }
+
+    /// Attaches a shared live active-carrier counter (updated by the pool or step guard) and
+    /// immediately synchronizes Focus budgets with the active competition mode.
+    pub fn with_active_carriers(mut self, active_carriers: Arc<AtomicUsize>) -> Self {
+        self.active_carriers = active_carriers;
+        self.refresh_effective_focus_budgets();
+        self
+    }
+
+    pub fn set_active_carriers(&self, active_carriers: usize) {
+        self.active_carriers.store(active_carriers, Ordering::SeqCst);
+        self.refresh_effective_focus_budgets();
+    }
+
+    pub fn active_carriers(&self) -> usize {
+        self.active_carriers.load(Ordering::SeqCst)
+    }
+
+    pub fn competition_mode(&self) -> QueueCompetitionMode {
+        QueueCompetitionMode::from_active_carriers(self.active_carriers())
+    }
+
+    fn refresh_effective_focus_budgets(&self) {
+        if self.gear() != SlotGear::Focus {
+            return;
+        }
+        let mode = self.competition_mode();
+        let base_steps = self.base_focus_step_budget.load(Ordering::SeqCst);
+        let eff_steps = match mode {
+            QueueCompetitionMode::Uncontested => {
+                if base_steps == 0 || self.escalation.uncontested_focus_max_steps == 0 {
+                    0
+                } else {
+                    base_steps.max(self.escalation.uncontested_focus_max_steps)
+                }
+            }
+            QueueCompetitionMode::Competitive => base_steps,
+        };
+        self.step_budget.store(eff_steps, Ordering::SeqCst);
+
+        let base_wall = self.base_focus_wall_secs.load(Ordering::SeqCst);
+        let eff_wall = match mode {
+            QueueCompetitionMode::Uncontested => {
+                base_wall.max(self.escalation.uncontested_focus_wall_secs)
+            }
+            QueueCompetitionMode::Competitive => base_wall,
+        };
+        self.wall_budget_secs.store(eff_wall.max(1), Ordering::SeqCst);
+    }
+
+    /// Records a completed tool invocation in the sliding-window activity monitor.
+    pub fn record_tool_activity(&self, obs: ToolStepObservation) -> StepActivityKind {
+        let step = obs.step;
+        let kind = self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_tool_observation(obs);
+        if kind == StepActivityKind::LedgerDelta {
+            self.stagnant_steps.store(0, Ordering::SeqCst);
+            let _ = self.record_step_progress_and_maybe_escalate(step);
+        }
+        kind
+    }
+
+    pub fn activity_snapshot(&self) -> StepActivitySnapshot {
+        self.activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
     }
 
     pub fn gear(&self) -> SlotGear {
@@ -360,18 +508,29 @@ impl SlotGearController {
     pub fn deadlock_safety_cap_secs(&self) -> u64 {
         let base_cap = self.escalation.deadlock_safety_cap_secs;
         let current_wall = self.current_wall_budget_secs();
-        base_cap.max(current_wall.saturating_mul(2))
+        let max_wall = if self.escalation.enabled || self.gear() == SlotGear::Focus {
+            current_wall.max(self.escalation.uncontested_focus_wall_secs)
+        } else {
+            current_wall
+        };
+        base_cap.max(max_wall.saturating_mul(2))
     }
 
     pub fn snapshot(&self, step: usize) -> SliceBudgetSnapshot {
+        self.refresh_effective_focus_budgets();
+        let act = self.activity_snapshot();
         SliceBudgetSnapshot {
             gear: self.gear(),
+            competition_mode: self.competition_mode(),
             step,
             step_budget: self.current_step_budget(),
             elapsed_secs: self.elapsed_secs(),
             target_wall_secs: self.current_wall_budget_secs(),
             stagnant_steps: self.stagnant_steps.load(Ordering::SeqCst),
             stagnation_limit: self.escalation.stagnation_step_limit,
+            distinct_since_delta: act.distinct_since_delta,
+            loop_stall_steps: act.loop_stall_steps,
+            hard_loop_stall_limit: self.escalation.hard_loop_stall_limit,
             in_wrapup: self.in_wrapup(),
         }
     }
@@ -387,12 +546,16 @@ impl SlotGearController {
         if gains > prev {
             self.last_observed_gains.store(gains, Ordering::SeqCst);
             self.stagnant_steps.store(0, Ordering::SeqCst);
+            self.activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_external_ledger_delta();
             if self.gear() == SlotGear::Probe && self.escalation.enabled {
-                return self.try_escalate_to_focus();
+                return self.try_escalate_to_focus(step);
             }
             return false;
         }
-        // Only increment stagnation once per distinct model step > 0.
+        // Only increment legacy stagnation counter once per distinct model step > 0.
         if step > 0 {
             let prev_step = self.last_evaluated_step.swap(step, Ordering::SeqCst);
             if prev_step != step {
@@ -402,7 +565,7 @@ impl SlotGearController {
         false
     }
 
-    fn try_escalate_to_focus(&self) -> bool {
+    fn try_escalate_to_focus(&self, step: usize) -> bool {
         if let Some(sem) = &self.focus_limiter {
             let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
                 return self.try_grant_probe_extension();
@@ -423,21 +586,20 @@ impl SlotGearController {
         {
             return false;
         }
+        self.focus_entered_step.store(step, Ordering::SeqCst);
         self.extensions_granted.fetch_add(1, Ordering::SeqCst);
         let cur_steps = self.step_budget.load(Ordering::SeqCst);
-        if self.escalation.focus_max_steps == 0 {
-            self.step_budget.store(0, Ordering::SeqCst);
-        } else if cur_steps > 0 {
-            self.step_budget.store(
-                cur_steps.max(self.escalation.focus_max_steps),
-                Ordering::SeqCst,
-            );
-        }
+        let base_steps = if self.escalation.focus_max_steps == 0 || cur_steps == 0 {
+            0
+        } else {
+            cur_steps.max(self.escalation.focus_max_steps)
+        };
+        self.base_focus_step_budget
+            .store(base_steps, Ordering::SeqCst);
         let cur_wall = self.wall_budget_secs.load(Ordering::SeqCst);
-        self.wall_budget_secs.store(
-            cur_wall.max(self.escalation.focus_wall_secs),
-            Ordering::SeqCst,
-        );
+        self.base_focus_wall_secs
+            .store(cur_wall.max(self.escalation.focus_wall_secs), Ordering::SeqCst);
+        self.refresh_effective_focus_budgets();
         true
     }
 
@@ -464,15 +626,26 @@ impl SlotGearController {
     }
 
     /// Evaluates slice limits strictly at a step boundary (never mid-stream).
-    /// Returns `EnterWrapUp` once budget or focus stagnation is reached, granting wrap-up immunity
-    /// for the final structured JSON response.
+    /// Returns `EnterWrapUp` once hard loop stall, budget, or competitive Focus yield is reached,
+    /// granting wrap-up immunity for the final structured JSON response.
     pub fn evaluate_step_boundary(&self, step: usize) -> StepBudgetDecision {
         if self.in_wrapup() {
             return StepBudgetDecision::EnterWrapUp;
         }
+        self.refresh_effective_focus_budgets();
         let escalated = self.record_step_progress_and_maybe_escalate(step);
         if escalated {
             return StepBudgetDecision::EscalatedToFocus;
+        }
+
+        let act = self.activity_snapshot();
+        // Hard loop stall overrides grace in every gear/mode so genuine infinite loops stop fast.
+        if let Some(loop_limit) = self.escalation.hard_loop_stall_limit
+            && loop_limit > 0
+            && act.loop_stall_steps >= loop_limit
+        {
+            self.in_wrapup.store(true, Ordering::SeqCst);
+            return StepBudgetDecision::EnterWrapUp;
         }
 
         let cap = self.step_budget.load(Ordering::SeqCst);
@@ -481,24 +654,36 @@ impl SlotGearController {
         let step_hit = cap > 0 && step >= cap;
         let time_hit = wall > 0 && elapsed >= wall;
 
-        let stagnant_hit = self.gear() == SlotGear::Focus
-            && self.escalation.stagnation_step_limit > 0
-            && self.stagnant_steps.load(Ordering::SeqCst) >= self.escalation.stagnation_step_limit;
+        let focus_steps_elapsed =
+            step.saturating_sub(self.focus_entered_step.load(Ordering::SeqCst));
+        let past_grace = focus_steps_elapsed >= self.escalation.focus_min_grace_steps;
+        let competitive_yield_hit = self.gear() == SlotGear::Focus
+            && past_grace
+            && self.competition_mode() == QueueCompetitionMode::Competitive
+            && self
+                .escalation
+                .competitive_yield_steps
+                .is_some_and(|limit| limit > 0 && act.distinct_since_delta >= limit);
+        let legacy_stagnant_hit = self.gear() == SlotGear::Focus
+            && past_grace
+            && self
+                .escalation
+                .stagnation_step_limit
+                .is_some_and(|limit| limit > 0 && self.stagnant_steps.load(Ordering::SeqCst) >= limit);
 
-        if !(step_hit || time_hit || stagnant_hit) {
+        if !(step_hit || time_hit || competitive_yield_hit || legacy_stagnant_hit) {
             return StepBudgetDecision::Continue;
         }
 
         // Before entering wrap-up in Probe gear, check if gains arrived since the last check
         // that allow one last extension when Focus escalation was disabled or permit-capped.
         if self.gear() == SlotGear::Probe
-            && !stagnant_hit
             && self.progress.total_gains() > self.last_observed_gains.load(Ordering::SeqCst)
         {
             self.last_observed_gains
                 .store(self.progress.total_gains(), Ordering::SeqCst);
             let extended = if self.escalation.enabled {
-                self.try_escalate_to_focus()
+                self.try_escalate_to_focus(step)
             } else {
                 self.try_grant_probe_extension()
             };
@@ -533,7 +718,7 @@ pub async fn wait_for_safe_probe_deadline(
     let poll = Duration::from_millis(DEFAULT_DEADLINE_POLL_INTERVAL_MS);
     loop {
         let elapsed = started.elapsed().as_secs();
-        let cap = hard_deadlock_secs.max(controller.current_wall_budget_secs());
+        let cap = hard_deadlock_secs.max(controller.current_wall_budget_secs().saturating_mul(2));
         if elapsed >= cap {
             break;
         }

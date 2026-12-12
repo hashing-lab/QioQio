@@ -13,7 +13,7 @@ use qioqio_plugins::m07_deterministic_verifier::VerifierCommand;
 use qioqio_plugins::m08_clean_critic::{CleanCriticConfig, Rubric, RubricCriterion};
 use qioqio_plugins::m09_model_router::{ModelRouterConfig, StageRouteConfig, WorkflowStage};
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FocusEscalationConfig, FrontierInferenceProfiles, FrontierPumpConfig, NativeSubagentRuntime,
+    FocusEscalationConfig, FrontierPumpConfig, NativeSubagentRuntime,
     OrchestratorRuntimeOptions,
 };
 use qioqio_plugins::m13_output_compressor::{
@@ -577,7 +577,18 @@ pub(crate) fn build_m11_runtime_options(
                 scale,
                 60,
             ),
-            stagnation_step_limit: m11.frontier_pump_stagnation_steps.max(1),
+            stagnation_step_limit: m11.frontier_pump_stagnation_steps.filter(|&v| v > 0),
+            focus_min_grace_steps: m11.frontier_pump_focus_min_grace_steps,
+            hard_loop_stall_limit: m11.frontier_pump_hard_loop_stall_limit.filter(|&v| v > 0),
+            competitive_yield_steps: m11
+                .frontier_pump_competitive_yield_steps
+                .filter(|&v| v > 0),
+            uncontested_focus_max_steps: m11.frontier_pump_uncontested_focus_max_steps,
+            uncontested_focus_wall_secs: super::timeout_scale::scale_u64(
+                m11.frontier_pump_uncontested_focus_wall_secs.max(60),
+                scale,
+                60,
+            ),
             deadlock_safety_cap_secs: super::timeout_scale::scale_u64(
                 m11.frontier_pump_deadlock_cap_secs.max(300),
                 scale,
@@ -589,7 +600,14 @@ pub(crate) fn build_m11_runtime_options(
                 30,
             ),
             single_carrier_auto_focus: true,
+            ..FocusEscalationConfig::default()
         };
+        let worker_model_for_override =
+            super::model_override::effective_active_model_for_role(profile, "worker");
+        let inference_profiles = super::model_override::resolve_frontier_inference_profiles(
+            profile,
+            &worker_model_for_override,
+        );
         let pump_cfg = FrontierPumpConfig {
             default_concurrency: m11.frontier_pump_concurrency.max(1),
             default_max_steps_per_probe: super::timeout_scale::effective_probe_max_steps(
@@ -607,7 +625,7 @@ pub(crate) fn build_m11_runtime_options(
             isolate_worker_cwd: m11.isolate_worker_cwd,
             evidence_clip_chars: m14.evidence_clip_chars.max(120),
             lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
-            inference_profiles: FrontierInferenceProfiles::default(),
+            inference_profiles,
             focus_escalation,
             ..FrontierPumpConfig::default()
         };
@@ -643,7 +661,9 @@ pub(crate) fn build_m11_runtime_options(
             let guarded_probe: Arc<dyn qioqio_core::LlmProvider> =
                 Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
                     probe_llm,
-                    super::timeout_scale::effective_reasoning_phase_guard_config(),
+                    super::model_override::effective_reasoning_phase_guard_config_for_profile(
+                        profile,
+                    ),
                 ));
             let traced_probe = crate::policy::TracingLlmProvider::wrap_optional(
                 guarded_probe,

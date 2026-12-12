@@ -69,6 +69,30 @@ impl ReasoningPhaseLimits {
     }
 }
 
+/// Optional per-model override rule applied inside [`ReasoningPhaseGuardProvider`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningGuardModelOverride {
+    pub model_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_max_reasoning_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_max_reasoning_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_max_reasoning_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_max_reasoning_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_max_reasoning_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup_max_reasoning_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvage_head_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvage_tail_chars: Option<usize>,
+}
+
 /// Typed configuration for [`ReasoningPhaseGuardProvider`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningPhaseGuardConfig {
@@ -78,6 +102,8 @@ pub struct ReasoningPhaseGuardConfig {
     pub wrapup: ReasoningPhaseLimits,
     pub salvage_head_chars: usize,
     pub salvage_tail_chars: usize,
+    #[serde(default)]
+    pub model_overrides: Vec<ReasoningGuardModelOverride>,
 }
 
 impl Default for ReasoningPhaseGuardConfig {
@@ -98,6 +124,7 @@ impl Default for ReasoningPhaseGuardConfig {
             },
             salvage_head_chars: DEFAULT_SALVAGE_HEAD_CHARS,
             salvage_tail_chars: DEFAULT_SALVAGE_TAIL_CHARS,
+            model_overrides: Vec::new(),
         }
     }
 }
@@ -116,6 +143,64 @@ impl ReasoningPhaseGuardConfig {
             ReasoningGuardTier::Focus => self.focus,
             ReasoningGuardTier::WrapUp => self.wrapup,
         }
+    }
+
+    /// Resolves effective guard configuration for `model`, merging the most specific matching
+    /// [`ReasoningGuardModelOverride`] on top of base thresholds.
+    pub fn effective_for_model(&self, model: &str) -> Self {
+        let mut best: Option<((bool, usize), usize, &ReasoningGuardModelOverride)> = None;
+        for (idx, rule) in self.model_overrides.iter().enumerate() {
+            if !crate::genai_adapter::model_glob_matches(&rule.model_pattern, model) {
+                continue;
+            }
+            let trimmed = rule.model_pattern.trim();
+            let spec = (
+                !trimmed.contains('*'),
+                trimmed.chars().filter(|&c| c != '*').count(),
+            );
+            let replace = match best {
+                None => true,
+                Some((best_spec, best_idx, _)) => {
+                    spec > best_spec || (spec == best_spec && idx > best_idx)
+                }
+            };
+            if replace {
+                best = Some((spec, idx, rule));
+            }
+        }
+        let mut eff = self.clone();
+        eff.model_overrides.clear();
+        let Some((_, _, rule)) = best else {
+            return eff;
+        };
+        if let Some(enabled) = rule.enabled {
+            eff.enabled = enabled;
+        }
+        if let Some(v) = rule.probe_max_reasoning_chars {
+            eff.probe.max_reasoning_chars = v;
+        }
+        if let Some(v) = rule.probe_max_reasoning_secs {
+            eff.probe.max_reasoning_secs = v;
+        }
+        if let Some(v) = rule.focus_max_reasoning_chars {
+            eff.focus.max_reasoning_chars = v;
+        }
+        if let Some(v) = rule.focus_max_reasoning_secs {
+            eff.focus.max_reasoning_secs = v;
+        }
+        if let Some(v) = rule.wrapup_max_reasoning_chars {
+            eff.wrapup.max_reasoning_chars = v;
+        }
+        if let Some(v) = rule.wrapup_max_reasoning_secs {
+            eff.wrapup.max_reasoning_secs = v;
+        }
+        if let Some(v) = rule.salvage_head_chars {
+            eff.salvage_head_chars = v;
+        }
+        if let Some(v) = rule.salvage_tail_chars {
+            eff.salvage_tail_chars = v;
+        }
+        eff
     }
 }
 
@@ -310,11 +395,12 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
     }
 
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
-        if !self.config.enabled {
+        let eff_cfg = self.config.effective_for_model(&request.model);
+        if !eff_cfg.enabled {
             return self.inner.stream(request).await;
         }
         let tier = classify_request_tier(&request);
-        let limits = self.config.limits_for(tier);
+        let limits = eff_cfg.limits_for(tier);
         if limits.is_unbounded() {
             return self.inner.stream(request).await;
         }
@@ -322,8 +408,8 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         let mut primary_stream = self.inner.stream(request.clone()).await?;
         let inner = Arc::clone(&self.inner);
         let metrics = Arc::clone(&self.metrics);
-        let head_limit = self.config.salvage_head_chars;
-        let tail_limit = self.config.salvage_tail_chars;
+        let head_limit = eff_cfg.salvage_head_chars;
+        let tail_limit = eff_cfg.salvage_tail_chars;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
         tokio::spawn(async move {

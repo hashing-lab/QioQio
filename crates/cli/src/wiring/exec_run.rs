@@ -602,7 +602,7 @@ pub(super) async fn exec_run_inner(
         let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> =
             Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
                 raw_synth_llm,
-                super::timeout_scale::effective_reasoning_phase_guard_config(),
+                super::model_override::effective_reasoning_phase_guard_config_for_profile(&profile),
             ));
         let synth_llm = TracingLlmProvider::wrap(
             guarded_synth_llm,

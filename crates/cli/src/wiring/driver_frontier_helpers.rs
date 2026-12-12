@@ -241,6 +241,7 @@ pub(crate) struct SynthCallParams<'a> {
     pub tools: Vec<ToolSpec>,
     pub synth_prompt: String,
     pub is_final: bool,
+    pub effort_override: Option<ReasoningEffort>,
     pub timeout_ms: u64,
     pub liveness: Option<&'a Arc<LivenessTracker>>,
 }
@@ -297,11 +298,11 @@ pub(crate) async fn complete_synthesizer_with_repair(
         timeout_ms: Some(params.timeout_ms),
     };
 
-    let init_effort = if params.is_final {
+    let init_effort = params.effort_override.unwrap_or(if params.is_final {
         ReasoningEffort::Medium
     } else {
         ReasoningEffort::Low
-    };
+    });
     let resp = complete_via_stream(
         llm,
         build_req(
@@ -539,6 +540,63 @@ pub(crate) fn extract_goal_endpoints(goal_prompt: &str) -> Vec<String> {
         }
     }
     uris.into_iter().take(MAX_GOAL_ENDPOINTS).collect()
+}
+
+/// Extracts the single unambiguous base origin (`scheme://authority`) from `goal_prompt` when
+/// exactly one distinct remote host is present, or `None` when zero or multiple hosts exist.
+pub(crate) fn resolve_single_goal_origin(goal_prompt: &str) -> Option<String> {
+    let endpoints = extract_goal_endpoints(goal_prompt);
+    let mut hosts: BTreeSet<String> = BTreeSet::new();
+    let mut chosen_origin: Option<String> = None;
+    for ep in &endpoints {
+        let host = qioqio_plugins::m14_frontier_ledger::extract_target_host(ep)?;
+        hosts.insert(host);
+        if chosen_origin.is_none() || ep.contains("://") {
+            let origin = if let Some((scheme, after)) = ep.split_once("://") {
+                let authority = after.split(['/', '?', '#']).next().unwrap_or("").trim();
+                format!("{scheme}://{authority}")
+            } else {
+                format!("http://{ep}")
+            };
+            chosen_origin = Some(origin);
+        }
+    }
+    (hosts.len() == 1).then_some(chosen_origin).flatten()
+}
+
+/// Resolves a hostless relative service route (`METHOD /path` or `/path`) against `single_origin`
+/// per RFC-3986 while leaving explicit-host URIs and local cohesive artifact carriers untouched.
+pub(crate) fn resolve_relative_surface_uri(uri: &str, single_origin: &str) -> String {
+    let trimmed = uri.trim();
+    if !qioqio_plugins::m14_frontier_ledger::is_relative_service_route(trimmed) {
+        return trimmed.to_owned();
+    }
+    let origin = single_origin.trim_end_matches('/');
+    if let Some((verb, rest)) = trimmed.split_once(' ')
+        && !verb.is_empty()
+        && verb.bytes().all(|b| b.is_ascii_uppercase())
+        && rest.trim_start().starts_with('/')
+    {
+        return format!("{verb} {origin}{}", rest.trim_start());
+    }
+    if trimmed.starts_with('/') {
+        return format!("{origin}{trimmed}");
+    }
+    trimmed.to_owned()
+}
+
+/// Normalizes hostless relative routes in `records` against `goal_prompt`'s sole remote origin
+/// (when unambiguous) so relative routes never fragment into disconnected carrier entries.
+pub(crate) fn normalize_relative_records_for_goal(
+    records: &mut [FrontierSinkRecord],
+    goal_prompt: &str,
+) {
+    let Some(origin) = resolve_single_goal_origin(goal_prompt) else {
+        return;
+    };
+    for rec in records {
+        rec.uri = resolve_relative_surface_uri(&rec.uri, &origin);
+    }
 }
 
 pub(crate) fn extract_fallback_root_surfaces(

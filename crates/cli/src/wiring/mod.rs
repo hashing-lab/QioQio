@@ -23,6 +23,7 @@ pub mod external_exec;
 pub mod frontier_sweep;
 pub mod llm;
 pub mod llm_chain;
+pub(crate) mod model_override;
 pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;
@@ -43,6 +44,8 @@ mod tests_acp_it6;
 mod tests_frontier_adaptive;
 #[cfg(test)]
 mod tests_frontier_driver;
+#[cfg(test)]
+mod tests_frontier_long_horizon;
 #[cfg(test)]
 mod tests_frontier_resilience;
 #[cfg(test)]

@@ -11,7 +11,7 @@
 //! 4. `EvidenceRecord`s are recalled in strict 5-tier relevance order preserving up to
 //!    `evidence_clip_chars` (default `480`) chars plus `spill_path` pointers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -31,6 +31,7 @@ use crate::m14_frontier_ledger::matrix::{
 use crate::m14_frontier_ledger::policy::{
     FrontierWavePhase, ProbeDisposition, cell_tried_scope_keys, normalize_surface_identity,
 };
+use crate::m14_frontier_ledger::provenance::PriorInvocationRecord;
 use crate::state_bridge::consts::{
     DEFAULT_WORKER_SCRATCH_DIR_REL, ENV_ARTIFACTS_DIR, ENV_FRONTIER_SINK,
 };
@@ -40,6 +41,7 @@ pub const DEFAULT_EVIDENCE_CLIP_CHARS: usize = 480;
 pub const DEFAULT_SLICE_MAX_INVARIANTS: usize = 32;
 pub const DEFAULT_SLICE_MAX_ASSETS: usize = 16;
 pub const DEFAULT_SLICE_MAX_ARTIFACTS: usize = 16;
+pub const DEFAULT_SLICE_MAX_PRIOR_INVOCATIONS: usize = 8;
 pub const DEFAULT_SLICE_MAX_EVIDENCE: usize = 48;
 pub const DEFAULT_PROBE_EXTENSION_STEPS: usize = 8;
 pub const DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS: u64 = 180;
@@ -53,6 +55,7 @@ pub struct SliceProjectionConfig {
     pub max_invariants: usize,
     pub max_assets: usize,
     pub max_artifacts: usize,
+    pub max_prior_invocations: usize,
     pub max_evidence_items: usize,
 }
 
@@ -64,6 +67,7 @@ impl Default for SliceProjectionConfig {
             max_invariants: DEFAULT_SLICE_MAX_INVARIANTS,
             max_assets: DEFAULT_SLICE_MAX_ASSETS,
             max_artifacts: DEFAULT_SLICE_MAX_ARTIFACTS,
+            max_prior_invocations: DEFAULT_SLICE_MAX_PRIOR_INVOCATIONS,
             max_evidence_items: DEFAULT_SLICE_MAX_EVIDENCE,
         }
     }
@@ -76,6 +80,7 @@ pub struct SliceProjectionInput<'a> {
     pub invariants: &'a [ProtocolInvariant],
     pub active_assets: &'a [AssetLeaseRecord],
     pub artifacts: &'a [ArtifactRecord],
+    pub prior_invocations: &'a [PriorInvocationRecord],
     pub evidence: &'a [EvidenceRecord],
     pub fallback_core_facts: &'a [String],
     pub iron_rules: &'a [String],
@@ -526,6 +531,35 @@ pub fn render_probe_slice_structured_bundled(
         &artifact_lines,
     );
 
+    // 4b. Prior executed invocations on this surface (read-only provenance pointers + head slice).
+    let invocation_lines: Vec<String> = input
+        .prior_invocations
+        .iter()
+        .take(input.config.max_prior_invocations)
+        .map(|inv| {
+            let exit_lbl = inv
+                .exit_code
+                .map_or_else(|| "none".to_owned(), |c| c.to_string());
+            let head = clip_chars(&inv.output_head_slice.head_excerpt, 160);
+            format!(
+                "  - [tool={} exit={} out={}B delta={}] ${ENV_ARTIFACTS_DIR}/{} (ev:{}): {}",
+                inv.tool_name,
+                exit_lbl,
+                inv.output_byte_len,
+                inv.yielded_ledger_delta,
+                inv.payload_artifact_path,
+                inv.output_head_slice.event_id,
+                head
+            )
+        })
+        .collect();
+    push_section_within_budget(
+        &mut middle_sections,
+        &mut remaining_bytes,
+        "prior_invocations (executed on this surface — inspect/diff instead of repeating verbatim):",
+        &invocation_lines,
+    );
+
     // 5. Relevance-ranked Evidence recall (5 strict tiers) with fallback to legacy core_facts.
     let ranked_ev = rank_evidence_for_cell(
         cell,
@@ -580,6 +614,7 @@ pub fn render_probe_slice_structured_bundled(
 pub struct ProbeProgressTracker {
     gains: AtomicUsize,
     surfaces_discovered: AtomicUsize,
+    delta_call_ids: StdMutex<HashSet<String>>,
 }
 
 impl ProbeProgressTracker {
@@ -595,6 +630,22 @@ impl ProbeProgressTracker {
             self.surfaces_discovered
                 .fetch_add(new_surfaces, Ordering::SeqCst);
         }
+    }
+
+    pub fn record_gain_call_id(&self, call_id: &str) {
+        if !call_id.trim().is_empty() {
+            self.delta_call_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(call_id.to_owned());
+        }
+    }
+
+    pub fn snapshot_delta_call_ids(&self) -> HashSet<String> {
+        self.delta_call_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn total_gains(&self) -> usize {
@@ -615,6 +666,7 @@ pub struct ProbeLiveSinkHook {
     pub artifacts_dir: Option<PathBuf>,
     pub lease_manager: Option<Arc<DetachedLeaseManager>>,
     pub converge_dimensions: bool,
+    pub wave_phase: FrontierWavePhase,
     pub progress: Arc<ProbeProgressTracker>,
 }
 

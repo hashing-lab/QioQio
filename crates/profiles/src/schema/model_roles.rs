@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ProfileError, ProfileResult};
 
-use super::{AcpMcpInjectionMode, AcpPermissionPolicyConfig, TopologyKind};
+use super::{
+    AcpMcpInjectionMode, AcpPermissionPolicyConfig, ModelInferenceOverride, TopologyKind,
+};
 
 
 fn default_true() -> bool {
@@ -47,6 +49,10 @@ pub struct ModelDefaultsConfig {
     pub cache_mode: CacheMode,
     pub reasoning_sandwich: ReasoningSandwichConfig,
     pub failover: FailoverConfig,
+    /// Data-driven per-model inference overrides (per-role effort, floor, gateway thinking mode,
+    /// and `ReasoningPhaseGuard` thresholds).
+    #[serde(default)]
+    pub model_overrides: Vec<ModelInferenceOverride>,
 }
 
 impl Default for ModelDefaultsConfig {
@@ -67,6 +73,7 @@ impl Default for ModelDefaultsConfig {
             cache_mode: CacheMode::Ephemeral,
             reasoning_sandwich: ReasoningSandwichConfig::default(),
             failover: FailoverConfig::default(),
+            model_overrides: Vec::new(),
         }
     }
 }

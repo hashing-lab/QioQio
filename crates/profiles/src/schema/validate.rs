@@ -51,6 +51,15 @@ impl ProfileConfig {
             ));
         }
 
+        for (idx, rule) in self.model.model_overrides.iter().enumerate() {
+            if rule.model_pattern.trim().is_empty() {
+                return Err(ProfileError::validation(
+                    format!("model.model_overrides[{idx}].model_pattern"),
+                    "model_pattern must not be empty",
+                ));
+            }
+        }
+
         if self.plugins.config.m11_multi_agent_orchestrator.max_debate_rounds > 2 {
             return Err(ProfileError::validation(
                 "plugins.config.m11_multi_agent_orchestrator.max_debate_rounds",

@@ -23,6 +23,7 @@ use crate::m14_frontier_ledger::ledger::{
 };
 use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierUpdateKind};
 use crate::m14_frontier_ledger::policy::{FrontierWavePhase, ProbeDisposition, ScopeDescriptor};
+use crate::m14_frontier_ledger::scheduler::count_active_carriers;
 use crate::m14_frontier_ledger::sink::{
     FRONTIER_SINK_ENV_VAR, SinkIngestContext, ingest_frontier_sink_delta_extended,
 };
@@ -31,6 +32,7 @@ use super::frontier_pump_gear::{
     ActiveLlmCallGuard, FrontierInferenceProfiles, InferenceRole, SlotGear, SlotGearController,
     StepBudgetDecision,
 };
+use super::step_activity::ToolStepObservation;
 use super::slice_projection::{
     DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook, SliceProjectionConfig,
     SliceProjectionInput, render_probe_slice_structured,
@@ -244,6 +246,7 @@ pub fn render_probe_slice_prompt_with_workdir(
         invariants,
         active_assets,
         artifacts: &[],
+        prior_invocations: &[],
         evidence: &[],
         fallback_core_facts: core_facts,
         iron_rules,
@@ -531,6 +534,11 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
         self.current_step.store(model_ctx.step, Ordering::SeqCst);
+        if let (Some(ctrl), Some(hook)) = (&self.gear_controller, &self.live_sink)
+            && let Ok(carriers) = count_active_carriers(hook.blackboard.as_ref(), hook.wave_phase).await
+        {
+            ctrl.set_active_carriers(carriers.max(1));
+        }
         let wrapping = self.should_wrap_up(model_ctx.step);
         let mut injected_parts: Vec<String> = Vec::new();
         if let Some(ctrl) = &self.gear_controller {
@@ -541,29 +549,31 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 snap.step_budget.to_string()
             };
             let rem_secs = snap.target_wall_secs.saturating_sub(snap.elapsed_secs);
-            let clock_line = if snap.gear == SlotGear::Focus && snap.stagnation_limit > 0 {
-                format!(
-                    "[Slice Budget: gear={} · step {}/{} · elapsed {}s/{}s · remaining {}s · stagnant {}/{}]",
-                    snap.gear.as_str(),
-                    snap.step,
-                    step_budget_label,
-                    snap.elapsed_secs,
-                    snap.target_wall_secs,
-                    rem_secs,
-                    snap.stagnant_steps,
-                    snap.stagnation_limit
-                )
-            } else {
-                format!(
-                    "[Slice Budget: gear={} · step {}/{} · elapsed {}s/{}s · remaining {}s]",
-                    snap.gear.as_str(),
-                    snap.step,
-                    step_budget_label,
-                    snap.elapsed_secs,
-                    snap.target_wall_secs,
-                    rem_secs
-                )
-            };
+            let mut clock_line = format!(
+                "[Slice Budget: gear={} · step {}/{} · elapsed {}s/{}s · remaining {}s · mode={}",
+                snap.gear.as_str(),
+                snap.step,
+                step_budget_label,
+                snap.elapsed_secs,
+                snap.target_wall_secs,
+                rem_secs,
+                snap.competition_mode.as_str()
+            );
+            if let Some(loop_lim) = snap.hard_loop_stall_limit
+                && snap.loop_stall_steps > 0
+            {
+                clock_line.push_str(&format!(
+                    " · loop_stall {}/{}",
+                    snap.loop_stall_steps, loop_lim
+                ));
+            }
+            if snap.gear == SlotGear::Focus
+                && let Some(stag_lim) = snap.stagnation_limit
+                && stag_lim > 0
+            {
+                clock_line.push_str(&format!(" · stagnant {}/{}", snap.stagnant_steps, stag_lim));
+            }
+            clock_line.push(']');
             injected_parts.push(clock_line);
         }
         if wrapping {
@@ -640,6 +650,7 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         }
         let call_id = call.call_id.clone();
         let tool_name = call.name.clone();
+        let args_for_activity = call.arguments.clone();
         let args_for_log = call.arguments.clone();
         if let Some(parent) = &self.parent_session {
             let _ = parent
@@ -680,6 +691,13 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             next.call(call).await?
         };
         drop(_active_tool);
+        let exit_code = out
+            .metadata
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .or_else(|| (!out.is_error).then_some(0));
+        let mut step_ledger_delta = false;
         // Per-step real-time sink ingestion so discoveries/evidence/artifacts/leases are
         // persisted immediately into M14 and never lost if a later step times out.
         if let Some(hook) = &self.live_sink
@@ -690,12 +708,6 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 .iter()
                 .map(String::as_str)
                 .collect();
-            let exit_code = out
-                .metadata
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok())
-                .or_else(|| (!out.is_error).then_some(0));
             if let Ok(rep) = ingest_frontier_sink_delta_extended(
                 hook.blackboard.as_ref(),
                 Path::new(sink_path),
@@ -716,12 +728,23 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             {
                 let gains = rep.objective_gains();
                 if gains > 0 {
+                    step_ledger_delta = true;
                     hook.progress.record_gains(gains, rep.cells_created);
-                    if let Some(ctrl) = &self.gear_controller {
-                        let _ = ctrl.record_step_progress_and_maybe_escalate(step_now);
-                    }
+                    hook.progress.record_gain_call_id(call_id.as_str());
                 }
             }
+        }
+        if let Some(ctrl) = &self.gear_controller {
+            let obs = ToolStepObservation::from_call_and_output(
+                step_now,
+                &tool_name,
+                &args_for_activity,
+                exit_code,
+                out.is_error,
+                &out.content,
+                step_ledger_delta,
+            );
+            let _ = ctrl.record_tool_activity(obs);
         }
         if let Some(parent) = &self.parent_session {
             let mut summary_out = out.clone();

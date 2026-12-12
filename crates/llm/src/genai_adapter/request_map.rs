@@ -259,9 +259,10 @@ pub(super) fn to_genai_options(
     if let Some(max_tokens) = max_tokens {
         opts = opts.with_max_tokens(max_tokens);
     }
-    if let Some(raw_effort) = req.reasoning_effort.or(config.min_reasoning_effort) {
-        let effort = clamp_min_effort(raw_effort, config.min_reasoning_effort);
-        let relay_anthropic_effort = config.anthropic_effort_relay
+    let (effective_min_effort, effective_relay) = config.effective_wire_settings(&req.model);
+    if let Some(raw_effort) = req.reasoning_effort.or(effective_min_effort) {
+        let effort = clamp_min_effort(raw_effort, effective_min_effort);
+        let relay_anthropic_effort = effective_relay
             == AnthropicEffortRelayMode::OutputConfigEffort
             && config.uses_anthropic_adapter(&req.model);
         if relay_anthropic_effort {

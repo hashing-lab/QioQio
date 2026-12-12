@@ -250,6 +250,7 @@ fn build_fresh_env_pool(
             .with_handshake_timeout_ms(handshake_ms)
             .with_stream_idle_timeout_ms(idle_ms)
             .with_min_reasoning_effort(super::timeout_scale::effective_min_reasoning_effort())
+            .with_model_wire_overrides(super::model_override::build_model_wire_overrides(profile))
             .with_output_ceiling(output_ceiling_for(profile, persist));
         if tier.protocol == EnvLlmProtocol::Anthropic {
             cfg = cfg.with_anthropic_effort_relay(AnthropicEffortRelayMode::OutputConfigEffort);

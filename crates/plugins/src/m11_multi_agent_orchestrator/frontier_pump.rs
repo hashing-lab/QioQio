@@ -274,6 +274,10 @@ impl FrontierPump {
         self.options.liveness_tracker.clone()
     }
 
+    pub fn pump_config(&self) -> &FrontierPumpConfig {
+        &self.pump_config
+    }
+
     /// Returns the dedicated cold-probe LLM provider (sharing its `PrefixStabilityGuard` across
     /// Wave 0 seed and Wave 1..N workers) when configured on the native subagent runtime.
     pub fn probe_llm(&self) -> Option<Arc<dyn qioqio_core::LlmProvider>> {
@@ -522,6 +526,7 @@ impl FrontierPump {
                     !e.key.starts_with(crate::m14_frontier_ledger::ASSET_LEASE_KEY_PREFIX)
                         && !e.key.starts_with(crate::m14_frontier_ledger::INVARIANT_KEY_PREFIX)
                         && !e.key.starts_with(crate::m14_frontier_ledger::ARTIFACT_KEY_PREFIX)
+                        && !e.key.starts_with(crate::m14_frontier_ledger::INVOCATION_KEY_PREFIX)
                         && !e.key.starts_with(crate::m14_frontier_ledger::SERVICE_IDENTITY_KEY_PREFIX)
                 })
                 .take(8)
@@ -553,12 +558,24 @@ impl FrontierPump {
                 .collect(),
             None => artifacts,
         };
-        let isolated_dir = if self.pump_config.isolate_worker_cwd && !tool_ctx.read_only {
-            IsolatedWorkerDir::create(&tool_ctx.work_dir, probe_sid.as_str())
-                .unwrap_or_else(|_| IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone()))
-        } else {
-            IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone())
-        };
+        let prior_invocations = crate::m14_frontier_ledger::load_prior_invocations_for_surface(
+            blackboard.as_ref(),
+            &cell.surface_key,
+            artifacts_dir.as_deref(),
+            crate::m14_frontier_ledger::DEFAULT_MAX_INVOCATIONS_PER_SURFACE,
+        )
+        .await
+        .unwrap_or_default();
+        let (isolated_dir, preexisting_cwd_files) =
+            if self.pump_config.isolate_worker_cwd && !tool_ctx.read_only {
+                let dir = IsolatedWorkerDir::create(&tool_ctx.work_dir, probe_sid.as_str())
+                    .unwrap_or_else(|_| IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone()));
+                (dir, std::collections::BTreeSet::new())
+            } else {
+                let dir = IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone());
+                let pre = crate::m14_frontier_ledger::snapshot_existing_files(dir.path());
+                (dir, pre)
+            };
         let worker_cwd = isolated_dir.path().to_path_buf();
         let mut probe_env = tool_ctx.env.clone();
         if let Some(dir) = &artifacts_dir {
@@ -575,6 +592,7 @@ impl FrontierPump {
                 invariants: &invariants,
                 active_assets: &active_assets,
                 artifacts: &artifacts,
+                prior_invocations: &prior_invocations,
                 evidence: &evidence_items,
                 fallback_core_facts: &fallback_core_facts,
                 iron_rules,
@@ -620,6 +638,13 @@ impl FrontierPump {
             escalation_cfg.enabled = false;
         }
         let progress_tracker = Arc::new(ProbeProgressTracker::new());
+        let active_carriers = crate::m14_frontier_ledger::count_active_carriers(
+            blackboard.as_ref(),
+            phase,
+        )
+        .await
+        .unwrap_or(1)
+        .max(1);
         let gear_controller = Arc::new(SlotGearController::new(
             wave_opts.initial_gear,
             max_steps,
@@ -631,9 +656,12 @@ impl FrontierPump {
             Arc::clone(&progress_tracker),
             wave_opts.focus_slot_limiter.clone(),
         ));
+        gear_controller.set_active_carriers(active_carriers);
         let hard_deadlock_secs = gear_controller.deadlock_safety_cap_secs();
         let max_steps_ceiling = if max_steps == 0
-            || (escalation_cfg.enabled && escalation_cfg.focus_max_steps == 0)
+            || (escalation_cfg.enabled
+                && (escalation_cfg.focus_max_steps == 0
+                    || escalation_cfg.uncontested_focus_max_steps == 0))
         {
             0
         } else {
@@ -643,7 +671,9 @@ impl FrontierPump {
                     .saturating_mul(usize::from(max_ext)),
             );
             let focus_cap = if escalation_cfg.enabled || wave_opts.initial_gear == SlotGear::Focus {
-                probe_ext_cap.max(escalation_cfg.focus_max_steps)
+                probe_ext_cap
+                    .max(escalation_cfg.focus_max_steps)
+                    .max(escalation_cfg.uncontested_focus_max_steps)
             } else {
                 probe_ext_cap
             };
@@ -764,6 +794,7 @@ impl FrontierPump {
                         artifacts_dir: artifacts_dir.clone(),
                         lease_manager: self.options.lease_manager.clone(),
                         converge_dimensions: converge_dims,
+                        wave_phase: phase,
                         progress: Arc::clone(&progress_tracker),
                     })
                     .with_gear_controller(Arc::clone(&gear_controller))
@@ -934,6 +965,7 @@ impl FrontierPump {
             }
         }
 
+        let delta_call_ids = progress_tracker.snapshot_delta_call_ids();
         let outcome = commit_probe_verdict(ProbeCommitContext {
             cell,
             bundled_cells: &wave_opts.bundled_cells,
@@ -944,6 +976,8 @@ impl FrontierPump {
             sink_discovered,
             artifacts_dir: artifacts_dir.as_deref(),
             worker_cwd: &worker_cwd,
+            preexisting_cwd_files: &preexisting_cwd_files,
+            delta_call_ids: &delta_call_ids,
             probe_log: &probe_log,
             blackboard: &blackboard,
             bb_plugin,

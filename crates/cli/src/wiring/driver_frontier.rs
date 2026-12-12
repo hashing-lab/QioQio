@@ -30,9 +30,8 @@ use qioqio_plugins::m01_exact_search::surface_seed::seed_code_surfaces_via_sink;
 use qioqio_plugins::m04_state_blackboard::deliverables::load_deliverables;
 use qioqio_plugins::m04_state_blackboard::types::DeliverableStatus;
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FocusEscalationConfig, FrontierInferenceProfiles, FrontierPump, ProbeExpectedJson,
-    ProbeProgressTracker, ProbeRuntimeGuardPlugin, SlotGear, SlotGearController,
-    build_cold_probe_scope_plugin,
+    FocusEscalationConfig, FrontierPump, ProbeExpectedJson, ProbeProgressTracker,
+    ProbeRuntimeGuardPlugin, SlotGear, SlotGearController, build_cold_probe_scope_plugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, DetachedLeaseManager, EvidenceKind,
@@ -56,7 +55,7 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::driver_frontier_helpers::{
     DEFAULT_SEED_TIMEOUT_SECS, DEFAULT_SYNTH_FINAL_TIMEOUT_SECS, DEFAULT_SYNTH_MAX_CELLS,
     DEFAULT_SYNTH_MAX_EVIDENCE, DEFAULT_SYNTH_TIMEOUT_SECS, extract_fallback_root_surfaces,
-    extract_goal_endpoints, parse_seed_payload,
+    extract_goal_endpoints, normalize_relative_records_for_goal, parse_seed_payload,
 };
 use super::driver_frontier_pool::run_continuous_frontier_pool;
 use super::timeout_scale::{
@@ -74,6 +73,7 @@ pub struct FrontierDriverConfig {
     pub synthesizer_system_prefix: Option<String>,
     pub worker_model: String,
     pub synthesizer_model: String,
+    pub synthesizer_effort: Option<qioqio_core::ReasoningEffort>,
     pub concurrency: usize,
     pub max_steps_per_probe: usize,
     pub max_waves: usize,
@@ -103,6 +103,7 @@ impl Default for FrontierDriverConfig {
             synthesizer_system_prefix: None,
             worker_model: "worker".to_owned(),
             synthesizer_model: "planner".to_owned(),
+            synthesizer_effort: None,
             concurrency: 3,
             max_steps_per_probe: 6,
             max_waves: 16,
@@ -160,12 +161,21 @@ impl FrontierDriverConfig {
             .and_then(|r| r.model.clone())
             .unwrap_or_else(|| profile.model.default_model.clone());
 
+        let synthesizer_effort = super::model_override::resolve_synthesizer_effort_override(
+            profile,
+            &super::model_override::effective_active_model_for_role(profile, "planner"),
+        )
+        .or_else(|| {
+            super::model_override::resolve_synthesizer_effort_override(profile, &synthesizer_model)
+        });
+
         Self {
             scenario_id: profile.scenario.id.clone(),
             static_system_prefix,
             synthesizer_system_prefix: None,
             worker_model,
             synthesizer_model,
+            synthesizer_effort,
             concurrency: m11.frontier_pump_concurrency.max(1),
             max_steps_per_probe,
             max_waves,
@@ -720,7 +730,7 @@ impl FrontierDriver {
                 Some(Arc::clone(&base_ctx.session)),
             )
             .with_gear_controller(Arc::clone(&seed_gear))
-            .with_inference_profiles(FrontierInferenceProfiles::default(), None)
+            .with_inference_profiles(self.pump.pump_config().inference_profiles.clone(), None)
             .with_expected_json(ProbeExpectedJson::AnyJsonObject);
             if let Some(tracker) = &seed_liveness {
                 seed_guard = seed_guard.with_liveness_tracker(Arc::clone(tracker));
@@ -844,7 +854,8 @@ impl FrontierDriver {
             .await;
         }
 
-        let payload = parse_seed_payload(&outcome.final_output);
+        let mut payload = parse_seed_payload(&outcome.final_output);
+        normalize_relative_records_for_goal(&mut payload.surfaces, goal_prompt);
         if let Some(art_dir) = &artifacts_dir {
             for art in &payload.new_artifacts {
                 if art.source_path.trim().is_empty() {

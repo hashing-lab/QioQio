@@ -19,6 +19,7 @@ pub mod lease_host;
 pub mod ledger;
 pub mod matrix;
 pub mod policy;
+pub mod provenance;
 pub mod scheduler;
 pub mod service_registry;
 pub mod sink;
@@ -97,11 +98,19 @@ pub use policy::{
     is_mutating_frontier_cell, normalize_surface_identity, rank_frontier_queue,
     rank_frontier_queue_with_options,
 };
+pub use provenance::{
+    DEFAULT_MAX_INVOCATIONS_PER_SURFACE, DEFAULT_MAX_PAYLOAD_BYTES,
+    DEFAULT_MIN_INLINE_PAYLOAD_BYTES, DEFAULT_OUTPUT_HEAD_CHARS, EventSliceRef,
+    INVOCATION_KEY_PREFIX, PriorInvocationRecord, ProvenanceConfig, capture_probe_invocations,
+    load_prior_invocations_for_surface, sha256_hex, snapshot_existing_files,
+};
 pub use scheduler::{
-    ClaimedPoolCell, LOCAL_CARRIER_HOST_KEY, MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER,
-    boost_upstream_privilege_cells, cell_host_lock_key, claim_next_pool_cell,
-    is_local_cohesive_carrier, link_evidence_to_matching_cells, pop_fair_wave_batch,
-    unlock_waiting_cells_on_evidence, unlock_waiting_cells_on_lease,
+    ClaimedPoolCell, DEFAULT_ORIGIN_HOST_KEY, LOCAL_CARRIER_HOST_KEY,
+    MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER, boost_upstream_privilege_cells, cell_carrier_key,
+    cell_host_lock_key, claim_next_pool_cell, count_active_carriers,
+    count_active_carriers_for_phase, is_local_cohesive_carrier, is_relative_service_route,
+    link_evidence_to_matching_cells, pop_fair_wave_batch, unlock_waiting_cells_on_evidence,
+    unlock_waiting_cells_on_lease,
 };
 pub use service_registry::{
     EndpointMutability, ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,

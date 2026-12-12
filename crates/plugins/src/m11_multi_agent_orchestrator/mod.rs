@@ -10,6 +10,7 @@ pub mod roster_ctf;
 pub mod rosters;
 pub mod runtime;
 pub mod slice_projection;
+pub mod step_activity;
 pub mod tools;
 pub mod types;
 
@@ -43,6 +44,12 @@ pub use frontier_pump_gear::{
     FocusEscalationConfig, FrontierInferenceProfiles, InferenceProfile, InferenceRole,
     SliceBudgetSnapshot, SlotGear, SlotGearController, StepBudgetDecision,
     wait_for_safe_probe_deadline,
+};
+pub use step_activity::{
+    DEFAULT_ACTIVITY_WINDOW_SIZE, DEFAULT_COMPETITIVE_YIELD_STEPS, DEFAULT_FOCUS_MIN_GRACE_STEPS,
+    DEFAULT_HARD_LOOP_STALL_LIMIT, DEFAULT_UNCONTESTED_FOCUS_MAX_STEPS,
+    DEFAULT_UNCONTESTED_FOCUS_WALL_SECS, QueueCompetitionMode, StepActivityKind,
+    StepActivityMonitor, StepActivitySnapshot, ToolStepObservation, canonical_args_digest,
 };
 pub use frontier_pump_slice::{
     ProbeExpectedJson, ProbeRuntimeGuardPlugin, compute_soft_wrap_after_secs,

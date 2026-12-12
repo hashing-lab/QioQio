@@ -30,6 +30,8 @@ pub mod consts {
     pub const DEFAULT_SPILLS_DIR_REL: &str = ".qioqio/spills";
     /// Directory basename for campaign-wide shared read-only artifacts co-located with blackboard state.
     pub const ARTIFACTS_DIR_NAME: &str = "artifacts";
+    /// Subdirectory basename inside `$QIOQIO_ARTIFACTS_DIR` storing SHA-256 deduplicated executed payloads.
+    pub const INVOCATIONS_SUBDIR: &str = "invocations";
     /// Default runtime-relative directory for campaign-wide shared read-only artifacts.
     pub const DEFAULT_ARTIFACTS_DIR_REL: &str = ".qioqio/artifacts";
     /// Default runtime-relative directory holding ephemeral per-worker isolated `$PWD` directories.

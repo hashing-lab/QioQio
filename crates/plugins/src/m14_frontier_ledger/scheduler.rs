@@ -26,6 +26,9 @@ use super::policy::{
 
 /// Host lock key assigned to hostless local cohesive carriers (e.g., local files/artifacts).
 pub const LOCAL_CARRIER_HOST_KEY: &str = "__local__";
+/// Shared origin lock key assigned to hostless relative service routes (e.g. `GET /`, `/api`)
+/// so they never collide with local file/artifact carriers or fragment into N separate carriers.
+pub const DEFAULT_ORIGIN_HOST_KEY: &str = "__default_origin__";
 /// Hard concurrency cap for a single local cohesive carrier so multiple aspects of the same
 /// local file/artifact never spawn duplicate zero-history cold workers in parallel.
 pub const MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER: usize = 1;
@@ -60,6 +63,34 @@ impl ClaimedPoolCell {
     }
 }
 
+/// Returns `true` when `surface_key` is a hostless relative service route (e.g. `GET /`,
+/// `POST /items`, `/health`, `/search?q=1`) rather than an explicit-host URI or a local cohesive
+/// file/artifact carrier (`artifacts/module.bin`, `src/lib.rs`, `file://...`).
+pub fn is_relative_service_route(surface_key: &str) -> bool {
+    let raw = surface_key.trim();
+    if raw.is_empty()
+        || raw.to_ascii_lowercase().starts_with("file://")
+        || extract_target_host(raw).is_some()
+    {
+        return false;
+    }
+    if let Some((verb, rest)) = raw.split_once(' ')
+        && !verb.is_empty()
+        && verb.bytes().all(|b| b.is_ascii_uppercase())
+        && rest.trim_start().starts_with('/')
+    {
+        return true;
+    }
+    if raw.contains('?') {
+        return true;
+    }
+    if raw.starts_with('/') {
+        let last_seg = raw.rsplit('/').next().unwrap_or("");
+        return !last_seg.contains('.');
+    }
+    false
+}
+
 /// Returns `true` when `cell` represents a hostless local cohesive file/artifact carrier
 /// (e.g. `artifacts/module.bin`, `src/lib.rs`, `/path/to/file.ext`, `file://...`) rather than
 /// a network host, URI endpoint, or method/root-relative service route (`GET /svc?q`, `/login`).
@@ -71,29 +102,94 @@ pub fn is_local_cohesive_carrier(cell: &FrontierCell) -> bool {
     if raw.to_ascii_lowercase().starts_with("file://") {
         return true;
     }
-    if extract_target_host(raw).is_some() {
-        return false;
-    }
-    if let Some((verb, rest)) = raw.split_once(' ')
-        && !verb.is_empty()
-        && verb.bytes().all(|b| b.is_ascii_uppercase())
-        && rest.trim_start().starts_with('/')
-    {
-        return false;
-    }
-    if raw.contains('?') {
-        return false;
-    }
-    if raw.starts_with('/') {
-        let last_seg = raw.rsplit('/').next().unwrap_or("");
-        return last_seg.contains('.');
-    }
-    true
+    extract_target_host(raw).is_none() && !is_relative_service_route(raw)
 }
 
-/// Returns the normalized host lock key for a frontier cell (`LOCAL_CARRIER_HOST_KEY` when hostless).
+/// Returns the normalized host lock key for a frontier cell:
+/// - explicit remote origins use their normalized host (`host[:port]`);
+/// - hostless relative service routes share `DEFAULT_ORIGIN_HOST_KEY` so they never collide with
+///   local file/artifact carriers;
+/// - local cohesive file/artifact carriers use per-carrier `local:<norm_surface>` keys so
+///   distinct local artifacts never block or starve each other.
 pub fn cell_host_lock_key(cell: &FrontierCell) -> String {
-    extract_target_host(&cell.surface_key).unwrap_or_else(|| LOCAL_CARRIER_HOST_KEY.to_owned())
+    if let Some(host) = extract_target_host(&cell.surface_key) {
+        return host;
+    }
+    if is_relative_service_route(&cell.surface_key) {
+        return DEFAULT_ORIGIN_HOST_KEY.to_owned();
+    }
+    format!("local:{}", normalize_surface_identity(&cell.surface_key))
+}
+
+/// Returns the independent carrier identifier for queue-competition accounting:
+/// remote origins group by normalized host, hostless relative routes share one default origin,
+/// and hostless local cohesive artifacts group by normalized surface identity.
+pub fn cell_carrier_key(cell: &FrontierCell) -> String {
+    if let Some(host) = extract_target_host(&cell.surface_key) {
+        format!("host:{host}")
+    } else if is_relative_service_route(&cell.surface_key) {
+        format!("origin:{DEFAULT_ORIGIN_HOST_KEY}")
+    } else {
+        format!("local:{}", normalize_surface_identity(&cell.surface_key))
+    }
+}
+
+/// Pure cell-slice calculation of active competing carrier cardinality for `phase`.
+///
+/// Folds hostless relative service routes into the sole explicit remote host when unambiguous
+/// (`explicit_hosts.len() == 1`), or counts all hostless relative routes together as a single
+/// default origin so relative routes (`GET /`, `POST /`, `GET /download`) never fragment into
+/// artificial competing carriers.
+pub fn count_active_carriers_for_phase(cells: &[FrontierCell], phase: FrontierWavePhase) -> usize {
+    let mut explicit_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut local_carriers: BTreeSet<String> = BTreeSet::new();
+    let mut has_relative_route = false;
+
+    for cell in cells {
+        if cell.circuit_broken
+            || cell.wait_condition.is_waiting()
+            || cell.effective_trust() == FrontierTrust::IsolatedNoise
+        {
+            continue;
+        }
+        let active = match &cell.state {
+            FrontierCellState::InProgress { .. }
+            | FrontierCellState::Uncovered
+            | FrontierCellState::ReopenCandidate { .. } => true,
+            FrontierCellState::EnvError { retries, .. } => {
+                *retries < DEFAULT_MAX_ENV_ERROR_RETRIES
+            }
+            FrontierCellState::ScopedTried { .. } => {
+                phase != FrontierWavePhase::BreadthFirst && is_expandable_scoped_cell(cell)
+            }
+            FrontierCellState::Verified { .. } | FrontierCellState::HardClosed { .. } => false,
+        };
+        if !active {
+            continue;
+        }
+        if let Some(host) = extract_target_host(&cell.surface_key) {
+            explicit_hosts.insert(host);
+        } else if is_relative_service_route(&cell.surface_key) {
+            has_relative_route = true;
+        } else {
+            local_carriers.insert(normalize_surface_identity(&cell.surface_key));
+        }
+    }
+
+    let mut total = explicit_hosts.len() + local_carriers.len();
+    if has_relative_route && explicit_hosts.len() != 1 {
+        total += 1;
+    }
+    total
+}
+
+/// Counts distinct active/competing independent carriers currently present in `M14` for `phase`.
+pub async fn count_active_carriers(
+    store: &dyn BlackboardStore,
+    phase: FrontierWavePhase,
+) -> CoreResult<usize> {
+    let cells = FrontierMatrix::load_all(store).await?;
+    Ok(count_active_carriers_for_phase(&cells, phase))
 }
 
 /// Claims up to `k` cells applying host fairness and read-only concurrency vs serial mutating

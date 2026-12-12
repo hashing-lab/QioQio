@@ -23,6 +23,7 @@ pub use failover::{
 pub use error::{POLICY_ERROR_TAG, TIER_REJECTION_TAG_PREFIX};
 pub use genai_adapter::{
     AnthropicEffortRelayMode, EndpointOverride, GenaiLlmProvider, GenaiProviderConfig,
+    ModelWireOverride,
 };
 pub use mock::MockLlmProvider;
 pub use policy_filter::ContentPolicyFilterProvider;
@@ -40,7 +41,7 @@ pub use reasoning_guard::{
     DEFAULT_FOCUS_MAX_REASONING_CHARS, DEFAULT_FOCUS_MAX_REASONING_SECS,
     DEFAULT_PROBE_MAX_REASONING_CHARS, DEFAULT_PROBE_MAX_REASONING_SECS,
     DEFAULT_SALVAGE_HEAD_CHARS, DEFAULT_SALVAGE_TAIL_CHARS, DEFAULT_WRAPUP_MAX_REASONING_CHARS,
-    DEFAULT_WRAPUP_MAX_REASONING_SECS, ReasoningGuardTier, ReasoningPhaseGuardConfig,
-    ReasoningPhaseGuardMetrics, ReasoningPhaseGuardProvider, ReasoningPhaseLimits,
-    StreamOutputPhase, classify_request_tier,
+    DEFAULT_WRAPUP_MAX_REASONING_SECS, ReasoningGuardModelOverride, ReasoningGuardTier,
+    ReasoningPhaseGuardConfig, ReasoningPhaseGuardMetrics, ReasoningPhaseGuardProvider,
+    ReasoningPhaseLimits, StreamOutputPhase, classify_request_tier,
 };

@@ -432,8 +432,18 @@ pub struct M11MultiAgentOrchestratorConfig {
     pub frontier_pump_focus_max_steps: usize,
     #[serde(default = "default_frontier_pump_focus_wall_secs")]
     pub frontier_pump_focus_wall_secs: u64,
-    #[serde(default = "default_frontier_pump_stagnation_steps")]
-    pub frontier_pump_stagnation_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier_pump_stagnation_steps: Option<usize>,
+    #[serde(default = "default_frontier_pump_focus_min_grace_steps")]
+    pub frontier_pump_focus_min_grace_steps: usize,
+    #[serde(default = "default_frontier_pump_hard_loop_stall_limit")]
+    pub frontier_pump_hard_loop_stall_limit: Option<usize>,
+    #[serde(default = "default_frontier_pump_competitive_yield_steps")]
+    pub frontier_pump_competitive_yield_steps: Option<usize>,
+    #[serde(default = "default_frontier_pump_uncontested_focus_max_steps")]
+    pub frontier_pump_uncontested_focus_max_steps: usize,
+    #[serde(default = "default_frontier_pump_uncontested_focus_wall_secs")]
+    pub frontier_pump_uncontested_focus_wall_secs: u64,
     #[serde(default = "default_frontier_pump_deadlock_cap_secs")]
     pub frontier_pump_deadlock_cap_secs: u64,
     #[serde(default = "default_frontier_pump_tool_timeout_secs")]
@@ -468,7 +478,14 @@ impl Default for M11MultiAgentOrchestratorConfig {
             frontier_pump_focus_enabled: true,
             frontier_pump_focus_max_steps: default_frontier_pump_focus_max_steps(),
             frontier_pump_focus_wall_secs: default_frontier_pump_focus_wall_secs(),
-            frontier_pump_stagnation_steps: default_frontier_pump_stagnation_steps(),
+            frontier_pump_stagnation_steps: None,
+            frontier_pump_focus_min_grace_steps: default_frontier_pump_focus_min_grace_steps(),
+            frontier_pump_hard_loop_stall_limit: default_frontier_pump_hard_loop_stall_limit(),
+            frontier_pump_competitive_yield_steps: default_frontier_pump_competitive_yield_steps(),
+            frontier_pump_uncontested_focus_max_steps:
+                default_frontier_pump_uncontested_focus_max_steps(),
+            frontier_pump_uncontested_focus_wall_secs:
+                default_frontier_pump_uncontested_focus_wall_secs(),
             frontier_pump_deadlock_cap_secs: default_frontier_pump_deadlock_cap_secs(),
             frontier_pump_tool_timeout_secs: default_frontier_pump_tool_timeout_secs(),
             isolate_worker_cwd: true,
@@ -556,8 +573,24 @@ fn default_frontier_pump_focus_wall_secs() -> u64 {
     600
 }
 
-fn default_frontier_pump_stagnation_steps() -> usize {
-    6
+fn default_frontier_pump_focus_min_grace_steps() -> usize {
+    16
+}
+
+fn default_frontier_pump_hard_loop_stall_limit() -> Option<usize> {
+    Some(4)
+}
+
+fn default_frontier_pump_competitive_yield_steps() -> Option<usize> {
+    Some(16)
+}
+
+fn default_frontier_pump_uncontested_focus_max_steps() -> usize {
+    96
+}
+
+fn default_frontier_pump_uncontested_focus_wall_secs() -> u64 {
+    1_800
 }
 
 fn default_frontier_pump_deadlock_cap_secs() -> u64 {

@@ -74,6 +74,74 @@ pub enum AnthropicEffortRelayMode {
     OutputConfigEffort,
 }
 
+/// Data-driven per-model wire override matched by exact model ID or `*` glob pattern.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelWireOverride {
+    pub model_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_effort_relay: Option<AnthropicEffortRelayMode>,
+}
+
+impl ModelWireOverride {
+    pub fn matches_model(&self, model_id: &str) -> bool {
+        model_glob_matches(&self.model_pattern, model_id)
+    }
+
+    fn specificity(&self) -> (bool, usize) {
+        let trimmed = self.model_pattern.trim();
+        (
+            !trimmed.contains('*'),
+            trimmed.chars().filter(|&c| c != '*').count(),
+        )
+    }
+}
+
+/// Case-insensitive wildcard matcher supporting `*` against full model IDs or `adapter::model` suffixes.
+pub(crate) fn model_glob_matches(pattern: &str, model_id: &str) -> bool {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    let full = model_id.trim().to_ascii_lowercase();
+    if wildcard_match(&pat, &full) {
+        return true;
+    }
+    if let Some((_, stripped)) = full.split_once("::") {
+        return wildcard_match(&pat, stripped);
+    }
+    false
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Configuration for [`GenaiLlmProvider`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenaiProviderConfig {
@@ -99,6 +167,9 @@ pub struct GenaiProviderConfig {
     /// can raise the minimum wire reasoning tier at runtime without losing logical role tiers.
     #[serde(default)]
     pub min_reasoning_effort: Option<ReasoningEffort>,
+    /// Optional data-driven per-model wire overrides (`min_reasoning_effort`, `anthropic_effort_relay`).
+    #[serde(default)]
+    pub model_wire_overrides: Vec<ModelWireOverride>,
     /// Adaptive output-ceiling manager consulted before every request. Defaults to the
     /// process-wide handle; every provider built from this config shares it.
     #[serde(skip)]
@@ -119,6 +190,7 @@ impl Default for GenaiProviderConfig {
             stream_idle_timeout_ms: None,
             anthropic_effort_relay: AnthropicEffortRelayMode::AdapterDefault,
             min_reasoning_effort: None,
+            model_wire_overrides: Vec::new(),
             output_ceiling: OutputCeiling::default(),
         }
     }
@@ -189,6 +261,44 @@ impl GenaiProviderConfig {
     pub fn with_min_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.min_reasoning_effort = effort;
         self
+    }
+
+    pub fn with_model_wire_overrides(mut self, overrides: Vec<ModelWireOverride>) -> Self {
+        self.model_wire_overrides = overrides;
+        self
+    }
+
+    /// Resolves effective `(min_reasoning_effort, anthropic_effort_relay)` for `model`.
+    /// Matching [`ModelWireOverride`] values refine provider defaults; explicit provider-level
+    /// `min_reasoning_effort` (e.g. operator env override) wins when set.
+    pub fn effective_wire_settings(
+        &self,
+        model: &str,
+    ) -> (Option<ReasoningEffort>, AnthropicEffortRelayMode) {
+        let mut best: Option<((bool, usize), usize, &ModelWireOverride)> = None;
+        for (idx, rule) in self.model_wire_overrides.iter().enumerate() {
+            if !rule.matches_model(model) {
+                continue;
+            }
+            let spec = rule.specificity();
+            let replace = match best {
+                None => true,
+                Some((best_spec, best_idx, _)) => {
+                    spec > best_spec || (spec == best_spec && idx > best_idx)
+                }
+            };
+            if replace {
+                best = Some((spec, idx, rule));
+            }
+        }
+        let matched = best.map(|(_, _, r)| r);
+        let floor = self
+            .min_reasoning_effort
+            .or_else(|| matched.and_then(|r| r.min_reasoning_effort));
+        let relay = matched
+            .and_then(|r| r.anthropic_effort_relay)
+            .unwrap_or(self.anthropic_effort_relay);
+        (floor, relay)
     }
 
     /// Returns `true` when `model` resolves to the Anthropic wire adapter.

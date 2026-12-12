@@ -16,9 +16,10 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
-    FrontierMatrix, FrontierWavePhase, claim_next_pool_cell, count_interesting_primitives,
-    current_ledger_version, emit_m14_ledger_log, ingest_frontier_records, load_active_evidence,
-    load_protocol_invariants, normalize_surface_identity, register_protocol_invariant_scoped,
+    FrontierMatrix, FrontierWavePhase, claim_next_pool_cell, count_active_carriers,
+    count_interesting_primitives, current_ledger_version, emit_m14_ledger_log,
+    ingest_frontier_records, load_active_evidence, load_protocol_invariants,
+    normalize_surface_identity, register_protocol_invariant_scoped,
     retire_frontier_cells_versioned, retire_protocol_invariant,
 };
 use serde_json::json;
@@ -27,7 +28,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
 use super::driver_frontier_helpers::{
     SynthCallParams, SynthesizerDirective, SynthesizerPromptLimits,
-    complete_synthesizer_with_repair, render_synthesizer_prompt_delta,
+    complete_synthesizer_with_repair, normalize_relative_records_for_goal,
+    render_synthesizer_prompt_delta, resolve_relative_surface_uri, resolve_single_goal_origin,
 };
 use super::timeout_scale::effective_synth_timeout_ms;
 
@@ -116,6 +118,7 @@ pub(super) async fn run_continuous_frontier_pool(
             && let Ok(synth_out) = handle.await
             && handle_synth_output(
                 driver,
+                goal_prompt,
                 base_ctx,
                 synth_out,
                 telemetry,
@@ -193,9 +196,19 @@ pub(super) async fn run_continuous_frontier_pool(
             let tctx = tool_ctx.clone();
             let rules = iron_rules.to_vec();
             let max_steps = driver.config().max_steps_per_probe;
+            let active_carriers = count_active_carriers(base_ctx.blackboard.as_ref(), slot.phase)
+                .await
+                .unwrap_or(1);
+            let single_carrier_focus = active_carriers <= 1
+                && driver
+                    .pump()
+                    .pump_config()
+                    .focus_escalation
+                    .single_carrier_auto_focus;
             let auto_focus = !slot.bundled_cells.is_empty()
                 || slot.cell.sub_anchors.len() >= 2
-                || (!slot.cell.sub_anchors.is_empty() && pre_total_cells <= 2);
+                || (!slot.cell.sub_anchors.is_empty() && pre_total_cells <= 2)
+                || single_carrier_focus;
             let initial_gear = if auto_focus {
                 SlotGear::Focus
             } else {
@@ -246,6 +259,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 if let Ok(synth_out) = handle.await
                     && handle_synth_output(
                         driver,
+                        goal_prompt,
                         base_ctx,
                         synth_out,
                         telemetry,
@@ -284,6 +298,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 .await;
                 if handle_synth_output(
                     driver,
+                    goal_prompt,
                     base_ctx,
                     synth_out,
                     telemetry,
@@ -327,6 +342,7 @@ pub(super) async fn run_continuous_frontier_pool(
             NextEvent::Synth(Ok(synth_out)) => {
                 if handle_synth_output(
                     driver,
+                    goal_prompt,
                     base_ctx,
                     synth_out,
                     telemetry,
@@ -437,6 +453,7 @@ pub(super) async fn run_continuous_frontier_pool(
                             .await;
                             if handle_synth_output(
                                 driver,
+                                goal_prompt,
                                 base_ctx,
                                 synth_out,
                                 telemetry,
@@ -509,6 +526,7 @@ async fn spawn_background_synthesizer(
     let llm = Arc::clone(driver.synthesizer_llm());
     let session = Arc::clone(&base_ctx.session);
     let model = driver.config().synthesizer_model.clone();
+    let effort_override = driver.config().synthesizer_effort;
     let static_prefix = driver.effective_synthesizer_prefix().to_owned();
     let reason = trigger_reason.to_owned();
     let liveness = driver.pump().liveness_tracker();
@@ -525,6 +543,7 @@ async fn spawn_background_synthesizer(
                 tools,
                 synth_prompt,
                 is_final,
+                effort_override,
                 timeout_ms,
                 liveness: liveness.as_ref(),
             },
@@ -573,6 +592,7 @@ async fn run_synthesizer_snapshot(
 #[allow(clippy::too_many_arguments)]
 async fn handle_synth_output(
     driver: &FrontierDriver,
+    goal_prompt: &str,
     base_ctx: &ExecutionContext,
     synth_out: BackgroundSynthOutput,
     telemetry: &mut FrontierDriverTelemetry,
@@ -648,35 +668,46 @@ async fn handle_synth_output(
     }
 
     // Versioned merge guard: ignore retire_cells for any cell mutated AFTER snapshot_version!
+    let single_origin = resolve_single_goal_origin(goal_prompt);
     for rc in &directive.retire_cells {
-        if let Ok(rep) = retire_frontier_cells_versioned(
-            base_ctx.blackboard.as_ref(),
-            &rc.surface,
-            rc.dimension.as_deref(),
-            Some(synth_out.snapshot_version),
-            &synth_event_id,
-            &synth_agent,
-        )
-        .await
-        {
-            telemetry.stale_retirements_skipped = telemetry
-                .stale_retirements_skipped
-                .saturating_add(rep.skipped_stale_version);
-            if rep.retired > 0 {
-                let note = rc.reason.as_deref().unwrap_or("synthesizer_retired");
-                emit_m14_ledger_log(
-                    base_ctx.session.as_ref(),
-                    &synth_agent,
-                    "m14_cell",
-                    format!("retired {} cells matching {} | {note}", rep.retired, rc.surface),
-                    Vec::new(),
-                )
-                .await;
+        let mut targets = vec![rc.surface.clone()];
+        if let Some(origin) = &single_origin {
+            let resolved = resolve_relative_surface_uri(&rc.surface, origin);
+            if resolved != rc.surface {
+                targets.push(resolved);
+            }
+        }
+        for surf_sel in targets {
+            if let Ok(rep) = retire_frontier_cells_versioned(
+                base_ctx.blackboard.as_ref(),
+                &surf_sel,
+                rc.dimension.as_deref(),
+                Some(synth_out.snapshot_version),
+                &synth_event_id,
+                &synth_agent,
+            )
+            .await
+            {
+                telemetry.stale_retirements_skipped = telemetry
+                    .stale_retirements_skipped
+                    .saturating_add(rep.skipped_stale_version);
+                if rep.retired > 0 {
+                    let note = rc.reason.as_deref().unwrap_or("synthesizer_retired");
+                    emit_m14_ledger_log(
+                        base_ctx.session.as_ref(),
+                        &synth_agent,
+                        "m14_cell",
+                        format!("retired {} cells matching {} | {note}", rep.retired, surf_sel),
+                        Vec::new(),
+                    )
+                    .await;
+                }
             }
         }
     }
 
     if !directive.new_slices.is_empty() {
+        normalize_relative_records_for_goal(&mut directive.new_slices, goal_prompt);
         let dim_refs: Vec<&str> = driver
             .config()
             .default_sink_dimensions
