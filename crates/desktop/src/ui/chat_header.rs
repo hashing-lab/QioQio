@@ -37,6 +37,9 @@ pub fn render_chat_header(
         .map(|id| crate::domain::scenario_short_badge(id, store.active_locale()));
     let sidebar_open = store.sidebar_open;
     let has_page_back = !store.page_nav_stack.is_empty();
+    // The schedule editor already has a labeled parent-page action in its content.
+    let schedule_editor_has_parent_action = primary_mode == PrimaryMode::Schedules
+        && store.schedule_page == crate::state::app_state::SchedulePage::Editor;
     let can_back = store.can_navigate_back() || has_page_back;
     let can_fwd = store.can_navigate_forward();
     let unified_top = use_unified_top_titlebar();
@@ -324,7 +327,9 @@ pub fn render_chat_header(
                             },
                         )
                         .when(
-                            has_page_back && !(in_settings_shell && sidebar_open),
+                            has_page_back
+                                && !schedule_editor_has_parent_action
+                                && !(in_settings_shell && sidebar_open),
                             |this| {
                             let st_pb = st_page_back.clone();
                             let back_tip = t(locale, UiText::ActionBack);

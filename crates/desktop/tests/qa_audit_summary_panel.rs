@@ -721,6 +721,8 @@ fn ui_schedule_page_navigation_preserves_thread_and_composer_draft(cx: &mut Test
     ui.click(cx, "sched-new");
     ui.assert_visible(cx, "schedule-editor");
     ui.assert_absent(cx, "schedule-plans");
+    ui.assert_absent(cx, "hdr-page-back");
+    ui.assert_visible(cx, "schedules-up");
     ui.click(cx, "schedules-up");
     ui.assert_visible(cx, "schedule-plans");
     ui.click(cx, "hdr-page-back");
