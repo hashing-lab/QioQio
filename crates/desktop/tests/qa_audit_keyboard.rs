@@ -73,22 +73,22 @@ fn qa_kb_ctrl_n_new_thread_shortcut(cx: &mut gpui_kit::TestAppContext) {
     let created_in_composer = after_composer > before;
 
     ui.seed_completed_turn(cx, "populate draft thread", "done");
-    ui.click(cx, "global-status-bar");
+    ui.focus_shell(cx);
     ui.press(cx, "ctrl-n");
-    let after_status = ui.store_read(cx, |s| s.threads.len());
-    let created_from_status = after_status > after_composer;
+    let after_shell = ui.store_read(cx, |s| s.threads.len());
+    let created_from_shell = after_shell > after_composer;
 
     qa_harness::record(
         "qa_kb_ctrl_n_focus_context_matrix",
         "NOTE",
         &format!(
-            "ctrl-n created thread: composer_focus={created_in_composer} status_bar_focus={created_from_status}"
+            "ctrl-n created thread: composer_focus={created_in_composer} shell_focus={created_from_shell}"
         ),
         0,
     );
     assert!(
-        created_in_composer && created_from_status,
-        "Ctrl+N must create a thread from both composer focus ({created_in_composer}) and status bar focus ({created_from_status})"
+        created_in_composer && created_from_shell,
+        "Ctrl+N must create a thread from both composer focus ({created_in_composer}) and shell focus ({created_from_shell})"
     );
     qa.pass();
 }
@@ -98,7 +98,7 @@ fn qa_kb_shift_tab_cycles_work_mode(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_kb_shift_tab_cycles_work_mode");
     let ui = launch_en(cx);
     // Outside the composer: full 3-cycle round trip.
-    ui.click(cx, "global-status-bar");
+    ui.focus_shell(cx);
     let first = ui.store_read(cx, |s| s.active_thread().map(|t| t.work_mode));
     ui.press(cx, "shift-tab");
     ui.render(cx);
@@ -137,7 +137,7 @@ fn qa_kb_alt_left_page_back(cx: &mut gpui_kit::TestAppContext) {
 fn qa_kb_ctrl_b_toggles_sidebar(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_kb_ctrl_b_toggles_sidebar");
     let ui = launch_en(cx);
-    ui.click(cx, "global-status-bar");
+    ui.focus_shell(cx);
     let open_before = ui.store_read(cx, |s| s.sidebar_open);
     ui.press(cx, "ctrl-b");
     ui.render(cx);
@@ -152,7 +152,7 @@ fn qa_kb_ctrl_b_toggles_sidebar(cx: &mut gpui_kit::TestAppContext) {
 fn qa_kb_ctrl_comma_opens_settings(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_kb_ctrl_comma_opens_settings");
     let ui = launch_en(cx);
-    ui.click(cx, "global-status-bar");
+    ui.focus_shell(cx);
     ui.press(cx, "ctrl-,");
     ui.render(cx);
     // Ctrl+, opens the settings surface (page mode or legacy modal — assert the store).

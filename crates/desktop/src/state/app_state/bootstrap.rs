@@ -165,7 +165,6 @@ impl DesktopStore {
         let last_db_stats = db.stats().unwrap_or_default();
         let initial_thread_tasks = db.load_all_thread_tasks().unwrap_or_default();
         let initial_thread_milestones = db.load_all_thread_milestones().unwrap_or_default();
-        let initial_scheduled_tasks = db.load_scheduled_tasks().unwrap_or_default();
         let initial_summary_mode = config.summary_panel_mode;
         let desktop_client_id = format!("desktop-{}", &Uuid::new_v4().to_string()[..8]);
 
@@ -173,6 +172,14 @@ impl DesktopStore {
         if let Some(gw_cfg) = config.resolve_gateway_endpoint() {
             http_client.configure_gateway(Some(gw_cfg));
         }
+        let schedule_gateway = http_client.gateway_config();
+        let schedule_endpoint = schedule_gateway.as_ref().map(|cfg| cfg.base_url.trim_end_matches('/'));
+        let initial_scheduled_tasks = db.load_owned_schedules(schedule_endpoint, false).unwrap_or_default();
+        let local_schedule_runs = if schedule_endpoint.is_none() {
+            db.load_local_schedule_runs().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let initial_term_cwd = {
             let active_thread = snapshot
                 .active_thread_id
@@ -259,12 +266,23 @@ impl DesktopStore {
             thread_milestones: initial_thread_milestones,
             scheduled_tasks: initial_scheduled_tasks,
             schedule_recent_runs: Vec::new(),
+            schedule_local_recent_runs: local_schedule_runs,
+            schedule_history_endpoint: None,
+            schedule_history: ScheduleHistoryViewState::default(),
+            schedule_daemon_confirmed: false,
+            schedule_receipts_waiting: 0,
+            schedule_claim_in_flight: false,
+            schedule_receipts_in_flight: false,
+            schedule_run_endpoints: HashMap::new(),
             active_schedule_turns: HashMap::new(),
             offline_dirty_schedule_ids: std::collections::HashSet::new(),
             summary_expand: SummaryPanelExpandState::default(),
             summary_prev_mode: initial_summary_mode,
             summary_anim_generation: 0,
-            schedule_modal_open: false,
+            schedule_capture_workspace_scroll: false,
+            schedule_page: SchedulePage::List,
+            schedule_advanced_open: false,
+            schedule_delete_target: None,
             schedule_draft: ScheduleDraftState::default(),
             desktop_client_id,
             composer_chips: Vec::new(),
@@ -634,7 +652,10 @@ impl DesktopStore {
                 },
             );
         }
-        store.calibrate_local_missed_schedules(Utc::now().timestamp_millis());
+        if store.http_client.gateway_config().is_none() {
+            store.calibrate_local_missed_schedules(Utc::now().timestamp_millis());
+            store.refresh_local_schedule_history();
+        }
         store.refresh_local_skills();
         store.refresh_discovered_sessions();
         if let Some(tid) = store.active_thread_id.clone() {

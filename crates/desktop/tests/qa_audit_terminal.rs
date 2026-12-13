@@ -116,7 +116,7 @@ fn qa_term_bottom_split_keeps_composer_visible(cx: &mut gpui_kit::TestAppContext
     ui.store_update(cx, |s| s.terminal_open = true);
     // Terminal splits the chat column vertically; composer must stay reachable.
     assert_in_viewport(&ui, cx, "cmp-send-circle", VP, "send with terminal open");
-    assert_in_viewport(&ui, cx, "global-status-bar", VP, "status bar");
+    assert_in_viewport(&ui, cx, "shell-content", VP, "shell content");
     qa.pass();
 }
 
@@ -148,7 +148,7 @@ fn qa_term_command_entry_affordances(cx: &mut gpui_kit::TestAppContext) {
             );
         }
     }
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     qa.pass();
 }
 

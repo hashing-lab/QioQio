@@ -30,6 +30,11 @@ pub fn render_chat_header(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let primary_mode = store.primary_mode;
+    let runtime_updating = store.runtime_consistency_silent_upgrading;
+    let scenario = store.active_thread()
+        .and_then(|thread| thread.scenario_id.as_deref())
+        .filter(|id| *id != crate::domain::DEFAULT_DESKTOP_SCENARIO_ID)
+        .map(|id| crate::domain::scenario_short_badge(id, store.active_locale()));
     let sidebar_open = store.sidebar_open;
     let has_page_back = !store.page_nav_stack.is_empty();
     let can_back = store.can_navigate_back() || has_page_back;
@@ -86,7 +91,7 @@ pub fn render_chat_header(
         primary_mode.label_for(locale)
     };
     let sub_title: Option<String> = match primary_mode {
-        PrimaryMode::Workspace => None,
+        PrimaryMode::Workspace | PrimaryMode::Schedules => None,
         PrimaryMode::Resources => Some(format!(
             "{} / {}",
             t(locale, UiText::SidebarNavProviders),
@@ -392,6 +397,11 @@ pub fn render_chat_header(
                                     .text_color(palette.text_primary)
                                     .truncate(),
                             )
+                            .when_some(scenario, |crumb, label| {
+                                crumb.child(div().id("hdr-session-scenario").flex_shrink_0().test_support()
+                                    .child(inline_label(label, palette.fonts.xs, palette)
+                                        .text_color(palette.text_secondary)))
+                            })
                         })
                         .when_some(sub_title, |this, sub| {
                             this.child(
@@ -421,6 +431,19 @@ pub fn render_chat_header(
                         .items_center()
                         .gap_1()
                         .flex_shrink_0()
+                        .when(runtime_updating, |actions| {
+                            let description = tr(locale, "Updating components…", "正在更新组件…");
+                            actions.child(
+                                h_flex().id("hdr-runtime-updating").items_center().gap_1().px_1()
+                                    .text_color(palette.text_secondary)
+                                    .tooltip(move |window, cx| Tooltip::new(description).build(window, cx))
+                                    .child(Icon::new(LucideIcon::RefreshCw).size(palette.controls.icon_sm))
+                                    .when(approx_bar_w >= 780.0, |this| {
+                                        this.child(inline_label(description, palette.fonts.xs, palette))
+                                    })
+                                    .test_support(),
+                            )
+                        })
                         .when(pending_approvals > 0 || approvals_open, |row| {
                             row.child(
                                 h_flex()

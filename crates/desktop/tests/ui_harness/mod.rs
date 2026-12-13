@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Bounds, ElementId, Entity, Pixels, Point, ScrollDelta, Size, TestAppContext,
+    AppContext as _, Bounds, ElementId, Entity, Focusable as _, Pixels, Point, ScrollDelta, Size, TestAppContext,
     WindowBounds, WindowHandle, WindowOptions, point, px, size,
 };
 use tempfile::TempDir;
@@ -147,6 +147,16 @@ impl UiDriver {
             window.render_frame(cx);
         })
         .expect("set composer text");
+    }
+
+    /// Focuses the shell without clicking an interactive workspace element.
+    pub fn focus_shell(&self, cx: &mut TestAppContext) {
+        let shell = self.shell.clone();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            shell.read(cx).focus_handle(cx).focus(window, cx);
+            window.render_frame(cx);
+        })
+        .expect("focus desktop shell");
     }
 
     /// Focuses the workspace composer `TextareaState` and renders a frame.
@@ -483,6 +493,11 @@ impl UiDriver {
             }
             return;
         }
+        if mode == PrimaryMode::Schedules {
+            self.navigate_rail(cx, PrimaryMode::Workspace);
+            self.click(cx, "sb-schedules");
+            return;
+        }
         if !self.store_read(cx, in_settings_shell) {
             self.click(cx, "rail-mode-Settings");
         }
@@ -508,7 +523,7 @@ impl UiDriver {
                     self.click(cx, ElementId::Name(format!("subnav-{settings_title}-{lbl}").into()));
                 }
             }
-            PrimaryMode::Workspace | PrimaryMode::CallTrace => {}
+            PrimaryMode::Workspace | PrimaryMode::CallTrace | PrimaryMode::Schedules => {}
         }
     }
 }

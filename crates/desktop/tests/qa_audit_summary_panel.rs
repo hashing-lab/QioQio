@@ -8,7 +8,7 @@
 //!    and opening Right Dock (`Diff`) auto-folds the card to a compact pill without cramping messages.
 //! 5. Multi-item collapse/expand (`sum-*-expand-toggle`), whole-section fold/unfold (`summary-sec-*-toggle`),
 //!    accordion mutual-exclusion (prevents vertical overflow without scroll), and live `PlanUpdated` / SQLite persistence.
-//! 6. `ScheduleModal` CRUD via `···` menu, `/schedule` / `/task` / `/milestone` slash commands, and busy-thread safe queueing.
+//! 6. `schedules page` CRUD via `···` menu, `/schedule` / `/task` / `/milestone` slash commands, and busy-thread safe queueing.
 
 mod ui_harness;
 
@@ -415,17 +415,290 @@ fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut Te
 /// Verifies Schedule Modal creation via `...` menu when schedules section is hidden, multi-schedule
 /// inline expand/collapse, `/schedule` & `/task` & `/milestone` slash commands, and busy-queue safety.
 #[gpui_kit::test]
-fn ui_schedule_modal_slash_commands_and_busy_queue_safety(cx: &mut TestAppContext) {
+fn ui_schedule_summary_opens_only_the_current_run_and_waits_for_its_record(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ScheduleRunRecord;
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let now = Utc::now().timestamp_millis();
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone().expect("fixture thread"));
+    ui.store_update(cx, |s| {
+        s.set_summary_panel_mode(SummaryPanelMode::Expanded);
+        let mut task: ScheduledTask = serde_json::from_value(serde_json::json!({
+            "id": "fixture-current-plan",
+            "title": "Summarize today's build",
+            "threadId": thread,
+            "prompt": "Read the sample build note",
+            "enabled": false,
+            "trigger": { "kind": "interval", "everySecs": 600 }
+        })).unwrap();
+        task.last_status = ScheduleRunStatus::Running;
+        task.last_run_at_ms = Some(now);
+        task.active_run_id = Some("fixture-live-run".into());
+        s.upsert_local_schedule(task);
+        s.schedule_local_recent_runs.push(ScheduleRunRecord {
+            id: "fixture-past-run".into(),
+            schedule_id: "fixture-current-plan".into(),
+            started_at_ms: now - 5_000,
+            finished_at_ms: Some(now - 4_000),
+            status: ScheduleRunStatus::Succeeded,
+            executor: "desktop".into(),
+            summary: Some("Past sample".into()),
+            error: None,
+        });
+    });
+
+    ui.assert_visible(cx, "summary-background-fixture-current-plan");
+    ui.click(cx, "summary-background-fixture-current-plan");
+    ui.assert_visible(cx, "schedules-page");
+    ui.assert_visible(cx, "sched-history-scope");
+    ui.assert_visible(cx, "sched-current-run-awaiting-record");
+    ui.assert_visible(cx, "sched-run-fixture-past-run");
+    ui.assert_absent(cx, "sched-run-detail-fixture-past-run");
+    ui.assert_absent(cx, "schedule-editor");
+
+    ui.store_update(cx, |s| {
+        s.schedule_local_recent_runs.push(ScheduleRunRecord {
+            id: "fixture-live-run".into(),
+            schedule_id: "fixture-current-plan".into(),
+            started_at_ms: now,
+            finished_at_ms: None,
+            status: ScheduleRunStatus::Running,
+            executor: "desktop".into(),
+            summary: None,
+            error: None,
+        });
+    });
+    ui.assert_absent(cx, "sched-current-run-awaiting-record");
+    ui.assert_visible(cx, "sched-run-detail-fixture-live-run");
+    ui.assert_absent(cx, "sched-run-detail-fixture-past-run");
+    ui.click(cx, "sched-run-details-fixture-live-run");
+    ui.assert_absent(cx, "sched-run-detail-fixture-live-run");
+    assert!(ui.store_read(cx, |s| s.active_schedule_turns.is_empty()
+        && s.active_thread_id.as_deref() == Some(thread.as_str())));
+}
+
+#[gpui_kit::test]
+fn ui_schedule_plan_history_isolated_scope_and_return_to_all(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ScheduleRunRecord;
+    let ui = UiDriver::launch_empty_thread(cx);
+    let now = Utc::now().timestamp_millis();
+    ui.store_update(cx, |s| {
+        for (id, title) in [
+            ("fixture-alpha", "Test Alpha plan"),
+            ("fixture-beta", "Test Beta plan"),
+            ("fixture-new", "Test empty plan"),
+        ] {
+            let task: ScheduledTask = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "title": title,
+                "prompt": "Summarize a sample note",
+                "enabled": false,
+                "trigger": { "kind": "interval", "everySecs": 600 }
+            })).unwrap();
+            s.upsert_local_schedule(task);
+        }
+        s.schedule_local_recent_runs = [
+            ("alpha-good", "fixture-alpha", ScheduleRunStatus::Succeeded),
+            ("alpha-bad", "fixture-alpha", ScheduleRunStatus::Failed),
+            ("beta-bad", "fixture-beta", ScheduleRunStatus::Failed),
+        ].into_iter().map(|(id, schedule_id, status)| ScheduleRunRecord {
+            id: id.into(),
+            schedule_id: schedule_id.into(),
+            started_at_ms: now - 4_000,
+            finished_at_ms: Some(now - 2_000),
+            status,
+            executor: "desktop".into(),
+            summary: None,
+            error: (status == ScheduleRunStatus::Failed).then(|| "Simulated failure".into()),
+        }).collect();
+        s.open_schedules_page();
+    });
+
+    ui.assert_absent(cx, "sched-row-history-fixture-new");
+    ui.click(cx, "sched-row-history-fixture-alpha");
+    ui.assert_visible(cx, "sched-history-scope");
+    ui.assert_visible(cx, "sched-run-alpha-good");
+    ui.assert_visible(cx, "sched-run-alpha-bad");
+    ui.assert_absent(cx, "sched-run-beta-bad");
+
+    // Filtering within a plan cannot surface another plan's failures.
+    ui.click(cx, "sched-filter-attention");
+    ui.assert_visible(cx, "sched-run-alpha-bad");
+    ui.assert_absent(cx, "sched-run-alpha-good");
+    ui.assert_absent(cx, "sched-run-beta-bad");
+    ui.click(cx, "sched-run-details-alpha-bad");
+    ui.assert_visible(cx, "sched-run-error");
+
+    ui.click(cx, "sched-history-show-all");
+    ui.assert_absent(cx, "sched-history-scope");
+    ui.assert_absent(cx, "sched-run-error");
+    ui.assert_visible(cx, "sched-run-alpha-good");
+    ui.assert_visible(cx, "sched-run-beta-bad");
+
+    ui.click(cx, "schedule-list-tab");
+    ui.click(cx, "sched-row-history-fixture-beta");
+    ui.assert_visible(cx, "sched-run-beta-bad");
+    ui.assert_absent(cx, "sched-run-alpha-bad");
+    ui.click(cx, "schedule-history-tab");
+    ui.assert_absent(cx, "sched-history-scope");
+    ui.assert_visible(cx, "sched-run-alpha-bad");
+    assert!(ui.store_read(cx, |s| s.active_schedule_turns.is_empty()
+        && s.scheduled_tasks.iter().all(|task| task.run_count == 0)));
+}
+
+#[gpui_kit::test]
+fn ui_schedule_history_filters_details_paging_and_source_scope(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ScheduleRunRecord;
+    use qioqio_desktop::infra::http_client::GatewayEndpointConfig;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let now = Utc::now().timestamp_millis();
+    let make_run = |id: String, status: ScheduleRunStatus, relative_ms: i64| {
+        let started = now - relative_ms;
+        ScheduleRunRecord {
+            id,
+            schedule_id: "fixture-plan".into(),
+            started_at_ms: started,
+            finished_at_ms: (status != ScheduleRunStatus::Queued).then_some(started + 1_000),
+            status,
+            executor: "desktop".into(),
+            summary: (status == ScheduleRunStatus::Succeeded).then(|| "Synthetic summary".into()),
+            error: (status == ScheduleRunStatus::Failed).then(|| "Synthetic failure; inspect settings.".into()),
+        }
+    };
+    ui.store_update(cx, |s| {
+        s.http_client.configure_gateway(Some(GatewayEndpointConfig::loopback(0, None)));
+        s.schedule_local_recent_runs = (0..22).rev().map(|i| make_run(
+            format!("local-record-{i}"),
+            ScheduleRunStatus::Succeeded,
+            10_000 + i * 2_000,
+        )).collect();
+        s.apply_daemon_schedules_snapshot(Vec::new(), vec![
+            make_run("remote-queued".into(), ScheduleRunStatus::Queued, 1_000),
+            make_run("remote-failed".into(), ScheduleRunStatus::Failed, 2_000),
+        ]);
+        s.open_schedules_page();
+    });
+    ui.click(cx, "schedule-history-tab");
+    ui.assert_visible(cx, "sched-run-remote-queued");
+    ui.assert_visible(cx, "sched-run-local-record-0");
+    ui.assert_absent(cx, "sched-run-local-record-21");
+
+    // Filtered views hide unrelated runs and preserve the distinction between
+    // a queued execution and a known failure.
+    ui.click(cx, "sched-filter-active");
+    ui.assert_visible(cx, "sched-run-remote-queued");
+    ui.assert_absent(cx, "sched-run-remote-failed");
+    ui.click(cx, "sched-run-details-remote-queued");
+    ui.assert_visible(cx, "sched-run-detail-remote-queued");
+    ui.assert_absent(cx, "sched-run-error");
+
+    ui.click(cx, "sched-filter-attention");
+    ui.assert_visible(cx, "sched-run-remote-failed");
+    ui.assert_absent(cx, "sched-run-detail-remote-queued");
+    ui.click(cx, "sched-run-details-remote-failed");
+    ui.assert_visible(cx, "sched-run-error");
+    ui.click(cx, "sched-run-details-remote-failed");
+    ui.assert_absent(cx, "sched-run-error");
+
+    ui.click(cx, "sched-filter-success");
+    ui.assert_visible(cx, "sched-run-local-record-0");
+    ui.assert_absent(cx, "sched-run-remote-queued");
+    ui.assert_absent(cx, "sched-run-local-record-21");
+    ui.scroll(cx, "sched-history-scroll-Succeeded", -3_000.0);
+    ui.click(cx, "sched-history-more");
+    assert!(ui.exists(cx, "sched-run-local-record-21"));
+    ui.click(cx, "sched-filter-attention");
+
+    // A different endpoint must not expose the previous daemon's cached records.
+    ui.store_update(cx, |s| {
+        s.http_client.configure_gateway(Some(GatewayEndpointConfig::loopback(1, None)));
+    });
+    ui.assert_visible(cx, "sched-history-empty");
+    ui.assert_absent(cx, "sched-run-remote-failed");
+    ui.click(cx, "sched-filter-all");
+    ui.assert_visible(cx, "sched-run-local-record-0");
+    ui.assert_absent(cx, "sched-run-remote-queued");
+}
+
+#[gpui_kit::test]
+fn ui_schedule_page_navigation_preserves_thread_and_composer_draft(cx: &mut TestAppContext) {
+    use qioqio_desktop::state::PrimaryMode;
+    let ui = UiDriver::launch_empty_thread(cx);
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone());
+    let draft = "An unsent message to keep when browsing schedules";
+    ui.set_composer_text(cx, draft);
+    ui.click(cx, "sb-schedules");
+    ui.assert_visible(cx, "schedules-page");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Schedules);
+    ui.assert_visible(cx, "sb-schedules");
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "schedule-modal-backdrop");
+    ui.assert_absent(cx, "hdr-toggle-summary");
+    ui.click(cx, "sched-new");
+    ui.assert_visible(cx, "schedule-editor");
+    ui.assert_absent(cx, "schedule-plans");
+    ui.click(cx, "schedules-up");
+    ui.assert_visible(cx, "schedule-plans");
+    ui.click(cx, "hdr-page-back");
+    ui.assert_absent(cx, "schedules-page");
+    ui.assert_visible(cx, "hdr-toggle-summary");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), thread);
+    assert_eq!(ui.composer_text(cx), draft);
+
+    ui.app_state.update(cx, |s, cx| s.handle_schedule_slash("list", cx));
+    ui.render(cx);
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "schedule-editor");
+}
+
+#[gpui_kit::test]
+fn ui_schedule_daemon_disconnect_does_not_dispatch_locally(cx: &mut TestAppContext) {
+    use qioqio_desktop::infra::http_client::GatewayEndpointConfig;
+    let ui = UiDriver::launch_empty_thread(cx);
+    let now = chrono::Utc::now().timestamp_millis();
+    ui.store_update(cx, |store| {
+        store.set_language(qioqio_desktop::i18n::LanguagePreference::EnUs);
+        store.http_client.configure_gateway(Some(GatewayEndpointConfig::loopback(0, None)));
+        let task: ScheduledTask = serde_json::from_value(serde_json::json!({
+            "id": "scheduled-disconnected",
+            "title": "Offline fixture",
+            "prompt": "Summarize a note",
+            "threadId": store.active_thread_id.clone(),
+            "trigger": { "kind": "interval", "everySecs": 120 },
+            "nextRunAtMs": now - 1,
+        })).unwrap();
+        store.upsert_local_schedule(task);
+        store.open_schedule_editor(None);
+    });
+    ui.app_state.update(cx, |state, cx| {
+        state.tick_schedules_live(cx);
+        state.run_schedule_now_live("scheduled-disconnected".into(), cx);
+    });
+    assert!(ui.wait_until(cx, std::time::Duration::from_secs(5), |s| s.toasts.iter().any(|toast| toast.title == "Schedule start not confirmed")));
+    ui.assert_visible(cx, "schedule-execution-owner");
+    assert!(ui.store_read(cx, |s| !s.schedule_daemon_confirmed && s.active_schedule_turns.is_empty()));
+    assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.iter().find(|t| t.id == "scheduled-disconnected").unwrap().run_count), 0);
+}
+
+#[gpui_kit::test]
+fn ui_schedule_page_slash_commands_and_busy_queue_safety(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
     let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
 
-    // Schedules section is hidden when empty; open Schedule Modal via `...` menu
+    // Schedules section is hidden when empty; open the schedules page via `...` menu
     ui.assert_absent(cx, "summary-sec-schedule");
     ui.click(cx, "summary-more-menu");
     ui.assert_visible(cx, "ctx-item-sum-menu-manage-schedules");
     ui.click(cx, "ctx-item-sum-menu-manage-schedules");
-    ui.assert_visible(cx, "schedule-modal");
+    ui.assert_visible(cx, "schedules-page");
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "sched-save-btn");
+    ui.click(cx, "sched-new");
     ui.assert_visible(cx, "sched-save-btn");
+    ui.assert_absent(cx, "schedule-plans");
+    ui.assert_absent(cx, "sched-advanced-fields");
+    ui.click(cx, "sched-advanced");
+    ui.assert_visible(cx, "sched-advanced-fields");
 
     // Fill Title, Trigger, Prompt and save
     let shell = ui.shell.clone();
@@ -440,10 +713,13 @@ fn ui_schedule_modal_slash_commands_and_busy_queue_safety(cx: &mut TestAppContex
         });
         window.render_frame(cx);
     })
-    .expect("fill schedule modal inputs");
+    .expect("fill schedule editor inputs");
 
     ui.click(cx, "sched-save-btn");
-    ui.assert_absent(cx, "schedule-modal");
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "schedule-editor");
+    ui.click(cx, "hdr-page-back");
+    ui.assert_absent(cx, "schedules-page");
     ui.assert_visible(cx, "summary-sec-schedule");
 
     let sched_id = ui
@@ -575,13 +851,13 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
     });
     ui.render(cx);
 
-    // 1. Open ScheduleModal, create a same-year Once schedule with max_runs = 3
+    // 1. Open schedules page, create a same-year Once schedule with max_runs = 3
     ui.app_state.update(cx, |s, cx| {
-        s.store.open_schedule_modal(None);
+        s.store.open_schedule_editor(None);
         cx.notify();
     });
     ui.render(cx);
-    ui.assert_visible(cx, "schedule-modal");
+    ui.assert_visible(cx, "schedules-page");
 
     // Switch trigger kind to Once, fill +30m, title, prompt, max_runs=3
     ui.click(cx, "sched-kind-once");
@@ -605,9 +881,10 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
             .update(cx, |i, cx| i.set_value("3", window, cx));
         window.render_frame(cx);
     })
-    .expect("fill once schedule modal");
+    .expect("fill the one-time schedule editor");
     ui.click(cx, "sched-save-btn");
-    ui.assert_absent(cx, "schedule-modal");
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "schedule-editor");
 
     let once_task = ui
         .store_read(cx, |s| {
@@ -619,13 +896,13 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
         .expect("created once schedule");
     assert_eq!(once_task.max_runs, Some(3));
     assert!(
-        ui.store_read(cx, |s| s.offline_dirty_schedule_ids.contains(&once_task.id)),
-        "offline-created schedule must be marked dirty for reconnect sync"
+        !ui.store_read(cx, |s| s.offline_dirty_schedule_ids.contains(&once_task.id)),
+        "an explicitly local schedule must not auto-migrate to daemon ownership"
     );
 
     // Re-open in Edit mode and verify trigger input is seeded with full YYYY-MM-DD HH:MM and saves cleanly!
     ui.app_state.update(cx, |s, cx| {
-        s.store.open_schedule_modal(Some(once_task.id.clone()));
+        s.store.open_schedule_editor(Some(once_task.id.clone()));
         cx.notify();
     });
     ui.render(cx);
@@ -639,12 +916,13 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
         "Once edit input must include YYYY-MM-DD HH:MM, got '{seeded_trigger}'"
     );
     ui.click(cx, "sched-save-btn");
-    ui.assert_absent(cx, "schedule-modal");
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "schedule-editor");
 
-    // 2. Seed recent run history and verify schedule-recent-runs renders in modal
+    // 2. Seed recent run history and verify schedule-recent-runs renders on its own tab
     let now_ms = Utc::now().timestamp_millis();
     ui.store_update(cx, |s| {
-        s.schedule_recent_runs.push(qioqio_desktop::domain::ScheduleRunRecord {
+        s.schedule_local_recent_runs.push(qioqio_desktop::domain::ScheduleRunRecord {
             id: "run-ui-1".into(),
             schedule_id: once_task.id.clone(),
             started_at_ms: now_ms - 10_000,
@@ -654,22 +932,33 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
             summary: Some("Verified cleanly".into()),
             error: None,
         });
-        s.open_schedule_modal(None);
+        s.open_schedules_page();
     });
     ui.render(cx);
+    ui.assert_absent(cx, "schedule-recent-runs");
+    ui.click(cx, "schedule-history-tab");
     ui.assert_visible(cx, "schedule-recent-runs");
+    ui.assert_absent(cx, "schedule-plans");
     ui.assert_visible(cx, "sched-run-run-ui-1");
+    ui.click(cx, "schedule-list-tab");
+    ui.click(cx, format!("sched-row-menu-{}", once_task.id));
+    ui.assert_visible(cx, "ctx-item-schedule-edit");
+    ui.click(cx, "ctx-item-schedule-delete");
+    ui.assert_visible(cx, "sched-delete-confirm");
+    ui.click(cx, "sched-delete-cancel");
+    ui.assert_absent(cx, "sched-delete-confirm");
+    assert!(ui.store_read(cx, |s| s.scheduled_tasks.iter().any(|task| task.id == once_task.id)));
     ui.app_state.update(cx, |s, cx| {
-        s.store.close_schedule_modal();
+        s.store.leave_schedules_page();
         cx.notify();
     });
     ui.render(cx);
 
-    // 3. Offline schedule survives empty daemon snapshot reconciliation on reconnect
+    // 3. An unsolicited daemon snapshot cannot move or erase a local schedule
     let pending_push = ui.store_update(cx, |s| s.apply_daemon_schedules_snapshot(Vec::new(), Vec::new()));
     assert!(
-        pending_push.iter().any(|t| t.id == once_task.id),
-        "offline schedule must be returned for upstream push rather than wiped"
+        pending_push.is_empty(),
+        "local-mode schedules must not be uploaded to a daemon"
     );
     assert!(
         ui.store_read(cx, |s| s.scheduled_tasks.iter().any(|t| t.id == once_task.id)),
@@ -763,19 +1052,13 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
     let claimed_after_sleep = ui.store_update(cx, |s| {
         s.claim_due_local_schedules(now_ms + 3 * 3_600_000)
     });
-    assert!(
-        claimed_after_sleep.is_empty(),
-        "runtime wake after >5m overdue must mark Missed instead of firing"
-    );
-    assert_eq!(
-        ui.store_read(cx, |s| s
-            .scheduled_tasks
-            .iter()
-            .find(|t| t.id == "sched-bg-1")
-            .unwrap()
-            .last_status),
-        ScheduleRunStatus::Missed
-    );
+    assert!(claimed_after_sleep.is_empty());
+    let saved = ui.store_read(cx, |s| s.scheduled_tasks.iter()
+        .find(|task| task.id == "sched-bg-1").unwrap().clone());
+    assert_eq!(saved.last_status, ScheduleRunStatus::Failed);
+    assert!(!saved.enabled, "an interrupted run must stay paused");
+    assert!(saved.next_run_at_ms.is_none());
+    assert!(saved.active_run_id.is_none());
 }
 
 /// Verifies that the Summary Panel renders the active Harness scenario (`summary-scenario-row`),

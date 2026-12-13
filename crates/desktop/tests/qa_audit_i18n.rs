@@ -146,23 +146,26 @@ fn qa_i18n_catalog_has_no_key_like_strings(_cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn qa_i18n_status_bar_language_toggle_roundtrip(cx: &mut gpui_kit::TestAppContext) {
-    let qa = QaCase::start("qa_i18n_status_bar_language_toggle_roundtrip");
+fn qa_i18n_settings_language_toggle_roundtrip(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_i18n_settings_language_toggle_roundtrip");
     let ui = UiDriver::launch(cx);
     ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    ui.navigate_rail(cx, qioqio_desktop::state::PrimaryMode::Settings);
     let before = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
-    ui.click(cx, "sb-status-lang");
+    ui.click(cx, "set-lang-btn");
+    ui.click(cx, "set-lang-zh");
     let after = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
-    assert_ne!(before, after, "status-bar language button must toggle locale");
+    assert_ne!(before, after, "Settings language selector must toggle locale");
     assert!(
         ui.store_read(cx, |s| s.toasts.is_empty()),
         "language toggle must stay silent (no toast spam)"
     );
-    ui.click(cx, "sb-status-lang");
+    ui.click(cx, "set-lang-btn");
+    ui.click(cx, "set-lang-en");
     assert_eq!(
         ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale),
         before,
-        "second click must restore the original locale"
+        "selecting English must restore the original locale"
     );
     qa.pass();
 }

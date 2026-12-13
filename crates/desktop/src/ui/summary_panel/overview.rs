@@ -43,6 +43,7 @@ enum Destination {
     },
     Schedule {
         id: String,
+        run_id: Option<String>,
         running: bool,
     },
     File {
@@ -71,7 +72,7 @@ impl RecordKind {
         match self {
             Self::Subagent => tr(locale, "Subagents", "子代理"),
             Self::Artifact => tr(locale, "Artifacts", "产物"),
-            Self::Background => tr(locale, "Background tasks", "后台任务"),
+            Self::Background => tr(locale, "Scheduled runs", "计划执行"),
         }
     }
 }
@@ -239,6 +240,7 @@ pub(super) fn take_background_runs(snapshot: &mut ThreadSummarySnapshot) -> Vec<
             title: title.to_owned(),
             destination: Destination::Schedule {
                 id: task.id.clone(),
+                run_id: task.active_run_id.clone(),
                 running: task.last_status == ScheduleRunStatus::Running,
             },
         });
@@ -372,16 +374,10 @@ fn activate_record(
                 super::jump_to_turn_action(app, scroll, index, id, cx);
             }
         }
-        Destination::Schedule { id, .. } => {
+        Destination::Schedule { id, run_id, .. } => {
             app.update(cx, |state, cx| {
-                if state
-                    .store
-                    .scheduled_tasks
-                    .iter()
-                    .any(|task| task.id == *id)
-                {
+                if state.store.open_observed_schedule_run(id, run_id.as_deref()) {
                     state.store.summary_expand.narrow_overlay_expanded = false;
-                    state.store.open_schedule_modal(Some(id.clone()));
                     state.refresh_schedules_from_daemon(cx);
                     cx.notify();
                 }

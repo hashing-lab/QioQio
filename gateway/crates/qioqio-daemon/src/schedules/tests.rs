@@ -220,6 +220,8 @@ fn startup_and_runtime_recover_deadlocked_running_tasks() {
     assert_eq!(task.last_status, ScheduleRunStatus::Failed);
     assert!(task.last_error.as_deref().unwrap_or("").contains("restart"));
     assert!(runs.iter().all(|r| r.finished_at_ms.is_some()));
+    assert!(!task.enabled);
+    assert!(task.next_run_at_ms.is_none());
 
     // Runtime stale Running recovery (> STALE_RUNNING_TIMEOUT_MS)
     let t_run = now + 10_000;
@@ -235,7 +237,7 @@ fn startup_and_runtime_recover_deadlocked_running_tasks() {
             .last_error
             .as_deref()
             .unwrap_or("")
-            .contains("timed out")
+            .contains("outcome unknown after timeout")
     );
 
     let _ = std::fs::remove_dir_all(&dir);

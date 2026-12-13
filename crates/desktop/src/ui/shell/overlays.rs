@@ -17,7 +17,6 @@ use crate::ui::provider_modal::{
     render_credential_scan_modal, render_delete_confirm_modal, render_provider_modal,
 };
 use crate::ui::remote_ssh_modal::render_remote_ssh_modal;
-use crate::ui::schedule_modal::render_schedule_modal;
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::welcome_view::render_welcome_view;
 
@@ -29,7 +28,6 @@ pub(super) struct OverlayState {
     command_palette_open: bool,
     settings_open: bool,
     git_modal_open: bool,
-    schedule_modal_open: bool,
     remote_ssh_modal_open: bool,
     new_project_modal_open: bool,
     onboarding_open: bool,
@@ -48,7 +46,6 @@ impl OverlayState {
             command_palette_open: store.command_palette_open,
             settings_open: store.settings_open,
             git_modal_open: store.git_modal_open,
-            schedule_modal_open: store.schedule_modal_open,
             remote_ssh_modal_open: store.remote_ssh_modal.open,
             new_project_modal_open: store.new_project_modal.open,
             onboarding_open: store.onboarding_open,
@@ -77,7 +74,6 @@ impl DesktopShell {
             command_palette_open,
             settings_open,
             git_modal_open,
-            schedule_modal_open,
             remote_ssh_modal_open,
             new_project_modal_open,
             onboarding_open,
@@ -145,18 +141,6 @@ impl DesktopShell {
             .when(new_project_modal_open, |this| {
                 this.child(render_new_project_modal(
                     &self.app_state,
-                    palette,
-                    window,
-                    cx,
-                ))
-            })
-            .when(schedule_modal_open, |this| {
-                this.child(render_schedule_modal(
-                    &self.app_state,
-                    &self.schedule_title_input,
-                    &self.schedule_trigger_input,
-                    &self.schedule_prompt_input,
-                    &self.schedule_max_runs_input,
                     palette,
                     window,
                     cx,

@@ -693,7 +693,7 @@ fn execute_quick_search_action(
         QuickSearchAction::ManageSchedules => {
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
-                s.store.open_schedule_modal(None);
+                s.store.open_schedules_page();
                 s.refresh_schedules_from_daemon(cx);
                 cx.notify();
             });

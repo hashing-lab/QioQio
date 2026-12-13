@@ -79,7 +79,7 @@ pub fn truncate_toast_detail(text: &str, max_chars: usize) -> String {
 /// - `Workspace`: anchored top-center of the active chat pane below the 48px TitleBar
 ///   (never occludes right-dock tabs at top-right or Composer Send/Model controls at bottom-right).
 /// - Secondary pages (`Settings` / `Resources` / `Integrations`): anchored bottom-right above
-///   the 29px StatusBar so top page headers and flat underline subtabs are never occluded.
+///   the lower window inset so page headers and subtabs are never occluded.
 pub fn render_toast_stack(
     app_state: &Entity<AppState>,
     toasts: Vec<ToastMessage>,
@@ -107,9 +107,10 @@ pub fn render_toast_stack(
         PrimaryMode::Settings
         | PrimaryMode::Resources
         | PrimaryMode::Integrations
-        | PrimaryMode::CallTrace => stack
+        | PrimaryMode::CallTrace
+        | PrimaryMode::Schedules => stack
             .right_4()
-            .bottom(px(36.0))
+            .bottom_4()
             .items_end(),
     };
     stack

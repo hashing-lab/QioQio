@@ -49,7 +49,7 @@ fn qa_layout_workspace_key_controls_at_all_sizes(cx: &mut gpui_kit::TestAppConte
             s.apply_preset(PresetId::MultiFileDiffAndCheckpoints);
         });
         let vp = (w, h);
-        assert_in_viewport(&ui, cx, "global-status-bar", vp, &format!("{w}x{h} status bar"));
+        assert_in_viewport(&ui, cx, "shell-content", vp, &format!("{w}x{h} shell content"));
         assert_in_viewport(&ui, cx, "cmp-card", vp, &format!("{w}x{h} composer card"));
         assert_in_viewport(&ui, cx, "cmp-send-circle", vp, &format!("{w}x{h} send"));
         assert_in_viewport(&ui, cx, "cmp-model-btn", vp, &format!("{w}x{h} model btn"));
@@ -189,7 +189,7 @@ fn qa_layout_theme_matrix_key_controls(cx: &mut gpui_kit::TestAppContext) {
         ThemePreference::QioQioMidnight,
     ] {
         let ui = launch_sized(cx, 1360.0, 900.0, theme);
-        assert_in_viewport(&ui, cx, "global-status-bar", (1360.0, 900.0), "status bar");
+        assert_in_viewport(&ui, cx, "shell-content", (1360.0, 900.0), "shell content");
         assert_in_viewport(&ui, cx, "cmp-card", (1360.0, 900.0), "composer");
         ui.navigate_rail(cx, PrimaryMode::Settings);
         ui.store_update(cx, |s| s.settings_tab = SettingsTab::General);
@@ -211,7 +211,7 @@ fn qa_layout_font_size_extremes_min_window(cx: &mut gpui_kit::TestAppContext) {
         let vp = (1024.0, 680.0);
         assert_in_viewport(&ui, cx, "cmp-send-circle", vp, &format!("{font}px send"));
         assert_in_viewport(&ui, cx, "cmp-model-btn", vp, &format!("{font}px model"));
-        assert_in_viewport(&ui, cx, "global-status-bar", vp, &format!("{font}px status bar"));
+        assert_in_viewport(&ui, cx, "shell-content", vp, &format!("{font}px shell content"));
         // Long model label must not push the send button out of the window.
         assert_no_overlap(&ui, cx, "cmp-model-btn", "cmp-send-circle", &format!("{font}px"));
     }

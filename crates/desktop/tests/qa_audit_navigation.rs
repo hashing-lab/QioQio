@@ -265,7 +265,7 @@ fn qa_nav_rapid_mode_switching_stability(cx: &mut gpui_kit::TestAppContext) {
         }
     }
     ui.render(cx);
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     ui.assert_visible(cx, "cmp-card");
     assert_eq!(
         ui.store_read(cx, |s| s.primary_mode),
@@ -438,10 +438,10 @@ fn qa_nav_status_bar_visible_all_modes(cx: &mut gpui_kit::TestAppContext) {
         PrimaryMode::Settings,
     ] {
         ui.navigate_rail(cx, mode);
-        assert_in_viewport(&ui, cx, "global-status-bar", VP, "status bar");
-        ui.assert_visible(cx, "sb-status-gw");
-        ui.assert_visible(cx, "sb-status-theme");
-        ui.assert_visible(cx, "sb-status-lang");
+        assert_in_viewport(&ui, cx, "shell-content", VP, "shell content");
+        ui.assert_absent(cx, "global-status-bar");
+        ui.assert_absent(cx, "sb-status-theme");
+        ui.assert_absent(cx, "sb-status-lang");
     }
     qa.pass();
 }
@@ -462,7 +462,7 @@ fn qa_nav_dev_presets_via_store_do_not_break_shell(cx: &mut gpui_kit::TestAppCon
     for preset in PresetId::ALL {
         let ui = UiDriver::launch_with_preset(cx, preset);
         ui.render(cx);
-        ui.assert_visible(cx, "global-status-bar");
+        ui.assert_visible(cx, "shell-content");
         let has_timeline = ui.store_read(cx, |s| !s.timelines.is_empty());
         eprintln!("QA-MATRIX preset={preset:?} timelines_populated={has_timeline}");
     }

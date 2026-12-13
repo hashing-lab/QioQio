@@ -278,7 +278,7 @@ pub(super) fn render_schedule_section(
     let expanded = store.summary_expand.schedules_expanded;
     let now_ms = Utc::now().timestamp_millis();
     let st_add = app_state.clone();
-    let add_tip = tr(locale, "Create or manage schedules", "新建或管理定时计划");
+    let add_tip = tr(locale, "New schedule", "新建定时计划");
     let count_badge = Some(if snap.enabled_schedule_count == snap.schedules.len() {
         snap.schedules.len().to_string()
     } else {
@@ -296,7 +296,7 @@ pub(super) fn render_schedule_section(
         .tooltip(move |window, cx| Tooltip::new(add_tip).build(window, cx))
         .on_click(move |_, _, cx| {
             st_add.update(cx, |s, cx| {
-                s.store.open_schedule_modal(None);
+                s.store.open_schedule_editor(None);
                 s.refresh_schedules_from_daemon(cx);
                 cx.notify();
             });
@@ -414,7 +414,7 @@ pub(super) fn render_schedule_section(
                             .gap_1p5()
                             .on_click(move |_, _, cx| {
                                 st_edit.update(cx, |s, cx| {
-                                    s.store.open_schedule_modal(Some(sid_edit.clone()));
+                                    s.store.open_schedule_editor(Some(sid_edit.clone()));
                                     cx.notify();
                                 });
                             })
@@ -561,7 +561,7 @@ pub(super) fn render_schedule_section(
                                 .hover(|s| s.text_color(palette.accent))
                                 .on_click(move |_, _, cx| {
                                     st_modal.update(cx, |s, cx| {
-                                        s.store.open_schedule_modal(None);
+                                        s.store.open_schedules_page();
                                         cx.notify();
                                     });
                                 })

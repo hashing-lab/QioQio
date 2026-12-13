@@ -177,19 +177,10 @@ impl ScheduleStore {
                 ScheduleRunStatus::Running | ScheduleRunStatus::Queued
             ) {
                 task.last_status = ScheduleRunStatus::Failed;
-                task.last_error = Some("Interrupted by daemon restart".to_owned());
+                task.last_error = Some("Run outcome unknown after daemon restart; schedule paused".to_owned());
                 task.updated_at_ms = now_ms;
-                if task.enabled
-                    && task
-                        .next_run_at_ms
-                        .is_none_or(|next| now_ms.saturating_sub(next) > MISSED_RUN_GRACE_MS)
-                {
-                    task.next_run_at_ms =
-                        compute_next_run_ms(&task.trigger, now_ms, task.tz_offset_secs);
-                    if task.next_run_at_ms.is_none() {
-                        task.enabled = false;
-                    }
-                }
+                task.enabled = false;
+                task.next_run_at_ms = None;
                 adjusted += 1;
             }
         }
@@ -202,7 +193,7 @@ impl ScheduleStore {
             {
                 rec.status = ScheduleRunStatus::Failed;
                 rec.finished_at_ms = Some(now_ms);
-                rec.error = Some("Interrupted by daemon restart".to_owned());
+                rec.error = Some("Run outcome unknown after daemon restart; schedule paused".to_owned());
                 adjusted += 1;
             }
         }
@@ -922,25 +913,16 @@ impl ScheduleStore {
 fn recover_stale_running_locked(guard: &mut ScheduleStoreInner, now_ms: i64) -> usize {
     let mut recovered_ids = Vec::new();
     for task in &mut guard.schedules {
-        if task.last_status != ScheduleRunStatus::Running || task.active_run_id.is_none() {
+        if !matches!(task.last_status, ScheduleRunStatus::Running | ScheduleRunStatus::Queued) || task.active_run_id.is_none() {
             continue;
         }
         let started = task.last_run_at_ms.unwrap_or(task.updated_at_ms);
         if now_ms.saturating_sub(started) > STALE_RUNNING_TIMEOUT_MS {
             task.last_status = ScheduleRunStatus::Failed;
-            task.last_error = Some("Run timed out without reporting completion".to_owned());
+            task.last_error = Some("Run outcome unknown after timeout; schedule paused".to_owned());
             task.updated_at_ms = now_ms;
-            if task.enabled
-                && task
-                    .next_run_at_ms
-                    .is_none_or(|next| now_ms.saturating_sub(next) > MISSED_RUN_GRACE_MS)
-            {
-                task.next_run_at_ms =
-                    compute_next_run_ms(&task.trigger, now_ms, task.tz_offset_secs);
-                if task.next_run_at_ms.is_none() {
-                    task.enabled = false;
-                }
-            }
+            task.enabled = false;
+            task.next_run_at_ms = None;
             recovered_ids.push((task.id.clone(), task.active_run_id.take()));
         }
     }
@@ -952,7 +934,7 @@ fn recover_stale_running_locked(guard: &mut ScheduleStoreInner, now_ms: i64) -> 
         }) {
             rec.status = ScheduleRunStatus::Failed;
             rec.finished_at_ms = Some(now_ms);
-            rec.error = Some("Run timed out without reporting completion".to_owned());
+            rec.error = Some("Run outcome unknown after timeout; schedule paused".to_owned());
         }
     }
     recovered_ids.len()

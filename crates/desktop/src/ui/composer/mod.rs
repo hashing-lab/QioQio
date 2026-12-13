@@ -231,6 +231,8 @@ pub fn render_composer(
     };
 
     let locale = store.active_locale();
+    let workspace_storage_error = store.workspace_storage_error.clone();
+    let storage_blocked = workspace_storage_error.is_some();
     let mode_text = match work_mode {
         WorkMode::Act => t(locale, UiText::ComposerModeAsk),
         WorkMode::Plan => t(locale, UiText::ComposerModePlan),
@@ -415,6 +417,27 @@ pub fn render_composer(
                         .w_full()
                         .test_support()
                         .when_some(workspace_top_shelf, gpui_kit::ParentElement::child)
+                        .when_some(workspace_storage_error, |tray, detail| {
+                            tray.child(
+                                h_flex()
+                                    .id("workspace-storage-error")
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .text_color(palette.danger)
+                                    .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                                    .child(Icon::new(LucideIcon::CircleAlert).size(palette.controls.icon_sm))
+                                    .child(crate::ui::controls::inline_label(
+                                        tr(locale,
+                                            "Workspace storage unavailable. You can edit your draft, but sending is paused.",
+                                            "工作区存储不可用。仍可编辑草稿，暂时无法发送。"),
+                                        palette.fonts.xs, palette,
+                                    ))
+                                    .test_support(),
+                            )
+                        })
                         .child(
                             v_flex()
                                 .id("cmp-card")
@@ -795,10 +818,13 @@ pub fn render_composer(
                                             };
                                             row.child(
                                                 button
-                                                    .disabled(!can_send)
+                                                    .disabled(!can_send || storage_blocked)
                                                     .accessibility_label(send_label)
                                                     .tooltip(send_tip)
                                                     .on_click(move |_, window, cx| {
+                                                        if st_send.read(cx).store.workspace_storage_error.is_some() {
+                                                            return;
+                                                        }
                                                         let raw = expanded_paste_text(&input_for_send.read(cx).content());
                                                         if raw.trim().is_empty()
                                                             && st_send.read(cx).store.composer_chips.is_empty()

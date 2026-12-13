@@ -90,7 +90,7 @@ pub fn render_primary_rail(
                             PrimaryMode::Settings => {
                                 s.refresh_gateway_control(cx);
                             }
-                            PrimaryMode::Workspace | PrimaryMode::CallTrace => {}
+                            PrimaryMode::Workspace | PrimaryMode::CallTrace | PrimaryMode::Schedules => {}
                         }
                     }
                     cx.notify();

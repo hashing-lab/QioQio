@@ -29,7 +29,6 @@ use crate::ui::messages_timeline::{
 };
 use crate::ui::motion;
 use crate::ui::sidebar::render_sidebar;
-use crate::ui::status_bar::render_status_bar;
 use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::window_drag::use_unified_top_titlebar;
@@ -453,6 +452,16 @@ impl Render for DesktopShell {
                 .overflow_hidden()
                 .child(workspace_center)
                 .into_any_element(),
+            PrimaryMode::Schedules => crate::ui::schedules_page::render_schedules_page(
+                &self.app_state,
+                &self.schedule_title_input,
+                &self.schedule_trigger_input,
+                &self.schedule_prompt_input,
+                &self.schedule_max_runs_input,
+                &palette,
+                cx,
+            )
+            .into_any_element(),
             PrimaryMode::Resources => render_resources_view(
                 &self.app_state,
                 WorkspaceViewInputs {
@@ -598,6 +607,8 @@ impl Render for DesktopShell {
         let dbg_tl_click = self.timeline_scroll.clone();
 
         let workspace_row = h_flex()
+            .id("shell-content")
+            .test_support()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -666,8 +677,7 @@ impl Render for DesktopShell {
                         .child(render_chat_header(&self.app_state, &palette, window, cx)),
                 )
             })
-            .child(workspace_row)
-            .child(render_status_bar(&self.app_state, &palette, window, cx));
+            .child(workspace_row);
         self.with_overlays(
             root_shell,
             overlays,

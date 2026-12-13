@@ -166,16 +166,19 @@ async fn run_schedule_via_harness(
         .filter(|p| p.is_file())
         .or_else(find_harness_binary)
         .ok_or_else(|| "qioqio-harness binary not found for background schedule run".to_owned())?;
-    let workdir = task
-        .project_root
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| {
-            let fallback = rt.paths.home().join("runtime").join("schedule-scratch");
-            let _ = std::fs::create_dir_all(&fallback);
-            fallback
-        });
+    let workdir = match task.project_root.as_deref() {
+        Some(path) if !path.trim().is_empty() && std::path::Path::new(path).is_dir() => PathBuf::from(path),
+        Some(_) => return Err("Scheduled project directory is unavailable".to_owned()),
+        None if !task.project_id.is_empty() => {
+            return Err("Scheduled project directory was not specified".to_owned());
+        }
+        None => {
+            let scratch = rt.paths.home().join("runtime").join("schedule-scratch");
+            std::fs::create_dir_all(&scratch)
+                .map_err(|err| format!("Schedule scratch directory unavailable: {err}"))?;
+            scratch
+        }
+    };
 
     let effective_prompt = match task.work_mode {
         ScheduleWorkMode::Plan => format!(

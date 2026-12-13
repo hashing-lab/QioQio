@@ -34,6 +34,7 @@ impl DesktopShell {
         let composer_input = cx.new(|cx| {
             let mut input =
                 TextareaState::new(window, cx)
+                    .submit_on_enter(true)
                     .auto_grow(2, 7)
                     .placeholder(crate::i18n::t(
                         initial_locale,

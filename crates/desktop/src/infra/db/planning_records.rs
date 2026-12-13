@@ -196,4 +196,235 @@ impl DesktopDb {
         conn.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
         Ok(())
     }
+    pub(crate) fn save_daemon_schedule_cache(
+        &self, endpoint: &str, task: &ScheduledTask, pending: bool,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO desktop_schedule_owners(schedule_id, endpoint, pending) VALUES (?1, ?2, ?3)
+             ON CONFLICT(schedule_id) DO UPDATE SET endpoint=excluded.endpoint, pending=excluded.pending",
+            params![task.id, endpoint, pending],
+        )?;
+        tx.execute(
+            "INSERT INTO scheduled_tasks(id, project_id, thread_id, payload_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id, thread_id=excluded.thread_id, payload_json=excluded.payload_json, updated_at_ms=excluded.updated_at_ms",
+            params![task.id, task.project_id, task.thread_id, serde_json::to_string(task)?, task.updated_at_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn load_owned_schedules(&self, endpoint: Option<&str>, pending: bool) -> Result<Vec<ScheduledTask>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.payload_json FROM scheduled_tasks t
+             LEFT JOIN desktop_schedule_owners o ON t.id=o.schedule_id
+             WHERE (?1 IS NULL AND o.schedule_id IS NULL) OR
+               (o.endpoint=?1 AND (?2=0 OR o.pending=1))
+             ORDER BY t.updated_at_ms DESC"
+        )?;
+        let payloads = stmt.query_map(params![endpoint, pending], |row| row.get::<_, String>(0))?;
+        let mut tasks = Vec::new();
+        for payload in payloads {
+            tasks.push(serde_json::from_str(&payload?)?);
+        }
+        Ok(tasks)
+    }
+
+    pub(crate) fn prune_daemon_schedule_cache(&self, endpoint: &str, live: &[ScheduledTask]) -> Result<()> {
+        let live_ids: std::collections::HashSet<&str> = live.iter().map(|t| t.id.as_str()).collect();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let cached: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT schedule_id FROM desktop_schedule_owners WHERE endpoint=?1 AND pending=0")?;
+            stmt.query_map(params![endpoint], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for id in cached.iter().filter(|id| !live_ids.contains(id.as_str())) {
+            tx.execute("DELETE FROM scheduled_tasks WHERE id=?1", params![id])?;
+            tx.execute("DELETE FROM desktop_schedule_owners WHERE schedule_id=?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn load_local_schedule_runs(&self) -> Result<Vec<qioqio_contract::ScheduleRunRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT payload_json FROM local_schedule_runs ORDER BY started_at_ms DESC LIMIT 100")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(serde_json::from_str(&row?)?);
+        }
+        Ok(records)
+    }
+
+    /// Compare the durable state under a SQLite write lock before changing a local claim.
+    pub(crate) fn update_local_schedule_states(
+        &self,
+        changes: &[(&ScheduledTask, &ScheduledTask)],
+    ) -> Result<()> {
+        use rusqlite::{OptionalExtension as _, TransactionBehavior};
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (prior, next) in changes {
+            let payload: Option<String> = tx.query_row(
+                "SELECT payload_json FROM scheduled_tasks WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM desktop_schedule_owners WHERE schedule_id=?1)",
+                params![prior.id], |row| row.get(0),
+            ).optional()?;
+            let current = payload.as_deref().map(serde_json::from_str::<ScheduledTask>).transpose()?;
+            anyhow::ensure!(current.as_ref() == Some(*prior), "schedule changed in another client");
+            tx.execute(
+                "UPDATE scheduled_tasks SET payload_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![serde_json::to_string(next)?, next.updated_at_ms, prior.id],
+            )?;
+            let run = next.active_run_id.as_deref().or(prior.active_run_id.as_deref());
+            if let Some(run) = run.filter(|id| id.starts_with("local-run-")) {
+                let finished = next.active_run_id.is_none().then_some(next.updated_at_ms);
+                let started = next.last_run_at_ms.or(prior.last_run_at_ms).unwrap_or(next.updated_at_ms);
+                let record = qioqio_contract::ScheduleRunRecord {
+                    id: run.to_owned(), schedule_id: next.id.clone(), started_at_ms: started,
+                    finished_at_ms: finished, status: next.last_status, executor: "desktop".to_owned(),
+                    summary: None, error: next.last_error.clone(),
+                };
+                tx.execute(
+                    "INSERT INTO local_schedule_runs(run_id, started_at_ms, payload_json) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(run_id) DO UPDATE SET payload_json=excluded.payload_json",
+                    params![run, started, serde_json::to_string(&record)?],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM local_schedule_runs WHERE run_id NOT IN
+             (SELECT run_id FROM local_schedule_runs ORDER BY started_at_ms DESC LIMIT 100)", [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn save_schedule_receipt(
+        &self,
+        endpoint: &str,
+        id: &str,
+        run: &str,
+        receipt: &qioqio_contract::ReportScheduleRunRequest,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schedule_receipt_outbox (endpoint, schedule_id, run_id, receipt_json) VALUES (?1, ?2, ?3, ?4)",
+            params![endpoint, id, run, serde_json::to_string(receipt)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn load_schedule_receipts(
+        &self,
+        endpoint: &str,
+    ) -> Result<Vec<(String, String, qioqio_contract::ReportScheduleRunRequest)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT schedule_id, run_id, receipt_json FROM schedule_receipt_outbox WHERE endpoint = ?1",
+        )?;
+        let mut rows = stmt.query(params![endpoint])?;
+        let mut receipts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(2)?;
+            receipts.push((row.get(0)?, row.get(1)?, serde_json::from_str(&payload)?));
+        }
+        Ok(receipts)
+    }
+
+    pub(crate) fn remove_schedule_receipt(&self, endpoint: &str, id: &str, run: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM schedule_receipt_outbox WHERE endpoint = ?1 AND schedule_id = ?2 AND run_id = ?3",
+            params![endpoint, id, run],
+        )?;
+        Ok(())
+    }
+
+}
+
+#[cfg(test)]
+mod schedule_durability_tests {
+    use super::*;
+    use qioqio_contract::{ReportScheduleRunRequest, ScheduleRunStatus};
+
+    fn schedule() -> ScheduledTask {
+        serde_json::from_value(serde_json::json!({
+            "id": "one", "title": "Review notes", "prompt": "Summarize notes",
+            "trigger": { "kind": "interval", "everySecs": 300 }
+        })).unwrap()
+    }
+
+    #[test]
+    fn schedule_local_claim_rejects_a_second_client_and_storage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let a = DesktopDb::open_file(&path).unwrap();
+        let b = DesktopDb::open_file(&path).unwrap();
+        let task = schedule();
+        a.upsert_scheduled_task(&task).unwrap();
+        let mut first = task.clone();
+        first.active_run_id = Some("local-run-first".into());
+        first.last_status = ScheduleRunStatus::Running;
+        a.update_local_schedule_states(&[(&task, &first)]).unwrap();
+        let mut second = task.clone();
+        second.active_run_id = Some("local-run-second".into());
+        assert!(b.update_local_schedule_states(&[(&task, &second)]).is_err());
+        assert_eq!(b.load_scheduled_tasks().unwrap(), vec![first.clone()]);
+        let reopened = DesktopDb::open_file(&path).unwrap();
+        let runs = reopened.load_local_schedule_runs().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "local-run-first");
+        assert_eq!(runs[0].status, ScheduleRunStatus::Running);
+        b.lock_conn().unwrap().execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(b.update_local_schedule_states(&[(&first, &second)]).is_err());
+        assert_eq!(a.load_scheduled_tasks().unwrap(), vec![first]);
+    }
+
+    #[test]
+    fn schedule_daemon_drafts_never_become_local_claims_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let endpoint = "http://127.0.0.1:1";
+        let original = schedule();
+        let db = DesktopDb::open_file(&path).unwrap();
+        db.save_daemon_schedule_cache(endpoint, &original, true).unwrap();
+        drop(db);
+        let db = DesktopDb::open_file(&path).unwrap();
+        assert!(db.load_owned_schedules(None, false).unwrap().is_empty());
+        assert_eq!(db.load_owned_schedules(Some(endpoint), true).unwrap(), vec![original.clone()]);
+        assert!(db.update_local_schedule_states(&[(&original, &original)]).is_err());
+        db.save_daemon_schedule_cache(endpoint, &original, false).unwrap();
+        assert!(db.load_owned_schedules(Some(endpoint), true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn schedule_receipt_outbox_survives_reopen_and_keeps_first_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let endpoint = "http://127.0.0.1:1";
+        let receipt = ReportScheduleRunRequest {
+            status: ScheduleRunStatus::Succeeded,
+            run_id: Some("run-1".into()),
+            executor: Some("desktop".into()),
+            summary: Some("Done".into()),
+            error: None,
+            finished_at_ms: Some(300),
+        };
+        let a = DesktopDb::open_file(&path).unwrap();
+        a.save_schedule_receipt(endpoint, "s", "run-1", &receipt).unwrap();
+        let mut duplicate = receipt.clone();
+        duplicate.status = ScheduleRunStatus::Failed;
+        a.save_schedule_receipt(endpoint, "s", "run-1", &duplicate).unwrap();
+        drop(a);
+        let b = DesktopDb::open_file(&path).unwrap();
+        assert!(b.load_schedule_receipts("http://127.0.0.1:2").unwrap().is_empty());
+        let pending = b.load_schedule_receipts(endpoint).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].2.status, ScheduleRunStatus::Succeeded);
+        b.remove_schedule_receipt(endpoint, "s", "run-1").unwrap();
+        assert!(b.load_schedule_receipts(endpoint).unwrap().is_empty());
+    }
 }

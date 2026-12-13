@@ -23,6 +23,19 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PreparedFrame {
+        if self.app_state.read(cx).store.schedule_capture_workspace_scroll {
+            let scroll_y = f32::from(self.timeline_scroll.offset().y);
+            self.app_state.update(cx, |s, _| {
+                let store = &mut s.store;
+                store.schedule_capture_workspace_scroll = false;
+                if store.primary_mode == crate::state::PrimaryMode::Schedules
+                    && let Some(origin) = store.page_nav_stack.last_mut()
+                    && origin.primary_mode == crate::state::PrimaryMode::Workspace
+                {
+                    origin.timeline_scroll_offset_y = scroll_y;
+                }
+            });
+        }
         let system_is_dark = matches!(
             window.appearance(),
             gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
@@ -180,10 +193,12 @@ impl DesktopShell {
             branch_create_now,
         ) = {
             let store = &self.app_state.read(cx).store;
-            let has_seed = store.schedule_draft.seed_title.is_some()
-                || store.schedule_draft.seed_trigger.is_some()
-                || store.schedule_draft.seed_prompt.is_some()
-                || store.schedule_draft.seed_max_runs.is_some();
+            let has_seed = store.primary_mode == crate::state::PrimaryMode::Schedules
+                && store.schedule_page == crate::state::app_state::SchedulePage::Editor
+                && (store.schedule_draft.seed_title.is_some()
+                    || store.schedule_draft.seed_trigger.is_some()
+                    || store.schedule_draft.seed_prompt.is_some()
+                    || store.schedule_draft.seed_max_runs.is_some());
             (
                 store.summary_expand.quick_add_target,
                 has_seed,
@@ -261,6 +276,10 @@ impl DesktopShell {
                 self.schedule_max_runs_input
                     .update(cx, |i, cx| i.set_value(v, window, cx));
             }
+            self.schedule_prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
         }
         let locale_changed = self.last_applied_locale != Some(active_locale);
         if locale_changed {

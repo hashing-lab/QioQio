@@ -870,7 +870,80 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("summary_cream_pill.png"));
     }
 
-    if should_run(&filter, "summary_schedule_modal") {
+    if should_run(&filter, "schedule_redesign_plans") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+            seed_summary_demo(s);
+            s.http_client.configure_gateway(Some(
+                qioqio_desktop::infra::http_client::GatewayEndpointConfig::loopback(0, None),
+            ));
+            s.schedule_receipts_waiting = 1;
+            s.open_schedules_page();
+        });
+        h.capture_png(&out_dir.join("schedule_redesign_plans.png"));
+    }
+
+    if should_run(&filter, "schedule_redesign_create") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.0), px(680.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+            seed_summary_demo(s);
+            s.open_schedule_editor(None);
+        });
+        h.capture_png(&out_dir.join("schedule_redesign_create.png"));
+    }
+
+    if should_run(&filter, "schedule_redesign_history") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+            seed_summary_demo(s);
+            let now = chrono::Utc::now().timestamp_millis();
+            s.schedule_local_recent_runs.push(qioqio_desktop::domain::ScheduleRunRecord {
+                id: "sample-receipt".into(),
+                schedule_id: "demo-sched-1".into(),
+                started_at_ms: now - 20_000,
+                finished_at_ms: Some(now - 14_000),
+                status: qioqio_desktop::domain::ScheduleRunStatus::Succeeded,
+                executor: "Desktop".into(),
+                summary: Some("示例：测试完成，未发现回归。".into()),
+                error: None,
+            });
+            s.schedule_local_recent_runs.push(qioqio_desktop::domain::ScheduleRunRecord {
+                id: "sample-failure".into(),
+                schedule_id: "demo-sched-2".into(),
+                started_at_ms: now - 8_000,
+                finished_at_ms: Some(now - 4_000),
+                status: qioqio_desktop::domain::ScheduleRunStatus::Failed,
+                executor: "desktop".into(),
+                summary: None,
+                error: Some("示例：项目目录已移动。请检查工作区路径后再运行。".into()),
+            });
+            s.open_schedules_page();
+        });
+        h.click("schedule-history-tab");
+        h.click("sched-run-details-sample-failure");
+        h.capture_png(&out_dir.join("schedule_redesign_history.png"));
+        h.click("schedule-list-tab");
+        h.click("sched-row-history-demo-sched-2");
+        h.click("sched-run-details-sample-failure");
+        h.capture_png(&out_dir.join("schedule_plan_history.png"));
+    }
+
+    if should_run(&filter, "summary_schedule_editor") {
         let mut h = HeadlessHarness::launch(
             std_size,
             ThemePreference::QioQioCream,
@@ -878,9 +951,9 @@ fn capture_headless_showcase_screenshots() {
         );
         h.update_store(|s| {
             seed_summary_demo(s);
-            s.open_schedule_modal(None);
+            s.open_schedule_editor(None);
         });
-        h.capture_png(&out_dir.join("summary_schedule_modal.png"));
+        h.capture_png(&out_dir.join("summary_schedule_editor.png"));
     }
 
     if should_run(&filter, "summary_cream_minimal") {
@@ -2204,18 +2277,33 @@ fn capture_headless_showcase_screenshots() {
         h.click("set-code-theme-btn");
         h.capture_png(&out_dir.join("popover_settings_code_theme_flip_cream.png"));
 
-        // 3. Bottom Status Bar theme picker in Midnight (opens cleanly ABOVE trigger, left-aligned)
+        // No global footer: General Settings remain the owner of theme and language.
         let mut h_mid = HeadlessHarness::launch(
-            std_size,
-            ThemePreference::QioQioMidnight,
-            PresetId::IdleWorkspace,
+            std_size, ThemePreference::QioQioMidnight, PresetId::IdleWorkspace,
         );
         h_mid.update_store(|s| {
             s.clear_toasts();
             s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::General;
         });
-        h_mid.click("sb-status-theme");
-        h_mid.capture_png(&out_dir.join("popover_status_theme_midnight.png"));
+        h_mid.capture_png(&out_dir.join("settings_appearance_midnight.png"));
+    }
+
+    if should_run(&filter, "quiet_shell") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1120.0), px(770.0)), ThemePreference::QioQioCream, PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+            s.clear_toasts();
+            s.http_client.configure_gateway(None);
+        });
+        h.capture_png(&out_dir.join("quiet_shell.png"));
+        h.update_store(|s| {
+            s.workspace_storage_error = Some("Synthetic workspace is temporarily unreadable.".into());
+        });
+        h.capture_png(&out_dir.join("quiet_shell_storage_blocked.png"));
     }
 
     if should_run(&filter, "sidebar_grouping_and_search") {
