@@ -1,10 +1,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, Styled as _, div,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::domain::{RightDockTab, TimelineItem};
@@ -64,6 +65,8 @@ pub(super) fn render_tab_strip(
                 ControlSize::Compact,
                 palette,
             )
+            .size(px(20.))
+            .icon(Icon::new(IconName::X).size(palette.icon(11.)))
             .accessibility_label(close_label.clone())
             .tooltip(close_label)
             .on_click(move |_, _, cx| {
@@ -73,15 +76,17 @@ pub(super) fn render_tab_strip(
                     cx.notify();
                 });
             });
+            let full_title = label.clone();
             Tab::new()
                 .aria_label(label.clone())
                 .label(label)
+                .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
                 // Keep the title as the tab's primary content. Its accessible
                 // name and the overflow menu retain the full text.
                 .prefix(
                     div()
                         .id(ElementId::Name(format!("dock-tab-{}", item.id()).into()))
-                        .w_1()
+                        .w(px(2.))
                         .h_4()
                         .test_support(),
                 )
@@ -90,13 +95,17 @@ pub(super) fn render_tab_strip(
         .collect::<Vec<_>>();
 
     let selected_state = app.clone();
+    let tab_limit = px(124.);
+    let group_limit =
+        tab_limit * items.len().min(4) as f32 + px(if items.len() > 2 { 32. } else { 8. });
     let mut bar = TabBar::new("dock-tab-strip")
         .small()
         .segmented()
         .menu(items.len() > 2)
         .min_w_0()
         .flex_1()
-        .max_width(gpui_kit::px(152.))
+        .max_w(group_limit)
+        .max_width(tab_limit)
         .track_scroll(scroll)
         .children(tabs)
         .on_click(move |index, _, cx| {
@@ -111,6 +120,7 @@ pub(super) fn render_tab_strip(
         .flex_1()
         .min_w_0()
         .items_center()
+        .justify_between()
         .child(bar)
         .child(div().flex_shrink_0().pl_1().child(add))
         .into_any_element()
