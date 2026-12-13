@@ -92,7 +92,7 @@ pub(super) fn render_tab_strip(
     let selected_state = app.clone();
     let mut bar = TabBar::new("dock-tab-strip")
         .small()
-        .underline()
+        .segmented()
         .menu(items.len() > 2)
         .min_w_0()
         .flex_1()
