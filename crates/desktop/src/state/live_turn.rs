@@ -51,6 +51,7 @@ pub enum LiveTurnEvent {
     },
     LocalOutput {
         thread_id: String,
+        turn_id: String,
         output: LocalSessionOutput,
     },
     SessionActionFinished {
@@ -107,6 +108,12 @@ pub struct LiveTurnHandle {
 }
 
 impl LiveTurnHandle {
+    pub(crate) fn send_child(&self, session_id: String, request_id: String, message: String) -> bool {
+        self.is_turn && self.input.send(LocalSessionInput::MessageChild {
+            session_id, request_id, message,
+        }).is_ok()
+    }
+
     pub fn cancel(&self) {
         let _ = self.input.send(LocalSessionInput::Cancel);
     }

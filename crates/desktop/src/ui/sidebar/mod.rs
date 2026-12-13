@@ -242,7 +242,7 @@ pub fn render_sidebar(
                                     });
                                 }),
                             )
-                            .child(
+                            .when(store.active_child().is_none(), |row| row.child(
                                 icon_button(
                                     "sb-nav-back",
                                     LucideIcon::ArrowLeft,
@@ -281,7 +281,7 @@ pub fn render_sidebar(
                                         cx.notify();
                                     });
                                 }),
-                            )
+                            ))
                             .child(
                                 icon_button(
                                     "sb-collapse",

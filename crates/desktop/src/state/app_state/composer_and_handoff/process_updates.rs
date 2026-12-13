@@ -7,8 +7,10 @@ impl DesktopStore {
     /// Applies a live streaming event from a real local `qioqio-harness` subprocess turn.
     pub fn apply_live_turn_event(&mut self, ev: LiveTurnEvent) {
         match ev {
-            LiveTurnEvent::LocalOutput { thread_id, output } => {
-                self.apply_local_session_output(&thread_id, output);
+            LiveTurnEvent::LocalOutput { thread_id, turn_id, output } => {
+                if self.local_sessions.get(&thread_id).is_some_and(|h| h.turn_id == turn_id) {
+                    self.apply_local_session_output(&thread_id, output);
+                }
             }
             LiveTurnEvent::SessionActionFinished { thread_id, turn_id, error } => {
                 self.finish_local_session(&thread_id, &turn_id);
@@ -104,6 +106,9 @@ impl DesktopStore {
                 turn_id,
                 entry,
             } => {
+                if entry.kind == ToolKind::SubAgent && entry.status != ToolStatus::Running {
+                    self.children.settle(&thread_id, &turn_id, &entry.id, entry.status != ToolStatus::Success);
+                }
                 if entry.kind == ToolKind::Blackboard && entry.status == ToolStatus::Success {
                     let bb_key = (!entry.target.trim().is_empty()).then(|| entry.target.clone());
                     self.record_blackboard_mutation(&thread_id, bb_key);
@@ -153,6 +158,7 @@ impl DesktopStore {
             LiveTurnEvent::DelegationProgress {
                 thread_id, turn_id, call_id, step,
             } => {
+                self.children.progress(&thread_id, &turn_id, &call_id, step);
                 let label = tr(self.active_locale(), "Subagent step", "子代理步骤");
                 if let Some(items) = self.timelines.get_mut(&thread_id)
                     && let Some(entry) = items.iter_mut().find_map(|item| {
@@ -168,6 +174,7 @@ impl DesktopStore {
                 }
             }
             LiveTurnEvent::DelegationSettled { thread_id, turn_id, call_id, failed } => {
+                self.children.settle(&thread_id, &turn_id, &call_id, failed);
                 if let Some(items) = self.timelines.get_mut(&thread_id)
                     && let Some(entry) = items.iter_mut().find_map(|item| {
                         match item {

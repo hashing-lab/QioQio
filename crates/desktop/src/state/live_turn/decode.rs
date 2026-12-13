@@ -47,6 +47,10 @@ pub fn parse_stream_json_line(
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())?;
+            // A streamed tool-name fragment does not establish a delegation.
+            if name == "spawn_subagent" {
+                return None;
+            }
             let call_id = val
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -423,6 +427,9 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
 }
 
 fn extract_tool_call_title(name: &str, kind: ToolKind, args: &Value, target: &str) -> String {
+    if name == "spawn_subagent" {
+        return name.to_owned();
+    }
     if let Some(acp_title) = arg_str(args, &["_acp_title"]) {
         return acp_title.to_owned();
     }

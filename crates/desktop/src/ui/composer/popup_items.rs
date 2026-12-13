@@ -90,7 +90,6 @@ fn slash_command_meta(command: &str) -> (LucideIcon, Option<&'static str>) {
         "/plan" => (LucideIcon::Eye, None),
         "/act" => (LucideIcon::Shield, None),
         "/auto" => (LucideIcon::Sparkles, None),
-        "/spawn" => (LucideIcon::GitFork, Some("<task>")),
         "/diff" => (LucideIcon::Diff, None),
         "/terminal" => (LucideIcon::Terminal, None),
         "/checkpoint" => (LucideIcon::Archive, None),

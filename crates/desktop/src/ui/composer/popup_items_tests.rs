@@ -151,23 +151,9 @@ fn build_popup_items_ranks_basename_and_marks_slash_args() {
         assert!(hits.items.iter().any(|item| item.primary == format!("/{command}")));
     }
 
-    // `/spawn`, `/subagent`, and `/子代理` all surface `/spawn` with `<task>` arg hint (`needs_arg = true`)
     for q in ["spawn", "subagent", "子代理"] {
-        let spawn_hits =
-            build_popup_items(&store, ComposerPopupKind::SlashCommand, q, Locale::ZhCn);
-        let spawn_item = spawn_hits
-            .items
-            .iter()
-            .find(|i| i.id == "sc-/spawn")
-            .unwrap_or_else(|| panic!("query '{q}' must match sc-/spawn"));
-        assert_eq!(spawn_item.secondary.as_deref(), Some("<task>"));
-        assert!(matches!(
-            spawn_item.commit,
-            ComposerPopupCommit::SlashCommand {
-                needs_arg: true,
-                ..
-            }
-        ));
+        let hits = build_popup_items(&store, ComposerPopupKind::SlashCommand, q, Locale::ZhCn);
+        assert!(hits.items.iter().all(|i| i.id != "sc-/spawn"));
     }
 
     let compare_item = cmds.items.iter().find(|i| i.id == "sc-/compare").unwrap();

@@ -191,6 +191,7 @@ async fn run_host(
                     if cancelled_at.is_none() {
                         tx.send(LiveTurnEvent::LocalOutput {
                             thread_id: req.thread_id.clone(),
+                            turn_id: req.turn_id.clone(),
                             output,
                         }).map_err(|_| "Desktop session receiver closed".to_owned())?;
                     }

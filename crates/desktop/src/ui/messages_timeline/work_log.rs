@@ -507,6 +507,59 @@ pub(super) fn render_tool_group(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
+    // Keep each delegation visible once, even when the surrounding tool log folds.
+    let (delegations, entries): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| crate::state::app_state::child_threads::is_delegation(entry));
+    let column = v_flex()
+        .w_full()
+        .gap_1()
+        .children(delegations.into_iter().map(|entry| {
+            let state = app_state.clone();
+            let turn = turn_id.to_owned();
+            let call = entry.id.clone();
+            let task = if entry.target.is_empty() {
+                tr(locale, "Delegated task", "委派任务").to_owned()
+            } else {
+                entry.target.clone()
+            };
+            let open = tr(locale, "Open child conversation", "打开子会话");
+            let label = format!("{open} · {task}");
+            let status = entry.status.label_for(locale);
+            h_flex()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    action_button(
+                        ElementId::Name(format!("child-open-{turn}-{call}").into()),
+                        task,
+                        ControlTone::Ghost,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .min_w_0()
+                    .accessibility_label(label)
+                    .tooltip(open)
+                    .icon(Icon::new(LucideIcon::Workflow))
+                    .child(Icon::new(LucideIcon::ChevronRight).size(palette.controls.chevron_sz))
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            if s.store.open_child(&turn, &call) {
+                                cx.notify();
+                            }
+                        });
+                    }),
+                )
+                .child(
+                    inline_label(status, palette.fonts.xs, palette)
+                        .flex_shrink_0()
+                        .text_color(palette.text_secondary),
+                )
+        }));
+    if entries.is_empty() {
+        return column;
+    }
+
     let (mut summary_label, mut is_running, has_error) = summarize_tool_group(&entries, locale);
     if is_running && awaiting_action {
         is_running = false;
@@ -535,9 +588,7 @@ pub(super) fn render_tool_group(
     let body_anim_id: SharedString =
         format!("anim-wl-body-{turn_id}-{}", group_id.unwrap_or("primary")).into();
 
-    v_flex()
-        .w_full()
-        .gap_1()
+    column
         .child(
             h_flex()
                 .id(ElementId::Name(hdr_id))

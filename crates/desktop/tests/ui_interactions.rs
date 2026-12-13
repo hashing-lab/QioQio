@@ -5978,75 +5978,20 @@ fn ui_composer_autocomplete_popups_height_cap_fuzzy_and_keyboard_navigation(
 }
 
 #[gpui_kit::test]
-fn ui_composer_slash_spawn_popup_completion_and_guards(cx: &mut gpui_kit::TestAppContext) {
-    use qioqio_desktop::domain::ModuleScope;
-
-    let ui = UiDriver::launch(cx);
-    ui.store_update(cx, |s| {
-        let tid = s.create_thread(None, Some("Spawn UI".into()));
-        s.select_thread(&tid);
-    });
-
-    // 1. Typing `/sp` opens slash popup with `sc-/spawn`; Enter inserts `"/spawn "` without premature submit
+fn ui_delegations_are_not_created_from_the_composer(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
     ui.focus_composer(cx);
     ui.input(cx, "/sp");
-    assert_eq!(
-        ui.store_read(cx, |s| s.composer_popup),
-        Some(qioqio_desktop::state::ComposerPopupKind::SlashCommand)
-    );
-    ui.assert_visible(cx, "sc-/spawn");
-    let before = ui.store_read(cx, |s| s.active_timeline().len());
-    ui.press(cx, "enter");
-    assert_eq!(ui.store_read(cx, |s| s.composer_popup), None);
-    assert_eq!(ui.composer_text(cx), "/spawn ");
-    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), before);
-
-    // 2. Typing `/subagent` also fuzzy-matches `sc-/spawn`
-    ui.set_composer_text(cx, "");
-    ui.focus_composer(cx);
-    ui.input(cx, "/subagent");
-    ui.assert_visible(cx, "sc-/spawn");
+    ui.assert_absent(cx, "sc-/spawn");
     ui.press(cx, "escape");
-
-    // 3. Submitting `/spawn` with M11 disabled in Session warns cleanly without dispatching a turn
-    ui.store_update(cx, |s| {
-        let tid = s.active_thread_id.clone();
-        s.set_module_override_value(
-            ModuleScope::Session,
-            None,
-            tid.as_deref(),
-            "m11_multi_agent_orchestrator",
-            Some(false),
-        );
-        s.clear_toasts();
-    });
-    ui.set_composer_text(cx, "/spawn inspect auth.rs");
+    ui.set_composer_text(cx, "/spawn review the index");
     ui.press(cx, "enter");
-    assert_eq!(
-        ui.store_read(cx, |s| s.active_timeline().len()),
-        before,
-        "/spawn must not start a turn when M11 is disabled"
-    );
-    assert!(
-        ui.store_read(cx, |s| !s.toasts.is_empty()),
-        "/spawn must surface a warning toast when M11 is disabled"
-    );
-
-    // 4. Re-enabling M11 allows `/spawn` to submit cleanly with user text preserved
-    ui.store_update(cx, |s| {
-        let tid = s.active_thread_id.clone();
-        s.clear_module_override(
-            ModuleScope::Session,
-            None,
-            tid.as_deref(),
-            "m11_multi_agent_orchestrator",
-        );
-        s.clear_toasts();
-    });
-    ui.set_composer_text(cx, "/spawn --role explorer inspect auth.rs");
-    ui.press(cx, "enter");
-    assert!(
-        ui.store_read(cx, |s| s.active_timeline().len() >= before + 2),
-        "/spawn with M11 enabled must push UserMessage + AssistantTurn"
-    );
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
 }
+
+#[cfg(unix)]
+#[path = "ui_harness/delegations.rs"]
+mod delegations;
+#[cfg(unix)]
+#[path = "ui_harness/child_interactions.rs"]
+mod child_interactions;

@@ -1922,58 +1922,18 @@ fn archive_thread_stops_running_work_unpins_selects_fallback_and_restores_cleanl
 }
 
 #[test]
-fn spawn_slash_parser_prompt_builder_and_timeline_override() {
-    let basic = parse_spawn_slash_args("检查 auth 模块的 token 过期逻辑").expect("basic task");
-    assert_eq!(basic.task, "检查 auth 模块的 token 过期逻辑");
-    assert_eq!(basic.strategy, "static_search");
-    assert_eq!(basic.executor, "native");
-    assert_eq!(basic.roster_role, None);
-    assert_eq!(basic.max_steps, None);
-
-    let full = parse_spawn_slash_args(
-        "--role hunter --exec --executor acp:claude_code --steps 6 fix token refresh",
-    )
-    .expect("full flags");
-    assert_eq!(full.task, "fix token refresh");
-    assert_eq!(full.strategy, "compile_exec");
-    assert_eq!(full.roster_role.as_deref(), Some("hunter"));
-    assert_eq!(full.executor, "acp:claude_code");
-    assert_eq!(full.max_steps, Some(6));
-
-    assert!(parse_spawn_slash_args("").is_err());
-    assert!(parse_spawn_slash_args("--help").is_err());
-    assert!(parse_spawn_slash_args("--steps 99 check").is_err());
-    assert!(parse_spawn_slash_args("--executor bad check").is_err());
-    assert!(parse_spawn_slash_args("--unknown check").is_err());
-
-    let prompt = build_spawn_subagent_prompt(&full);
-    assert!(prompt.contains("spawn_subagent"));
-    assert!(prompt.contains("\"roster_role\":\"hunter\""));
-    assert!(prompt.contains("\"strategy\":\"compile_exec\""));
-    assert!(prompt.contains("\"executor\":\"acp:claude_code\""));
-    assert!(prompt.contains("\"max_steps\":6"));
-
+fn timeline_override_preserves_user_message() {
     let mut store = test_store();
     store.apply_preset(PresetId::IdleWorkspace);
-    let tid = store.create_thread(None, Some("Spawn test".into()));
+    let tid = store.create_thread(None, Some("Docs".into()));
     store.select_thread(&tid);
-
-    let (job_tid, _turn_id, agent_prompt) = store
-        .submit_composer_text_with_prompt_override("/spawn inspect auth.rs", Some(&prompt))
-        .expect("turn dispatched");
-    assert_eq!(job_tid, tid);
-    assert!(agent_prompt.contains("spawn_subagent"));
-    let user_msg = store
-        .timelines
-        .get(&tid)
-        .and_then(|items| {
-            items.iter().find_map(|item| match item {
-                TimelineItem::UserMessage { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-        })
-        .expect("user message recorded");
-    assert_eq!(user_msg, "/spawn inspect auth.rs");
+    let (owner, _, prompt) = store
+        .submit_composer_text_with_prompt_override("Review docs", Some("Review README.md"))
+        .unwrap();
+    assert_eq!(owner, tid);
+    assert!(prompt.contains("Review README.md"));
+    assert!(store.active_timeline().iter().any(|item| matches!(item,
+        TimelineItem::UserMessage { text, .. } if text == "Review docs")));
 }
 
 #[test]

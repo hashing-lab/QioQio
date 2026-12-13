@@ -53,6 +53,9 @@ use qioqio_desktop::ui::controls::{
 };
 use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
 
+#[path = "ui_harness/delegations.rs"]
+mod delegations;
+
 struct HeadlessHarness {
     cx: HeadlessAppContext,
     handle: AnyWindowHandle,
@@ -384,6 +387,128 @@ fn capture_headless_showcase_screenshots() {
     });
 
     let std_size = size(px(1440.0), px(900.0));
+
+    if should_run(&filter, "child_native")
+        && let Some(binary) = std::env::var_os("QIOQIO_HARNESS_BIN")
+    {
+        let mut h = HeadlessHarness::launch(
+            size(px(1200.), px(790.)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        let dir = h._tmp.path().join("Docs");
+        std::fs::create_dir_all(&dir).unwrap();
+        h.update_store(|store| {
+            store.set_language(LanguagePreference::ZhCn);
+            store.add_project_from_path(&dir);
+            store.create_thread(None, Some("校对入门指南".to_owned()));
+            delegations::native(store, &dir, binary);
+        });
+        h.type_composer_text("请核对入门指南的目录和文档索引。");
+        h.click("cmp-send-circle");
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        while !h.update_store(|s| delegations::ready(s)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "No delegation progress"
+            );
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        let review = h.update_store(|s| delegations::entry(s, "review").unwrap());
+        h.click(review);
+        h.cx.update_window(h.handle, |_, window, cx| {
+            window.input("先核对索引。", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        h.click("child-send");
+        loop {
+            h.settle_frames();
+            if h.cx
+                .update_window(h.handle, |_, window, _| {
+                    window.try_find("child-received").is_some()
+                })
+                .unwrap()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "No native receipt");
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        h.capture_png(&out_dir.join("04-native-received.png"));
+        while h.update_store(|s| s.is_local_session_busy(s.active_thread_id.as_deref().unwrap())) {
+            assert!(std::time::Instant::now() < deadline, "Host did not settle");
+            std::thread::sleep(Duration::from_millis(75));
+        }
+        assert!(
+            h.cx.update_window(h.handle, |_, window, _| window
+                .try_find("child-send")
+                .is_none())
+                .unwrap()
+        );
+        h.capture_png(&out_dir.join("05-native-completed.png"));
+    }
+
+    if should_run(&filter, "child_conversations") {
+        for (theme, name) in [
+            (ThemePreference::QioQioCream, "cream"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+        ] {
+            let mut h =
+                HeadlessHarness::launch(size(px(1200.), px(790.)), theme, PresetId::IdleWorkspace);
+            let dir = h._tmp.path().join("Docs");
+            std::fs::create_dir_all(&dir).unwrap();
+            h.update_store(|store| {
+                store.set_language(LanguagePreference::ZhCn);
+                store.add_project_from_path(&dir);
+                store.create_thread(None, Some("整理产品文档".to_owned()));
+                store.sidebar_open = false;
+                delegations::configure(store, &dir);
+            });
+            h.type_composer_text("请整理新版产品文档，先核对入门指南和术语表。");
+            h.click("cmp-send-circle");
+            for _ in 0..50 {
+                if h.update_store(|s| delegations::entry(s, "legacy").is_some()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            h.type_composer_text("主会话草稿：补充一份发布清单");
+            let index = h.update_store(|s| delegations::entry(s, "index").unwrap());
+            let legacy = h.update_store(|s| delegations::entry(s, "legacy").unwrap());
+            h.capture_png(&out_dir.join(format!("01-parent-{name}.png")));
+            h.click(index.clone());
+            h.cx.update_window(h.handle, |_, window, cx| {
+                window.input("请把快速开始放在安装说明之后，保留原有章节编号。", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            h.settle_frames();
+            h.click("child-send");
+            for _ in 0..30 {
+                h.settle_frames();
+                if h.cx
+                    .update_window(h.handle, |_, window, _| {
+                        window.try_find("child-received").is_some()
+                    })
+                    .unwrap()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert!(
+                h.cx.update_window(h.handle, |_, window, _| window
+                    .try_find("child-received")
+                    .is_some())
+                    .unwrap()
+            );
+            h.capture_png(&out_dir.join(format!("02-child-{name}.png")));
+            h.click("hdr-page-back");
+            h.click(legacy);
+            h.capture_png(&out_dir.join(format!("03-log-{name}.png")));
+        }
+    }
 
     if should_run(&filter, "ui_approved_draft") {
         let mut h = HeadlessHarness::launch(

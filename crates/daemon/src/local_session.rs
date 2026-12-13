@@ -32,6 +32,11 @@ pub struct LocalSessionStart {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LocalSessionInput {
+    MessageChild {
+        session_id: String,
+        request_id: String,
+        message: String,
+    },
     Resolve {
         request_id: String,
         choice: Option<usize>,
@@ -86,6 +91,21 @@ pub struct LocalSessionStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LocalSessionOutput {
+    LocalChild {
+        call_id: String,
+        session_id: String,
+        writable: bool,
+    },
+    LocalChildActivity {
+        session_id: String,
+        tool: String,
+        failed: bool,
+    },
+    LocalChildReceipt {
+        session_id: String,
+        request_id: String,
+        delivery: ChildDelivery,
+    },
     LocalApproval {
         approval: LocalApproval,
     },
@@ -104,4 +124,15 @@ pub enum LocalSessionOutput {
         message: String,
     },
     LocalDone,
+}
+
+/// Queue acceptance and consumption by the child engine are different events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildDelivery {
+    Queued,
+    Received,
+    Unavailable,
+    ReadOnly,
+    Rejected,
 }

@@ -37,6 +37,7 @@ use crate::ui::workspace_views::{
 };
 
 mod bindings;
+mod child_page;
 mod bootstrap;
 pub(crate) mod consistency_banner;
 mod frame_state;
@@ -79,6 +80,7 @@ actions!(
 );
 
 pub struct DesktopShell {
+    child_page: Option<child_page::ChildPage>,
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
     terminal_focus: FocusHandle,
@@ -234,8 +236,10 @@ impl Render for DesktopShell {
         let locale = store.active_locale();
         let primary_mode = store.primary_mode;
         let sidebar_open = store.sidebar_open;
-        let terminal_open = store.terminal_open;
-        let right_dock_open = store.right_dock_open;
+        // Keep the parent's layout intact while the child owns the workspace.
+        let in_child = store.active_child().is_some();
+        let terminal_open = store.terminal_open && !in_child;
+        let right_dock_open = store.right_dock_open && !in_child;
         let right_dock_tab = store.right_dock_tab;
         let diff_review_expanded = primary_mode == PrimaryMode::Workspace
             && right_dock_open
@@ -296,7 +300,11 @@ impl Render for DesktopShell {
 
         let st_chat_drop = self.app_state.clone();
         let chat_drop_accent = palette.accent;
-        let chat_pane = if is_empty_thread {
+        let chat_pane = if let Some(page) = &self.child_page
+            && store.active_child() == Some(&page.key)
+        {
+            page.render(&self.app_state, &palette, window, cx)
+        } else if is_empty_thread {
             v_flex()
                 .id("ws-chat-drop-zone")
                 .flex_1()

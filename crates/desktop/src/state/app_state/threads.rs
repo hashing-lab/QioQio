@@ -3,6 +3,7 @@ use super::*;
 impl DesktopStore {
     /// Atomically exchanges draft attachments whenever navigation changes the target session.
     fn switch_composer_thread(&mut self, next: Option<ThreadId>) {
+        self.children.selected = None;
         if self.active_thread_id == next {
             return;
         }
@@ -711,6 +712,7 @@ impl DesktopStore {
     }
 
     pub fn delete_thread(&mut self, thread_id: &str) {
+        self.children.forget(thread_id);
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
         self.local_blackboard.remove(thread_id);

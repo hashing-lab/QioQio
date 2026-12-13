@@ -764,7 +764,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     rt_opts = rt_opts.with_static_skill_guard(sg);
                 }
                 if let Some(runtime) = &mut rt_opts.native_runtime {
-                    runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(Arc::clone(&session))));
+                    runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(
+                        Arc::clone(&session),
+                        hosted.as_ref().map(|host| (Arc::clone(&host.state), Arc::downgrade(&runtime_policy))),
+                    )));
                     if let Some(guard) = &safety_guard_opt {
                         runtime.base_plugins.push(Arc::clone(guard) as Arc<dyn HarnessPlugin>);
                     }

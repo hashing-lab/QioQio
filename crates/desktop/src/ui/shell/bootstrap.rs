@@ -234,6 +234,17 @@ impl DesktopShell {
 
         subs.push(cx.observe_in(&app_state, window, |this, app, window, cx| {
             let store = &app.read(cx).store;
+            if store.active_child() != this.child_page.as_ref().map(|page| &page.key) {
+                let leaving = this.child_page.take().is_some();
+                if let Some(key) = store.active_child().cloned() {
+                    this.child_page = Some(super::child_page::ChildPage::new(key, &app, window, cx));
+                } else if leaving && store.primary_mode == crate::state::PrimaryMode::Workspace {
+                    this.composer_input.update(cx, |input, cx| input.focus(window, cx));
+                }
+            } else if let Some(page) = &mut this.child_page {
+                page.sync(&app, window, cx);
+            }
+            let store = &app.read(cx).store;
             if store.active_thread_id != this.composer_thread_id {
                 this.composer_thread_id = store.active_thread_id.clone();
                 let draft = store
@@ -505,6 +516,7 @@ impl DesktopShell {
             sidebar_search_input,
             settings_search_input,
             composer_input,
+            child_page: None,
             composer_thread_id,
             palette_input,
             palette_scroll,

@@ -25,98 +25,13 @@ impl AppState {
                     return;
                 }
                 "/spawn" => {
-                    let arg = trimmed.strip_prefix("/spawn").unwrap_or("").trim();
                     let locale = self.store.active_locale();
-                    let parsed = match super::parse_spawn_slash_args(arg) {
-                        Ok(p) => p,
-                        Err(reason) => {
-                            let usage = crate::i18n::tr(
-                                locale,
-                                "Usage: /spawn [--role <role>] [--exec] [--executor <native|acp:...|cli:...>] [--steps <1..=12>] <task>",
-                                "用法：/spawn [--role <角色>] [--exec] [--executor <native|acp:...|cli:...>] [--steps <1..=12>] <子任务>",
-                            );
-                            let detail = if reason == "missing task" {
-                                usage.to_owned()
-                            } else {
-                                format!("{reason} · {usage}")
-                            };
-                            self.store.push_toast(
-                                ToastLevel::Warning,
-                                crate::i18n::tr(
-                                    locale,
-                                    "Spawn Subagent",
-                                    "创建子代理 (/spawn)",
-                                ),
-                                Some(detail),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                    };
-                    let active_tid = self.store.active_thread_id.clone();
-                    let m11_enabled = self
-                        .store
-                        .resolve_modules_for_context(
-                            crate::domain::ModuleScope::Session,
-                            None,
-                            active_tid.as_deref(),
-                        )
-                        .into_iter()
-                        .find(|m| m.spec.id == "m11_multi_agent_orchestrator")
-                        .is_none_or(|m| m.effective);
-                    if !m11_enabled {
-                        self.store.push_toast(
-                            ToastLevel::Warning,
-                            crate::i18n::tr(
-                                locale,
-                                "Subagent module (M11) is disabled",
-                                "子代理模块（M11）已在当前会话中关闭",
-                            ),
-                            Some(
-                                crate::i18n::tr(
-                                    locale,
-                                    "Re-enable M11 Multi-Agent Orchestrator in Settings → Modules or right-click this thread → Modules.",
-                                    "请在「设置 → 模块」或右键当前会话 →「模块」中重新开启 M11 多智能体协同编排。",
-                                )
-                                .to_owned(),
-                            ),
-                        );
-                        cx.notify();
-                        return;
-                    }
-                    let active_work_mode = self
-                        .store
-                        .active_thread()
-                        .map(|t| t.work_mode)
-                        .unwrap_or(self.store.config.default_work_mode);
-                    if active_work_mode == WorkMode::Plan && parsed.strategy == "compile_exec" {
-                        self.store.push_toast(
-                            ToastLevel::Warning,
-                            crate::i18n::tr(
-                                locale,
-                                "Plan mode is read-only",
-                                "规划模式为只读模式",
-                            ),
-                            Some(
-                                crate::i18n::tr(
-                                    locale,
-                                    "Omit --exec for a read-only subagent, or switch to Act/Auto mode first.",
-                                    "请去掉 --exec 以只读方式创建子代理，或先切换至 Act / Auto 模式。",
-                                )
-                                .to_owned(),
-                            ),
-                        );
-                        cx.notify();
-                        return;
-                    }
-                    let agent_prompt = super::build_spawn_subagent_prompt(&parsed);
-                    let maybe_job = self
-                        .store
-                        .submit_composer_text_with_prompt_override(trimmed, Some(&agent_prompt));
+                    self.store.push_toast(
+                        ToastLevel::Info,
+                        crate::i18n::tr(locale, "Open delegated tasks from the conversation.", "请从主对话的委派记录打开子会话。"),
+                        None,
+                    );
                     cx.notify();
-                    if let Some(job) = maybe_job {
-                        self.dispatch_turn_job(job, cx);
-                    }
                     return;
                 }
                 "/distill" => {

@@ -36,7 +36,8 @@ pub fn render_chat_header(
         .filter(|id| *id != crate::domain::DEFAULT_DESKTOP_SCENARIO_ID)
         .map(|id| crate::domain::scenario_short_badge(id, store.active_locale()));
     let sidebar_open = store.sidebar_open;
-    let has_page_back = !store.page_nav_stack.is_empty();
+    let in_child = store.active_child().is_some();
+    let has_page_back = in_child || !store.page_nav_stack.is_empty();
     // The schedule editor already has a labeled parent-page action in its content.
     let schedule_editor_has_parent_action = primary_mode == PrimaryMode::Schedules
         && store.schedule_page == crate::state::app_state::SchedulePage::Editor;
@@ -240,7 +241,7 @@ pub fn render_chat_header(
                                         )
                                         .test_support(),
                                 )
-                                .child(
+                                .when(!in_child, |row| row.child(
                                     h_flex()
                                         .id("hdr-nav-back")
                                         .cursor_pointer()
@@ -295,7 +296,7 @@ pub fn render_chat_header(
                                                     palette.text_muted.opacity(0.4)
                                                 }),
                                         ),
-                                )
+                                ))
                             })
                             .child(
                                 div()
@@ -332,11 +333,11 @@ pub fn render_chat_header(
                                 && !(in_settings_shell && sidebar_open),
                             |this| {
                             let st_pb = st_page_back.clone();
-                            let back_tip = t(locale, UiText::ActionBack);
+                            let back_tip = if in_child { tr(locale, "Back to parent", "返回主会话") } else { t(locale, UiText::ActionBack) };
                             this.child(
                                 action_button(
                                     "hdr-page-back",
-                                    t(locale, UiText::ActionBack),
+                                    back_tip,
                                     ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
@@ -350,7 +351,11 @@ pub fn render_chat_header(
                                             || (s.store.primary_mode == PrimaryMode::Settings
                                                 && s.store.settings_tab
                                                     == crate::state::SettingsTab::ModelProviders);
-                                        s.store.navigate_page_back();
+                                        if in_child {
+                                            s.store.children.selected = None;
+                                        } else {
+                                            s.store.navigate_page_back();
+                                        }
                                         if leaving_resources
                                             && s.store.http_client.gateway_config().is_some()
                                         {
@@ -495,7 +500,7 @@ pub fn render_chat_header(
                                     .test_support(),
                             )
                         })
-                        .when(primary_mode == PrimaryMode::Workspace && !sidebar_open, |row| {
+                        .when(primary_mode == PrimaryMode::Workspace && !sidebar_open && !in_child, |row| {
                             row.child(
                                 icon_button(
                                     "hdr-new-thread",
@@ -513,7 +518,7 @@ pub fn render_chat_header(
                                     }),
                             )
                         })
-                        .when(primary_mode == PrimaryMode::Workspace, |this| {
+                        .when(primary_mode == PrimaryMode::Workspace && !in_child, |this| {
                             this.child(
                                 h_flex()
                                     .id("hdr-toggle-summary")

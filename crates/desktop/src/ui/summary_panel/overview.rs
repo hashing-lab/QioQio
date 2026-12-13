@@ -37,6 +37,7 @@ pub(super) struct OverviewRecord {
 #[derive(Clone)]
 enum Destination {
     Turn {
+        call: String,
         id: String,
         index: usize,
         status: ToolStatus,
@@ -145,8 +146,7 @@ impl SummaryOverview {
                 continue;
             };
             for entry in work_log.iter().rev() {
-                if entry.kind == ToolKind::SubAgent
-                    && !entry.id.trim().is_empty()
+                if crate::state::app_state::child_threads::is_delegation(entry)
                     && delegations.insert((id.as_str(), entry.id.as_str()))
                 {
                     let title = [entry.target.trim(), entry.title.trim()]
@@ -157,6 +157,7 @@ impl SummaryOverview {
                             id: format!("{id}-{}", entry.id),
                             title: title.to_owned(),
                             destination: Destination::Turn {
+                                call: entry.id.clone(),
                                 id: id.clone(),
                                 index,
                                 status: entry.status,
@@ -364,7 +365,12 @@ fn activate_record(
         return;
     }
     match dest {
-        Destination::Turn { id, index, .. } => {
+        Destination::Turn { id, call, index, .. } => {
+            if app.update(cx, |s, cx| {
+                let opened = s.store.open_child(id, call);
+                if opened { cx.notify(); }
+                opened
+            }) { return; }
             let index = app.read(cx).store.active_timeline().get(*index)
                 .filter(|item| matches!(item, TimelineItem::AssistantTurn { id: actual, .. } if actual == id))
                 .map(|_| *index)

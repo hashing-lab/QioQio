@@ -209,6 +209,7 @@ impl DesktopStore {
     fn stop_thread_inner(&mut self, thread_id: &str, notify_toast: bool) {
         self.sim_generation += 1;
         if let Some(handle) = self.local_sessions.get(thread_id) {
+            self.children.disconnect(thread_id, &handle.turn_id);
             handle.cancel();
         }
         if let Some(bridge) = &self.active_harness_bridge {

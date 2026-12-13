@@ -702,6 +702,7 @@ pub struct DesktopStore {
 
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
+    pub(crate) children: child_threads::ChildThreads,
     pub(crate) local_sessions: HashMap<ThreadId, LiveTurnHandle>,
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
     pub(crate) local_session_status: HashMap<ThreadId, qioqio_daemon::local_session::LocalSessionStatus>,
@@ -830,6 +831,7 @@ mod composer_and_handoff;
 mod gateway_control;
 mod git_and_files;
 mod modules;
+pub(crate) mod child_threads;
 mod local_session;
 mod next_suggestion;
 mod oauth_and_env;
@@ -844,9 +846,6 @@ pub use turn_projection::sanitize_thinking_text;
 
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
-pub use composer_and_handoff::{
-    SpawnSlashArgs, build_spawn_subagent_prompt, parse_spawn_slash_args,
-};
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
 mod schedule_review;

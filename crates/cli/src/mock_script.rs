@@ -175,6 +175,14 @@ impl LlmProvider for RoleScopedMockProvider {
     }
 
     async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+        // Offline Desktop interaction tests need a predictable window between
+        // native steps. This mock-only setting never changes a live provider.
+        if let Some(ms) = std::env::var("QIOQIO_MOCK_RESPONSE_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(ms.min(2000))).await;
+        }
         self.inner.complete_for_role(&self.role, &request)
     }
 }

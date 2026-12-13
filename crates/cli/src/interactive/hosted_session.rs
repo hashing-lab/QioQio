@@ -165,6 +165,7 @@ impl LocalHost {
             .map_err(|_| anyhow!("Desktop session controller stopped"))?;
 
         let mut approvals = HashMap::new();
+        let children = &self.switch.hosted_state().context("Missing Desktop session")?.children;
         let mut attempts = HashMap::new();
         let mut cancelled = false;
         loop {
@@ -183,6 +184,13 @@ impl LocalHost {
                             })?;
                             self.write_blackboard().await?;
                             self.write_status().await?;
+                        }
+                        if let EventPayload::ExternalAgentOutput { executor_id, stream, .. } = &event.payload {
+                            match stream.as_str() {
+                                "subagent_progress" => children.report(executor_id, false, &self.redactor).await?,
+                                "subagent_settled" => children.report(executor_id, true, &self.redactor).await?,
+                                _ => {}
+                            }
                         }
                         write_persisted_event(event.payload, &self.redactor, false, 512 * 1024)?;
                     }
@@ -210,7 +218,11 @@ impl LocalHost {
                     }
                 }
                 control = next_message(&mut self.input), if !cancelled => {
-                    if resolve_control(control?, &mut approvals) {
+                    let control = control?;
+                    if let Some(LocalSessionInput::MessageChild { session_id, request_id, message }) = control {
+                        let delivery = children.send(&session_id, &request_id, &self.redactor.redact_str(&message)).await;
+                        write_line(&LocalSessionOutput::LocalChildReceipt { session_id, request_id, delivery })?;
+                    } else if resolve_control(control, &mut approvals) {
                         cancelled = true;
                         self.controller.cancel_turn().await?;
                     }
@@ -464,6 +476,7 @@ fn resolve_control(
             }
             false
         }
+        Some(LocalSessionInput::MessageChild { .. }) => false,
         Some(LocalSessionInput::Cancel) | None => {
             true
         }

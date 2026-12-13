@@ -421,6 +421,7 @@ impl DesktopStore {
             last_http_error: None,
             last_db_stats,
             active_harness_bridge: None,
+            children: Default::default(),
             local_sessions: HashMap::new(),
             local_approvals: HashMap::new(),
             local_session_status: HashMap::new(),

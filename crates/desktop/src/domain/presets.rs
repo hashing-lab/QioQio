@@ -98,15 +98,6 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
             shortcut: Some("Shift+Tab"),
         },
         SlashCommandDef {
-            command: "/spawn",
-            description: tr(
-                locale,
-                "Spawn an isolated subagent to handle a focused subtask",
-                "创建独立子代理（subagent）执行专项子任务",
-            ),
-            shortcut: None,
-        },
-        SlashCommandDef {
             command: "/diff",
             description: tr(
                 locale,
